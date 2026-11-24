@@ -102,3 +102,15 @@ cargo test --locked --test aarch64
 
 See the input ABI limits before interpreting results.
 [Architecture coverage](../../docs/architectures.md)
+
+## Type layout oracle
+
+`type_layouts/corpus.c` is generated from the struct and union corpus in
+`tests/type_layouts.rs`. Each `type_layouts/<target>.txt` holds the sizes,
+alignments, member offsets and bitfield bit positions clang reports for one
+supported ABI. Regenerate both with `scripts/regenerate-type-layouts.sh`;
+never edit them by hand. `cargo test --test type_layouts` compares the layout
+port with the files. Set `GHIDRA_RUST_LAYOUT_ORACLE=1` to also compare every
+local compiler: the clang targets, native `gcc` and `gcc -m32` on Linux, or
+`cl` on Windows from a Visual Studio x64 or x86 developer shell, which
+builds and runs the corpus's `TL_DUMP` program.

@@ -60,6 +60,7 @@ mod switch_analysis;
 pub mod symbol_names;
 mod table_sort;
 pub mod theme;
+pub mod type_store;
 mod update_ui;
 pub mod updater;
 pub mod window_chrome;

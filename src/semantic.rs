@@ -84,7 +84,15 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         return Err("Local names must be C identifiers of 1–64 ASCII bytes".into());
     }
     // Reject names the C printer cannot distinguish from syntax.
-    if [
+    if is_c_keyword(name) {
+        return Err("Local name is a reserved C keyword".into());
+    }
+    Ok(())
+}
+
+/// Reserved C words the pseudocode printer cannot use as identifiers.
+pub(crate) fn is_c_keyword(name: &str) -> bool {
+    [
         "auto",
         "break",
         "case",
@@ -124,10 +132,6 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         "_Imaginary",
     ]
     .contains(&name)
-    {
-        return Err("Local name is a reserved C keyword".into());
-    }
-    Ok(())
 }
 
 pub fn validate_renames(renames: &[LocalRename], function: Option<u64>) -> Result<(), String> {
