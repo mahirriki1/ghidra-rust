@@ -98,43 +98,59 @@ Requests without a worker follow the rules in
 {"api_version":1,"id":8,"command":{"kind":"search_text","query":"main","sources":["names","labels"]}}
 {"api_version":1,"id":9,"command":{"kind":"listing","address":4198400,"length":256}}
 {"api_version":1,"id":10,"command":{"kind":"data","address":4210688}}
+{"api_version":1,"id":11,"command":{"kind":"symbols","cursor":"3-0123456789abcdef"}}
 ```
 
+The last line continues a `symbols` query with a previous page's `next`;
+the value shown only illustrates the form.
+
 - **Paging.** `functions` pages by address: pass `next` as the following
-  `start` until it is null. Other queries page by `cursor` from 0 and return
-  `next` until it is null. `total` counts every record of the result.
-- **Functions** list the controller's inventory. `origin` is `saved` while
-  the inventory is the one a project supplied, and `computed` after
-  discovery changes it.
+  `start` until it is null. `listing` pages by position (see below). The
+  other queries return `next` as an opaque string of at most 64 bytes
+  (`limits.continuation_bytes`); send it back as `cursor` with the same
+  inputs until `next` is null. A continuation is valid only in the session
+  that issued it, for the same query kind, the same inputs and the current
+  result. Anything else fails with `invalid_request`; start again without
+  `cursor`. `offset` is the index of a page's first record, and `total`
+  counts every record of the result. `limit` may change between pages.
+- **Origin.** Function rows in `functions`, `symbols`, `listing`, `data`
+  and `search_text` carry `origin`. A row is `saved` when a reopened
+  project supplied that exact address and name; it stays `saved` for the
+  whole session, because discovery is seeded from those rows. Rows that
+  discovery adds or renames are `computed`.
+- **Functions** list the controller's inventory.
 - **Symbols** merge inventory functions, labels, exports with an address,
   and every verified import stub and slot, ordered by address. `raw` is the
   exact original symbol where known, and `display` a demangled name for
-  display only. `truncated` means a source table hit its bounds. Later pages
-  must pass the first page's `revision`; an inventory change invalidates it.
+  display only. Only function rows carry `origin`. `truncated` means a
+  source table hit its bounds. An inventory change invalidates a
+  continuation.
 - **Xrefs** read committed discovery evidence. `to` returns calls whose
   target is `address` and data evidence that starts exactly there. `from`
   returns calls and data evidence decoded inside the function entered at
   `address`. `evidence` is `none` before discovery, `saved` for a reopened
   project's evidence, and `computed` after `discover`. `partial` means some
-  reference analysis was bounded. Later pages must pass the first page's
-  `revision`. A discovery step changes it, and the next page then fails with
-  `invalid_request`.
+  reference analysis was bounded. A continuation is bound to `address` and
+  `direction`, and a discovery step invalidates it.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
   per byte; at least one byte must be fixed), an `ascii` text, or a
   `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters
-  only and is ignored for hex. Cursor 0 runs the whole bounded scan of
-  mapped, file-backed bytes, at most 10,000 hits. Later cursors page that
-  result and need the same pattern. `state` is `partial` when a scan or hit
-  limit stopped it.
+  only and is ignored for hex. A first page runs the whole bounded scan of
+  mapped, file-backed bytes, at most 10,000 hits. Its continuations page
+  that run only and need the same pattern; a later first page starts a new
+  run, and the older run's continuations then fail. `state` is `partial`
+  when a scan or hit limit stopped it.
 - **Text search** matches a 1–256 byte literal in the selected `sources`:
   `names` (inventory and symbol names), `imports`, `exports`, `labels`,
   `comments` and `strings`. Strings are searched only after a `strings`
   command or from a project that saved them; `sources.strings` reports
   `unavailable` otherwise. `origin` is `saved` for project-supplied names
-  and strings. Each hit gives a UTF-8 `range` in the matched field and a
-  bounded `snippet`. Cursor 0 runs the search; later cursors need the same
-  query and unchanged sources. A `strings` scan or a discovery step that
-  changes the inventory invalidates the result.
+  and strings, and `computed` otherwise. `variants` lists every spelling
+  that matched; `field` names the one that `range` (UTF-8 bytes), the
+  bounded `snippet` and `origin` describe: the last match in inventory,
+  raw, display order. A first page runs the search; its continuations need
+  the same query and unchanged sources. A new first page, a `strings` scan
+  or a discovery step that changes the inventory invalidates them.
 - **Listing** returns rows that start in `[address, address + length)`,
   with `length` up to 64 KiB: `section` and `function` headers,
   `instruction`, `undefined`, `zero_fill`, `pending`, and `data` rows. Rows
@@ -144,14 +160,19 @@ Requests without a worker follow the rules in
   the function entered at or before `address`, then entries inside the range.
   Other bytes stay `undefined`; nothing is linearly disassembled. A
   function body that this page did not load ends a non-empty page, so the
-  next page loads it; as a first row it is returned as `pending`. Continue
-  from `next` with the same `length` until it is null.
+  next page loads it; as a first row it is returned as `pending`. To
+  continue, send `next.address`, `next.rank` and `next.length` as the
+  following request's `address`, `rank` and `length` until `next` is null;
+  every page then reports the same `end`. Function headers carry `origin`;
+  string `data` rows carry `origin` (`saved` until this session's `strings`
+  command); `evidence` says whether reference evidence that split data
+  rows is `saved` or `computed`.
 - **Data** reports the section holding `address`, and the candidate data
   item covering it with its bytes (up to 64 KiB). Candidates are import slots,
   pointer-table witnesses from this session's discovery, and scanned strings.
   They are evidence, not defined data: nothing is typed or created. `data`
-  also returns the inventory function entered exactly at `address` and its
-  reference counts.
+  also returns the inventory function entered exactly at `address`, with its
+  `origin`, and the reference counts.
 
 ## Debug information
 
@@ -220,7 +241,13 @@ fields and new commands may be added, so clients must ignore unknown fields.
 (2020-12) for request and reply lines. Validate a request against
 `#/$defs/request` and a reply against `#/$defs/reply`. It describes the
 read-only queries completely. For the earlier results, it describes only the
-top-level fields.
+top-level fields. A few rules are enforced only by the server, and the
+schema names them in each property's `description`: `hex` `bytes` and
+`mask` have equal lengths; `utf16_le` text is at most 256 UTF-8 bytes and
+256 encoded bytes (the schema bounds it at 128 characters); a
+`search_text` query is at most 256 UTF-8 bytes (the schema counts
+characters); and a continuation must come from the same session, query
+and current result.
 
 ## Limits and lifecycle
 

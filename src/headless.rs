@@ -163,11 +163,9 @@ pub enum Command {
     },
     /// Functions, labels, exports and import locations, by address.
     Symbols {
+        /// A previous page's `next`; absent or null for the first page.
         #[serde(default)]
-        cursor: usize,
-        /// Required after the first page: the symbol revision it reported.
-        #[serde(default)]
-        revision: Option<u64>,
+        cursor: Option<queries::Continuation>,
         #[serde(default)]
         limit: Option<usize>,
     },
@@ -175,25 +173,24 @@ pub enum Command {
     Xrefs {
         address: u64,
         direction: queries::XrefDirection,
+        /// A previous page's `next`; absent or null for the first page.
         #[serde(default)]
-        cursor: usize,
-        /// Required after the first page: the evidence revision it reported.
-        #[serde(default)]
-        revision: Option<u64>,
+        cursor: Option<queries::Continuation>,
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// The bounded memory search; cursor 0 runs it, later cursors page it.
+    /// The bounded memory search; a first page runs it, later pages
+    /// continue that run.
     SearchMemory {
         pattern: crate::search::MemoryPattern,
         #[serde(default)]
         match_case: bool,
         #[serde(default)]
-        cursor: usize,
+        cursor: Option<queries::Continuation>,
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Program-text search over loaded sources; cursor 0 runs it.
+    /// Program-text search over loaded sources; a first page runs it.
     SearchText {
         #[serde(deserialize_with = "crate::bounded::string::<_, MAX_SEARCH_PATTERN_BYTES>")]
         query: String,
@@ -202,7 +199,7 @@ pub enum Command {
         #[serde(default)]
         sources: Option<Vec<queries::TextSource>>,
         #[serde(default)]
-        cursor: usize,
+        cursor: Option<queries::Continuation>,
         #[serde(default)]
         limit: Option<usize>,
     },
@@ -636,6 +633,7 @@ impl Analyzer {
             crate::debug_info::inherit_fallback(&mut info, &project.data.info);
         }
         let mut queries = queries::Queries::new(symbols);
+        let mut cache_compatible = false;
         let mut data = if let Some(mut project) = project {
             project.data.use_debug_info = enabled;
             project.data.debug_skip = skip;
@@ -645,7 +643,7 @@ impl Analyzer {
                 .accept_opened(&info, macho_legacy.as_ref())
                 .map_err(|e| Error::new(ErrorCode::Project, e))?;
             if project.cache_compatible {
-                queries.functions_saved = true;
+                cache_compatible = true;
                 info.functions.clone_from(&project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
             }
@@ -688,6 +686,8 @@ impl Analyzer {
                 function.name.clone_from(&annotation.label);
             }
         }
+        // Exactly the rows the project supplied and the controller replays.
+        let saved_functions = cache_compatible.then(|| queries.saved_keys(&data.info.functions));
         let unapplied_signatures = replay(&mut worker, &data, &options)?;
         queries.opened(&data);
         let mut analyzer = Self {
@@ -716,6 +716,12 @@ impl Analyzer {
             &analyzer.data.info.sha256,
             &analyzer.data.session.signatures,
         );
+        if let Some(keys) = saved_functions {
+            let charge = analyzer
+                .results
+                .reserve_transient(keys.capacity().saturating_mul(16), &[]);
+            analyzer.queries.adopt_saved(keys, charge);
+        }
         analyzer.results.set_debug_state(&analyzer.data.debug_state);
         analyzer.update_context();
         analyzer.wait_context()?;
@@ -1058,18 +1064,13 @@ impl Analyzer {
             }
             Command::Hello {} => Ok(self.hello()),
             Command::Functions { start, limit } => self.functions(start, limit),
-            Command::Symbols {
-                cursor,
-                revision,
-                limit,
-            } => self.symbols(cursor, revision, limit),
+            Command::Symbols { cursor, limit } => self.symbols(cursor, limit),
             Command::Xrefs {
                 address,
                 direction,
                 cursor,
-                revision,
                 limit,
-            } => self.xrefs(address, direction, cursor, revision, limit),
+            } => self.xrefs(address, direction, cursor, limit),
             Command::SearchMemory {
                 pattern,
                 match_case,
@@ -1602,8 +1603,15 @@ impl Analyzer {
         );
         match commit.map_err(|e| Error::new(ErrorCode::WorkerFailed, e))? {
             crate::discovery::ReplyCommit::Adopted(inventory, changed) => {
+                // A first full adoption equal to the current rows leaves
+                // continuations and caches valid.
+                let differs =
+                    changed && inventory.functions() != self.data.info.functions.as_slice();
+                let truncation = self.data.info.functions_truncated != batch.truncated;
                 if changed {
                     self.data.info.functions = inventory.functions().to_vec();
+                }
+                if differs || truncation {
                     self.queries.inventory_changed();
                 }
                 self.data.info.functions_truncated = batch.truncated;

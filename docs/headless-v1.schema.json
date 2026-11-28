@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v1.schema.json",
   "title": "ghidra-rust headless API v1",
-  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. This file describes the current release exactly; later releases may add fields within v1, so clients must ignore unknown reply fields. Results that predate the read-only queries are described at their top level only.",
+  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. This file describes the current release exactly; later releases may add fields within v1, so clients must ignore unknown reply fields. Results that predate the read-only queries are described at their top level only. Constraints the schema cannot express are enforced by the server and named in the description of each affected property: equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte bounds on text, and which session and result a continuation belongs to.",
   "anyOf": [{ "$ref": "#/$defs/request" }, { "$ref": "#/$defs/reply" }],
   "$defs": {
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
@@ -10,9 +10,13 @@
     "u16": { "type": "integer", "minimum": 0, "maximum": 65535 },
     "byte": { "type": "integer", "minimum": 0, "maximum": 255 },
     "bytes": { "type": "array", "items": { "$ref": "#/$defs/byte" } },
-    "limit": { "type": "integer", "minimum": 1, "maximum": 1024 },
+    "limit": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1024 }, { "type": "null" }] },
     "cursor": { "$ref": "#/$defs/u64" },
-    "next_cursor": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+    "continuation": {
+      "description": "A previous page's opaque next, sent back with the same inputs; null or absent for the first page. Valid only in the issuing session for the same query kind, inputs and current result; the server rejects any other token at runtime.",
+      "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }]
+    },
+    "next_continuation": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }] },
     "next_address": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
     "origin": { "enum": ["computed", "saved"] },
     "evidence": { "enum": ["none", "saved", "computed"] },
@@ -21,11 +25,15 @@
     "text_source": { "enum": ["names", "imports", "exports", "labels", "comments", "strings"] },
     "source_state": { "enum": ["available", "partial", "unavailable"] },
     "rank": { "enum": ["section", "function", "body"] },
-    "function_info": {
+    "function_row": {
       "type": "object",
-      "required": ["address", "name"],
+      "required": ["address", "name", "origin"],
       "additionalProperties": false,
-      "properties": { "address": { "$ref": "#/$defs/u64" }, "name": { "type": "string" } }
+      "properties": {
+        "address": { "$ref": "#/$defs/u64" },
+        "name": { "type": "string" },
+        "origin": { "$ref": "#/$defs/origin" }
+      }
     },
 
     "request": {
@@ -126,8 +134,7 @@
       "type": "object", "required": ["kind"], "additionalProperties": false,
       "properties": {
         "kind": { "const": "symbols" },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "revision": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "cursor": { "$ref": "#/$defs/continuation" },
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
@@ -137,8 +144,7 @@
         "kind": { "const": "xrefs" },
         "address": { "$ref": "#/$defs/u64" },
         "direction": { "enum": ["to", "from"] },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "revision": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "cursor": { "$ref": "#/$defs/continuation" },
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
@@ -148,17 +154,32 @@
           "type": "object", "required": ["kind", "bytes", "mask"], "additionalProperties": false,
           "properties": {
             "kind": { "const": "hex" },
-            "bytes": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "$ref": "#/$defs/byte" } },
-            "mask": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "enum": [0, 255] } }
+            "bytes": {
+              "description": "The server also requires exactly as many bytes as mask entries.",
+              "type": "array", "minItems": 1, "maxItems": 256, "items": { "$ref": "#/$defs/byte" }
+            },
+            "mask": {
+              "description": "At least one compared byte. The server also requires exactly as many mask entries as bytes.",
+              "type": "array", "minItems": 1, "maxItems": 256, "items": { "enum": [0, 255] }, "contains": { "const": 255 }
+            }
           }
         },
         {
           "type": "object", "required": ["kind", "text"], "additionalProperties": false,
-          "properties": { "kind": { "const": "ascii" }, "text": { "type": "string", "minLength": 1, "maxLength": 256 } }
+          "properties": {
+            "kind": { "const": "ascii" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\x00-\\x7F]+$" }
+          }
         },
         {
           "type": "object", "required": ["kind", "text"], "additionalProperties": false,
-          "properties": { "kind": { "const": "utf16_le" }, "text": { "type": "string", "minLength": 1, "maxLength": 256 } }
+          "properties": {
+            "kind": { "const": "utf16_le" },
+            "text": {
+              "description": "The server also requires at most 256 UTF-8 bytes and at most 256 UTF-16LE-encoded bytes.",
+              "type": "string", "minLength": 1, "maxLength": 128
+            }
+          }
         }
       ]
     },
@@ -168,7 +189,7 @@
         "kind": { "const": "search_memory" },
         "pattern": { "$ref": "#/$defs/memory_pattern" },
         "match_case": { "type": "boolean" },
-        "cursor": { "$ref": "#/$defs/cursor" },
+        "cursor": { "$ref": "#/$defs/continuation" },
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
@@ -176,7 +197,10 @@
       "type": "object", "required": ["kind", "query"], "additionalProperties": false,
       "properties": {
         "kind": { "const": "search_text" },
-        "query": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "query": {
+          "description": "The server also requires at most 256 UTF-8 bytes.",
+          "type": "string", "minLength": 1, "maxLength": 256
+        },
         "match_case": { "type": "boolean" },
         "sources": {
           "anyOf": [
@@ -184,7 +208,7 @@
             { "type": "null" }
           ]
         },
-        "cursor": { "$ref": "#/$defs/cursor" },
+        "cursor": { "$ref": "#/$defs/continuation" },
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
@@ -338,7 +362,8 @@
           "type": "object",
           "required": [
             "request_bytes", "reply_bytes", "page_records", "byte_read", "listing_bytes",
-            "listing_functions", "search_results", "search_pattern_bytes", "worker_timeout_ms"
+            "listing_functions", "search_results", "search_pattern_bytes", "continuation_bytes",
+            "worker_timeout_ms"
           ],
           "additionalProperties": false,
           "properties": {
@@ -350,6 +375,7 @@
             "listing_functions": { "$ref": "#/$defs/u64" },
             "search_results": { "$ref": "#/$defs/u64" },
             "search_pattern_bytes": { "$ref": "#/$defs/u64" },
+            "continuation_bytes": { "$ref": "#/$defs/u64" },
             "worker_timeout_ms": { "$ref": "#/$defs/u64" }
           }
         },
@@ -358,20 +384,19 @@
     },
     "result_functions": {
       "type": "object",
-      "required": ["kind", "functions", "next", "total", "truncated", "origin"],
+      "required": ["kind", "functions", "next", "total", "truncated"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "functions" },
-        "functions": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/function_info" } },
+        "functions": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/function_row" } },
         "next": { "$ref": "#/$defs/next_address" },
         "total": { "$ref": "#/$defs/u64" },
-        "truncated": { "type": "boolean" },
-        "origin": { "$ref": "#/$defs/origin" }
+        "truncated": { "type": "boolean" }
       }
     },
     "result_symbols": {
       "type": "object",
-      "required": ["kind", "symbols", "revision", "total", "cursor", "next", "truncated"],
+      "required": ["kind", "symbols", "total", "offset", "next", "truncated"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "symbols" },
@@ -385,14 +410,14 @@
               "name": { "type": "string" },
               "raw": { "type": "string" },
               "display": { "type": "string" },
-              "location": { "enum": ["stub", "slot"] }
+              "location": { "enum": ["stub", "slot"] },
+              "origin": { "$ref": "#/$defs/origin" }
             }
           }
         },
-        "revision": { "$ref": "#/$defs/u64" },
         "total": { "$ref": "#/$defs/u64" },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "next": { "$ref": "#/$defs/next_cursor" },
+        "offset": { "$ref": "#/$defs/u64" },
+        "next": { "$ref": "#/$defs/next_continuation" },
         "truncated": { "type": "boolean" }
       }
     },
@@ -432,7 +457,7 @@
     },
     "result_xrefs": {
       "type": "object",
-      "required": ["kind", "address", "direction", "evidence", "partial", "revision", "total", "cursor", "next", "references"],
+      "required": ["kind", "address", "direction", "evidence", "partial", "total", "offset", "next", "references"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "xrefs" },
@@ -440,24 +465,23 @@
         "direction": { "enum": ["to", "from"] },
         "evidence": { "$ref": "#/$defs/evidence" },
         "partial": { "type": "boolean" },
-        "revision": { "$ref": "#/$defs/u64" },
         "total": { "$ref": "#/$defs/u64" },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "next": { "$ref": "#/$defs/next_cursor" },
+        "offset": { "$ref": "#/$defs/u64" },
+        "next": { "$ref": "#/$defs/next_continuation" },
         "references": { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/xref_row" } }
       }
     },
     "result_memory_search": {
       "type": "object",
-      "required": ["kind", "state", "scanned", "total", "cursor", "next", "hits"],
+      "required": ["kind", "state", "scanned", "total", "offset", "next", "hits"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "memory_search" },
         "state": { "$ref": "#/$defs/search_end" },
         "scanned": { "$ref": "#/$defs/u64" },
         "total": { "type": "integer", "minimum": 0, "maximum": 10000 },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "next": { "$ref": "#/$defs/next_cursor" },
+        "offset": { "$ref": "#/$defs/u64" },
+        "next": { "$ref": "#/$defs/next_continuation" },
         "hits": {
           "type": "array", "maxItems": 1024,
           "items": {
@@ -473,7 +497,7 @@
     },
     "result_text_search": {
       "type": "object",
-      "required": ["kind", "state", "sources", "total", "cursor", "next", "hits"],
+      "required": ["kind", "state", "sources", "total", "offset", "next", "hits"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "text_search" },
@@ -492,25 +516,29 @@
           }
         },
         "total": { "$ref": "#/$defs/u64" },
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "next": { "$ref": "#/$defs/next_cursor" },
+        "offset": { "$ref": "#/$defs/u64" },
+        "next": { "$ref": "#/$defs/next_continuation" },
         "hits": {
           "type": "array", "maxItems": 1024,
           "items": {
             "type": "object",
-            "required": ["source", "variants", "range", "snippet", "origin"],
+            "required": ["source", "variants", "field", "range", "snippet", "origin"],
             "additionalProperties": false,
             "properties": {
               "source": { "$ref": "#/$defs/text_source" },
               "record": { "$ref": "#/$defs/u64" },
               "address": { "$ref": "#/$defs/u64" },
               "variants": { "type": "array", "items": { "enum": ["inventory", "raw", "display", "text"] } },
+              "field": {
+                "description": "The one matched variant that range, snippet and origin describe; always one of variants.",
+                "enum": ["inventory", "raw", "display", "text"]
+              },
               "range": {
                 "type": "object", "required": ["start", "end"], "additionalProperties": false,
                 "properties": { "start": { "$ref": "#/$defs/u64" }, "end": { "$ref": "#/$defs/u64" } }
               },
               "snippet": { "type": "string" },
-              "origin": { "enum": ["live", "saved"] }
+              "origin": { "$ref": "#/$defs/origin" }
             }
           }
         }
@@ -535,12 +563,13 @@
           }
         },
         {
-          "type": "object", "required": ["kind", "index", "encoding", "text"], "additionalProperties": false,
+          "type": "object", "required": ["kind", "index", "encoding", "text", "origin"], "additionalProperties": false,
           "properties": {
             "kind": { "const": "string" },
             "index": { "$ref": "#/$defs/u32" },
             "encoding": { "type": "string" },
-            "text": { "type": "string" }
+            "text": { "type": "string" },
+            "origin": { "$ref": "#/$defs/origin" }
           }
         }
       ]
@@ -565,11 +594,12 @@
           }
         },
         {
-          "type": "object", "required": ["kind", "address", "name"], "additionalProperties": false,
+          "type": "object", "required": ["kind", "address", "name", "origin"], "additionalProperties": false,
           "properties": {
             "kind": { "const": "function" },
             "address": { "$ref": "#/$defs/u64" },
-            "name": { "type": "string" }
+            "name": { "type": "string" },
+            "origin": { "$ref": "#/$defs/origin" }
           }
         },
         {
@@ -608,7 +638,7 @@
       ]
     },
     "result_listing": {
-      "type": "object", "required": ["kind", "address", "end", "rows", "next"], "additionalProperties": false,
+      "type": "object", "required": ["kind", "address", "end", "rows", "next", "evidence"], "additionalProperties": false,
       "properties": {
         "kind": { "const": "listing" },
         "address": { "$ref": "#/$defs/u64" },
@@ -617,12 +647,18 @@
         "next": {
           "anyOf": [
             {
-              "type": "object", "required": ["address", "rank"], "additionalProperties": false,
-              "properties": { "address": { "$ref": "#/$defs/u64" }, "rank": { "$ref": "#/$defs/rank" } }
+              "description": "Send address, rank and length as the following listing request; every page then reports the same end.",
+              "type": "object", "required": ["address", "rank", "length"], "additionalProperties": false,
+              "properties": {
+                "address": { "$ref": "#/$defs/u64" },
+                "rank": { "$ref": "#/$defs/rank" },
+                "length": { "type": "integer", "minimum": 1, "maximum": 65536 }
+              }
             },
             { "type": "null" }
           ]
-        }
+        },
+        "evidence": { "$ref": "#/$defs/evidence" }
       }
     },
     "result_data": {
@@ -656,7 +692,7 @@
             { "type": "null" }
           ]
         },
-        "function": { "anyOf": [{ "$ref": "#/$defs/function_info" }, { "type": "null" }] },
+        "function": { "anyOf": [{ "$ref": "#/$defs/function_row" }, { "type": "null" }] },
         "references": {
           "type": "object", "required": ["calls", "accesses", "addresses"], "additionalProperties": false,
           "properties": {

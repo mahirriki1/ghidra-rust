@@ -381,6 +381,103 @@ pub fn data_rows<'a>(
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+/// One row of an unfiltered [`page`]: a call or a data-reference row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrefItem {
+    Call(usize),
+    Data(DataRow),
+}
+
+/// Rows `[offset, offset + limit)` of the unfiltered order
+/// `call_rows(index, address, calls, &TextFilter::default(), _)` followed by
+/// `data_rows(index, scope, AccessFilter::All, &TextFilter::default(), _)`,
+/// and the total, in O(log n + limit) without materializing other rows.
+/// The call direction follows `scope`: `StartingAt(a)` pages the calls
+/// targeting `a` (`CallDirection::Incoming`), `From(f)` the calls decoded
+/// inside `f` (`CallDirection::Outgoing`); `All` is never paged.
+pub fn page(
+    index: &CallIndex,
+    scope: DataScope,
+    offset: usize,
+    limit: usize,
+) -> (Vec<XrefItem>, usize) {
+    fn slice(rows: Option<&Vec<usize>>) -> &[usize] {
+        rows.map(Vec::as_slice).unwrap_or(&[])
+    }
+    let (calls, accesses, addresses) = match scope {
+        DataScope::StartingAt(target) => (
+            index.incoming.get(&target),
+            index.data_incoming.get(&target),
+            index.address_incoming.get(&target),
+        ),
+        DataScope::From(function) => (
+            index.outgoing.get(&function),
+            index.data_outgoing.get(&function),
+            index.address_outgoing.get(&function),
+        ),
+    };
+    let calls = slice(calls);
+    let data = index.report.data.as_ref().map(|d| d.references.as_slice());
+    let taken = index
+        .report
+        .addresses
+        .as_ref()
+        .map(|a| a.references.as_slice());
+    // Index slices only exist for evidence the report carries.
+    let a = if data.is_some() { slice(accesses) } else { &[] };
+    let b = if taken.is_some() {
+        slice(addresses)
+    } else {
+        &[]
+    };
+    let total = calls.len() + a.len() + b.len();
+    let mut items = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+    let first = offset.min(calls.len());
+    items.extend(
+        calls[first..]
+            .iter()
+            .take(limit)
+            .map(|&i| XrefItem::Call(i)),
+    );
+    if items.len() == limit || offset >= total {
+        return (items, total);
+    }
+    let key_a = |i: usize| {
+        let r = &data.expect("access rows")[a[i]];
+        (r.function, r.address)
+    };
+    let key_b = |j: usize| {
+        let r = &taken.expect("address rows")[b[j]];
+        (r.function, r.address)
+    };
+    // Both slices are ordered subsequences of strictly ordered evidence. The
+    // first `k` merged rows take `i` accesses and `k - i` address rows; on a
+    // tie accesses come first, the stable-sort order of `data_rows`.
+    let k = offset.saturating_sub(calls.len());
+    let (mut low, mut high) = (k.saturating_sub(b.len()), k.min(a.len()));
+    while low < high {
+        let i = low + (high - low) / 2;
+        let j = k - i;
+        // Whether `b[j - 1]` precedes `a[i]`: false, then true as `i` grows.
+        if j == 0 || i == a.len() || key_b(j - 1) < key_a(i) {
+            high = i;
+        } else {
+            low = i + 1;
+        }
+    }
+    let (mut i, mut j) = (low, k - low);
+    while items.len() < limit && (i < a.len() || j < b.len()) {
+        if j == b.len() || (i < a.len() && key_a(i) <= key_b(j)) {
+            items.push(XrefItem::Data(DataRow::Access(a[i])));
+            i += 1;
+        } else {
+            items.push(XrefItem::Data(DataRow::Address(b[j])));
+            j += 1;
+        }
+    }
+    (items, total)
+}
+
 /// Exact-address evidence counts, for choosing and labelling a view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -754,6 +851,99 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn pages_equal_the_desktop_row_order_sliced() {
+        let data = |function, address, target, access| DataReference {
+            function,
+            address,
+            target,
+            size: 4,
+            access,
+            provenance: DataProvenance::InstructionLocal,
+        };
+        let taken = |function, address, target| AddressReference {
+            function,
+            address,
+            target,
+            provenance: DataProvenance::Propagated,
+        };
+        let call = |caller, address, target| CallReference {
+            caller,
+            address,
+            target,
+        };
+        // Ties at one (function, instruction), alternating access and
+        // address rows across functions, and calls both to and from 0x1040.
+        let interleaved = CallIndex::new(CallAnalysis {
+            references: vec![
+                call(0x1000, 0x1008, 0x1040),
+                call(0x1040, 0x104c, 0x1040),
+                call(0x1040, 0x1050, 0x1080),
+                call(0x1080, 0x1090, 0x1040),
+            ],
+            data: Some(DataAnalysis {
+                references: vec![
+                    data(0x1000, 0x1002, 0x3000, DataAccess::Read),
+                    data(0x1000, 0x1006, 0x3000, DataAccess::Write),
+                    data(0x1000, 0x1006, 0x3008, DataAccess::Read),
+                    data(0x1040, 0x1044, 0x3000, DataAccess::Read),
+                    data(0x1080, 0x1088, 0x3000, DataAccess::Write),
+                    data(0x1080, 0x108c, 0x3000, DataAccess::Read),
+                ],
+                ..Default::default()
+            }),
+            addresses: Some(Box::new(AddressAnalysis {
+                references: vec![
+                    taken(0x1000, 0x1004, 0x3000),
+                    taken(0x1000, 0x1006, 0x3000),
+                    taken(0x1040, 0x1042, 0x3000),
+                    taken(0x1040, 0x1048, 0x3000),
+                    taken(0x1080, 0x1084, 0x1040),
+                    taken(0x1080, 0x108a, 0x3000),
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let all = TextFilter::default();
+        let names = |_| None;
+        for index in [
+            index(),
+            interleaved,
+            CallIndex::new(CallAnalysis::default()),
+        ] {
+            for address in [
+                0x1000, 0x1040, 0x1080, 0x2000, 0x2010, 0x3000, 0x3008, 0x5000,
+            ] {
+                for (calls, scope) in [
+                    (CallDirection::Incoming, DataScope::StartingAt(address)),
+                    (CallDirection::Outgoing, DataScope::From(address)),
+                ] {
+                    let expected: Vec<XrefItem> = call_rows(&index, address, calls, &all, names)
+                        .into_iter()
+                        .map(|row| XrefItem::Call(row.reference))
+                        .chain(
+                            data_rows(&index, scope, AccessFilter::All, &all, names)
+                                .into_iter()
+                                .map(XrefItem::Data),
+                        )
+                        .collect();
+                    let total = expected.len();
+                    for offset in 0..=total {
+                        for limit in [1, 2, 3, total.max(1)] {
+                            let end = offset.saturating_add(limit).min(total);
+                            assert_eq!(
+                                page(&index, scope, offset, limit),
+                                (expected[offset..end].to_vec(), total),
+                                "{scope:?} offset {offset} limit {limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

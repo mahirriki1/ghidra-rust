@@ -8394,10 +8394,12 @@ impl DesktopApp {
             // Another binary or table replaced this request; drop the page.
             return;
         };
-        let accepted = if page.cursor == cursor {
-            fetch.pages.accept(page)
-        } else {
+        let accepted = if page.cursor != cursor {
             Err("Symbol-name page answers another cursor".into())
+        } else if let Some(info) = &self.info {
+            fetch.pages.accept(page, info)
+        } else {
+            Err("Symbol-name page has no image".into())
         };
         if let Err(error) = accepted {
             let digest = fetch.pages.summary().digest.clone();
@@ -10778,13 +10780,14 @@ impl DesktopApp {
                 _ => Step::Failed(SearchState::Unavailable),
             },
             TextPhase::Capturing(mut capture) => {
+                let names = if self.cached_functions {
+                    crate::search_text::TextProvenance::Saved
+                } else {
+                    crate::search_text::TextProvenance::Live
+                };
                 let input = CaptureInput {
                     functions: self.info.as_ref().map_or(&[], |info| &info.functions),
-                    names: if self.cached_functions {
-                        crate::search_text::TextProvenance::Saved
-                    } else {
-                        crate::search_text::TextProvenance::Live
-                    },
+                    names: &|_| names,
                     annotations: self.session.as_ref().map(|session| &session.annotations),
                     strings: &self.strings,
                     strings_provenance: if self.cached_strings {

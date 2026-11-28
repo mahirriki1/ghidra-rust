@@ -313,7 +313,8 @@ enum Cursor {
 /// Borrowed mutable sources for one capture slice.
 pub(crate) struct CaptureInput<'a> {
     pub functions: &'a [FunctionInfo],
-    pub names: TextProvenance,
+    /// Where each inventory name came from.
+    pub names: &'a dyn Fn(&FunctionInfo) -> TextProvenance,
     pub annotations: Option<&'a BTreeMap<u64, Annotation>>,
     pub strings: &'a [StringEntry],
     pub strings_provenance: TextProvenance,
@@ -439,7 +440,7 @@ impl Capture {
                     TextSourceKey::Name(function.address),
                     function.address,
                     function.name.as_str(),
-                    input.names,
+                    (input.names)(function),
                 )
             }),
             Cursor::Labels(after) => annotation(after, false).map(|(address, text)| {
@@ -644,7 +645,7 @@ mod tests {
         }];
         let input = CaptureInput {
             functions: &functions,
-            names: TextProvenance::Live,
+            names: &|_| TextProvenance::Live,
             annotations: Some(&annotations),
             strings: &strings,
             strings_provenance: TextProvenance::Saved,
@@ -679,6 +680,85 @@ mod tests {
     }
 
     #[test]
+    fn capture_records_each_name_with_its_own_provenance() {
+        let mut store = FunctionResults::default();
+        let functions = [
+            FunctionInfo {
+                address: 0x1000,
+                name: "replayed".into(),
+            },
+            FunctionInfo {
+                address: 0x2000,
+                name: "recovered".into(),
+            },
+        ];
+        let input = CaptureInput {
+            functions: &functions,
+            names: &|f| {
+                if f.address == 0x1000 {
+                    TextProvenance::Saved
+                } else {
+                    TextProvenance::Live
+                }
+            },
+            annotations: None,
+            strings: &[],
+            strings_provenance: TextProvenance::Live,
+        };
+        let lease = reservation(&mut store, crate::search_text::TEXT_CORPUS_BASE_BYTES);
+        let mut capture = Capture::new(lease, TextSources::NAMES).unwrap();
+        let mut admit = |token: &TransientReservation, n| store.grow_transient(token, n, &[]);
+        assert!(capture.step(&input, Duration::from_secs(60), &mut admit));
+        let corpus = capture.into_builder().finish(
+            None,
+            None,
+            [crate::search_text::SourceStatus::Available; 6],
+        );
+        let spec = crate::search_text::TextSearchSpec {
+            query: "re".into(),
+            match_case: false,
+            sources: TextSources::NAMES,
+        };
+        let binding = crate::search_text::TextBinding {
+            binary_sha256: "a".repeat(64),
+            generation: 1,
+            search_id: 1,
+            annotation_revision: 1,
+            inventory_revision: 1,
+            symbol_revision: 1,
+            linkage_revision: 1,
+            strings_revision: 1,
+            symbol_digest: None,
+            linkage_digest: None,
+        };
+        let mut job = crate::search_text::TextJob::start(
+            corpus,
+            spec,
+            binding,
+            reservation(&mut store, crate::search_text::TEXT_JOB_RESERVATION_BYTES),
+        )
+        .unwrap();
+        let result = loop {
+            if let Some(result) = job.try_finish().unwrap() {
+                break result;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let provenance: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| (hit.address, hit.provenance))
+            .collect();
+        assert_eq!(
+            provenance,
+            [
+                (Some(0x1000), TextProvenance::Saved),
+                (Some(0x2000), TextProvenance::Live)
+            ]
+        );
+    }
+
+    #[test]
     fn oversized_fields_wait_for_a_fresh_slice_and_refused_admission_stops() {
         let mut store = FunctionResults::default();
         let big = "c".repeat(60 * 1024);
@@ -696,7 +776,7 @@ mod tests {
             .collect();
         let input = CaptureInput {
             functions: &[],
-            names: TextProvenance::Live,
+            names: &|_| TextProvenance::Live,
             annotations: Some(&annotations),
             strings: &[],
             strings_provenance: TextProvenance::Live,

@@ -573,7 +573,7 @@ fn open_names(
         else {
             panic!("Windows worker did not return symbol names");
         };
-        pages.accept(page).unwrap();
+        pages.accept(page, &info).unwrap();
     }
     (worker, info, pages.finish().unwrap())
 }

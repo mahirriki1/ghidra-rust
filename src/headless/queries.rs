@@ -6,10 +6,11 @@
 //! replies validated exactly as the desktop validates them, and returns at
 //! most [`MAX_PAGE_RECORDS`] records per reply. Nothing here writes the
 //! session, the project or the image; mutations belong to a later API version.
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{API_VERSION, Analyzer, Error, ErrorCode, Origin, Output};
 use crate::call_analysis::CallIndex;
@@ -28,6 +29,9 @@ use crate::symbol_names::{SymbolNameFetch, SymbolNames};
 /// Records in one query reply: the page size of the worker's own
 /// symbol-name and linkage tables.
 pub const MAX_PAGE_RECORDS: usize = MAX_SYMBOL_NAME_PAGE_RECORDS;
+
+/// Bytes in one continuation token.
+pub const MAX_CONTINUATION_BYTES: usize = 64;
 
 /// Every command kind this server accepts, in documentation order.
 pub const COMMANDS: &[&str] = &[
@@ -50,13 +54,46 @@ pub const COMMANDS: &[&str] = &[
     "data",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum XrefDirection {
     /// Calls whose target, and data evidence that starts, at the address.
     To,
     /// Calls and data evidence decoded inside the function entered there.
     From,
+}
+
+/// An opaque continuation a previous page returned as `next`, bounded
+/// while deserializing and parsed only against the query it continues.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Continuation(String);
+
+impl<'de> Deserialize<'de> for Continuation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::bounded::string::<_, MAX_CONTINUATION_BYTES>(deserializer).map(Self)
+    }
+}
+
+/// What a continuation token is bound to, besides its session's keys. The
+/// discriminant separates the query kinds; the page size is deliberately
+/// unbound so a client may change `limit` between pages.
+#[derive(Clone, Copy, Debug, Hash)]
+enum Scope {
+    Symbols {
+        revision: u64,
+    },
+    Xrefs {
+        revision: u64,
+        address: u64,
+        direction: XrefDirection,
+    },
+    Memory {
+        run: u64,
+    },
+    Text {
+        run: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +166,7 @@ pub struct Limits {
     pub listing_functions: usize,
     pub search_results: usize,
     pub search_pattern_bytes: usize,
+    pub continuation_bytes: usize,
     pub worker_timeout_ms: u64,
 }
 
@@ -143,15 +181,23 @@ pub struct Hello {
     pub checkpoints: bool,
 }
 
+/// An inventory function and where its row came from: `saved` when a
+/// reopened project supplied this exact address and name, which stays true
+/// for the session because discovery is seeded from those rows.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FunctionRow {
+    pub address: u64,
+    pub name: String,
+    pub origin: Origin,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FunctionsPage {
-    pub functions: Vec<FunctionInfo>,
+    pub functions: Vec<FunctionRow>,
     /// The `start` of the following page; absent on the last page.
     pub next: Option<u64>,
     pub total: usize,
     pub truncated: bool,
-    /// `saved` while the inventory is the one a project supplied.
-    pub origin: Origin,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -178,16 +224,19 @@ pub struct SymbolRow {
     /// For imports: the verified `stub` or loader-filled `slot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<crate::linkage::LocationKind>,
+    /// For functions: the origin of the inventory row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SymbolsPage {
     pub symbols: Vec<SymbolRow>,
-    /// Pass with every later page of this query.
-    pub revision: u64,
     pub total: usize,
-    pub cursor: usize,
-    pub next: Option<usize>,
+    /// The index of the first record.
+    pub offset: usize,
+    /// Send as `cursor` with the same inputs for the following page.
+    pub next: Option<String>,
     /// The inventory, the symbol-name table or the linkage table omitted
     /// records at their bounds.
     pub truncated: bool,
@@ -239,11 +288,9 @@ pub struct XrefsPage {
     pub evidence: Evidence,
     /// Some reference analysis was bounded or incomplete.
     pub partial: bool,
-    /// Pass with every later page of this query.
-    pub revision: u64,
     pub total: usize,
-    pub cursor: usize,
-    pub next: Option<usize>,
+    pub offset: usize,
+    pub next: Option<String>,
     pub references: Vec<XrefRow>,
 }
 
@@ -267,8 +314,8 @@ pub struct MemorySearchPage {
     /// Image bytes examined, counting each mapped alias.
     pub scanned: u64,
     pub total: usize,
-    pub cursor: usize,
-    pub next: Option<usize>,
+    pub offset: usize,
+    pub next: Option<String>,
     pub hits: Vec<MemoryHitRow>,
 }
 
@@ -309,7 +356,7 @@ pub struct TextRange {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TextOrigin {
-    Live,
+    Computed,
     Saved,
 }
 
@@ -323,7 +370,10 @@ pub struct TextHitRow {
     pub address: Option<u64>,
     /// Which spellings matched: `inventory`, `raw`, `display`, or `text`.
     pub variants: Vec<&'static str>,
-    /// A UTF-8 byte range in the matched field, never an image extent.
+    /// The one variant `range`, `snippet` and `origin` describe: the last
+    /// matching one in inventory, raw, display order.
+    pub field: &'static str,
+    /// A UTF-8 byte range in `field`, never an image extent.
     pub range: TextRange,
     pub snippet: String,
     pub origin: TextOrigin,
@@ -334,15 +384,18 @@ pub struct TextSearchPage {
     pub state: SearchEnd,
     pub sources: SourceStates,
     pub total: usize,
-    pub cursor: usize,
-    pub next: Option<usize>,
+    pub offset: usize,
+    pub next: Option<String>,
     pub hits: Vec<TextHitRow>,
 }
 
+/// Where the following listing page starts, and the bytes that remain of
+/// the original range, so every page reports the same `end`.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-pub struct ListingPosition {
+pub struct ListingNext {
     pub address: u64,
     pub rank: ListingRank,
+    pub length: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +414,8 @@ pub enum DataEvidence {
         index: u32,
         encoding: String,
         text: String,
+        /// `saved` until this session's `strings` command replaces them.
+        origin: Origin,
     },
 }
 
@@ -375,6 +430,7 @@ pub enum ListingRow {
     Function {
         address: u64,
         name: String,
+        origin: Origin,
     },
     Instruction {
         address: u64,
@@ -410,8 +466,11 @@ pub struct ListingPage {
     pub address: u64,
     pub end: u64,
     pub rows: Vec<ListingRow>,
-    /// Where the following page starts; absent once the range is complete.
-    pub next: Option<ListingPosition>,
+    /// Send its fields as `address`, `rank` and `length` for the following
+    /// page; absent once the range is complete.
+    pub next: Option<ListingNext>,
+    /// Reference evidence that split candidate data rows, if any.
+    pub evidence: Evidence,
 }
 
 #[derive(Debug, Serialize)]
@@ -446,7 +505,7 @@ pub struct DataAt {
     /// defined there; the span is evidence, as in the desktop's listing.
     pub item: Option<DataItem>,
     /// The inventory function entered exactly here.
-    pub function: Option<FunctionInfo>,
+    pub function: Option<FunctionRow>,
     pub references: ReferenceCounts,
     pub evidence: Evidence,
 }
@@ -474,13 +533,27 @@ struct SymbolIndex {
 }
 
 struct TextCache {
+    run: u64,
     spec: TextSearchSpec,
     revision: u64,
     result: TextSearchResult,
 }
 
+/// The `(address, name hash)` rows a reopened project supplied and the
+/// controller replayed, sorted; a collision only ever reports `saved`.
+enum SavedFunctions {
+    Keys {
+        keys: Vec<(u64, u64)>,
+        _charge: TransientReservation,
+    },
+    /// The store could not admit the keys: every row is `saved`.
+    All,
+}
+
 /// Session caches and the revisions that invalidate them.
 pub(super) struct Queries {
+    /// Per-session keys of continuation MACs and saved-name hashes.
+    keys: RandomState,
     /// The symbol-name table the current worker announced at open.
     symbol_summary: Option<SymbolNameSummary>,
     symbols: Option<Adopted<SymbolNames>>,
@@ -491,19 +564,22 @@ pub(super) struct Queries {
     symbols_revision: u64,
     evidence_revision: u64,
     evidence_saved: bool,
-    pub functions_saved: bool,
+    saved_functions: Option<SavedFunctions>,
     strings_scanned: bool,
     strings_live: bool,
     /// Text-search inputs: the inventory, strings and symbol table.
     source_revision: u64,
-    searches: u64,
-    memory: Option<MemorySearchSession>,
+    /// Bumped for every first page of a memory or text search.
+    runs: u64,
+    listing_requests: u64,
+    memory: Option<(u64, MemorySearchSession)>,
     text: Option<TextCache>,
 }
 
 impl Queries {
     pub fn new(symbol_summary: Option<SymbolNameSummary>) -> Self {
         Self {
+            keys: RandomState::new(),
             symbol_summary,
             symbols: None,
             linkage: None,
@@ -512,11 +588,12 @@ impl Queries {
             symbols_revision: 1,
             evidence_revision: 1,
             evidence_saved: false,
-            functions_saved: false,
+            saved_functions: None,
             strings_scanned: false,
             strings_live: false,
             source_revision: 1,
-            searches: 0,
+            runs: 0,
+            listing_requests: 0,
             memory: None,
             text: None,
         }
@@ -534,8 +611,88 @@ impl Queries {
         self.calls = None;
     }
 
+    fn name_key(&self, address: u64, name: &str) -> (u64, u64) {
+        (
+            address,
+            self.keys.hash_one(crate::model::inventory_spelling(name)),
+        )
+    }
+
+    /// Keys of the rows a reopened project supplied, exactly as replayed.
+    pub fn saved_keys(&self, functions: &[FunctionInfo]) -> Vec<(u64, u64)> {
+        let mut keys: Vec<_> = functions
+            .iter()
+            .map(|f| self.name_key(f.address, &f.name))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Adopts the replayed keys under `charge`, or reports every row as
+    /// `saved` when the store refused them.
+    pub fn adopt_saved(&mut self, keys: Vec<(u64, u64)>, charge: Option<TransientReservation>) {
+        self.saved_functions = Some(match charge {
+            Some(_charge) => SavedFunctions::Keys { keys, _charge },
+            None => SavedFunctions::All,
+        });
+    }
+
+    pub fn function_origin(&self, function: &FunctionInfo) -> Origin {
+        let saved = match &self.saved_functions {
+            None => false,
+            Some(SavedFunctions::All) => true,
+            Some(SavedFunctions::Keys { keys, .. }) => keys
+                .binary_search(&self.name_key(function.address, &function.name))
+                .is_ok(),
+        };
+        if saved {
+            Origin::Saved
+        } else {
+            Origin::Computed
+        }
+    }
+
+    fn function_row(&self, function: &FunctionInfo) -> FunctionRow {
+        FunctionRow {
+            address: function.address,
+            name: function.name.clone(),
+            origin: self.function_origin(function),
+        }
+    }
+
+    /// Seals `offset` for `scope`. The MAC detects stale and foreign
+    /// tokens; it is not a security boundary (clients are user-chosen code)
+    /// and every opened offset is still bounds-checked.
+    fn seal(&self, scope: Scope, offset: usize) -> String {
+        format!("{offset:x}-{:016x}", self.mac(scope, offset))
+    }
+
+    fn mac(&self, scope: Scope, offset: usize) -> u64 {
+        let mut hasher = self.keys.build_hasher();
+        scope.hash(&mut hasher);
+        offset.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The offset `token` was sealed with, if this session sealed it for
+    /// exactly `scope`; absent tokens start at the first record.
+    fn open(&self, token: Option<&Continuation>, scope: Scope) -> Result<usize, Error> {
+        let Some(Continuation(token)) = token else {
+            return Ok(0);
+        };
+        token
+            .split_once('-')
+            .and_then(|(offset, mac)| {
+                let offset = usize::from_str_radix(offset, 16).ok()?;
+                let mac = u64::from_str_radix(mac, 16).ok()?;
+                (*token == format!("{offset:x}-{mac:016x}") && mac == self.mac(scope, offset))
+                    .then_some(offset)
+            })
+            .ok_or_else(stale_cursor)
+    }
+
     pub fn inventory_changed(&mut self) {
-        self.functions_saved = false;
         self.symbols_changed();
         self.sources_changed();
     }
@@ -567,6 +724,22 @@ impl Queries {
         self.source_revision = self.source_revision.wrapping_add(1);
         self.text = None;
     }
+
+    /// A fresh id for a memory or text search's first page, so a
+    /// continuation of an earlier run never revives.
+    fn next_run(&mut self) -> u64 {
+        self.runs = self.runs.wrapping_add(1);
+        self.runs
+    }
+
+    fn next_listing_request(&mut self) -> u64 {
+        self.listing_requests = self.listing_requests.wrapping_add(1);
+        self.listing_requests
+    }
+}
+
+fn stale_cursor() -> Error {
+    invalid("The cursor does not continue this query; start again without a cursor")
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -594,13 +767,29 @@ fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
     }
 }
 
-/// One page of an indexed result: the records, and the next cursor.
-fn page<T>(rows: &[T], cursor: usize, limit: usize) -> Result<(&[T], Option<usize>), Error> {
-    if cursor > rows.len() || (cursor == rows.len() && cursor != 0) {
+/// Rejects an offset past the last record; an empty result has one page.
+fn check_offset(offset: usize, total: usize) -> Result<(), Error> {
+    if offset > total || (offset == total && offset != 0) {
         return Err(invalid("The cursor is past the end of this result"));
     }
-    let end = cursor.saturating_add(limit).min(rows.len());
-    Ok((&rows[cursor..end], (end < rows.len()).then_some(end)))
+    Ok(())
+}
+
+/// One page of an indexed result: the records, and the next offset.
+fn page<T>(rows: &[T], offset: usize, limit: usize) -> Result<(&[T], Option<usize>), Error> {
+    check_offset(offset, rows.len())?;
+    let end = offset.saturating_add(limit).min(rows.len());
+    Ok((&rows[offset..end], (end < rows.len()).then_some(end)))
+}
+
+fn variant(bit: u8) -> &'static str {
+    use crate::search_text::{VARIANT_DISPLAY, VARIANT_INVENTORY, VARIANT_RAW};
+    match bit {
+        VARIANT_INVENTORY => "inventory",
+        VARIANT_RAW => "raw",
+        VARIANT_DISPLAY => "display",
+        _ => "text",
+    }
 }
 
 fn search_end(state: SearchState) -> Result<SearchEnd, Error> {
@@ -648,6 +837,7 @@ impl Analyzer {
                 listing_functions: MAX_LISTING_FUNCTIONS,
                 search_results: MAX_SEARCH_RESULTS,
                 search_pattern_bytes: MAX_SEARCH_PATTERN_BYTES,
+                continuation_bytes: MAX_CONTINUATION_BYTES,
                 worker_timeout_ms: u64::try_from(self.options.worker_timeout.as_millis())
                     .unwrap_or(u64::MAX),
             },
@@ -661,32 +851,26 @@ impl Analyzer {
         let from = functions.partition_point(|f| f.address < start);
         let end = from.saturating_add(limit).min(functions.len());
         Ok(Output::Functions(Box::new(FunctionsPage {
-            functions: functions[from..end].to_vec(),
+            functions: functions[from..end]
+                .iter()
+                .map(|f| self.queries.function_row(f))
+                .collect(),
             next: functions.get(end).map(|f| f.address),
             total: functions.len(),
             truncated: self.data.info.functions_truncated,
-            origin: if self.queries.functions_saved {
-                Origin::Saved
-            } else {
-                Origin::Computed
-            },
         })))
     }
 
     pub(super) fn symbols(
         &mut self,
-        cursor: usize,
-        revision: Option<u64>,
+        cursor: Option<Continuation>,
         limit: Option<usize>,
     ) -> Result<Output, Error> {
         let limit = page_limit(limit)?;
-        if revision.is_some_and(|r| r != self.queries.symbols_revision)
-            || (cursor != 0 && revision.is_none())
-        {
-            return Err(invalid(
-                "The symbol table changed or no revision was given; restart at cursor 0",
-            ));
-        }
+        let scope = Scope::Symbols {
+            revision: self.queries.symbols_revision,
+        };
+        let offset = self.queries.open(cursor.as_ref(), scope)?;
         let names = self.symbol_table()?;
         let linkage = self.linkage_table()?;
         if self
@@ -700,7 +884,7 @@ impl Analyzer {
             self.queries.symbol_index = Some(index);
         }
         let index = self.queries.symbol_index.as_ref().expect("built index");
-        let (keys, next) = page(&index.keys, cursor, limit)?;
+        let (keys, next) = page(&index.keys, offset, limit)?;
         let functions = &self.data.info.functions;
         let declared = |raw: &Option<String>, display: &Option<String>, ordinal: Option<u32>| {
             display
@@ -714,16 +898,15 @@ impl Analyzer {
             .map(|&(address, key)| match key {
                 SymbolKey::Function(i) => {
                     let original = names.as_ref().and_then(|names| names.get(address));
+                    let function = functions.get(i as usize);
                     SymbolRow {
                         address,
                         kind: SymbolKind::Function,
-                        name: functions
-                            .get(i as usize)
-                            .map(|f| f.name.clone())
-                            .unwrap_or_default(),
+                        name: function.map(|f| f.name.clone()).unwrap_or_default(),
                         raw: original.map(|n| n.raw.clone()),
                         display: original.and_then(|n| n.display.clone()),
                         location: None,
+                        origin: function.map(|f| self.queries.function_origin(f)),
                     }
                 }
                 SymbolKey::Label => SymbolRow {
@@ -739,6 +922,7 @@ impl Analyzer {
                     raw: None,
                     display: None,
                     location: None,
+                    origin: None,
                 },
                 SymbolKey::Export(i) => {
                     let export = &linkage.exports[i as usize];
@@ -749,6 +933,7 @@ impl Analyzer {
                         raw: export.raw.clone(),
                         display: export.display.clone(),
                         location: None,
+                        origin: None,
                     }
                 }
                 SymbolKey::Import(i, location) => {
@@ -760,16 +945,16 @@ impl Analyzer {
                         raw: import.raw.clone(),
                         display: import.display.clone(),
                         location: Some(location),
+                        origin: None,
                     }
                 }
             })
             .collect();
         Ok(Output::Symbols(Box::new(SymbolsPage {
             symbols,
-            revision: self.queries.symbols_revision,
             total: index.keys.len(),
-            cursor,
-            next,
+            offset,
+            next: next.map(|next| self.queries.seal(scope, next)),
             truncated: index.truncated,
         })))
     }
@@ -841,7 +1026,7 @@ impl Analyzer {
             else {
                 return self.unexpected();
             };
-            if let Err(error) = fetch.accept(page) {
+            if let Err(error) = fetch.accept(page, &self.data.info) {
                 self.stop();
                 return Err(worker_failed(error));
             }
@@ -966,49 +1151,42 @@ impl Analyzer {
         &mut self,
         address: u64,
         direction: XrefDirection,
-        cursor: usize,
-        revision: Option<u64>,
+        cursor: Option<Continuation>,
         limit: Option<usize>,
     ) -> Result<Output, Error> {
         let limit = page_limit(limit)?;
-        if revision.is_some_and(|r| r != self.queries.evidence_revision)
-            || (cursor != 0 && revision.is_none())
-        {
-            return Err(invalid(
-                "Reference evidence changed or no revision was given; restart at cursor 0",
-            ));
-        }
+        let scope = Scope::Xrefs {
+            revision: self.queries.evidence_revision,
+            address,
+            direction,
+        };
+        let offset = self.queries.open(cursor.as_ref(), scope)?;
         let index = self.call_index()?;
-        let mut rows = Vec::new();
-        let mut partial = false;
+        let mut references = Vec::new();
+        let (mut partial, mut total) = (false, 0);
         if let Some(index) = &index {
             let report = &index.report;
             partial = report.partial
                 || report.data.as_ref().is_none_or(|data| data.partial)
                 || report.addresses.as_ref().is_none_or(|a| a.partial);
-            let (calls, scope) = match direction {
-                XrefDirection::To => (
-                    crate::xrefs::CallDirection::Incoming,
-                    crate::xrefs::DataScope::StartingAt(address),
-                ),
-                XrefDirection::From => (
-                    crate::xrefs::CallDirection::Outgoing,
-                    crate::xrefs::DataScope::From(address),
-                ),
+            let rows = match direction {
+                XrefDirection::To => crate::xrefs::DataScope::StartingAt(address),
+                XrefDirection::From => crate::xrefs::DataScope::From(address),
             };
-            let filter = crate::xrefs::TextFilter::default();
-            for row in crate::xrefs::call_rows(index, address, calls, &filter, |_| None) {
-                let call = &report.references[row.reference];
-                rows.push(XrefRow::Call {
-                    function: call.caller,
-                    instruction: call.address,
-                    target: call.target,
-                });
-            }
-            let access = crate::xrefs::AccessFilter::All;
-            for row in crate::xrefs::data_rows(index, scope, access, &filter, |_| None) {
-                rows.push(match row {
-                    crate::xrefs::DataRow::Access(i) => {
+            let (items, count) = crate::xrefs::page(index, rows, offset, limit);
+            total = count;
+            check_offset(offset, total)?;
+            for item in items {
+                references.push(match item {
+                    crate::xrefs::XrefItem::Call(i) => {
+                        let call = &report.references[i];
+                        XrefRow::Call {
+                            function: call.caller,
+                            instruction: call.address,
+                            target: call.target,
+                        }
+                    }
+                    crate::xrefs::XrefItem::Data(crate::xrefs::DataRow::Access(i)) => {
                         let r = &report.data.as_ref().expect("access row").references[i];
                         let (function, instruction, target) = (r.function, r.address, r.target);
                         let (size, provenance) = (r.size, r.provenance);
@@ -1029,7 +1207,7 @@ impl Analyzer {
                             },
                         }
                     }
-                    crate::xrefs::DataRow::Address(i) => {
+                    crate::xrefs::XrefItem::Data(crate::xrefs::DataRow::Address(i)) => {
                         let r = &report.addresses.as_ref().expect("address row").references[i];
                         XrefRow::Address {
                             function: r.function,
@@ -1040,18 +1218,19 @@ impl Analyzer {
                     }
                 });
             }
+        } else {
+            check_offset(offset, 0)?;
         }
-        let (references, next) = page(&rows, cursor, limit)?;
+        let end = offset + references.len();
         Ok(Output::Xrefs(Box::new(XrefsPage {
             address,
             direction,
             evidence: self.evidence(),
             partial,
-            revision: self.queries.evidence_revision,
-            total: rows.len(),
-            cursor,
-            next,
-            references: references.to_vec(),
+            total,
+            offset,
+            next: (end < total).then(|| self.queries.seal(scope, end)),
+            references,
         })))
     }
 
@@ -1059,7 +1238,7 @@ impl Analyzer {
         &mut self,
         pattern: MemoryPattern,
         match_case: bool,
-        cursor: usize,
+        cursor: Option<Continuation>,
         limit: Option<usize>,
     ) -> Result<Output, Error> {
         let limit = page_limit(limit)?;
@@ -1068,17 +1247,30 @@ impl Analyzer {
             match_case,
         };
         spec.compile().map_err(invalid)?;
-        if cursor == 0 {
+        let offset = if let Some(token) = &cursor {
+            let Some((run, session)) = &self.queries.memory else {
+                return Err(stale_cursor());
+            };
+            let offset = self
+                .queries
+                .open(Some(token), Scope::Memory { run: *run })?;
+            if session.spec() != &spec {
+                return Err(invalid(
+                    "Continue a memory search with its exact pattern; start again without a cursor",
+                ));
+            }
+            offset
+        } else {
             self.queries.memory = None;
             let reservation = self
                 .results
                 .reserve_transient(crate::search::MEMORY_SEARCH_RESERVATION_BYTES, &[])
                 .ok_or_else(|| over_budget("The memory search"))?;
-            self.queries.searches = self.queries.searches.wrapping_add(1);
+            let run = self.queries.next_run();
             let mut session = MemorySearchSession::new(
                 &self.data.info,
                 self.worker_epoch,
-                self.queries.searches,
+                run,
                 spec,
                 reservation,
             )
@@ -1097,25 +1289,17 @@ impl Analyzer {
                     return Err(worker_failed(error));
                 }
             }
-            self.queries.memory = Some(session);
-        } else if self
-            .queries
-            .memory
-            .as_ref()
-            .is_none_or(|session| session.spec() != &spec)
-        {
-            return Err(invalid(
-                "Continue a memory search with its exact pattern; restart at cursor 0",
-            ));
-        }
-        let session = self.queries.memory.as_ref().expect("cached search");
-        let (hits, next) = page(session.hits(), cursor, limit)?;
+            self.queries.memory = Some((run, session));
+            0
+        };
+        let (run, session) = self.queries.memory.as_ref().expect("cached search");
+        let (hits, next) = page(session.hits(), offset, limit)?;
         Ok(Output::MemorySearch(Box::new(MemorySearchPage {
             state: search_end(session.state())?,
             scanned: session.scanned(),
             total: session.hits().len(),
-            cursor,
-            next,
+            offset,
+            next: next.map(|next| self.queries.seal(Scope::Memory { run: *run }, next)),
             hits: hits
                 .iter()
                 .map(|hit| MemoryHitRow {
@@ -1132,7 +1316,7 @@ impl Analyzer {
         query: String,
         match_case: bool,
         sources: Option<Vec<TextSource>>,
-        cursor: usize,
+        cursor: Option<Continuation>,
         limit: Option<usize>,
     ) -> Result<Output, Error> {
         let limit = page_limit(limit)?;
@@ -1146,23 +1330,34 @@ impl Analyzer {
             sources,
         };
         spec.validate().map_err(invalid)?;
-        if cursor == 0 {
+        let offset = if let Some(token) = &cursor {
+            let Some(cache) = &self.queries.text else {
+                return Err(stale_cursor());
+            };
+            let offset = self
+                .queries
+                .open(Some(token), Scope::Text { run: cache.run })?;
+            if cache.spec != spec || cache.revision != self.queries.source_revision {
+                return Err(invalid(
+                    "Search sources or the query changed; start again without a cursor",
+                ));
+            }
+            offset
+        } else {
             self.queries.text = None;
-            let result = self.run_text_search(&spec)?;
+            let run = self.queries.next_run();
+            let result = self.run_text_search(&spec, run)?;
             self.queries.text = Some(TextCache {
+                run,
                 spec,
                 revision: self.queries.source_revision,
                 result,
             });
-        } else if self.queries.text.as_ref().is_none_or(|cache| {
-            cache.spec != spec || cache.revision != self.queries.source_revision
-        }) {
-            return Err(invalid(
-                "Search sources or the query changed; restart at cursor 0",
-            ));
-        }
-        let result = &self.queries.text.as_ref().expect("cached search").result;
-        let (hits, next) = page(&result.hits, cursor, limit)?;
+            0
+        };
+        let cache = self.queries.text.as_ref().expect("cached search");
+        let result = &cache.result;
+        let (hits, next) = page(&result.hits, offset, limit)?;
         let status = result.sources.map(SourceState::from);
         Ok(Output::TextSearch(Box::new(TextSearchPage {
             state: search_end(result.state)?,
@@ -1175,8 +1370,8 @@ impl Analyzer {
                 strings: status[5],
             },
             total: result.hits.len(),
-            cursor,
-            next,
+            offset,
+            next: next.map(|next| self.queries.seal(Scope::Text { run: cache.run }, next)),
             hits: hits
                 .iter()
                 .map(|hit| {
@@ -1193,13 +1388,14 @@ impl Analyzer {
                         record,
                         address: hit.address,
                         variants: variants(hit.matched_variants),
+                        field: variant(hit.field),
                         range: TextRange {
                             start: hit.text_range.start,
                             end: hit.text_range.end,
                         },
                         snippet: hit.snippet.clone(),
                         origin: match hit.provenance {
-                            TextProvenance::Live => TextOrigin::Live,
+                            TextProvenance::Live => TextOrigin::Computed,
                             TextProvenance::Saved => TextOrigin::Saved,
                         },
                     }
@@ -1210,7 +1406,11 @@ impl Analyzer {
 
     /// Captures the enabled sources into a charged corpus and runs the
     /// desktop's matcher to completion, as one bounded job.
-    fn run_text_search(&mut self, spec: &TextSearchSpec) -> Result<TextSearchResult, Error> {
+    fn run_text_search(
+        &mut self,
+        spec: &TextSearchSpec,
+        run: u64,
+    ) -> Result<TextSearchResult, Error> {
         use crate::search_jobs::{Capture, CaptureInput};
         let symbols = if spec.sources.contains(TextSources::NAMES) {
             self.symbol_table()?
@@ -1236,9 +1436,14 @@ impl Analyzer {
                 TextProvenance::Live
             }
         };
+        let queries = &self.queries;
+        let names = |f: &FunctionInfo| match queries.function_origin(f) {
+            Origin::Saved => TextProvenance::Saved,
+            Origin::Computed => TextProvenance::Live,
+        };
         let input = CaptureInput {
             functions: &self.data.info.functions,
-            names: provenance(self.queries.functions_saved),
+            names: &names,
             annotations: Some(&self.data.session.annotations),
             strings: &self.data.strings,
             strings_provenance: provenance(!self.queries.strings_live),
@@ -1275,7 +1480,7 @@ impl Analyzer {
         let binding = TextBinding {
             binary_sha256: self.data.info.sha256.clone(),
             generation: self.worker_epoch,
-            search_id: self.queries.searches,
+            search_id: run,
             annotation_revision: 0,
             inventory_revision: self.queries.source_revision,
             symbol_revision: 0,
@@ -1369,6 +1574,11 @@ impl Analyzer {
                     index,
                     encoding: string.map(|s| s.encoding.clone()).unwrap_or_default(),
                     text: string.map(|s| s.text.clone()).unwrap_or_default(),
+                    origin: if self.queries.strings_live {
+                        Origin::Computed
+                    } else {
+                        Origin::Saved
+                    },
                 }
             }
         }
@@ -1445,10 +1655,17 @@ impl Analyzer {
                     listing.position(start).and_then(|row| listing.get(row))
                 })
         };
-        let name = |entry: u64| {
-            function_at(functions, entry)
-                .map(|f| f.name.clone())
-                .unwrap_or_default()
+        let header = |entry: u64| match function_at(functions, entry) {
+            Some(f) => ListingRow::Function {
+                address: entry,
+                name: f.name.clone(),
+                origin: self.queries.function_origin(f),
+            },
+            None => ListingRow::Function {
+                address: entry,
+                name: String::new(),
+                origin: Origin::Computed,
+            },
         };
         let mut out = Vec::new();
         let mut next = None;
@@ -1463,9 +1680,11 @@ impl Analyzer {
             // An unloaded body ends a page only after it made progress, so a
             // client following `next` always advances.
             if out.len() == limit || (unloaded && !out.is_empty()) {
-                next = Some(ListingPosition {
+                // The loop stops at `end`, so at least one byte remains.
+                next = Some(ListingNext {
                     address: position.address,
                     rank: position.rank.into(),
+                    length: usize::try_from(end - position.address).unwrap_or(length),
                 });
                 break;
             }
@@ -1475,10 +1694,7 @@ impl Analyzer {
                     section,
                     name: self.data.info.sections[section].name.clone(),
                 },
-                Row::Function { entry } => ListingRow::Function {
-                    address: entry,
-                    name: name(entry),
-                },
+                Row::Function { entry } => header(entry),
                 Row::Instruction { owner, start, end } => {
                     let decoded = instruction(owner, start).ok_or_else(|| {
                         Error::new(ErrorCode::CommandFailed, "Listing row lost its view")
@@ -1522,6 +1738,7 @@ impl Analyzer {
             end,
             rows: out,
             next,
+            evidence: self.evidence(),
         })))
     }
 
@@ -1530,7 +1747,7 @@ impl Analyzer {
     fn listing_views(&mut self, entries: &[u64]) -> Result<Vec<ListingOutcome>, Error> {
         let binding = ListingBinding {
             generation: self.worker_epoch,
-            token: self.queries.searches,
+            token: self.queries.next_listing_request(),
         };
         let Response::Listing {
             binding: actual,
@@ -1637,7 +1854,8 @@ impl Analyzer {
             address,
             section,
             item,
-            function: function_at(&self.data.info.functions, address).cloned(),
+            function: function_at(&self.data.info.functions, address)
+                .map(|f| self.queries.function_row(f)),
             references,
             evidence: self.evidence(),
         })))
