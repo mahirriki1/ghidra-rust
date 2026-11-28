@@ -105,12 +105,30 @@ See the input ABI limits before interpreting results.
 
 ## Type layout oracle
 
-`type_layouts/corpus.c` is generated from the struct and union corpus in
-`tests/type_layouts.rs`. Each `type_layouts/<target>.txt` holds the sizes,
-alignments, member offsets and bitfield bit positions clang reports for one
-supported ABI. Regenerate both with `scripts/regenerate-type-layouts.sh`;
-never edit them by hand. `cargo test --test type_layouts` compares the layout
-port with the files. Set `GHIDRA_RUST_LAYOUT_ORACLE=1` to also compare every
-local compiler: the clang targets, native `gcc` and `gcc -m32` on Linux, or
-`cl` on Windows from a Visual Studio x64 or x86 developer shell, which
-builds and runs the corpus's `TL_DUMP` program.
+`type_layouts/corpus.c` (C11) and `type_layouts/enums.c` (fixed-underlying
+enums: C23 for GCC/Clang, C++17 for `cl`) are generated from the corpora in
+`tests/type_layouts.rs`; never edit them or the expectation files by hand.
+Records using a compiler-specific spelling (GNU `packed`, under-aligned
+typedefs) are declared only for the targets that have it. Each `<target>.txt` (and `enums/<target>.txt`) is the authority for one
+ABI: sizes, alignments, named member offsets and bitfield bit positions, plus
+Clang-only rows (`name.#i`) for unnamed nonzero bitfields. Every file records
+its compiler, version, target, flags, suite and the SHA-256 of its source; a
+stale file fails `cargo test --test type_layouts`.
+
+- x86 and x64 Windows authorities are native `cl` runtime dumps. Regenerate
+  them on Windows in the matching Visual Studio developer shell with
+  `scripts/regenerate-type-layouts-msvc.ps1 -Arch x64` or `-Arch x86`.
+  Clang's MS emulation for these targets is kept as `clang/<target>.txt`;
+  `divergences.txt` lists, with reasons, the records where the two compilers
+  disagree, and the test fails on any other difference.
+- Every other authority, including the provisional ARM64 Windows file until
+  a native ARM64 `cl` dump exists, and the `clang/` companions, come from
+  Clang record-layout dumps. Regenerate them, and the C sources, with
+  `scripts/regenerate-type-layouts.sh`; it never writes `cl` files.
+
+`cargo test --test type_layouts` compares the layout port with every
+authority. Set `GHIDRA_RUST_LAYOUT_ORACLE=1` to also run the local compilers:
+the Clang targets, native `gcc` and `gcc -m32` on Linux (skipped with a
+reason unless a probe builds and runs; `GHIDRA_RUST_REQUIRE_GCC_M32=1`
+requires it), or `cl` on Windows, which must run in a developer shell and
+builds and runs each `TL_DUMP` program.

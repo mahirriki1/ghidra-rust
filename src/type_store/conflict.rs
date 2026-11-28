@@ -1,11 +1,16 @@
 //! Type equivalence and conflict naming, after Ghidra's
 //! `DataTypeConflictHandler` and `DataType.isEquivalent` (see `NOTICE`).
 //! Conflicting names use the `name_conflict2` form, which stays a valid C
-//! identifier, instead of Ghidra's `name.conflict`.
+//! identifier, instead of Ghidra's `name.conflict`. A generated alias keeps
+//! its full original name in [`TypeRecord::conflict_base`], so equivalence
+//! never depends on parsing (or on truncation of) the displayed name.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{Composite, FunctionShape, Kind, MAX_TYPE_NAME, Ty, TypeRef, TypeSource};
+use super::{
+    Composite, FunctionShape, Kind, MAX_TYPE_NAME, OpaqueTag, Resolver, Ty, TypeRecord, TypeRef,
+    check_record, is_type_name,
+};
 
 const SUFFIX: &str = "_conflict";
 /// Most record pairs one equivalence check may compare.
@@ -17,8 +22,10 @@ pub enum ConflictPolicy {
     RenameAndAdd,
     UseExisting,
     ReplaceExisting,
-    /// Importers: a definition replaces an opaque placeholder, an opaque
-    /// arrival reuses a definition, anything else is renamed.
+    /// Importers: a definition replaces an opaque placeholder with the same
+    /// tag, an opaque arrival reuses a definition with the same tag, and
+    /// anything else is renamed. An unknown tag never completes or is
+    /// completed by a struct or union.
     ReplaceEmptyOrRenameAndAdd,
 }
 
@@ -28,21 +35,6 @@ pub enum ConflictResult {
     UseExisting,
     ReplaceExisting,
     RenameAndAdd,
-}
-
-/// The name without a `_conflictN` suffix (N ≥ 2, no leading zero).
-pub fn base_name(name: &str) -> &str {
-    if let Some(at) = name.rfind(SUFFIX) {
-        let digits = &name[at + SUFFIX.len()..];
-        if at > 0
-            && !digits.starts_with('0')
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && digits.parse::<u32>().is_ok_and(|n| n >= 2)
-        {
-            return &name[..at];
-        }
-    }
-    name
 }
 
 /// `base_conflictN`, shortening `base` so the result fits the name limit.
@@ -57,30 +49,86 @@ pub fn conflict_name(base: &str, n: u32) -> String {
     format!("{}{suffix}", &base[..keep])
 }
 
-/// Hands out conflict names, remembering the next suffix per base name so
-/// many same-named imports stay linear.
-#[derive(Debug, Default)]
-pub struct ConflictNames {
+/// Whether `name` is what the allocator generates for `base` with some
+/// suffix N ≥ 2: the provenance check for [`TypeRecord::conflict_base`].
+pub fn is_generated_alias(name: &str, base: &str) -> bool {
+    if !is_type_name(base) || base == name {
+        return false;
+    }
+    let Some(at) = name.rfind(SUFFIX) else {
+        return false;
+    };
+    let digits = &name[at + SUFFIX.len()..];
+    !digits.is_empty()
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits
+            .parse::<u32>()
+            .is_ok_and(|n| n >= 2 && conflict_name(base, n) == name)
+}
+
+/// A name the allocator handed out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assigned {
+    /// The displayed name to store.
+    pub display: String,
+    /// `Some(original)` when `display` is a generated alias; store it as the
+    /// record's `conflict_base`.
+    pub conflict_base: Option<String>,
+}
+
+/// Hands out conflict names for one destination namespace (a category in
+/// one store, or one engine namespace), whose occupancy `taken` reports.
+/// The namespace is fixed when the allocator is made; it remembers the next
+/// suffix per original name so many same-named imports stay linear.
+pub struct ConflictNames<F: Fn(&str) -> bool> {
+    taken: F,
     next: HashMap<String, u32>,
 }
 
-impl ConflictNames {
-    /// `name` if free, otherwise the first free `base_conflictN`, N ≥ 2.
-    pub fn assign(&mut self, name: &str, taken: impl Fn(&str) -> bool) -> Result<String, String> {
-        if !taken(name) {
-            return Ok(name.to_owned());
+impl<F: Fn(&str) -> bool> ConflictNames<F> {
+    pub fn new(taken: F) -> ConflictNames<F> {
+        ConflictNames {
+            taken,
+            next: HashMap::new(),
         }
-        let base = base_name(name);
-        let next = self.next.entry(base.to_owned()).or_insert(2);
+    }
+
+    /// `name` if free, otherwise the first free `name_conflictN`, N ≥ 2,
+    /// keyed by the full original name.
+    pub fn assign(&mut self, name: &str) -> Result<Assigned, String> {
+        if !is_type_name(name) {
+            return Err(format!("{name} is not a valid type name"));
+        }
+        if !(self.taken)(name) {
+            return Ok(Assigned {
+                display: name.to_owned(),
+                conflict_base: None,
+            });
+        }
+        let next = self.next.entry(name.to_owned()).or_insert(2);
         // Every type can collide at most once, so the record limit bounds probing.
         for _ in 0..=super::MAX_TYPE_RECORDS {
-            let candidate = conflict_name(base, *next);
+            let candidate = conflict_name(name, *next);
             *next = next.checked_add(1).ok_or("Conflict suffixes exhausted")?;
-            if !taken(&candidate) {
-                return Ok(candidate);
+            if !(self.taken)(&candidate) {
+                return Ok(Assigned {
+                    display: candidate,
+                    conflict_base: Some(name.to_owned()),
+                });
             }
         }
-        Err(format!("No free conflict name for {base}"))
+        Err(format!("No free conflict name for {name}"))
+    }
+}
+
+/// The C tag of an aggregate or opaque record.
+fn tag(kind: &Kind) -> Option<OpaqueTag> {
+    match kind {
+        Kind::Struct(_) => Some(OpaqueTag::Struct),
+        Kind::Union(_) => Some(OpaqueTag::Union),
+        Kind::Opaque(tag) => Some(*tag),
+        _ => None,
     }
 }
 
@@ -90,11 +138,11 @@ impl ConflictNames {
 pub fn resolve(
     policy: ConflictPolicy,
     added: TypeRef,
-    added_source: &dyn TypeSource,
+    added_view: Resolver<'_>,
     existing: TypeRef,
-    existing_source: &dyn TypeSource,
+    existing_view: Resolver<'_>,
 ) -> ConflictResult {
-    if equivalent(added, added_source, existing, existing_source) {
+    if equivalent(added, added_view, existing, existing_view) {
         return ConflictResult::UseExisting;
     }
     match policy {
@@ -102,16 +150,20 @@ pub fn resolve(
         ConflictPolicy::UseExisting => ConflictResult::UseExisting,
         ConflictPolicy::ReplaceExisting => ConflictResult::ReplaceExisting,
         ConflictPolicy::ReplaceEmptyOrRenameAndAdd => {
-            let aggregate = |k: Option<&Kind>| {
-                matches!(k, Some(Kind::Struct(_) | Kind::Union(_) | Kind::Opaque))
+            let a = added_view.resolve(added).map(|(_, r)| &r.kind);
+            let e = existing_view.resolve(existing).map(|(_, r)| &r.kind);
+            let (Some(a), Some(e)) = (a, e) else {
+                return ConflictResult::RenameAndAdd;
             };
-            let a = added_source.record(added).map(|r| &r.kind);
-            let e = existing_source.record(existing).map(|r| &r.kind);
-            if !aggregate(a) || !aggregate(e) {
+            let same_known_tag = match (tag(a), tag(e)) {
+                (Some(x), Some(y)) => x == y && x != OpaqueTag::Unknown,
+                _ => false,
+            };
+            if !same_known_tag {
                 ConflictResult::RenameAndAdd
-            } else if matches!(a, Some(Kind::Opaque)) {
+            } else if matches!(a, Kind::Opaque(_)) {
                 ConflictResult::UseExisting
-            } else if matches!(e, Some(Kind::Opaque)) {
+            } else if matches!(e, Kind::Opaque(_)) {
                 ConflictResult::ReplaceExisting
             } else {
                 ConflictResult::RenameAndAdd
@@ -120,25 +172,28 @@ pub fn resolve(
     }
 }
 
-/// Structural equivalence across two sources: same names ignoring conflict
-/// suffixes, same kind, layout settings, members and referenced types.
-/// Comments, categories and identities are ignored. Cycles through
-/// pointers are handled by assuming visited pairs equal; the check gives up
-/// (not equivalent) after [`MAX_EQUIVALENCE_PAIRS`] pairs.
-pub fn equivalent(a: TypeRef, sa: &dyn TypeSource, b: TypeRef, sb: &dyn TypeSource) -> bool {
+/// Structural equivalence across two views: same logical names, same kind
+/// and tag, layout settings, alignment attributes, members and referenced
+/// types. Comments, categories, identities and displayed conflict aliases
+/// are ignored. Every compared record must pass the record content checks.
+/// Cycles through pointers are handled by assuming visited pairs equal;
+/// the check gives up (not equivalent) after [`MAX_EQUIVALENCE_PAIRS`]
+/// pairs.
+pub fn equivalent(a: TypeRef, va: Resolver<'_>, b: TypeRef, vb: Resolver<'_>) -> bool {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
     if !refs_match(a, b, &mut seen, &mut queue) {
         return false;
     }
+    let valid = |r: &TypeRecord| check_record(r).is_ok();
     while let Some((a, b)) = queue.pop_front() {
         if seen.len() > MAX_EQUIVALENCE_PAIRS {
             return false;
         }
-        let (Some(ra), Some(rb)) = (sa.record(a), sb.record(b)) else {
+        let (Some((_, ra)), Some((_, rb))) = (va.resolve(a), vb.resolve(b)) else {
             return false;
         };
-        if base_name(&ra.name) != base_name(&rb.name) {
+        if !valid(ra) || !valid(rb) || ra.logical_name() != rb.logical_name() {
             return false;
         }
         let mut pairs = Vec::new();
@@ -189,9 +244,11 @@ fn kinds_match(a: &Kind, b: &Kind, pairs: &mut Vec<(TypeRef, TypeRef)>) -> bool 
                 values: v2,
             },
         ) => size == s2 && signed == g2 && values == v2,
-        (Kind::Typedef(x), Kind::Typedef(y)) => tys_match(x, y, pairs),
+        (Kind::Typedef(x), Kind::Typedef(y)) => {
+            x.align == y.align && tys_match(&x.ty, &y.ty, pairs)
+        }
         (Kind::FunctionDef(x), Kind::FunctionDef(y)) => shapes_match(x, y, pairs),
-        (Kind::Opaque, Kind::Opaque) => true,
+        (Kind::Opaque(x), Kind::Opaque(y)) => x == y,
         _ => false,
     }
 }
@@ -204,6 +261,7 @@ fn composites_match(a: &Composite, b: &Composite, pairs: &mut Vec<(TypeRef, Type
         && a.fields.len() == b.fields.len()
         && a.fields.iter().zip(&b.fields).all(|(x, y)| {
             x.name == y.name
+                && x.align == y.align
                 && x.bits
                     .map(|f| (f.width, if explicit { f.first } else { 0 }))
                     == y.bits

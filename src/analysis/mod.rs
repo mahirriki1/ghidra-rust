@@ -4159,6 +4159,7 @@ pub(crate) mod tests {
             language: "x86:LE:64:default:gcc",
             pointer_bytes: 8,
             instruction_alignment: 1,
+            format: object::BinaryFormat::Elf,
         };
         loaded.info.architecture = "x86-64".into();
         loaded.program = Program::from_raw_bytes(bytes, loaded.target.language, 0x1000).unwrap();

@@ -8,10 +8,15 @@
 //! are checked against real compilers in `tests/type_layouts.rs`, never
 //! against this port. Only little-endian targets are modelled.
 
-/// Supported ABIs, one per engine language/compiler pair the loader selects.
+/// Supported type-layout ABIs. Each is selected by binary container and
+/// architecture ([`Abi::for_container`]); several can share one engine
+/// language (i386 ELF and Mach-O both use `x86:LE:32:default:gcc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Abi {
     X86Gcc,
+    /// Thin i386 Mach-O: the i686 GCC organisation with Darwin's 16-byte
+    /// `long double`.
+    X86Darwin,
     X86Windows,
     X64Gcc,
     X64Windows,
@@ -21,8 +26,9 @@ pub enum Abi {
 }
 
 impl Abi {
-    pub const ALL: [Abi; 7] = [
+    pub const ALL: [Abi; 8] = [
         Abi::X86Gcc,
+        Abi::X86Darwin,
         Abi::X86Windows,
         Abi::X64Gcc,
         Abi::X64Windows,
@@ -31,10 +37,34 @@ impl Abi {
         Abi::Aarch64Apple,
     ];
 
-    /// The engine language/compiler ID `architecture::Target` selects.
+    /// The layout ABI of an accepted binary: `architecture` is the display
+    /// name `architecture::Target` reports (`x86`, `x86-64`, `AArch64`).
+    /// Combinations without a compiler-checked organisation are rejected
+    /// rather than given another container's layout.
+    pub fn for_container(architecture: &str, format: object::BinaryFormat) -> Result<Abi, String> {
+        use object::BinaryFormat::{Elf, MachO, Pe};
+        Ok(match (architecture, format) {
+            ("x86", Elf) => Abi::X86Gcc,
+            ("x86", MachO) => Abi::X86Darwin,
+            ("x86", Pe) => Abi::X86Windows,
+            ("x86-64", Elf) => Abi::X64Gcc,
+            ("x86-64", Pe) => Abi::X64Windows,
+            ("AArch64", Elf) => Abi::Aarch64Default,
+            ("AArch64", Pe) => Abi::Aarch64Windows,
+            ("AArch64", MachO) => Abi::Aarch64Apple,
+            (architecture, format) => {
+                return Err(format!(
+                    "Type layouts for {architecture} {format:?} binaries are not supported yet"
+                ));
+            }
+        })
+    }
+
+    /// The engine language/compiler ID `architecture::Target` selects for
+    /// this ABI's container.
     pub fn language(self) -> &'static str {
         match self {
-            Abi::X86Gcc => "x86:LE:32:default:gcc",
+            Abi::X86Gcc | Abi::X86Darwin => "x86:LE:32:default:gcc",
             Abi::X86Windows => "x86:LE:32:default:windows",
             Abi::X64Gcc => "x86:LE:64:default:gcc",
             Abi::X64Windows => "x86:LE:64:default:windows",
@@ -44,14 +74,10 @@ impl Abi {
         }
     }
 
-    pub fn from_language(language: &str) -> Option<Abi> {
-        Abi::ALL.into_iter().find(|abi| abi.language() == language)
-    }
-
     /// The engine compiler specification the organisation mirrors.
     pub fn cspec(self) -> &'static str {
         match self {
-            Abi::X86Gcc => "x86gcc.cspec",
+            Abi::X86Gcc | Abi::X86Darwin => "x86gcc.cspec",
             Abi::X86Windows => "x86win.cspec",
             Abi::X64Gcc => "x86-64-gcc.cspec",
             Abi::X64Windows => "x86-64-win.cspec",
@@ -66,23 +92,26 @@ impl Abi {
     }
 }
 
-/// Ghidra's `BitFieldPacking`, plus one clang/AAPCS knob Ghidra lacks.
+/// Ghidra's `BitFieldPacking`, plus clang/AAPCS knobs Ghidra lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitFieldPacking {
-    pub use_ms_convention: bool,
-    pub type_alignment_enabled: bool,
-    pub zero_length_boundary: u32,
+    pub(super) use_ms_convention: bool,
+    pub(super) type_alignment_enabled: bool,
+    pub(super) zero_length_boundary: u32,
     /// AAPCS64 (not Apple): a `:0` bitfield raises the composite's alignment
     /// to its declared type's alignment (clang `UseZeroLengthBitfieldAlignment`).
     /// Ghidra 12.2 has no equivalent; added because the compilers disagree.
-    pub zero_length_aligns_composite: bool,
+    pub(super) zero_length_aligns_composite: bool,
     /// Unnamed bitfields raise the composite's alignment. True for MSVC and
     /// AAPCS64; the Itanium ABI (x86 GCC, Apple) ignores them. Ghidra 12.2
     /// always counts them.
-    pub unnamed_aligns_composite: bool,
+    pub(super) unnamed_aligns_composite: bool,
 }
 
 impl BitFieldPacking {
+    pub fn uses_ms_convention(self) -> bool {
+        self.use_ms_convention
+    }
     fn ms(self) -> bool {
         self.use_ms_convention
     }
@@ -98,30 +127,49 @@ impl BitFieldPacking {
     }
 }
 
-/// Ghidra's `DataOrganization` for one ABI. Sizes are in bytes.
+/// How explicit alignment survives `#pragma pack` in an enclosing record.
+/// Ghidra 12.2 has no equivalent: it lets packing lower every alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AlignFloor {
+    /// GCC and clang outside MS mode: `#pragma pack` caps every member,
+    /// including explicitly aligned ones.
+    None,
+    /// Clang's MS emulation (the only oracle for Windows on ARM64): a type
+    /// with an alignment attribute keeps its whole alignment, and a member
+    /// attribute keeps its requested value.
+    WholeType,
+    /// Native `cl` (x86 and x64): only a `__declspec(align(N))` at least as
+    /// large as the alignment it would have anyway survives. A weaker
+    /// request is ignored (`cl` warning C4359) and adds no floor.
+    Request,
+}
+
+/// Ghidra's `DataOrganization` for one ABI. Sizes are in bytes. Values are
+/// fixed per [`Abi`]; callers read them but cannot construct or change one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataOrganization {
-    pub abi: Abi,
+    pub(super) abi: Abi,
     /// `absolute_max_alignment`; 0 means unlimited.
-    pub absolute_max_alignment: u32,
-    pub machine_alignment: u32,
-    pub default_alignment: u32,
-    pub default_pointer_alignment: u32,
-    pub pointer_size: u32,
-    pub wchar_size: u32,
-    pub short_size: u32,
-    pub int_size: u32,
-    pub long_size: u32,
-    pub long_long_size: u32,
-    pub float_size: u32,
-    pub double_size: u32,
+    pub(super) absolute_max_alignment: u32,
+    pub(super) machine_alignment: u32,
+    pub(super) default_alignment: u32,
+    pub(super) default_pointer_alignment: u32,
+    pub(super) pointer_size: u32,
+    pub(super) wchar_size: u32,
+    pub(super) short_size: u32,
+    pub(super) int_size: u32,
+    pub(super) long_size: u32,
+    pub(super) long_long_size: u32,
+    pub(super) float_size: u32,
+    pub(super) double_size: u32,
     /// The cspec's raw `long_double_size` (encoding size), kept for drift checks.
-    pub cspec_long_double_size: u32,
+    pub(super) cspec_long_double_size: u32,
     /// `sizeof`/`_Alignof(long double)` as compilers lay it out.
-    pub long_double: (u32, u32),
+    pub(super) long_double: (u32, u32),
     /// `(size, alignment)` floor map, sorted by size.
-    pub size_alignment: &'static [(u32, u32)],
-    pub bitfields: BitFieldPacking,
+    pub(super) size_alignment: &'static [(u32, u32)],
+    pub(super) bitfields: BitFieldPacking,
+    pub(super) align_floor: AlignFloor,
 }
 
 const GCC_BITFIELDS: BitFieldPacking = BitFieldPacking {
@@ -141,25 +189,35 @@ const MAP_X86_GCC: &[(u32, u32)] = &[(1, 1), (2, 2), (4, 4), (8, 4), (16, 16)];
 const MAP_8: &[(u32, u32)] = &[(1, 1), (2, 2), (4, 4), (8, 8)];
 const MAP_16: &[(u32, u32)] = &[(1, 1), (2, 2), (4, 4), (8, 8), (16, 16)];
 
-static ORGANIZATIONS: [DataOrganization; 7] = [
+const X86_GCC: DataOrganization = DataOrganization {
+    abi: Abi::X86Gcc,
+    absolute_max_alignment: 0,
+    machine_alignment: 2,
+    default_alignment: 1,
+    default_pointer_alignment: 4,
+    pointer_size: 4,
+    wchar_size: 4,
+    short_size: 2,
+    int_size: 4,
+    long_size: 4,
+    long_long_size: 8,
+    float_size: 4,
+    double_size: 8,
+    cspec_long_double_size: 10,
+    long_double: (12, 4),
+    size_alignment: MAP_X86_GCC,
+    bitfields: GCC_BITFIELDS,
+    align_floor: AlignFloor::None,
+};
+
+static ORGANIZATIONS: [DataOrganization; 8] = [
+    X86_GCC,
     DataOrganization {
-        abi: Abi::X86Gcc,
-        absolute_max_alignment: 0,
-        machine_alignment: 2,
-        default_alignment: 1,
-        default_pointer_alignment: 4,
-        pointer_size: 4,
-        wchar_size: 4,
-        short_size: 2,
-        int_size: 4,
-        long_size: 4,
-        long_long_size: 8,
-        float_size: 4,
-        double_size: 8,
-        cspec_long_double_size: 10,
-        long_double: (12, 4),
-        size_alignment: MAP_X86_GCC,
-        bitfields: GCC_BITFIELDS,
+        abi: Abi::X86Darwin,
+        // Correction: i386 Darwin gives `long double` 16-byte size and
+        // alignment; everything else follows the i686 GCC organisation.
+        long_double: (16, 16),
+        ..X86_GCC
     },
     DataOrganization {
         abi: Abi::X86Windows,
@@ -179,6 +237,7 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
         long_double: (8, 8),
         size_alignment: MAP_8,
         bitfields: MS_BITFIELDS,
+        align_floor: AlignFloor::Request,
     },
     DataOrganization {
         abi: Abi::X64Gcc,
@@ -200,6 +259,7 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
         long_double: (16, 16),
         size_alignment: MAP_16,
         bitfields: GCC_BITFIELDS,
+        align_floor: AlignFloor::None,
     },
     DataOrganization {
         abi: Abi::X64Windows,
@@ -219,6 +279,7 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
         long_double: (8, 8),
         size_alignment: MAP_8,
         bitfields: MS_BITFIELDS,
+        align_floor: AlignFloor::Request,
     },
     DataOrganization {
         abi: Abi::Aarch64Default,
@@ -245,6 +306,7 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
             unnamed_aligns_composite: true,
             ..GCC_BITFIELDS
         },
+        align_floor: AlignFloor::None,
     },
     DataOrganization {
         abi: Abi::Aarch64Windows,
@@ -265,6 +327,8 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
         long_double: (8, 8),
         size_alignment: MAP_16,
         bitfields: MS_BITFIELDS,
+        // Provisional: only clang's MS emulation has been measured here.
+        align_floor: AlignFloor::WholeType,
     },
     DataOrganization {
         abi: Abi::Aarch64Apple,
@@ -284,10 +348,61 @@ static ORGANIZATIONS: [DataOrganization; 7] = [
         long_double: (8, 8),
         size_alignment: MAP_16,
         bitfields: GCC_BITFIELDS,
+        align_floor: AlignFloor::None,
     },
 ];
 
 impl DataOrganization {
+    pub fn abi(&self) -> Abi {
+        self.abi
+    }
+    pub fn pointer_size(&self) -> u32 {
+        self.pointer_size
+    }
+    pub fn machine_alignment(&self) -> u32 {
+        self.machine_alignment
+    }
+    pub fn default_alignment(&self) -> u32 {
+        self.default_alignment
+    }
+    pub fn absolute_max_alignment(&self) -> u32 {
+        self.absolute_max_alignment
+    }
+    pub fn wchar_size(&self) -> u32 {
+        self.wchar_size
+    }
+    pub fn short_size(&self) -> u32 {
+        self.short_size
+    }
+    pub fn int_size(&self) -> u32 {
+        self.int_size
+    }
+    pub fn long_size(&self) -> u32 {
+        self.long_size
+    }
+    pub fn long_long_size(&self) -> u32 {
+        self.long_long_size
+    }
+    pub fn float_size(&self) -> u32 {
+        self.float_size
+    }
+    pub fn double_size(&self) -> u32 {
+        self.double_size
+    }
+    /// `sizeof` and alignment of `long double`.
+    pub fn long_double(&self) -> (u32, u32) {
+        self.long_double
+    }
+    pub fn size_alignment_map(&self) -> &'static [(u32, u32)] {
+        self.size_alignment
+    }
+    pub fn bitfields(&self) -> BitFieldPacking {
+        self.bitfields
+    }
+    pub(super) fn is_ms(&self) -> bool {
+        self.align_floor != AlignFloor::None
+    }
+
     /// `getSizeAlignment`: the floor entry of the size/alignment map.
     pub fn size_alignment(&self, size: u32) -> u32 {
         let alignment = self
@@ -319,15 +434,19 @@ pub struct Layout {
     pub align: u32,
 }
 
-/// Ghidra's packing modes (`PackingType`).
+/// Ghidra's packing modes (`PackingType`), plus the GNU `packed` attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Packing {
     /// Explicit offsets and size, as Ghidra imports DWARF and PDB.
     Disabled,
     /// The ABI's natural packing.
     Default,
-    /// `#pragma pack(n)`, n in 1, 2, 4, 8, 16.
+    /// `#pragma pack(n)`, n in 1, 2, 4, 8, 16. It caps every member,
+    /// including explicitly aligned ones (GCC; MSVC keeps `__declspec(align)`).
     Value(u8),
+    /// GNU `struct __attribute__((packed))`: every member is aligned to 1
+    /// unless the member itself declares an alignment. GNU ABIs only.
+    GnuPacked,
 }
 
 /// Ghidra's minimum-alignment modes (`AlignmentType`).
@@ -342,15 +461,12 @@ pub enum Alignment {
 
 /// One member as the packer sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Member {
-    /// A complete type; `size` 0 is a flexible array. `required` is the
-    /// alignment explicit attributes force on it (MSVC keeps it under
-    /// `#pragma pack`; 1 if none).
-    Plain {
-        size: u32,
-        align: u32,
-        required: u32,
-    },
+pub(super) enum Member {
+    /// A complete type; `size` 0 is a flexible array. `align` is the
+    /// member's alignment before packing; `floor` is the alignment packing
+    /// cannot lower (MSVC `__declspec(align)`, or a GNU member attribute in
+    /// a `packed` record; 1 if none).
+    Plain { size: u32, align: u32, floor: u32 },
     /// A bitfield of `width` bits (0 for `:0`) on an integer base type.
     /// Unnamed bitfields do not align GCC composites (Itanium ABI).
     Bits {
@@ -361,8 +477,9 @@ pub enum Member {
     },
 }
 
-/// A member's placement: byte offset, storage bytes, and the least
-/// significant bit within the first storage byte for bitfields.
+/// A member's storage: byte offset, storage bytes, and the least
+/// significant bit within the first storage byte for bitfields. A flexible
+/// array has length 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub offset: u32,
@@ -371,9 +488,13 @@ pub struct Placement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompositeLayout {
-    pub layout: Layout,
-    pub members: Vec<Placement>,
+pub(super) struct CompositeLayout {
+    pub(super) layout: Layout,
+    /// One slot per member; `None` for zero-width bitfields, which only
+    /// move the cursor and own no storage.
+    pub(super) members: Vec<Option<Placement>>,
+    /// The alignment without the record's own explicit minimum.
+    pub(super) natural_align: u32,
 }
 
 fn aligned_offset(alignment: i64, offset: i64) -> i64 {
@@ -413,7 +534,8 @@ fn packed_alignment(alignment: i64, pack: i64) -> i64 {
 fn pack_value(packing: Packing) -> i64 {
     match packing {
         Packing::Value(n) => n as i64,
-        _ => 0,
+        Packing::GnuPacked => 1,
+        Packing::Default | Packing::Disabled => 0,
     }
 }
 
@@ -471,7 +593,7 @@ struct Packer<'a> {
     group_offset: i64,
     last: Option<usize>,
     default_alignment: i64,
-    /// Largest MSVC required alignment among members.
+    /// Largest member floor (see [`Member::Plain`]).
     required: i64,
     /// A non-final `:0` waits for the next member to be placed.
     pending_zero: bool,
@@ -638,20 +760,13 @@ impl Packer<'_> {
     }
 
     fn pack_plain(&mut self, i: usize, min_offset: i64) {
-        let Member::Plain {
-            size,
-            align,
-            required,
-        } = self.comps[i].member
-        else {
+        let Member::Plain { size, align, floor } = self.comps[i].member else {
             unreachable!("plain member expected")
         };
-        let mut alignment = packed_alignment(align as i64, self.pack);
-        if self.bf.ms() {
-            // Deviation from Ghidra: `__declspec(align)` survives `#pragma pack`.
-            alignment = alignment.max(required as i64);
-            self.required = self.required.max(required as i64);
-        }
+        // Deviation from Ghidra: a floor (`__declspec(align)`, or a GNU
+        // member attribute in a `packed` record) survives packing.
+        let alignment = packed_alignment(align as i64, self.pack).max(floor as i64);
+        self.required = self.required.max(floor as i64);
         let offset = if self.last.is_some_and(|l| self.comps[l].is_zero()) {
             self.adjust_zero(alignment, alignment);
             self.group_offset
@@ -783,33 +898,55 @@ impl Packer<'_> {
     }
 }
 
-fn finish(comps: Vec<Comp>, size: i64, align: i64) -> Result<CompositeLayout, String> {
-    let limit = super::MAX_TYPE_SIZE as i64;
-    if !(0..=limit).contains(&size) || !(1..=limit).contains(&align) {
-        return Err(format!(
+/// Converts the packer's cursor arithmetic to placements, checking every
+/// value and storage span before narrowing.
+fn finish(
+    comps: Vec<Comp>,
+    size: i64,
+    align: i64,
+    natural: i64,
+) -> Result<CompositeLayout, String> {
+    let limit = i64::from(super::MAX_TYPE_SIZE);
+    let too_large = || {
+        format!(
             "Composite layout exceeds the {} MiB type size limit",
             limit >> 20
-        ));
+        )
+    };
+    if !(0..=limit).contains(&size)
+        || !(1..=limit).contains(&align)
+        || !(1..=align).contains(&natural)
+    {
+        return Err(too_large());
     }
-    let members = comps
-        .iter()
-        .map(|c| Placement {
-            offset: c.offset as u32,
-            length: c.length as u32,
+    let mut members = Vec::with_capacity(comps.len());
+    for c in &comps {
+        if c.is_zero() {
+            members.push(None);
+            continue;
+        }
+        let end = c.offset.checked_add(c.length).ok_or_else(too_large)?;
+        if c.offset < 0 || c.length < 0 || end > size || !(0..8).contains(&c.bit_offset) {
+            return Err("Composite member placement is outside the composite".into());
+        }
+        members.push(Some(Placement {
+            offset: u32::try_from(c.offset).map_err(|_| too_large())?,
+            length: u32::try_from(c.length).map_err(|_| too_large())?,
             first_bit: c.bit_offset as u8,
-        })
-        .collect();
+        }));
+    }
     Ok(CompositeLayout {
         layout: Layout {
             size: size as u32,
             align: align as u32,
         },
         members,
+        natural_align: natural as u32,
     })
 }
 
-/// `AlignedStructurePacker.pack` for a packed (`Default`/`Value`) structure.
-pub fn pack_struct(
+/// `AlignedStructurePacker.pack` for a computed (not `Disabled`) structure.
+pub(super) fn pack_struct(
     members: &[Member],
     packing: Packing,
     alignment: Alignment,
@@ -853,6 +990,7 @@ pub fn pack_struct(
             align = lcm(align, comp.bits().2);
         }
     }
+    let natural = align.max(packer.required);
     if let Some(min) = minimum_alignment(alignment, packer.org) {
         align = align.max(min);
     }
@@ -861,12 +999,12 @@ pub fn pack_struct(
     if size != 0 {
         size = aligned_offset(align, size);
     }
-    finish(packer.comps, size, align)
+    finish(packer.comps, size, align, natural)
 }
 
 /// `UnionDataType.repack` with `CompositeAlignmentHelper.getAlignment`,
 /// corrected where compilers disagree with Ghidra 12.2 (noted inline).
-pub fn pack_union(
+pub(super) fn pack_union(
     members: &[Member],
     packing: Packing,
     alignment: Alignment,
@@ -891,15 +1029,12 @@ pub fn pack_union(
             Member::Plain {
                 size: length,
                 align: member_align,
-                required: member_required,
+                floor,
             } => {
                 comp.length = length as i64;
                 size = size.max(length as i64);
-                let mut a = packed_alignment(member_align as i64, pack);
-                if bf.ms() {
-                    a = a.max(member_required as i64);
-                    required = required.max(member_required as i64);
-                }
+                let a = packed_alignment(member_align as i64, pack).max(floor as i64);
+                required = required.max(floor as i64);
                 align = lcm(align, a);
                 after_bitfield = false;
             }
@@ -940,22 +1075,26 @@ pub fn pack_union(
         }
         comps.push(comp);
     }
+    let mut natural = align;
     if let Some(min) = minimum_alignment(alignment, org)
+        && min > 0
         && align % min != 0
     {
         align = lcm(align, min);
     }
     if org.absolute_max_alignment != 0 {
         align = align.min(org.absolute_max_alignment as i64);
+        natural = natural.min(org.absolute_max_alignment as i64);
     }
     align = align.max(required);
+    natural = natural.max(required);
     size = aligned_offset(align, size);
-    finish(comps, size, align)
+    finish(comps, size, align, natural)
 }
 
 /// Alignment of a composite whose packing is disabled (Ghidra's
 /// non-packed alignment).
-pub fn unpacked_alignment(alignment: Alignment, org: &DataOrganization) -> u32 {
+pub(super) fn unpacked_alignment(alignment: Alignment, org: &DataOrganization) -> u32 {
     minimum_alignment(alignment, org).map_or(1, |a| a as u32)
 }
 
@@ -1057,11 +1196,9 @@ mod tests {
     }
 
     #[test]
-    fn languages_round_trip() {
+    fn organisations_are_indexed_by_abi() {
         for abi in Abi::ALL {
-            assert_eq!(Abi::from_language(abi.language()), Some(abi));
             assert_eq!(abi.organization().abi, abi);
         }
-        assert_eq!(Abi::from_language("x86:LE:16:Real Mode:default"), None);
     }
 }
