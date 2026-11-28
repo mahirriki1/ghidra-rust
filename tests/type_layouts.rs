@@ -1215,19 +1215,25 @@ fn tool_version(tool: &str, args: &[&str]) -> Option<String> {
 fn runtime_compilers() -> Vec<(Abi, Vec<&'static str>, String)> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        if let Some(banner) = tool_version("cl", &[]) {
+        // `cl` prints its banner on stderr and a `usage:` line on stdout.
+        if let Ok(run) = Command::new("cl").output() {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let banner = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Microsoft (R) C/C++"))
+                .unwrap_or_else(|| panic!("cl ran but printed no compiler banner: {stderr}"))
+                .to_owned();
             let abi = if banner.ends_with("for x64") {
-                Some(Abi::X64Windows)
+                Abi::X64Windows
             } else if banner.ends_with("for x86") {
-                Some(Abi::X86Windows)
+                Abi::X86Windows
             } else if banner.ends_with("for ARM64") {
-                Some(Abi::Aarch64Windows)
+                Abi::Aarch64Windows
             } else {
-                None
+                panic!("unrecognised cl target: {banner}")
             };
-            if let Some(abi) = abi {
-                out.push((abi, vec!["cl"], banner));
-            }
+            out.push((abi, vec!["cl"], banner));
         }
     } else if let Some(machine) = tool_version("gcc", &["-dumpmachine"]) {
         let version = tool_version("gcc", &["--version"]).unwrap_or_default();
