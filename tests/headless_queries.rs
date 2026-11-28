@@ -455,9 +455,21 @@ impl Console {
 
     /// Every inventory function, by address.
     fn functions(&mut self) -> Vec<Value> {
-        let page = self.ok(json!({"kind":"functions"}));
-        assert!(page["next"].is_null());
-        page["functions"].as_array().unwrap().clone()
+        // MSVC fixtures carry the CRT and exceed one default page.
+        let mut functions = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = self.ok(json!({"kind":"functions","start":start}));
+            functions.extend(page["functions"].as_array().unwrap().iter().cloned());
+            match page["next"].as_u64() {
+                Some(next) => start = next,
+                None => {
+                    assert!(page["next"].is_null());
+                    assert_eq!(page["total"].as_u64().unwrap() as usize, functions.len());
+                    return functions;
+                }
+            }
+        }
     }
 
     fn discover_all(&mut self) {
