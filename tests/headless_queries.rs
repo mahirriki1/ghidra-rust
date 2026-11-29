@@ -30,11 +30,43 @@ impl Schema {
         }
     }
 
+    /// The mathematical integer value of a JSON number, as Draft 2020-12
+    /// compares numbers: `1`, `1.0` and `1e0` are the same integer. Exact
+    /// `u64`/`i64` tokens keep every bit; other spellings are accepted only
+    /// for the small, exactly represented whole values this corpus uses.
+    /// This helper is scoped to the checked subset and its test corpus; it
+    /// is not a general JSON Schema numeric model.
     fn integer(value: &Value) -> Option<i128> {
-        value
+        if let Some(exact) = value
             .as_u64()
             .map(i128::from)
             .or_else(|| value.as_i64().map(i128::from))
+        {
+            return Some(exact);
+        }
+        const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+        let float = value.as_f64()?;
+        (float.is_finite() && float.fract() == 0.0 && float.abs() <= EXACT).then_some(float as i128)
+    }
+
+    /// Schema equality: numbers compare by value, everything else exactly.
+    fn equal(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(_), Value::Number(_)) => match (Self::integer(a), Self::integer(b)) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => a.as_f64() == b.as_f64(),
+                _ => false,
+            },
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Self::equal(a, b))
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| b.get(k).is_some_and(|w| Self::equal(v, w)))
+            }
+            _ => a == b,
+        }
     }
 
     fn validate(&self, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
@@ -65,10 +97,17 @@ impl Schema {
                         return Err(format!("{path}: expected {rule}"));
                     }
                 }
-                "const" if value != rule => return Err(format!("{path}: expected {rule}")),
+                "const" if !Self::equal(value, rule) => {
+                    return Err(format!("{path}: expected {rule}"));
+                }
                 "const" => {}
                 "enum" => {
-                    if !rule.as_array().unwrap().contains(value) {
+                    if !rule
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| Self::equal(v, value))
+                    {
                         return Err(format!("{path}: {value} is not one of {rule}"));
                     }
                 }
@@ -386,9 +425,33 @@ impl Console {
     }
 
     fn binary(f: &Fixture, extra: &[&std::ffi::OsStr]) -> Self {
-        let mut args = vec![std::ffi::OsStr::new("--binary"), f.path.as_os_str()];
+        Self::path(&f.path, extra)
+    }
+
+    fn path(binary: &std::path::Path, extra: &[&std::ffi::OsStr]) -> Self {
+        let mut args = vec![std::ffi::OsStr::new("--binary"), binary.as_os_str()];
         args.extend_from_slice(extra);
         Self::start(&args)
+    }
+
+    /// Writes `line` verbatim with LF and returns its schema-checked reply.
+    /// The caller states the reply's expected `id`.
+    fn raw(&mut self, line: &str, id: Value) -> Value {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        self.reply(id)
+    }
+
+    fn reply(&mut self, id: Value) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        assert!(line.ends_with('\n') && !line.ends_with("\r\n"));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        self.schema.assert("reply", &reply);
+        assert_eq!(reply["id"], id, "{reply}");
+        reply
     }
 
     /// Writes one frame with `ending` and returns its schema-checked reply.
@@ -402,13 +465,7 @@ impl Console {
         let stdin = self.stdin.as_mut().unwrap();
         write!(stdin, "{request}{ending}").unwrap();
         stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        assert!(line.ends_with('\n') && !line.ends_with("\r\n"));
-        let reply: Value = serde_json::from_str(&line).unwrap();
-        self.schema.assert("reply", &reply);
-        assert_eq!(reply["id"], self.id);
-        reply
+        self.reply(json!(self.id))
     }
 
     fn ok(&mut self, command: Value) -> Value {
@@ -486,6 +543,57 @@ impl Console {
         let status = self.child.wait().unwrap();
         assert!(status.success());
     }
+}
+
+/// Follows a listing range's `next` verbatim and checks the positional
+/// contract: a fixed exclusive end, every row starting inside the range,
+/// strictly increasing (address, rank) positions with `length` measured to
+/// that end, and termination. Returns the rows and whether some page stayed
+/// at its address (`kept`) or moved past it (`advanced`).
+fn walk_listing(
+    console: &mut Console,
+    address: u64,
+    length: u64,
+    limit: u64,
+) -> (Vec<Value>, bool, bool) {
+    let end = address + length;
+    let rank = |value: &Value| match value.as_str() {
+        None | Some("section") => 0,
+        Some("function") => 1,
+        Some("body") => 2,
+        Some(other) => panic!("unknown rank {other}"),
+    };
+    let mut request = json!({"kind":"listing","address":address,"length":length,"limit":limit});
+    let (mut walked, mut kept, mut advanced) = (Vec::new(), false, false);
+    // Bounded independently of the rows, so empty pages cannot loop.
+    for _ in 0..=length.saturating_mul(4) {
+        let page = console.ok(request.clone());
+        assert_eq!(page["end"], end);
+        let rows = page["rows"].as_array().unwrap();
+        assert!(rows.len() as u64 <= limit);
+        for row in rows {
+            let start = row["address"].as_u64().unwrap();
+            assert!((address..end).contains(&start), "{row} outside the range");
+        }
+        walked.extend(rows.iter().cloned());
+        let next = &page["next"];
+        if next.is_null() {
+            return (walked, kept, advanced);
+        }
+        let at = next["address"].as_u64().unwrap();
+        assert!((address..end).contains(&at));
+        assert_eq!(next["length"].as_u64().unwrap(), end - at);
+        let from = (request["address"].as_u64().unwrap(), rank(&request["rank"]));
+        assert!((at, rank(&next["rank"])) > from, "{next} does not advance");
+        if at == from.0 {
+            kept = true;
+        } else {
+            advanced = true;
+        }
+        request = json!({"kind":"listing","address":next["address"],"rank":next["rank"],
+            "length":next["length"],"limit":limit});
+    }
+    panic!("the listing walk did not terminate");
 }
 
 fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
@@ -647,31 +755,10 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
             .iter()
             .all(|&a| (f.function..end).contains(&a))
     );
-    // Following `next` verbatim, one row at a time, returns exactly the
-    // unpaged rows, and every page reports the original end.
-    let walk = |console: &mut Console, address: u64, length: u64, limit: u64| {
-        let mut request = json!({"kind":"listing","address":address,"length":length,"limit":limit});
-        let (mut walked, mut kept, mut advanced) = (Vec::new(), false, false);
-        loop {
-            let page = console.ok(request.clone());
-            assert_eq!(page["end"], address + length);
-            walked.extend(page["rows"].as_array().unwrap().iter().cloned());
-            assert!(walked.len() <= 1024, "the walk advances");
-            let next = &page["next"];
-            if next.is_null() {
-                return (walked, kept, advanced);
-            }
-            if next["address"] == request["address"] {
-                kept = true;
-            } else {
-                assert!(next["address"].as_u64() > request["address"].as_u64());
-                advanced = true;
-            }
-            request = json!({"kind":"listing","address":next["address"],"rank":next["rank"],
-                "length":next["length"],"limit":limit});
-        }
-    };
-    let (walked, kept, advanced) = walk(&mut console, f.function, 64, 1);
+    // On this fixture no function views overlap, so following `next`
+    // verbatim, one row at a time, returns exactly the unpaged rows. That
+    // equality is fixture-specific; the contract is in `walk_listing`.
+    let (walked, kept, advanced) = walk_listing(&mut console, f.function, 64, 1);
     assert_eq!(&walked, rows);
     assert!(kept && advanced);
     // A walk starting inside the function never passes its own range.
@@ -682,7 +769,7 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
         .unwrap()["address"]
         .as_u64()
         .unwrap();
-    let (walked, ..) = walk(&mut console, second, 4, 2);
+    let (walked, ..) = walk_listing(&mut console, second, 4, 2);
     assert!(!walked.is_empty());
     assert!(
         addresses(&walked, "address")
@@ -710,6 +797,23 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
     assert_eq!(data["evidence"], "none");
     let entered = console.ok(json!({"kind":"data","address":f.function}));
     assert_eq!(entered["function"]["origin"], "computed");
+    // `data` answers one address: no continuation in or out, and the
+    // discarded `revision` request member is not accepted anywhere.
+    for result in [&data, &entered] {
+        let result = result.as_object().unwrap();
+        assert!(!result.contains_key("cursor") && !result.contains_key("next"));
+    }
+    for command in [
+        json!({"kind":"data","address":f.message,"cursor":"1-0000000000000000"}),
+        json!({"kind":"symbols","revision":1}),
+        json!({"kind":"xrefs","address":f.function,"direction":"to","revision":1}),
+    ] {
+        assert!(
+            console.schema.check("command", &command).is_err(),
+            "{command}"
+        );
+        assert_eq!(console.error(command), "invalid_request");
+    }
     assert_eq!(
         console.error(json!({"kind":"data","address":u64::MAX})),
         "invalid_address"
@@ -736,7 +840,8 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
     let page = console.ok(json!({"kind":"xrefs","address":caller,"direction":"from","limit":1}));
     assert_eq!(page["evidence"], "computed");
     let token = page["next"].as_str().unwrap().to_owned();
-    // A continuation is bound to its address and direction.
+    // A continuation is bound to its address (direction: see
+    // `xref_continuations_bind_their_direction`).
     let mut other = None;
     for function in addresses(&console.functions(), "address") {
         let query = json!({"kind":"xrefs","address":function,"direction":"from","limit":1});
@@ -746,19 +851,32 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
         }
     }
     let other = other.expect("another function with two outgoing references");
-    for (address, direction) in [(other, "from"), (caller, "to")] {
-        assert_eq!(
-            console.error(
-                json!({"kind":"xrefs","address":address,"direction":direction,
-                "cursor":token})
-            ),
-            "invalid_request"
-        );
-    }
+    assert_eq!(
+        console.error(json!({"kind":"xrefs","address":other,"direction":"from","cursor":token})),
+        "invalid_request"
+    );
     let page = console.ok(json!({"kind":"xrefs","address":caller,"direction":"from",
         "cursor":token,"limit":1}));
     assert_eq!(page["offset"], 1);
     assert_eq!(page["references"][0], from[1]);
+    // It is also bound to the committed evidence: another discover, even
+    // after completion, republishes the snapshot, so the same query issues
+    // a new continuation and the older one fails.
+    assert_eq!(console.ok(json!({"kind":"discover"}))["complete"], true);
+    let renewed = console.ok(json!({"kind":"xrefs","address":caller,"direction":"from",
+        "limit":1}));
+    assert!(renewed["total"].as_u64().unwrap() >= 2);
+    let stale = token;
+    let token = renewed["next"].as_str().unwrap().to_owned();
+    let page = console.ok(json!({"kind":"xrefs","address":caller,"direction":"from",
+        "cursor":token,"limit":1}));
+    assert_eq!(page["offset"], 1);
+    assert_eq!(page["references"][0], from[1]);
+    assert_eq!(
+        console.error(json!({"kind":"xrefs","address":caller,"direction":"from",
+            "cursor":stale,"limit":1})),
+        "invalid_request"
+    );
     let data = console.ok(json!({"kind":"data","address":f.message}));
     let references = &data["references"];
     assert!(
@@ -838,10 +956,13 @@ fn agreement(console: &mut Console, f: &Fixture) {
 }
 
 /// A reopened project and the fixture it was saved for, editable in place.
-fn editable_project(f: &Fixture, path: &std::path::Path) -> ghidra_rust::project::ProjectData {
+fn editable_project(
+    binary: &std::path::Path,
+    path: &std::path::Path,
+) -> ghidra_rust::project::ProjectData {
     use ghidra_rust::model::FileIdentity;
     let mut data = ghidra_rust::project::ProjectData::load(path).unwrap().data;
-    data.info.source_identity = FileIdentity::from_file(&std::fs::File::open(&f.path).unwrap());
+    data.info.source_identity = FileIdentity::from_file(&std::fs::File::open(binary).unwrap());
     data.decompiled = None;
     data.mappings.clear();
     data.semantics = Default::default();
@@ -849,8 +970,12 @@ fn editable_project(f: &Fixture, path: &std::path::Path) -> ghidra_rust::project
     data
 }
 
-fn write_project(f: &Fixture, path: &std::path::Path, data: &ghidra_rust::project::ProjectData) {
-    let guard = ghidra_rust::session::BinaryProtection::open(&f.path)
+fn write_project(
+    binary: &std::path::Path,
+    path: &std::path::Path,
+    data: &ghidra_rust::project::ProjectData,
+) {
+    let guard = ghidra_rust::session::BinaryProtection::open(binary)
         .unwrap()
         .bind_snapshot(&data.info)
         .unwrap();
@@ -917,7 +1042,7 @@ fn replayed_names_stay_saved_through_discovery() {
 
     // The project spells branch_loop differently from the image and keeps
     // no discovery, so discovery runs again over the replayed rows.
-    let mut data = editable_project(&f, &project);
+    let mut data = editable_project(&f.path, &project);
     data.info
         .functions
         .iter_mut()
@@ -925,7 +1050,7 @@ fn replayed_names_stay_saved_through_discovery() {
         .unwrap()
         .name = "saved_branch_loop".into();
     data.discovery = None;
-    write_project(&f, &project, &data);
+    write_project(&f.path, &project, &data);
 
     let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
     let row = |functions: &[Value], address: u64| {
@@ -995,5 +1120,487 @@ fn replayed_names_stay_saved_through_discovery() {
         assert_eq!(both["range"], json!({"start":0,"end":11}));
         assert_eq!(both["origin"], "computed");
     }
+    console.finish();
+}
+
+#[test]
+fn integer_spellings_follow_the_v1_wire_rule() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let schema = Schema::load();
+    // The checked subset compares numbers by value, exactly through u64::MAX.
+    let max = json!(u64::MAX);
+    let below = json!(u64::MAX - 1);
+    assert!(schema.validate(&json!({"const": max}), &max, "$").is_ok());
+    assert!(
+        schema
+            .validate(&json!({"const": max}), &below, "$")
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate(&json!({"maximum": below}), &max, "$")
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate(&json!({"enum": [1]}), &json!(1.0), "$")
+            .is_ok()
+    );
+    schema.assert("command", &json!({"kind":"data","address":u64::MAX}));
+    let exact: Value =
+        serde_json::from_str(r#"{"kind":"data","address":18446744073709551615}"#).unwrap();
+    schema.assert("command", &exact);
+
+    let mut console = Console::binary(&f, &[]);
+    // Each line is written verbatim; the schema sees a separately parsed copy.
+    let send = |console: &mut Console, line: &str, schema_valid: bool, wire: Option<&str>| {
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            console.schema.check("request", &parsed).is_ok(),
+            schema_valid,
+            "{line}"
+        );
+        let expected = parsed["id"].as_u64().map_or(Value::Null, |id| json!(id));
+        let reply = console.raw(line, expected);
+        match wire {
+            None => assert!(reply["error"].is_null(), "{line}: {reply}"),
+            Some(code) => assert_eq!(reply["error"]["code"], code, "{line}: {reply}"),
+        }
+    };
+    let request = |version: &str, id: &str, command: &str| {
+        format!(r#"{{"api_version":{version},"id":{id},"command":{command}}}"#)
+    };
+    let mut id = 0u64;
+    let mut next = || {
+        id += 1;
+        id.to_string()
+    };
+    for (token, schema_valid, wire) in [
+        ("1", true, None),
+        ("1.0", true, Some("invalid_request")),
+        ("1e0", true, Some("invalid_request")),
+        ("10e-1", true, Some("invalid_request")),
+        ("1.5", false, Some("invalid_request")),
+        ("0", false, Some("invalid_request")),
+        ("1025", false, Some("invalid_request")),
+    ] {
+        let command = format!(r#"{{"kind":"functions","limit":{token}}}"#);
+        send(
+            &mut console,
+            &request("1", &next(), &command),
+            schema_valid,
+            wire,
+        );
+    }
+    let hex = |mask: &str| {
+        format!(
+            r#"{{"kind":"search_memory","pattern":{{"kind":"hex","bytes":[85],"mask":[{mask}]}}}}"#
+        )
+    };
+    send(
+        &mut console,
+        &request("1", &next(), &hex("255")),
+        true,
+        None,
+    );
+    let line = request("1", &next(), &hex("255.0"));
+    send(&mut console, &line, true, Some("invalid_request"));
+    let hello = r#"{"kind":"hello"}"#;
+    send(&mut console, &request("1", &next(), hello), true, None);
+    let line = request("1.0", &next(), hello);
+    send(&mut console, &line, true, Some("invalid_request"));
+    // A fractional spelling of an ID is not an ID: the reply names none,
+    // and the literal ID still works afterwards.
+    assert!(next().parse::<u64>().unwrap() < 90);
+    send(
+        &mut console,
+        &request("1", "90.0", hello),
+        true,
+        Some("invalid_request"),
+    );
+    send(&mut console, &request("1", "90", hello), true, None);
+    console.finish();
+}
+
+#[test]
+fn incompatible_checkpoints_keep_saved_labels_saved() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let project = f.folder.join("relabelled.grproj");
+    let mut console = Console::binary(
+        &f,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    let fresh = console.functions();
+    console.ok(json!({"kind":"save_project"}));
+    console.finish();
+    let name = |address: u64| {
+        fresh.iter().find(|row| row["address"] == address).unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let neighbour = addresses(&fresh, "address")
+        .into_iter()
+        .find(|&a| a != f.function && name(a) != name(f.function))
+        .expect("a second inventory entry");
+
+    // A label renames branch_loop; the inventory keeps the loader spelling.
+    // The neighbour only gets a comment.
+    const LABEL: &str = "review_saved_label";
+    let mut data = editable_project(&f.path, &project);
+    data.session.annotations.insert(
+        f.function,
+        ghidra_rust::session::Annotation {
+            label: LABEL.into(),
+            ..Default::default()
+        },
+    );
+    data.session.annotations.insert(
+        neighbour,
+        ghidra_rust::session::Annotation {
+            comment: "review neighbour note".into(),
+            ..Default::default()
+        },
+    );
+    write_project(&f.path, &project, &data);
+    // An incompatible engine fingerprint discards the cached analysis but
+    // keeps the annotations; a normal save would restore the fingerprint.
+    {
+        let db = rusqlite::Connection::open(&project).unwrap();
+        let body: Vec<u8> = db
+            .query_row(
+                "SELECT value FROM project_data WHERE key=?1",
+                ["body"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut body: Value = serde_json::from_slice(&body).unwrap();
+        body["engine"] = json!("review-incompatible-engine");
+        db.execute(
+            "UPDATE project_data SET value=?1 WHERE key=?2",
+            rusqlite::params![serde_json::to_vec(&body).unwrap(), "body"],
+        )
+        .unwrap();
+    }
+    let loaded = ghidra_rust::project::ProjectData::load(&project).unwrap();
+    assert!(!loaded.cache_compatible);
+    assert_eq!(loaded.data.session.annotations[&f.function].label, LABEL);
+    assert_eq!(loaded.data.info.sha256, data.info.sha256);
+    assert_eq!(loaded.data.session.binary_sha256, data.info.sha256);
+    drop(loaded);
+
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    let check = |console: &mut Console, everywhere: bool| {
+        let functions = console.functions();
+        let row = |address: u64| {
+            functions
+                .iter()
+                .find(|row| row["address"] == address)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            row(f.function),
+            json!({"address":f.function,"name":LABEL,"origin":"saved"})
+        );
+        assert_eq!(row(neighbour)["origin"], "computed");
+        let hits = console.indexed(
+            json!({"kind":"search_text","query":LABEL,"sources":["names"]}),
+            "hits",
+        );
+        let hit = hits
+            .iter()
+            .find(|hit| hit["address"] == f.function)
+            .unwrap();
+        assert_eq!(hit["field"], "inventory");
+        assert_eq!(hit["snippet"], LABEL);
+        assert_eq!(hit["range"], json!({"start":0,"end":LABEL.len()}));
+        assert_eq!(hit["origin"], "saved");
+        let original = name(neighbour);
+        let hits = console.indexed(
+            json!({"kind":"search_text","query":original,"sources":["names"]}),
+            "hits",
+        );
+        let hit = hits.iter().find(|hit| hit["address"] == neighbour).unwrap();
+        assert!(hit["variants"].as_array().unwrap().contains(&hit["field"]));
+        assert_eq!(hit["origin"], "computed");
+        if !everywhere {
+            return;
+        }
+        let symbols = console.indexed(json!({"kind":"symbols"}), "symbols");
+        let symbol = |address: u64| {
+            symbols
+                .iter()
+                .find(|s| s["kind"] == "function" && s["address"] == address)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(symbol(f.function)["name"], LABEL);
+        assert_eq!(symbol(f.function)["origin"], "saved");
+        assert_eq!(symbol(neighbour)["origin"], "computed");
+        for (address, origin) in [(f.function, "saved"), (neighbour, "computed")] {
+            let listing = console.ok(json!({"kind":"listing","address":address,"length":1}));
+            let header = listing["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == "function")
+                .unwrap();
+            assert_eq!(header["address"], address);
+            assert_eq!(header["origin"], origin);
+            let data = console.ok(json!({"kind":"data","address":address}));
+            assert_eq!(data["function"]["address"], address);
+            assert_eq!(data["function"]["origin"], origin);
+        }
+    };
+    check(&mut console, true);
+    console.ok(json!({"kind":"discover"}));
+    check(&mut console, false);
+    console.discover_all();
+    check(&mut console, true);
+    console.finish();
+}
+
+/// A tiny linked x86-64 ELF: `_start` calls a private callee with no
+/// symbol twice, and the callee calls the named `leaf` twice. Every call
+/// site has its own PC. A conditional branch in `_start` also reaches its
+/// `ret` directly, so a view entered at the second call shares that `ret`.
+#[cfg(target_os = "linux")]
+struct Tiny {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    folder: PathBuf,
+    start: u64,
+    leaf: u64,
+    /// The private callee, from the first call's target.
+    hidden: u64,
+    /// `_start`'s second call and its `ret`.
+    second_call: u64,
+    ret: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn tiny() -> Tiny {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("tiny fixture é");
+    std::fs::create_dir(&folder).unwrap();
+    let source = folder.join("tiny.s");
+    std::fs::write(
+        &source,
+        "\t.text\n\t.globl _start\n\t.type _start, @function\n_start:\n\
+         \tcall .Lhidden\n\ttest %eax, %eax\n\tje 1f\n\tcall .Lhidden\n1:\n\tret\n\
+         \t.size _start, .-_start\n\
+         \t.type leaf, @function\nleaf:\n\tret\n\t.size leaf, .-leaf\n\
+         .Lhidden:\n\tcall leaf\n\tcall leaf\n\tret\n",
+    )
+    .unwrap();
+    let path = folder.join("tiny");
+    let output = Command::new("gcc")
+        .args(["-nostdlib", "-no-pie", "-Wl,-e,_start", "-x", "assembler"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let image = object::File::parse(bytes.as_slice()).unwrap();
+    let find = |name: &[u8]| {
+        image
+            .symbols()
+            .find(|s| s.name_bytes().ok() == Some(name))
+            .unwrap()
+            .address()
+    };
+    let start = find(b"_start");
+    let text = image.section_by_name(".text").unwrap();
+    let code = &text.data().unwrap()[(start - text.address()) as usize..];
+    // call rel32; test eax, eax; je rel8 (over the call); call rel32; ret
+    assert_eq!(code[0], 0xe8, "a direct call");
+    assert_eq!(code[5..9], [0x85, 0xc0, 0x74, 0x05]);
+    assert_eq!((code[9], code[14]), (0xe8, 0xc3));
+    let displacement = i32::from_le_bytes(code[1..5].try_into().unwrap());
+    let hidden = (start + 5).wrapping_add_signed(displacement.into());
+    assert!(
+        image.symbols().all(|s| s.address() != hidden),
+        "the callee has no symbol"
+    );
+    Tiny {
+        start,
+        leaf: find(b"leaf"),
+        hidden,
+        second_call: start + 9,
+        ret: start + 14,
+        path,
+        folder,
+        _directory: directory,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn discovered_functions_are_computed_beside_saved_entries() {
+    let t = tiny();
+    let project = t.folder.join("discovered.grproj");
+    let mut console = Console::path(
+        &t.path,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    assert!(
+        !addresses(&console.functions(), "address").contains(&t.hidden),
+        "discovery, not the loader, finds the callee"
+    );
+    console.ok(json!({"kind":"save_project"}));
+    console.finish();
+
+    let mut data = editable_project(&t.path, &project);
+    data.info
+        .functions
+        .iter_mut()
+        .find(|row| row.address == t.start)
+        .unwrap()
+        .name = "saved_entry".into();
+    write_project(&t.path, &project, &data);
+    assert!(
+        ghidra_rust::project::ProjectData::load(&project)
+            .unwrap()
+            .cache_compatible
+    );
+
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    let entry = json!({"address":t.start,"name":"saved_entry","origin":"saved"});
+    let functions = console.functions();
+    assert!(!addresses(&functions, "address").contains(&t.hidden));
+    assert!(functions.contains(&entry));
+    console.discover_all();
+    let functions = console.functions();
+    assert!(functions.contains(&entry));
+    let leaf = functions.iter().find(|r| r["address"] == t.leaf).unwrap();
+    assert_eq!(leaf["origin"], "saved");
+    let hidden = functions
+        .iter()
+        .find(|row| row["address"] == t.hidden)
+        .expect("discovery adds the callee");
+    assert_eq!(hidden["origin"], "computed");
+    let data = console.ok(json!({"kind":"data","address":t.hidden}));
+    assert_eq!(data["function"]["address"], t.hidden);
+    assert_eq!(data["function"]["origin"], "computed");
+    console.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn xref_continuations_bind_their_direction() {
+    let t = tiny();
+    let mut console = Console::path(&t.path, &[]);
+    console.discover_all();
+    let query = |direction: &str| json!({"kind":"xrefs","address":t.hidden,"direction":direction});
+    let mut tokens = Vec::new();
+    for direction in ["to", "from"] {
+        let wide = console.ok(query(direction));
+        assert!(wide["total"].as_u64().unwrap() >= 2, "{wide}");
+        let mut first = query(direction);
+        first["limit"] = json!(1);
+        let page = console.ok(first);
+        assert_eq!(page["total"], wide["total"]);
+        let token = page["next"].as_str().unwrap().to_owned();
+        let mut second = query(direction);
+        second["cursor"] = json!(token);
+        second["limit"] = json!(1);
+        let page = console.ok(second);
+        assert_eq!(page["offset"], 1);
+        assert_eq!(page["references"][0], wide["references"][1]);
+        tokens.push(token);
+    }
+    // The same address, offset and evidence, only the direction swapped.
+    for (direction, token) in [("from", &tokens[0]), ("to", &tokens[1])] {
+        let mut swapped = query(direction);
+        swapped["cursor"] = json!(token);
+        assert_eq!(console.error(swapped), "invalid_request");
+    }
+    console.finish();
+}
+
+/// Overlapping function views: each page resolves bodies with the views it
+/// selects, so the owner of a shared instruction can differ between a wide
+/// page and a narrow walk, while positions keep their contract.
+#[cfg(target_os = "linux")]
+#[test]
+fn listing_pages_resolve_bodies_with_their_own_views() {
+    let t = tiny();
+    let project = t.folder.join("overlap.grproj");
+    let mut console = Console::path(
+        &t.path,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    console.ok(json!({"kind":"save_project"}));
+    console.finish();
+    // A second entry at `_start`'s second call. `_start`'s view stops at
+    // that entry but still reaches its `ret` through the branch.
+    let (inner, shared) = (t.second_call, t.ret);
+    let mut data = editable_project(&t.path, &project);
+    let functions = &mut data.info.functions;
+    let at = functions.partition_point(|row| row.address < inner);
+    functions.insert(
+        at,
+        ghidra_rust::model::FunctionInfo {
+            address: inner,
+            name: "inner_entry".into(),
+        },
+    );
+    write_project(&t.path, &project, &data);
+
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    let view_bytes = |console: &mut Console, owner: u64| {
+        let analysis = console.ok(json!({"kind":"function","address":owner}))["analysis"].clone();
+        assert_eq!(analysis["view"]["address"], owner);
+        analysis["view"]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|block| block["instructions"].as_array().unwrap().clone())
+            .find(|i| i["address"] == shared)
+            .map(|i| i["bytes"].clone())
+    };
+    let bytes = view_bytes(&mut console, t.start).expect("the outer view has the ret");
+    assert_eq!(view_bytes(&mut console, inner), Some(bytes.clone()));
+
+    let length = shared + 1 - t.start;
+    let owner = |rows: &[Value]| {
+        let row = rows
+            .iter()
+            .find(|row| row["kind"] == "instruction" && row["address"] == shared)
+            .expect("the shared instruction is listed");
+        assert_eq!(row["bytes"], bytes);
+        row["function"].as_u64().unwrap()
+    };
+    let (wide, ..) = walk_listing(&mut console, t.start, length, 1024);
+    let (narrow, kept, advanced) = walk_listing(&mut console, t.start, length, 1);
+    assert!(kept && advanced);
+    let (wide_owner, narrow_owner) = (owner(&wide), owner(&narrow));
+    for owner in [wide_owner, narrow_owner] {
+        assert_eq!(view_bytes(&mut console, owner), Some(bytes.clone()));
+    }
+    // Observed on this fixture: the wide page gives the bytes to the first
+    // view, the narrow walk to the view its later page selects.
+    assert_eq!((wide_owner, narrow_owner), (t.start, inner));
     console.finish();
 }

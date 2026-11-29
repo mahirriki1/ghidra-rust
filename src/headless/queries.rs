@@ -619,9 +619,12 @@ impl Queries {
     }
 
     /// Keys of the rows a reopened project supplied, exactly as replayed.
-    pub fn saved_keys(&self, functions: &[FunctionInfo]) -> Vec<(u64, u64)> {
+    pub fn saved_keys<'a>(
+        &self,
+        functions: impl IntoIterator<Item = &'a FunctionInfo>,
+    ) -> Vec<(u64, u64)> {
         let mut keys: Vec<_> = functions
-            .iter()
+            .into_iter()
             .map(|f| self.name_key(f.address, &f.name))
             .collect();
         keys.sort_unstable();
@@ -1859,5 +1862,39 @@ impl Analyzer {
             references,
             evidence: self.evidence(),
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scope alone decides: same session, address, revision and offset,
+    /// with no rows to bound the offset.
+    #[test]
+    fn xref_continuations_bind_direction_and_evidence_revision() {
+        let queries = Queries::new(None);
+        let scope = |revision, direction| Scope::Xrefs {
+            revision,
+            address: 0x1000,
+            direction,
+        };
+        let token = Continuation(queries.seal(scope(1, XrefDirection::From), 1));
+        assert_eq!(
+            queries
+                .open(Some(&token), scope(1, XrefDirection::From))
+                .unwrap(),
+            1
+        );
+        assert!(
+            queries
+                .open(Some(&token), scope(1, XrefDirection::To))
+                .is_err()
+        );
+        assert!(
+            queries
+                .open(Some(&token), scope(2, XrefDirection::From))
+                .is_err()
+        );
     }
 }

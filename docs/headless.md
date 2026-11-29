@@ -35,6 +35,14 @@ and a strictly increasing, nonzero unsigned 64-bit `id`. Addresses are
 unsigned JSON integers in decimal. Preserve 64-bit values exactly, including
 when using JavaScript clients.
 
+Every integer in a request (`api_version`, `id`, addresses, lengths, `limit`,
+`start`, array elements such as `bytes` and `mask`) must be spelled as plain
+decimal digits within the field's bounds. Write `1`, not `1.0` or `1e0`: the
+server rejects a fraction or exponent with `invalid_request` even when its
+value is a whole number, and an ID spelled that way is not read, so its reply
+has `"id": null`. Optional fields that already accept `null`, such as
+`limit`, still do.
+
 Every request line gets one terminal reply with either `result` or `error`.
 Errors have a snake-case `code` and a bounded `message`. A rejected request
 consumes its ID if that ID is new and increasing. A missing, zero, unreadable,
@@ -54,8 +62,8 @@ Startup and transport failures return a failing process exit status.
 | `save_project` | optional `embed_binary` (true) | Atomic checkpoint and stored function count |
 | `hello` | — | Supported API versions, command kinds, limits, and whether checkpoints are configured |
 | `functions` | optional `start` (0), `limit` | Inventory functions at or after `start`, with origin |
-| `symbols` | optional `cursor`, `revision`, `limit` | Functions, labels, exports and import locations by address |
-| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `revision`, `limit` | Call, read, write and address-taking references from committed discovery |
+| `symbols` | optional `cursor`, `limit` | Functions, labels, exports and import locations by address |
+| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `limit` | Call, read, write and address-taking references from committed discovery |
 | `search_memory` | `pattern`, optional `match_case` (false), `cursor`, `limit` | Mapped-byte matches and whether the bounded scan completed |
 | `search_text` | `query`, optional `match_case` (false), `sources` (all), `cursor`, `limit` | Matches in names, imports, exports, labels, comments and scanned strings |
 | `listing` | `address`, `length`, optional `rank` (`section`), `limit` | Program-listing rows that start in the range |
@@ -88,7 +96,7 @@ These commands only read the session. A reply holds at most 1,024 records
 (`limits.page_records` in `hello`), and `limit` can lower that from 1.
 Requests without a worker follow the rules in
 [Limits and lifecycle](#limits-and-lifecycle); `hello`, `functions` and
-`xrefs` read retained data and work without one.
+`xrefs` read retained controller data and work without one.
 
 ```json
 {"api_version":1,"id":4,"command":{"kind":"hello"}}
@@ -104,20 +112,35 @@ Requests without a worker follow the rules in
 The last line continues a `symbols` query with a previous page's `next`;
 the value shown only illustrates the form.
 
-- **Paging.** `functions` pages by address: pass `next` as the following
-  `start` until it is null. `listing` pages by position (see below). The
-  other queries return `next` as an opaque string of at most 64 bytes
-  (`limits.continuation_bytes`); send it back as `cursor` with the same
-  inputs until `next` is null. A continuation is valid only in the session
-  that issued it, for the same query kind, the same inputs and the current
-  result. Anything else fails with `invalid_request`; start again without
-  `cursor`. `offset` is the index of a page's first record, and `total`
-  counts every record of the result. `limit` may change between pages.
+- **Paging.** Paging differs by command:
+  - `symbols`, `xrefs`, `search_memory` and `search_text` return `next` as
+    an opaque string of at most 64 bytes (`limits.continuation_bytes`).
+    Send it back as `cursor` with the same query inputs until `next` is
+    null; `limit` may change between pages. A continuation is valid only in
+    the session that issued it, for the same query kind, the same inputs and
+    the current result. Anything else fails with `invalid_request`; start
+    again without `cursor`. `offset` is the index of a page's first record,
+    and `total` counts every record of the result.
+  - `functions` pages by address: pass `next` as the following inclusive
+    `start` until it is null.
+  - `listing` pages by a three-field position (see **Listing** below).
+  - `data` answers one address. Its result has no `next`, and the request
+    takes no `cursor`.
+  - The older `linkage` command keeps its numeric `cursor` and optional
+    `digest` (see above).
 - **Origin.** Function rows in `functions`, `symbols`, `listing`, `data`
   and `search_text` carry `origin`. A row is `saved` when a reopened
-  project supplied that exact address and name; it stays `saved` for the
-  whole session, because discovery is seeded from those rows. Rows that
-  discovery adds or renames are `computed`.
+  project supplied that exact address and name. With a compatible saved
+  analysis cache that is every inventory row. When the cache was rebuilt
+  (for example after an engine change), the inventory comes from the
+  worker, and only the entries renamed by a preserved project label are
+  `saved`: the label is project-supplied even though the analysis is not,
+  including a label spelled like the loader's name. Comments and labels on
+  other addresses do not make a row `saved`. A `saved` row stays `saved`
+  for the whole session, because discovery is seeded from those rows. Rows
+  that discovery adds or renames are `computed`. If the controller cannot
+  reserve memory for this bookkeeping, it reports every function row of
+  the session as `saved` rather than claim computed results.
 - **Functions** list the controller's inventory.
 - **Symbols** merge inventory functions, labels, exports with an address,
   and every verified import stub and slot, ordered by address. `raw` is the
@@ -130,8 +153,9 @@ the value shown only illustrates the form.
   returns calls and data evidence decoded inside the function entered at
   `address`. `evidence` is `none` before discovery, `saved` for a reopened
   project's evidence, and `computed` after `discover`. `partial` means some
-  reference analysis was bounded. A continuation is bound to `address` and
-  `direction`, and a discovery step invalidates it.
+  reference analysis was bounded. A continuation is bound to `address`,
+  `direction` and the committed evidence: every `discover` call, even after
+  completion, publishes evidence anew and invalidates earlier continuations.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
   per byte; at least one byte must be fixed), an `ascii` text, or a
   `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters
@@ -145,7 +169,7 @@ the value shown only illustrates the form.
   `comments` and `strings`. Strings are searched only after a `strings`
   command or from a project that saved them; `sources.strings` reports
   `unavailable` otherwise. `origin` is `saved` for project-supplied names
-  and strings, and `computed` otherwise. `variants` lists every spelling
+  (see **Origin**) and strings, and `computed` otherwise. `variants` lists every spelling
   that matched; `field` names the one that `range` (UTF-8 bytes), the
   bounded `snippet` and `origin` describe: the last match in inventory,
   raw, display order. A first page runs the search; its continuations need
@@ -160,10 +184,16 @@ the value shown only illustrates the form.
   the function entered at or before `address`, then entries inside the range.
   Other bytes stay `undefined`; nothing is linearly disassembled. A
   function body that this page did not load ends a non-empty page, so the
-  next page loads it; as a first row it is returned as `pending`. To
-  continue, send `next.address`, `next.rank` and `next.length` as the
-  following request's `address`, `rank` and `length` until `next` is null;
-  every page then reports the same `end`. Function headers carry `origin`;
+  next page loads it; as a first row it is returned as `pending`. `next` is
+  the next position to query: copy `next.address`, `next.rank` and
+  `next.length` into the following request's `address`, `rank` and
+  `length`, with any legal `limit`, until `next` is null. Every page then
+  reports the same exclusive `end`, every row starts inside the original
+  range, and rows sharing an address progress in section, function, body
+  order. Pages are not snapshots: each page resolves bodies with the
+  function views it selects. Where function views overlap, an instruction's
+  owning `function` can therefore differ at a page boundary, and
+  concatenated pages need not equal one larger page. Function headers carry `origin`;
   string `data` rows carry `origin` (`saved` until this session's `strings`
   command); `evidence` says whether reference evidence that split data
   rows is `saved` or `computed`.
@@ -172,7 +202,8 @@ the value shown only illustrates the form.
   pointer-table witnesses from this session's discovery, and scanned strings.
   They are evidence, not defined data: nothing is typed or created. `data`
   also returns the inventory function entered exactly at `address`, with its
-  `origin`, and the reference counts.
+  `origin`, and the reference counts. It answers one address and does not
+  page.
 
 ## Debug information
 
@@ -247,7 +278,10 @@ schema names them in each property's `description`: `hex` `bytes` and
 256 encoded bytes (the schema bounds it at 128 characters); a
 `search_text` query is at most 256 UTF-8 bytes (the schema counts
 characters); and a continuation must come from the same session, query
-and current result.
+and current result. JSON Schema compares numbers by value, so it accepts
+`1.0` or `1e0` wherever it accepts `1`; the server requires the
+plain-digit spelling described under
+[Framing and commands](#framing-and-commands).
 
 ## Limits and lifecycle
 
@@ -261,14 +295,20 @@ and current result.
   a verified replacement worker and replay names and signatures. At most
   three replacement attempts are allowed per session.
 - A stopped worker leaves committed results in the controller. `info`,
-  `annotations`, and `save_project` remain usable. Other analysis commands
-  return `session_closed` until discovery starts a replacement. Engine errors
+  `annotations`, `hello`, `functions` and `xrefs` read that retained state,
+  and a configured `save_project` still checkpoints. `discover` manages its
+  own worker: with unfinished work it can start a verified replacement
+  within the restart allowance. Other commands that need the worker return
+  `session_closed`. The one exception: when optional debug work stopped the
+  worker but its `function` command still returned a result, the next such
+  command first starts a verified replacement. Engine errors
   in `function`, `discover`, `strings`, `crypto`, and `search_memory` stop the
   worker and return `worker_failed`. Engine errors in `bytes`, `linkage`,
   `symbols`, `listing`, `search_text`, and `data` return `command_failed` and
   leave the worker running.
 - The Rust `CancellationToken` stops in-flight analysis permanently for the
-  session. EOF closes the console after the current command. Closing the
+  session. The retained reads and checkpoints above stay available;
+  worker-dependent commands and `discover` return `cancelled`. EOF closes the console after the current command. Closing the
   controller reaps the worker before releasing an extracted image.
 
 The Rust integration is `ghidra_rust::headless::Analyzer`. Pass a trusted

@@ -676,7 +676,8 @@ impl Analyzer {
         data.session
             .validate_ranges(&data.info.sections, &data.info.architecture)
             .map_err(|e| Error::new(ErrorCode::Project, e))?;
-        for function in &mut data.info.functions {
+        let mut labelled = Vec::new();
+        for (index, function) in data.info.functions.iter_mut().enumerate() {
             if let Some(annotation) = data
                 .session
                 .annotations
@@ -684,10 +685,22 @@ impl Analyzer {
                 .filter(|v| !v.label.is_empty())
             {
                 function.name.clone_from(&annotation.label);
+                if !cache_compatible {
+                    labelled.push(index);
+                }
             }
         }
-        // Exactly the rows the project supplied and the controller replays.
-        let saved_functions = cache_compatible.then(|| queries.saved_keys(&data.info.functions));
+        // Exactly the rows the project supplied and the controller replays:
+        // the whole compatible inventory, or else only the entries a saved
+        // label renamed (the label is project-supplied even when the cached
+        // analysis was rebuilt).
+        let saved_functions = if cache_compatible {
+            Some(queries.saved_keys(&data.info.functions))
+        } else if labelled.is_empty() {
+            None
+        } else {
+            Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
+        };
         let unapplied_signatures = replay(&mut worker, &data, &options)?;
         queries.opened(&data);
         let mut analyzer = Self {

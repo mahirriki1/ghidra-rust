@@ -165,6 +165,33 @@ fn failed_and_cancelled_sessions_still_checkpoint_completed_work() {
         panic!()
     };
     assert!(!matches.is_empty());
+    // Reads answered from retained controller state, captured after the
+    // committed discovery and compared after the worker stops.
+    let target = committed
+        .report
+        .references
+        .first()
+        .map_or(f.a, |call| call.target);
+    let reads = |api: &mut Analyzer| -> Vec<serde_json::Value> {
+        [
+            Command::Hello {},
+            Command::Functions {
+                start: 0,
+                limit: Some(4),
+            },
+            Command::Xrefs {
+                address: target,
+                direction: queries::XrefDirection::To,
+                cursor: None,
+                limit: None,
+            },
+        ]
+        .into_iter()
+        .map(|command| serde_json::to_value(api.execute(command).unwrap()).unwrap())
+        .collect()
+    };
+    let retained = reads(&mut api);
+    assert_eq!(retained[2]["evidence"], "computed");
 
     // An ordinary deadline failure stops the worker but not the session.
     api.options.worker_timeout = Duration::from_nanos(1);
@@ -179,6 +206,8 @@ fn failed_and_cancelled_sessions_still_checkpoint_completed_work() {
     );
     assert!(api.worker.is_none());
     api.options.worker_timeout = WORKER_REQUEST_TIMEOUT;
+    assert_eq!(reads(&mut api), retained);
+    assert!(api.worker.is_none());
     assert!(matches!(
         api.execute(Command::Info {}).unwrap(),
         Output::Info { .. }
@@ -216,6 +245,8 @@ fn failed_and_cancelled_sessions_still_checkpoint_completed_work() {
         api.execute(Command::Info {}).unwrap(),
         Output::Info { .. }
     ));
+    assert_eq!(reads(&mut api), retained);
+    assert!(api.worker.is_none());
     api.execute(Command::SaveProject { embed_binary: true })
         .unwrap();
     drop(api);

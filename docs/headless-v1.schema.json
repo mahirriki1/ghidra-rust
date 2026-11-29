@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v1.schema.json",
   "title": "ghidra-rust headless API v1",
-  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. This file describes the current release exactly; later releases may add fields within v1, so clients must ignore unknown reply fields. Results that predate the read-only queries are described at their top level only. Constraints the schema cannot express are enforced by the server and named in the description of each affected property: equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte bounds on text, and which session and result a continuation belongs to.",
+  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. This file describes the current release exactly; later releases may add fields within v1, so clients must ignore unknown reply fields. Results that predate the read-only queries are described at their top level only. Constraints the schema cannot express are enforced by the server and named in the description of each affected property: equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte bounds on text, which session and result a continuation belongs to, and the spelling of request integers: every integer in a request (api_version, id, addresses, lengths, limits, array elements) must be plain decimal digits within its bounds. The schema compares numbers by value and accepts 1.0 or 1e0 wherever it accepts 1; the server rejects them with invalid_request, and an ID spelled that way gives a reply with a null id.",
   "anyOf": [{ "$ref": "#/$defs/request" }, { "$ref": "#/$defs/reply" }],
   "$defs": {
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
@@ -10,7 +10,7 @@
     "u16": { "type": "integer", "minimum": 0, "maximum": 65535 },
     "byte": { "type": "integer", "minimum": 0, "maximum": 255 },
     "bytes": { "type": "array", "items": { "$ref": "#/$defs/byte" } },
-    "limit": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1024 }, { "type": "null" }] },
+    "limit": { "description": "1 to 1024 in plain decimal digits, or null for the default.", "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1024 }, { "type": "null" }] },
     "cursor": { "$ref": "#/$defs/u64" },
     "continuation": {
       "description": "A previous page's opaque next, sent back with the same inputs; null or absent for the first page. Valid only in the issuing session for the same query kind, inputs and current result; the server rejects any other token at runtime.",
@@ -18,7 +18,10 @@
     },
     "next_continuation": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }] },
     "next_address": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
-    "origin": { "enum": ["computed", "saved"] },
+    "origin": {
+      "description": "For function rows and inventory name hits: saved when a reopened project supplied that exact address and name, that is every row of a compatible saved inventory, or, after the saved analysis was rebuilt, an entry renamed by a preserved project label; computed otherwise. If the server cannot reserve memory to tell them apart it reports every function row saved.",
+      "enum": ["computed", "saved"]
+    },
     "evidence": { "enum": ["none", "saved", "computed"] },
     "provenance": { "enum": ["instruction_local", "propagated"] },
     "search_end": { "enum": ["complete", "partial"] },
@@ -41,8 +44,11 @@
       "required": ["api_version", "id", "command"],
       "additionalProperties": false,
       "properties": {
-        "api_version": { "const": 1 },
-        "id": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 },
+        "api_version": { "description": "Spelled 1; the server rejects 1.0.", "const": 1 },
+        "id": {
+          "description": "Plain decimal digits; the server does not read a fractional or exponent spelling as an ID.",
+          "type": "integer", "minimum": 1, "maximum": 18446744073709551615
+        },
         "command": { "$ref": "#/$defs/command" }
       }
     },
@@ -144,7 +150,10 @@
         "kind": { "const": "xrefs" },
         "address": { "$ref": "#/$defs/u64" },
         "direction": { "enum": ["to", "from"] },
-        "cursor": { "$ref": "#/$defs/continuation" },
+        "cursor": {
+          "description": "Also bound to address, direction and the committed evidence revision: every discover call, even after completion, invalidates earlier continuations.",
+          "$ref": "#/$defs/continuation"
+        },
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
@@ -530,7 +539,7 @@
               "address": { "$ref": "#/$defs/u64" },
               "variants": { "type": "array", "items": { "enum": ["inventory", "raw", "display", "text"] } },
               "field": {
-                "description": "The one matched variant that range, snippet and origin describe; always one of variants.",
+                "description": "The one matched variant that range, snippet and origin describe; always one of variants. An inventory field has the function row's origin, so a preserved project label is saved even when the analysis was rebuilt.",
                 "enum": ["inventory", "raw", "display", "text"]
               },
               "range": {
@@ -647,7 +656,7 @@
         "next": {
           "anyOf": [
             {
-              "description": "Send address, rank and length as the following listing request; every page then reports the same end.",
+              "description": "The next position to query: send address, rank and length as the following listing request with any legal limit. Every page reports the same exclusive end and rows start inside the original range. Each page resolves bodies with its own function views, so where views overlap an instruction's owning function can differ at a page boundary.",
               "type": "object", "required": ["address", "rank", "length"], "additionalProperties": false,
               "properties": {
                 "address": { "$ref": "#/$defs/u64" },
@@ -662,6 +671,7 @@
       }
     },
     "result_data": {
+      "description": "One address: no cursor in the request and no next in the result.",
       "type": "object",
       "required": ["kind", "address", "section", "item", "function", "references", "evidence"],
       "additionalProperties": false,
