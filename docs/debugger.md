@@ -45,8 +45,8 @@ an instruction for **Set breakpoint** or **Remove breakpoint**, and use
 **Debug → Clear breakpoints** to remove them all. A session holds up to 128.
 Breakpoints last for the opened binary and are not saved in projects.
 
-The Listing reserves a narrow gutter for debuggable binaries, so its columns
-do not move when a session starts or ends:
+The Listing and the Decompiler reserve a narrow gutter for debuggable
+binaries, so their columns do not move when a session starts or ends:
 
 - A filled red dot is a breakpoint, inserted when a session runs.
 - A red ring is a breakpoint added or removed while the target runs. The
@@ -54,7 +54,21 @@ do not move when a session starts or ends:
   the target until then.
 - A grey ring with a cross could not be inserted or removed. Hover the row
   for the reason.
-- A green arrow and row fill mark the stopped PC.
+- A green arrow and row fill mark the stopped PC. On a row with a
+  breakpoint, a smaller arrow sits inside the breakpoint mark, so both stay
+  visible.
+- A hollow green arrow marks the call of the caller frame selected in the
+  Stack tab. It appears in the Listing only and is not the PC.
+
+These marks stay while you select other rows, and the PC marks leave when
+the target runs or the session ends. The Decompiler marks a line only when
+the engine maps the PC or a breakpoint's instruction to an expression on
+that line. One instruction can mark several lines, and an instruction with
+no engine mapping marks none: the app never guesses a nearby line. A line
+with several breakpoints shows the one that most needs attention: failed,
+then pending, then set. The Function Graph marks the exact instruction rows
+the same way, with the dot and arrow in each row's left margin. When the
+graph is zoomed out too far for text, the PC row shows as a green bar.
 
 At each stop, the Listing selects the PC when a known function's decoded
 listing contains it, and the Decompiler highlights the expressions that the

@@ -208,6 +208,16 @@ struct Painted {
     map: Option<Minimap>,
 }
 
+/// A live debug session's marks for the displayed graph, painted at draw
+/// time on exact instruction rows only.
+#[derive(Clone, Copy, Default)]
+pub struct LiveMarks<'a> {
+    /// The stopped PC's static address.
+    pub pc: Option<u64>,
+    /// The breakpoint mark of an instruction address.
+    pub breakpoint: Option<&'a dyn Fn(u64) -> Option<theme::BreakpointMark>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphAction {
     Select(u64),
@@ -333,7 +343,14 @@ impl GraphCanvas {
         view: &FunctionView,
         selected: Option<u64>,
     ) -> Option<GraphAction> {
-        self.show_selected(ui, view, selected, &BTreeSet::new(), |_, _| {})
+        self.show_selected(
+            ui,
+            view,
+            selected,
+            &BTreeSet::new(),
+            LiveMarks::default(),
+            |_, _| {},
+        )
     }
 
     /// `menu` fills the canvas context menu for the instruction captured by
@@ -344,6 +361,7 @@ impl GraphCanvas {
         view: &FunctionView,
         selected: Option<u64>,
         related: &BTreeSet<u64>,
+        live: LiveMarks<'_>,
         menu: impl FnOnce(&mut egui::Ui, Option<u64>),
     ) -> Option<GraphAction> {
         // The app replaces the canvas with its graph; geometry is never
@@ -630,11 +648,33 @@ impl GraphCanvas {
                 for row in rows.clone() {
                     let line = &node.rows[row];
                     let area = row_rect(row, 1);
-                    if selected == Some(line.address) || related.contains(&line.address) {
+                    let highlighted =
+                        selected == Some(line.address) || related.contains(&line.address);
+                    let instruction = line.kind == RowKind::Instruction;
+                    let pc = instruction && live.pc == Some(line.address);
+                    if highlighted || pc {
                         node_painter.rect_filled(
                             area.shrink2(vec2(2.0, 0.0)),
                             0.0,
-                            theme::CURRENT_LINE,
+                            if highlighted {
+                                theme::CURRENT_LINE
+                            } else {
+                                theme::LIVE_PC
+                            },
+                        );
+                    }
+                    let breakpoint = live
+                        .breakpoint
+                        .filter(|_| instruction)
+                        .and_then(|mark| mark(line.address));
+                    if breakpoint.is_some() || pc {
+                        // In the row's left margin, before the text.
+                        theme::paint_live_mark(
+                            &node_painter,
+                            pos2(area.left() + 4.5 * zoom, area.center().y),
+                            0.75 * zoom,
+                            breakpoint,
+                            pc.then_some(theme::LivePointer::Pc),
                         );
                     }
                     let color = match line.kind {
@@ -709,14 +749,23 @@ impl GraphCanvas {
                         self.painted.marks += 1;
                     }
                 }
-                for row in node_accents {
+                // The PC stays findable in overview, below any selection.
+                let pc = live
+                    .pc
+                    .and_then(|pc| layout.instruction(pc))
+                    .filter(|&(node, row)| node == index && rows.contains(&row))
+                    .map(|(_, row)| (row, theme::EDGE_TRUE));
+                for (row, color) in pc
+                    .into_iter()
+                    .chain(node_accents.map(|row| (row, theme::BLUE)))
+                {
                     let area = row_rect(row, 1);
                     let height = area.height().max(MARK_PIXELS / ppp);
                     node_painter.rect_filled(
                         Rect::from_center_size(area.center(), vec2(area.width(), height))
                             .shrink2(vec2(2.0, 0.0)),
                         0.0,
-                        theme::BLUE,
+                        color,
                     );
                     #[cfg(test)]
                     {
@@ -2031,6 +2080,26 @@ mod tests {
         events: Vec<egui::Event>,
         selected: Option<u64>,
     ) -> (egui::FullOutput, Option<GraphAction>) {
+        paint_live(
+            context,
+            graph,
+            view,
+            size,
+            events,
+            selected,
+            LiveMarks::default(),
+        )
+    }
+
+    fn paint_live(
+        context: &egui::Context,
+        graph: &mut GraphCanvas,
+        view: &FunctionView,
+        size: Vec2,
+        events: Vec<egui::Event>,
+        selected: Option<u64>,
+        live: LiveMarks<'_>,
+    ) -> (egui::FullOutput, Option<GraphAction>) {
         let mut action = None;
         let time = context.input(|input| input.time) + 0.1;
         let mut output = context.run_ui(
@@ -2041,7 +2110,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                action = graph.show_selected(ui, view, selected, &BTreeSet::new(), |_, _| {});
+                action = graph.show_selected(ui, view, selected, &BTreeSet::new(), live, |_, _| {});
             },
         );
         output.textures_delta.clear();
@@ -2352,6 +2421,73 @@ mod tests {
         small.pan = graph.pan;
         paint(&context, &mut small, &short, size, vec![], None);
         assert_eq!(small.painted.text_rows, graph.painted.text_rows);
+    }
+
+    #[test]
+    fn live_marks_need_exact_instruction_rows_and_the_pc_stays_findable_zoomed_out() {
+        let view = tall_fixture();
+        let context = context(1.25);
+        let size = vec2(760.0, 600.0);
+        let pc = view.blocks[0].instructions[1500].address;
+        let bar = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == theme::EDGE_TRUE)
+            })
+        };
+        let live = |pc| LiveMarks {
+            pc: Some(pc),
+            breakpoint: None,
+        };
+        let mut graph = GraphCanvas::new(&view);
+        graph.needs_initial_view = false;
+        graph.fit(size);
+        assert!(graph.zoom < ROW_TEXT_ZOOM);
+        let (output, _) = paint(&context, &mut graph, &view, size, vec![], None);
+        assert!(!bar(&output));
+        let (output, _) = paint_live(&context, &mut graph, &view, size, vec![], None, live(pc));
+        assert!(bar(&output), "the PC row shows in overview");
+        // Inside an instruction is not an instruction row.
+        let (output, _) = paint_live(
+            &context,
+            &mut graph,
+            &view,
+            size,
+            vec![],
+            None,
+            live(pc + 1),
+        );
+        assert!(!bar(&output));
+        // Readable rows: a breakpoint dot on exactly its row.
+        let breakpoints = |address: u64| (address == pc).then_some(theme::BreakpointMark::Set);
+        graph.zoom = 1.0;
+        graph.reveal_instruction(pc);
+        let marks = LiveMarks {
+            pc: None,
+            breakpoint: Some(&breakpoints),
+        };
+        paint_live(&context, &mut graph, &view, size, vec![], None, marks);
+        let (output, _) = paint_live(&context, &mut graph, &view, size, vec![], None, marks);
+        let row = |address: u64| {
+            let prefix = format!("{address:08x}  ");
+            texts(&output)
+                .into_iter()
+                .find_map(|(text, pos)| text.starts_with(&prefix).then_some(pos))
+                .unwrap()
+        };
+        let dots: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill == theme::BREAKPOINT => {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 1, "{dots:?}");
+        let (at, next) = (row(pc), row(pc + 4));
+        assert!(dots[0].x < at.x);
+        assert!((dots[0].y - at.y).abs() < (dots[0].y - next.y).abs());
     }
 
     #[test]
@@ -2886,34 +3022,39 @@ mod tests {
         let size = vec2(760.0, 600.0);
         let context = context(1.25);
         let (mut graph, _, canvas, at) = call_under_overview(&context, &view, size);
-        let frame = |graph: &mut GraphCanvas,
-                     events: Vec<egui::Event>,
-                     modal: bool,
-                     enabled: bool| {
-            let mut menu = None;
-            let time = context.input(|input| input.time) + 0.1;
-            let mut output = context.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    if !enabled {
-                        ui.disable();
-                    }
-                    graph.show_selected(ui, &view, None, &BTreeSet::new(), |_, pc| menu = Some(pc));
-                    if modal {
-                        egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| {
-                            ui.label("modal");
-                        });
-                    }
-                },
-            );
-            output.textures_delta.clear();
-            menu
-        };
+        let frame =
+            |graph: &mut GraphCanvas, events: Vec<egui::Event>, modal: bool, enabled: bool| {
+                let mut menu = None;
+                let time = context.input(|input| input.time) + 0.1;
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        graph.show_selected(
+                            ui,
+                            &view,
+                            None,
+                            &BTreeSet::new(),
+                            LiveMarks::default(),
+                            |_, pc| menu = Some(pc),
+                        );
+                        if modal {
+                            egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| {
+                                ui.label("modal");
+                            });
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+                menu
+            };
         let secondary = |pos| {
             vec![
                 egui::Event::PointerMoved(pos),
