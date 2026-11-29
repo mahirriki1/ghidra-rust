@@ -154,8 +154,10 @@ the value shown only illustrates the form.
   `address`. `evidence` is `none` before discovery, `saved` for a reopened
   project's evidence, and `computed` after `discover`. `partial` means some
   reference analysis was bounded. A continuation is bound to `address`,
-  `direction` and the committed evidence: every `discover` call, even after
-  completion, publishes evidence anew and invalidates earlier continuations.
+  `direction` and the committed evidence: each `discover` call that publishes
+  a discovery snapshot invalidates earlier continuations. That includes calls
+  after completion and a failed step that republishes committed evidence; a
+  `discover` refused as `cancelled` publishes nothing and leaves them valid.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
   per byte; at least one byte must be fixed), an `ascii` text, or a
   `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters

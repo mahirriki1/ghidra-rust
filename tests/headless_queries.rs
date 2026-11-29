@@ -859,6 +859,21 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
         "cursor":token,"limit":1}));
     assert_eq!(page["offset"], 1);
     assert_eq!(page["references"][0], from[1]);
+    // Continuations belong to the session that issued them: a peer at the
+    // same evidence revision rejects this one, and its own resumes.
+    let mut peer = Console::binary(&f, &[]);
+    peer.discover_all();
+    assert_eq!(
+        peer.error(json!({"kind":"xrefs","address":caller,"direction":"from",
+            "cursor":token,"limit":1})),
+        "invalid_request"
+    );
+    let own = peer.next(json!({"kind":"xrefs","address":caller,"direction":"from","limit":1}));
+    let resumed = peer.ok(json!({"kind":"xrefs","address":caller,"direction":"from",
+        "cursor":own,"limit":1}));
+    assert_eq!(resumed["offset"], 1);
+    assert_eq!(resumed["references"][0], from[1]);
+    peer.finish();
     // It is also bound to the committed evidence: another discover, even
     // after completion, republishes the snapshot, so the same query issues
     // a new continuation and the older one fails.
@@ -883,17 +898,11 @@ fn console_queries_page_bounded_results_and_match_the_schema() {
         references["accesses"].as_u64().unwrap() + references["addresses"].as_u64().unwrap() > 0
     );
 
-    // Continuations belong to the session that issued them.
+    // Symbol continuations are session-bound too.
     let symbols_token = console.next(json!({"kind":"symbols","limit":1}));
     let mut peer = Console::binary(&f, &[]);
     assert_eq!(
         peer.error(json!({"kind":"symbols","cursor":symbols_token,"limit":1})),
-        "invalid_request"
-    );
-    peer.discover_all();
-    assert_eq!(
-        peer.error(json!({"kind":"xrefs","address":caller,"direction":"from",
-            "cursor":token,"limit":1})),
         "invalid_request"
     );
     peer.finish();
@@ -1372,7 +1381,7 @@ fn incompatible_checkpoints_keep_saved_labels_saved() {
 /// symbol twice, and the callee calls the named `leaf` twice. Every call
 /// site has its own PC. A conditional branch in `_start` also reaches its
 /// `ret` directly, so a view entered at the second call shares that `ret`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct Tiny {
     _directory: tempfile::TempDir,
     path: PathBuf,
@@ -1386,7 +1395,7 @@ struct Tiny {
     ret: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn tiny() -> Tiny {
     use object::{Object, ObjectSection, ObjectSymbol};
     let directory = tempfile::tempdir().unwrap();
@@ -1449,7 +1458,7 @@ fn tiny() -> Tiny {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn discovered_functions_are_computed_beside_saved_entries() {
     let t = tiny();
@@ -1503,7 +1512,7 @@ fn discovered_functions_are_computed_beside_saved_entries() {
     console.finish();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn xref_continuations_bind_their_direction() {
     let t = tiny();
@@ -1531,6 +1540,7 @@ fn xref_continuations_bind_their_direction() {
     for (direction, token) in [("from", &tokens[0]), ("to", &tokens[1])] {
         let mut swapped = query(direction);
         swapped["cursor"] = json!(token);
+        swapped["limit"] = json!(1);
         assert_eq!(console.error(swapped), "invalid_request");
     }
     console.finish();
@@ -1539,7 +1549,7 @@ fn xref_continuations_bind_their_direction() {
 /// Overlapping function views: each page resolves bodies with the views it
 /// selects, so the owner of a shared instruction can differ between a wide
 /// page and a narrow walk, while positions keep their contract.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn listing_pages_resolve_bodies_with_their_own_views() {
     let t = tiny();

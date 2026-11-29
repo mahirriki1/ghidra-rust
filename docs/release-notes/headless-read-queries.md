@@ -12,9 +12,9 @@
   with opaque continuations bound to the session, the query and its current
   result. A continuation from another session, query, address, direction,
   earlier search run or earlier committed discovery evidence fails instead
-  of mixing results, and the page size may change between pages. Every
-  `discover` call, even after completion, invalidates reference
-  continuations. `functions` pages by start address, `listing` by position,
+  of mixing results, and the page size may change between pages. Each
+  `discover` call that publishes a discovery snapshot, even after
+  completion, invalidates reference continuations. `functions` pages by start address, `listing` by position,
   and `data` does not page.
 - Search mapped bytes with hex (masked), ASCII or UTF-16LE patterns, and
   search names, imports, exports, labels, comments and scanned strings,

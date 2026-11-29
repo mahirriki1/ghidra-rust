@@ -151,7 +151,7 @@
         "address": { "$ref": "#/$defs/u64" },
         "direction": { "enum": ["to", "from"] },
         "cursor": {
-          "description": "Also bound to address, direction and the committed evidence revision: every discover call, even after completion, invalidates earlier continuations.",
+          "description": "Also bound to address, direction and the committed evidence revision: each discover call that publishes a discovery snapshot (including after completion) invalidates earlier continuations; a discover refused as cancelled does not.",
           "$ref": "#/$defs/continuation"
         },
         "limit": { "$ref": "#/$defs/limit" }
