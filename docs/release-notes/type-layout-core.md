@@ -6,5 +6,7 @@
   its architecture, so i386 Mach-O uses Darwin's 16-byte `long double`.
   Layouts are checked against real compilers: Clang for Linux, macOS and
   ARM64 Windows (provisional until a native ARM64 MSVC run), and native MSVC
-  `cl` for x86 and x64 Windows. Nothing changes in the app yet; the type
+  `cl` for x86 and x64 Windows, where a `__declspec(align(N))` stays an
+  N-byte minimum inside `#pragma pack` even below the natural alignment
+  (Clang's MSVC emulation keeps the whole alignment instead). Nothing changes in the app yet; the type
   manager and structure editor arrive in later releases.

@@ -781,8 +781,9 @@ fn hand_written(bld: &mut Builder) {
         Alignment::Default,
         vec![bf("a", b(B::LongLong), 9), f("b", b(B::Char))],
     );
-    // `cl` ignores a weaker `__declspec(align)`; Clang's MS emulation does
-    // not (see divergences.txt).
+    // `cl` keeps only the requested 1-byte floor of a `__declspec(align(1))`
+    // type under pack; Clang's MS emulation keeps its whole alignment (see
+    // divergences.txt).
     let weak = bld.composite(
         "h_align1_wide",
         false,
@@ -977,8 +978,9 @@ fn extras(bld: &mut Builder) {
 
     // `struct __declspec(align(N)) A { long long x; }` after a byte under
     // pack 1, 2 and default, in a union, a plain wrapper, an array, a
-    // typedef, and behind a pointer. N = 4 under pack 1 tells a requested
-    // floor from an ignored weak request; N = 8 is the equal-to-natural case.
+    // typedef, and behind a pointer. N = 2 and 4 under pack 1 show that `cl`
+    // keeps N as a floor below the natural alignment; N = 8 is the
+    // equal-to-natural case.
     for n in [1u32, 2, 4, 8, 16] {
         let a = bld.composite(
             &format!("p_req{n}"),
@@ -1336,6 +1338,10 @@ fn enum_corpus() -> Corpus {
     let u64e = bld.enumeration("e_u64", 8, false, &[("E64_A", 1 << 40)]);
     let s64e = bld.enumeration("e_s64", 8, true, &[("S64_A", -(1 << 40))]);
     let plain = bld.enumeration("e_plain", 4, false, &[("P0", 0), ("P1", 1)]);
+    // C++ reads `enum e_u16 : 5;` as an opaque enum declaration, so unnamed
+    // enum bitfields go through typedefs that C23 and cl /TP both accept.
+    let u16t = bld.typedef("tl_e_u16", u(u16e), None, Applies::All);
+    let u64t = bld.typedef("tl_e_u64", u(u64e), None, Applies::All);
     let c = || f("c", b(B::Char));
     bld.st(
         "en_fields",
@@ -1372,7 +1378,7 @@ fn enum_corpus() -> Corpus {
         "en_bits_unnamed",
         vec![
             bf("a", u(s8e), 2),
-            bf("", u(u16e), 5),
+            bf("", u(u16t), 5),
             bf("b", u(u8e), 3),
             bf("c", u(s16e), 9),
         ],
@@ -1387,7 +1393,7 @@ fn enum_corpus() -> Corpus {
     );
     bld.st(
         "en_zero",
-        vec![bf("a", u(u8e), 3), zero(u(u64e)), bf("b", u(u8e), 2)],
+        vec![bf("a", u(u8e), 3), zero(u(u64t)), bf("b", u(u8e), 2)],
     );
     bld.st(
         "en_neighbors",
@@ -2641,6 +2647,25 @@ fn clang_flags(suite: Suite, t: &Target) -> Vec<String> {
     ]
 }
 
+/// Clang flags that parse a suite's declarations the way `cl` reads them,
+/// when that differs from the C dump: the enums suite is C++17 under `cl`
+/// (`/TP`), where C-only spellings such as `enum e : 5;` fail.
+fn cl_dialect_flags(suite: Suite, t: &Target) -> Option<Vec<String>> {
+    if suite.cl_language()[0] != "/TP" {
+        return None;
+    }
+    Some(vec![
+        format!("--target={}", t.triple),
+        "-x".into(),
+        "c++".into(),
+        "-std=c++17".into(),
+        "-fms-compatibility".into(),
+        "-ffreestanding".into(),
+        "-fsyntax-only".into(),
+        "-Wno-everything".into(),
+    ])
+}
+
 fn clang_lines(clang: &str, source: &Path, corpus: &Corpus, t: &Target) -> Result<Lines, String> {
     let dump = run(Command::new(clang)
         .args(clang_flags(corpus.suite, t))
@@ -2890,6 +2915,22 @@ fn compilers_agree_with_port() {
                         ));
                     }
                     checked.push(format!("{label}: {} records ({version})", lines.len()));
+                }
+                for t in TARGETS
+                    .iter()
+                    .filter(|t| matches!(t.authority, Authority::Cl(_)))
+                {
+                    if let Some(flags) = cl_dialect_flags(corpus.suite, t) {
+                        let label = format!(
+                            "clang {} cl-dialect parse ({})",
+                            t.triple,
+                            corpus.suite.name()
+                        );
+                        match run(Command::new(&clang).args(flags).arg(path)) {
+                            Ok(_) => checked.push(label),
+                            Err(e) => failures.push(format!("{label}: {e}")),
+                        }
+                    }
                 }
             }
         }

@@ -138,9 +138,10 @@ pub(super) enum AlignFloor {
     /// with an alignment attribute keeps its whole alignment, and a member
     /// attribute keeps its requested value.
     WholeType,
-    /// Native `cl` (x86 and x64): only a `__declspec(align(N))` at least as
-    /// large as the alignment it would have anyway survives. A weaker
-    /// request is ignored (`cl` warning C4359) and adds no floor.
+    /// Native `cl` (x86 and x64): a `__declspec(align(N))` keeps N itself as
+    /// a floor under `#pragma pack`, even when N is below the natural
+    /// alignment (measured with `cl` 19.44: `align(2)` on a `long long`
+    /// member under `pack(1)` lands at offset 2).
     Request,
 }
 
@@ -493,8 +494,6 @@ pub(super) struct CompositeLayout {
     /// One slot per member; `None` for zero-width bitfields, which only
     /// move the cursor and own no storage.
     pub(super) members: Vec<Option<Placement>>,
-    /// The alignment without the record's own explicit minimum.
-    pub(super) natural_align: u32,
 }
 
 fn aligned_offset(alignment: i64, offset: i64) -> i64 {
@@ -900,12 +899,7 @@ impl Packer<'_> {
 
 /// Converts the packer's cursor arithmetic to placements, checking every
 /// value and storage span before narrowing.
-fn finish(
-    comps: Vec<Comp>,
-    size: i64,
-    align: i64,
-    natural: i64,
-) -> Result<CompositeLayout, String> {
+fn finish(comps: Vec<Comp>, size: i64, align: i64) -> Result<CompositeLayout, String> {
     let limit = i64::from(super::MAX_TYPE_SIZE);
     let too_large = || {
         format!(
@@ -913,10 +907,7 @@ fn finish(
             limit >> 20
         )
     };
-    if !(0..=limit).contains(&size)
-        || !(1..=limit).contains(&align)
-        || !(1..=align).contains(&natural)
-    {
+    if !(0..=limit).contains(&size) || !(1..=limit).contains(&align) {
         return Err(too_large());
     }
     let mut members = Vec::with_capacity(comps.len());
@@ -941,7 +932,6 @@ fn finish(
             align: align as u32,
         },
         members,
-        natural_align: natural as u32,
     })
 }
 
@@ -990,7 +980,6 @@ pub(super) fn pack_struct(
             align = lcm(align, comp.bits().2);
         }
     }
-    let natural = align.max(packer.required);
     if let Some(min) = minimum_alignment(alignment, packer.org) {
         align = align.max(min);
     }
@@ -999,7 +988,7 @@ pub(super) fn pack_struct(
     if size != 0 {
         size = aligned_offset(align, size);
     }
-    finish(packer.comps, size, align, natural)
+    finish(packer.comps, size, align)
 }
 
 /// `UnionDataType.repack` with `CompositeAlignmentHelper.getAlignment`,
@@ -1075,7 +1064,6 @@ pub(super) fn pack_union(
         }
         comps.push(comp);
     }
-    let mut natural = align;
     if let Some(min) = minimum_alignment(alignment, org)
         && min > 0
         && align % min != 0
@@ -1084,12 +1072,10 @@ pub(super) fn pack_union(
     }
     if org.absolute_max_alignment != 0 {
         align = align.min(org.absolute_max_alignment as i64);
-        natural = natural.min(org.absolute_max_alignment as i64);
     }
     align = align.max(required);
-    natural = natural.max(required);
     size = aligned_offset(align, size);
-    finish(comps, size, align, natural)
+    finish(comps, size, align)
 }
 
 /// Alignment of a composite whose packing is disabled (Ghidra's

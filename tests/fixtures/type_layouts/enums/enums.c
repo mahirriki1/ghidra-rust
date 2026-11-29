@@ -53,6 +53,8 @@ enum e_s64 : long long { S64_A = -1099511627776 };
 static_assert(sizeof(enum e_s64) == 8, "enum e_s64 size");
 enum e_plain : unsigned int { P0 = 0, P1 = 1 };
 static_assert(sizeof(enum e_plain) == 4, "enum e_plain size");
+typedef enum e_u16 tl_e_u16;
+typedef enum e_u64 tl_e_u64;
 struct en_fields {
     char c;
     enum e_u8 a;
@@ -77,7 +79,7 @@ struct en_bits_mixed {
 };
 struct en_bits_unnamed {
     enum e_s8 a : 2;
-    enum e_u16 : 5;
+    tl_e_u16 : 5;
     enum e_u8 b : 3;
     enum e_s16 c : 9;
 };
@@ -88,7 +90,7 @@ struct en_bits64 {
 };
 struct en_zero {
     enum e_u8 a : 3;
-    enum e_u64 : 0;
+    tl_e_u64 : 0;
     enum e_u8 b : 2;
 };
 struct en_neighbors {

@@ -180,10 +180,10 @@ pub struct Layouts<'a> {
     work: usize,
 }
 
-fn request_floor(policy: AlignFloor, request: Option<u32>, natural: u32) -> u32 {
+/// The floor an explicit request leaves under `#pragma pack` on MS ABIs.
+fn request_floor(policy: AlignFloor, request: Option<u32>) -> u32 {
     match (policy, request) {
-        (AlignFloor::WholeType, Some(n)) => n,
-        (AlignFloor::Request, Some(n)) if n >= natural => n,
+        (AlignFloor::WholeType | AlignFloor::Request, Some(n)) => n,
         _ => 1,
     }
 }
@@ -802,7 +802,7 @@ impl<'a> Layouts<'a> {
                     l.layout.align = natural.max(n);
                     let floor = match policy {
                         AlignFloor::WholeType => l.layout.align,
-                        _ => request_floor(policy, Some(n), natural),
+                        _ => request_floor(policy, Some(n)),
                     };
                     l.align_floor = l.align_floor.max(floor);
                 }
@@ -886,7 +886,7 @@ impl<'a> Layouts<'a> {
                         AlignFloor::None => (natural.max(declared), 1),
                         _ => (
                             natural.max(declared),
-                            obj.floor.max(request_floor(policy, field.align, natural)),
+                            obj.floor.max(request_floor(policy, field.align)),
                         ),
                     };
                     if org.is_ms() {
@@ -927,7 +927,7 @@ impl<'a> Layouts<'a> {
                 Alignment::Machine if policy == AlignFloor::WholeType => align,
                 Alignment::Machine => org.machine_alignment(),
                 Alignment::Explicit(_) if policy == AlignFloor::WholeType => align,
-                Alignment::Explicit(n) => request_floor(policy, Some(n), result.natural_align),
+                Alignment::Explicit(n) => request_floor(policy, Some(n)),
             });
         }
         Ok(RecordLayout {
@@ -996,6 +996,5 @@ fn explicit_layout(
             align: layout::unpacked_alignment(c.alignment, org),
         },
         members: placements,
-        natural_align: 1,
     })
 }

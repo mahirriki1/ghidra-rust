@@ -4,7 +4,7 @@
 # target: i686-pc-windows-msvc
 # flags: -x c -std=c23 -ffreestanding -fsyntax-only -Wno-everything -Werror=ignored-attributes -Werror=unknown-attributes -Xclang -fdump-record-layouts-complete
 # suite: enums
-# source-sha256: 991bcb458de6b0f50e09f9a71e67a1c692c4708e447c7cdceb7752b413f7f683
+# source-sha256: c0ae6fc7f54472ddf683b4b03f5d741d9c8fb89e2c7181ad0688eb2c2837eb49
 # records: 10
 en_bits64 size=16 align=8
 en_bits64.a bit=0 width=33
