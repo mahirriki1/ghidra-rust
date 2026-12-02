@@ -19,6 +19,7 @@ use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
 pub mod protocol;
+pub mod queries;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests;
 
@@ -151,6 +152,70 @@ pub enum Command {
         #[serde(default = "embed_by_default")]
         embed_binary: bool,
     },
+    /// Supported API versions, commands and limits.
+    Hello {},
+    /// Inventory functions at or after `start`, by address.
+    Functions {
+        #[serde(default)]
+        start: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Functions, labels, exports and import locations, by address.
+    Symbols {
+        /// A previous page's `next`; absent or null for the first page.
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Committed reference evidence to or from one exact address.
+    Xrefs {
+        address: u64,
+        direction: queries::XrefDirection,
+        /// A previous page's `next`; absent or null for the first page.
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// The bounded memory search; a first page runs it, later pages
+    /// continue that run.
+    SearchMemory {
+        pattern: crate::search::MemoryPattern,
+        #[serde(default)]
+        match_case: bool,
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Program-text search over loaded sources; a first page runs it.
+    SearchText {
+        #[serde(deserialize_with = "crate::bounded::string::<_, MAX_SEARCH_PATTERN_BYTES>")]
+        query: String,
+        #[serde(default)]
+        match_case: bool,
+        #[serde(default)]
+        sources: Option<Vec<queries::TextSource>>,
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Program-listing rows starting in `[address, address + length)`.
+    Listing {
+        address: u64,
+        length: usize,
+        #[serde(default)]
+        rank: queries::ListingRank,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Section, candidate data item and reference counts at one address.
+    Data {
+        address: u64,
+    },
 }
 fn embed_by_default() -> bool {
     true
@@ -223,6 +288,14 @@ pub enum Output {
     ProjectSaved {
         functions: usize,
     },
+    Hello(Box<queries::Hello>),
+    Functions(Box<queries::FunctionsPage>),
+    Symbols(Box<queries::SymbolsPage>),
+    Xrefs(Box<queries::XrefsPage>),
+    MemorySearch(Box<queries::MemorySearchPage>),
+    TextSearch(Box<queries::TextSearchPage>),
+    Listing(Box<queries::ListingPage>),
+    Data(Box<queries::DataAt>),
 }
 
 /// A single verified binary, its annotations and bounded reusable results.
@@ -263,6 +336,8 @@ pub struct Analyzer {
     decision_book: crate::client::managed_decompile::DecisionBook,
     recover_optional_primary: bool,
     linkage: Option<crate::linkage::LinkageFetch>,
+    /// Read-only query caches and the revisions that invalidate them.
+    queries: queries::Queries,
 }
 
 /// Synchronously stops and reaps its worker on drop, releasing any retained
@@ -332,6 +407,7 @@ struct Opened {
     protection: BinaryProtection,
     debug_state: String,
     debug_source: Option<crate::debug_info::companion::DebugSource>,
+    symbols: Option<SymbolNameSummary>,
 }
 
 fn open_worker(
@@ -350,7 +426,7 @@ fn open_worker(
         info,
         macho_legacy,
         debug,
-        ..
+        symbols,
     } = exchange(
         worker,
         Request::Open {
@@ -382,6 +458,7 @@ fn open_worker(
         info,
         macho_legacy,
         protection,
+        symbols,
     })
 }
 
@@ -550,10 +627,13 @@ impl Analyzer {
             protection,
             debug_state,
             debug_source,
+            symbols,
         } = opened;
         if !enabled && let Some(project) = &project {
             crate::debug_info::inherit_fallback(&mut info, &project.data.info);
         }
+        let mut queries = queries::Queries::new(symbols);
+        let mut cache_compatible = false;
         let mut data = if let Some(mut project) = project {
             project.data.use_debug_info = enabled;
             project.data.debug_skip = skip;
@@ -563,6 +643,7 @@ impl Analyzer {
                 .accept_opened(&info, macho_legacy.as_ref())
                 .map_err(|e| Error::new(ErrorCode::Project, e))?;
             if project.cache_compatible {
+                cache_compatible = true;
                 info.functions.clone_from(&project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
             }
@@ -595,7 +676,8 @@ impl Analyzer {
         data.session
             .validate_ranges(&data.info.sections, &data.info.architecture)
             .map_err(|e| Error::new(ErrorCode::Project, e))?;
-        for function in &mut data.info.functions {
+        let mut labelled = Vec::new();
+        for (index, function) in data.info.functions.iter_mut().enumerate() {
             if let Some(annotation) = data
                 .session
                 .annotations
@@ -603,9 +685,24 @@ impl Analyzer {
                 .filter(|v| !v.label.is_empty())
             {
                 function.name.clone_from(&annotation.label);
+                if !cache_compatible {
+                    labelled.push(index);
+                }
             }
         }
+        // Exactly the rows the project supplied and the controller replays:
+        // the whole compatible inventory, or else only the entries a saved
+        // label renamed (the label is project-supplied even when the cached
+        // analysis was rebuilt).
+        let saved_functions = if cache_compatible {
+            Some(queries.saved_keys(&data.info.functions))
+        } else if labelled.is_empty() {
+            None
+        } else {
+            Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
+        };
         let unapplied_signatures = replay(&mut worker, &data, &options)?;
+        queries.opened(&data);
         let mut analyzer = Self {
             worker: Some(worker),
             data,
@@ -626,11 +723,18 @@ impl Analyzer {
             discovery_resumes: 0,
             unapplied_signatures,
             linkage: None,
+            queries,
         };
         analyzer.results.open(
             &analyzer.data.info.sha256,
             &analyzer.data.session.signatures,
         );
+        if let Some(keys) = saved_functions {
+            let charge = analyzer
+                .results
+                .reserve_transient(keys.capacity().saturating_mul(16), &[]);
+            analyzer.queries.adopt_saved(keys, charge);
+        }
         analyzer.results.set_debug_state(&analyzer.data.debug_state);
         analyzer.update_context();
         analyzer.wait_context()?;
@@ -712,7 +816,13 @@ impl Analyzer {
     /// the worker; an engine error is then reported as `WorkerFailed`.
     fn request(&mut self, request: Request) -> Result<Response, Error> {
         self.active()?;
-        let recoverable = matches!(request, Request::Bytes { .. } | Request::Linkage { .. });
+        let recoverable = matches!(
+            request,
+            Request::Bytes { .. }
+                | Request::Linkage { .. }
+                | Request::SymbolNames { .. }
+                | Request::Listing { .. }
+        );
         let response = exchange(
             self.worker.as_mut().expect("active worker"),
             request,
@@ -840,6 +950,9 @@ impl Analyzer {
                 | Command::Annotations {}
                 | Command::SaveProject { .. }
                 | Command::Discover {}
+                | Command::Hello {}
+                | Command::Functions { .. }
+                | Command::Xrefs { .. }
         ) {
             if self.worker.is_none()
                 && !self.options.cancellation.is_cancelled()
@@ -892,6 +1005,7 @@ impl Analyzer {
                     .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
                 self.data.strings.clone_from(&strings);
                 self.data.strings_truncated = truncated;
+                self.queries.strings_rescanned();
                 Ok(Output::Strings { strings, truncated })
             }
             Command::Crypto {} => {
@@ -961,6 +1075,35 @@ impl Analyzer {
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }
+            Command::Hello {} => Ok(self.hello()),
+            Command::Functions { start, limit } => self.functions(start, limit),
+            Command::Symbols { cursor, limit } => self.symbols(cursor, limit),
+            Command::Xrefs {
+                address,
+                direction,
+                cursor,
+                limit,
+            } => self.xrefs(address, direction, cursor, limit),
+            Command::SearchMemory {
+                pattern,
+                match_case,
+                cursor,
+                limit,
+            } => self.search_memory(pattern, match_case, cursor, limit),
+            Command::SearchText {
+                query,
+                match_case,
+                sources,
+                cursor,
+                limit,
+            } => self.search_text(query, match_case, sources, cursor, limit),
+            Command::Listing {
+                address,
+                length,
+                rank,
+                limit,
+            } => self.listing_page(address, length, rank, limit),
+            Command::Data { address } => self.data_at(address),
         }
     }
 
@@ -1442,6 +1585,7 @@ impl Analyzer {
         let snapshot = state.save();
         // Checkpoints keep committed evidence, including after a failed step.
         self.data.discovery = Some(Arc::new(snapshot.clone()));
+        self.queries.evidence_changed();
         self.discovery = Some(state);
         result.map(|()| Output::Discovery {
             snapshot: Box::new(snapshot),
@@ -1472,8 +1616,16 @@ impl Analyzer {
         );
         match commit.map_err(|e| Error::new(ErrorCode::WorkerFailed, e))? {
             crate::discovery::ReplyCommit::Adopted(inventory, changed) => {
+                // A first full adoption equal to the current rows leaves
+                // continuations and caches valid.
+                let differs =
+                    changed && inventory.functions() != self.data.info.functions.as_slice();
+                let truncation = self.data.info.functions_truncated != batch.truncated;
                 if changed {
                     self.data.info.functions = inventory.functions().to_vec();
+                }
+                if differs || truncation {
+                    self.queries.inventory_changed();
                 }
                 self.data.info.functions_truncated = batch.truncated;
                 self.inventory = Some(inventory);
@@ -1542,6 +1694,7 @@ impl Analyzer {
             self.results.set_debug_state(&self.data.debug_state);
         }
         self.unapplied_signatures = replay(&mut worker, &self.data, &self.options)?;
+        self.queries.worker_opened(opened.symbols);
         self.inventory = None;
         self.worker = Some(worker);
         self.recover_optional_primary = false;

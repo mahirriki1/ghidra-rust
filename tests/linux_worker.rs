@@ -1081,6 +1081,7 @@ fn no_return_calls_end_blocks_and_keep_neighbours_separate() {
 /// Every page of the worker's open-time symbol-name table, validated.
 fn symbol_names(
     worker: &mut WorkerClient,
+    info: &ghidra_rust::model::BinaryInfo,
     summary: ghidra_rust::model::SymbolNameSummary,
 ) -> ghidra_rust::symbol_names::SymbolNames {
     let mut pages = ghidra_rust::symbol_names::SymbolNameFetch::new(summary).unwrap();
@@ -1089,7 +1090,7 @@ fn symbol_names(
         else {
             panic!("Sandboxed worker did not return symbol names");
         };
-        pages.accept(page).unwrap();
+        pages.accept(page, info).unwrap();
     }
     pages.finish().unwrap()
 }
@@ -1179,7 +1180,7 @@ fn demangled_cpp_names_keep_raw_identities_through_worker_and_project() {
         symbol(&binary, "main"),
     );
     let (mut worker, info, summary) = open_with_names(&binary);
-    let names = symbol_names(&mut worker, summary.clone());
+    let names = symbol_names(&mut worker, &info, summary.clone());
     for (address, raw, display) in [
         (overload_int, int_raw, "demangle_fixture::overloaded"),
         (overload_double, double_raw, "demangle_fixture::overloaded"),
@@ -1344,8 +1345,8 @@ fn rust_v0_executable_names_are_demangled_without_hashes() {
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let (mut worker, _, summary) = open_with_names(&binary);
-    let names = symbol_names(&mut worker, summary);
+    let (mut worker, info, summary) = open_with_names(&binary);
+    let names = symbol_names(&mut worker, &info, summary);
     let main = symbol(&binary, "main");
     let (_, calls) = call_tokens(&mut worker, main);
     for display in ["demangle_program::demangle_probe", "demangle_program::café"] {

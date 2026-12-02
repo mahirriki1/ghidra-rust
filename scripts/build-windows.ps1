@@ -137,6 +137,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'AArch64 release worker/project test failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test headless
         if ($LASTEXITCODE -ne 0) { throw 'Release headless API tests failed.' }
+        & cargo test --release --locked --target $target --features test-hooks --test headless_queries
+        if ($LASTEXITCODE -ne 0) { throw 'Release headless query tests failed.' }
         # The test-hooks tests relinked the release executables; restore the
         # distributable build before packaging.
         & cargo build --release --locked --target $target

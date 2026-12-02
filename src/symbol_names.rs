@@ -17,7 +17,7 @@ use std::fmt::{self, Write};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    MAX_SYMBOL_DISPLAY_BYTES, MAX_SYMBOL_FORMAT_WRITES, MAX_SYMBOL_MSVC_PARSE_WORK,
+    BinaryInfo, MAX_SYMBOL_DISPLAY_BYTES, MAX_SYMBOL_FORMAT_WRITES, MAX_SYMBOL_MSVC_PARSE_WORK,
     MAX_SYMBOL_NAME_PAGE_BYTES, MAX_SYMBOL_NAME_PAGE_RECORDS, MAX_SYMBOL_NAME_RECORDS,
     MAX_SYMBOL_NAME_TABLE_BYTES, MAX_SYMBOL_RAW_BYTES, SYMBOL_DEMANGLE_RECURSION_LIMIT, SymbolName,
     SymbolNamePage, SymbolNameSummary, symbol_record_bytes,
@@ -475,13 +475,17 @@ impl SymbolNameFetch {
     }
 
     /// Validates and appends one page; nothing is appended on error.
-    pub fn accept(&mut self, page: SymbolNamePage) -> Result<(), String> {
+    /// Every record must name executable, file-backed, architecture-aligned
+    /// code in `info`, the rule the worker builds the table under; a page
+    /// with any other address is rejected whole.
+    pub fn accept(&mut self, page: SymbolNamePage, info: &BinaryInfo) -> Result<(), String> {
         let cursor = self.cursor().ok_or("Unexpected symbol-name page")?;
         let end = cursor.saturating_add(page.entries.len());
         let mut previous = self.records.last().map(|record| record.address);
         let mut page_bytes = 0usize;
         for record in &page.entries {
             if previous.is_some_and(|previous| previous >= record.address)
+                || !crate::call_analysis::code_address(info, record.address)
                 || !valid_text(&record.raw, MAX_SYMBOL_RAW_BYTES)
                 || record.display.as_deref().is_some_and(|display| {
                     !valid_text(display, MAX_SYMBOL_DISPLAY_BYTES) || display == record.raw
@@ -735,10 +739,34 @@ mod tests {
         }
     }
 
+    /// Executable file-backed x86-64 code covering every test address.
+    fn code() -> BinaryInfo {
+        BinaryInfo {
+            path: "fixture".into(),
+            architecture: "x86-64".into(),
+            format: "ELF".into(),
+            entry: 0x1000,
+            file_len: 0x20_0000,
+            sha256: "0".repeat(64),
+            source_identity: None,
+            sections: vec![crate::model::SectionInfo {
+                name: ".text".into(),
+                address: 0,
+                size: 0x20_0000,
+                file_offset: 0,
+                file_size: 0x20_0000,
+                executable: true,
+            }],
+            functions: Vec::new(),
+            functions_truncated: false,
+            warnings: Vec::new(),
+        }
+    }
+
     fn fetch_all(table: &SymbolTable) -> SymbolNames {
         let mut fetch = SymbolNameFetch::new(table.summary().clone()).unwrap();
         while let Some(cursor) = fetch.cursor() {
-            fetch.accept(table.page(cursor).unwrap()).unwrap();
+            fetch.accept(table.page(cursor).unwrap(), &code()).unwrap();
         }
         fetch.finish().unwrap()
     }
@@ -889,7 +917,7 @@ mod tests {
             let mut page = page.clone();
             edit(&mut page);
             let mut fetch = fetch();
-            assert!(fetch.accept(page).is_err());
+            assert!(fetch.accept(page, &code()).is_err());
             assert_eq!(fetch.cursor(), Some(0), "nothing appended");
         };
         rejected(&|page| page.digest = "0".repeat(64));
@@ -902,13 +930,70 @@ mod tests {
         rejected(&|page| page.entries[0].raw.push('\n'));
         rejected(&|page| page.entries[0].display = Some("x".repeat(MAX_SYMBOL_DISPLAY_BYTES + 1)));
         let mut complete = fetch();
-        complete.accept(page.clone()).unwrap();
+        complete.accept(page.clone(), &code()).unwrap();
         assert_eq!(complete.cursor(), None);
-        assert!(complete.accept(page).is_err(), "no page after the last");
+        assert!(
+            complete.accept(page, &code()).is_err(),
+            "no page after the last"
+        );
         let mut summary = table.summary().clone();
         summary.records = MAX_SYMBOL_NAME_RECORDS + 1;
         assert!(SymbolNameFetch::new(summary).is_err());
         let empty = SymbolTable::default();
         assert!(fetch_all(&empty).is_empty());
+    }
+
+    #[test]
+    fn fetch_rejects_tables_naming_anything_but_aligned_file_backed_code() {
+        use crate::model::SectionInfo;
+        let section = |name: &str, address, size, file_size, executable| SectionInfo {
+            name: name.into(),
+            address,
+            size,
+            file_offset: address,
+            file_size,
+            executable,
+        };
+        let info = BinaryInfo {
+            architecture: "AArch64".into(),
+            sections: vec![
+                section(".text", 0x1000, 0x1000, 0x1000, true),
+                section(".rodata", 0x3000, 0x100, 0x100, false),
+                // Executable, but only its first 0x100 bytes are in the file.
+                section(".tail", 0x4000, 0x200, 0x100, true),
+            ],
+            ..code()
+        };
+        let page = |addresses: &[u64]| {
+            let entries: Vec<SymbolName> = addresses
+                .iter()
+                .map(|&address| SymbolName {
+                    address,
+                    raw: format!("f_{address:x}"),
+                    display: None,
+                })
+                .collect();
+            let summary = SymbolNameSummary {
+                digest: digest(&entries),
+                records: entries.len(),
+                truncated: false,
+            };
+            let page = SymbolNamePage {
+                digest: summary.digest.clone(),
+                cursor: 0,
+                next: None,
+                entries,
+            };
+            (SymbolNameFetch::new(summary).unwrap(), page)
+        };
+        let (mut fetch, accepted) = page(&[0x1000, 0x1ffc, 0x4000]);
+        fetch.accept(accepted, &info).unwrap();
+        assert_eq!(fetch.finish().unwrap().records().len(), 3);
+        // Misaligned, not executable, unmapped, and in the zero-fill tail.
+        for address in [0x1002, 0x3000, 0x5000, 0x4100] {
+            let (mut fetch, rejected) = page(&[0x1000, address]);
+            assert!(fetch.accept(rejected, &info).is_err(), "{address:#x}");
+            assert_eq!(fetch.cursor(), Some(0), "nothing appended");
+        }
     }
 }

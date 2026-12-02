@@ -122,6 +122,9 @@ pub struct TextHit {
     pub key: TextSourceKey,
     pub address: Option<u64>,
     pub matched_variants: u8,
+    /// The single `VARIANT_*` bit of the field `text_range`, `snippet` and
+    /// `provenance` describe; always one of `matched_variants`.
+    pub field: u8,
     /// UTF-8 range in the chosen original field, never a binary byte extent.
     pub text_range: Range<usize>,
     pub snippet: String,
@@ -460,11 +463,12 @@ impl Matching<'_> {
             }
             if let Some(range) = found {
                 matched |= variant;
-                // Variants arrive in inventory/raw/display preference order.
-                chosen = Some((text, range, provenance));
+                // Variants arrive in inventory, raw, display order; the last
+                // matching one is chosen.
+                chosen = Some((variant, text, range, provenance));
             }
         }
-        let Some((text, range, provenance)) = chosen else {
+        let Some((field, text, range, provenance)) = chosen else {
             return;
         };
         if self.cancellation.canceled() {
@@ -489,6 +493,7 @@ impl Matching<'_> {
             key,
             address,
             matched_variants: matched,
+            field,
             text_range: range,
             snippet,
             provenance,
@@ -724,14 +729,38 @@ mod tests {
             truncated: false,
         })
         .unwrap();
+        // Executable file-backed x86-64 code covering every test address.
+        let info = BinaryInfo {
+            path: "fixture".into(),
+            architecture: "x86-64".into(),
+            format: "ELF".into(),
+            entry: 0,
+            file_len: 0x10000,
+            sha256: "a".repeat(64),
+            source_identity: None,
+            sections: vec![SectionInfo {
+                name: ".text".into(),
+                address: 0,
+                size: 0x10000,
+                file_offset: 0,
+                file_size: 0x10000,
+                executable: true,
+            }],
+            functions: Vec::new(),
+            functions_truncated: false,
+            warnings: Vec::new(),
+        };
         if !records.is_empty() {
             fetch
-                .accept(SymbolNamePage {
-                    digest,
-                    cursor: 0,
-                    next: None,
-                    entries: records,
-                })
+                .accept(
+                    SymbolNamePage {
+                        digest,
+                        cursor: 0,
+                        next: None,
+                        entries: records,
+                    },
+                    &info,
+                )
                 .unwrap();
         }
         Arc::new(fetch.finish().unwrap())
@@ -860,6 +889,43 @@ mod tests {
         assert_eq!(result.hits[0].text_range, 0..4);
         assert_eq!(result.hits[0].address, Some(123));
         assert_eq!(result.hits[0].matched_variants, VARIANT_RAW);
+    }
+
+    #[test]
+    fn hits_name_the_field_their_range_describes() {
+        let mut store = FunctionResults::default();
+        let mut capture = builder(&mut store);
+        push(
+            &mut capture,
+            &mut store,
+            TextSourceKey::Name(10),
+            10,
+            "foo_wrapper",
+            TextProvenance::Saved,
+        );
+        let corpus = capture.finish(
+            Some(names(vec![
+                symbol(10, "_ZN4demo3fooEv", Some("demo::foo")),
+                symbol(20, "_ZN4demo3fooEv", None),
+            ])),
+            None,
+            [SourceStatus::Available; 6],
+        );
+        let result = search(&mut store, corpus, "foo", TextSources::NAMES);
+        let [all, raw] = result.hits.as_slice() else {
+            panic!("{:?}", result.hits);
+        };
+        // Every variant matched at a different offset; the display one is chosen.
+        assert_eq!(
+            all.matched_variants,
+            VARIANT_INVENTORY | VARIANT_RAW | VARIANT_DISPLAY
+        );
+        assert_eq!(all.field, VARIANT_DISPLAY);
+        assert_eq!(all.text_range, 6..9);
+        assert!(all.snippet.contains("demo::foo"));
+        assert_eq!(all.provenance, TextProvenance::Live);
+        assert_eq!((raw.field, raw.text_range.clone()), (VARIANT_RAW, 9..12));
+        assert_eq!(raw.address, Some(20));
     }
 
     #[test]
