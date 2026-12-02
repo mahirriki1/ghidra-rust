@@ -85,7 +85,14 @@ fn paint_cells(ui: &egui::Ui, rect: egui::Rect, cells: &[(&str, egui::Color32, f
             rect.left() + left..=rect.left() + right.max(*left),
             rect.y_range(),
         );
-        theme::cell_text(ui, cell, RichText::new(*text).monospace(), *color);
+        // An explicit color: the theme's text override would replace a
+        // fallback color.
+        theme::cell_text(
+            ui,
+            cell,
+            RichText::new(*text).monospace().color(*color),
+            *color,
+        );
     }
 }
 
@@ -113,7 +120,7 @@ pub(crate) fn registers(ui: &mut egui::Ui, rows: &[RegisterRow<'_>]) -> Option<L
             );
             let value = format!("{:#018x}", row.value);
             let value_color = if row.changed {
-                theme::WARNING
+                theme::LIVE_CHANGED
             } else {
                 theme::TEXT
             };

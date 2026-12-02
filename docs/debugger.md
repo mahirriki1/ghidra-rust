@@ -85,9 +85,9 @@ the file changes on disk, or when you close the binary. A stop does not switch a
 the target runs or no session is active, each tab shows **Not stopped**.
 
 - **Registers** lists the general registers of the stopped thread. A value
-  that changed since the previous stop of the same session is tinted. The
-  third column appears only when the debugger maps the value to a code
-  address of the executable. It names the containing function and offset
+  that changed since the previous stop of the same session is shown in
+  orange. The third column appears only when the debugger maps the value to
+  a code address of the executable. It names the containing function and offset
   when a decoded listing contains the address, and otherwise shows the static
   address, muted. Right-click a
   register for **Copy value**, **Show in Memory**, and, for a mapped value,

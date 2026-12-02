@@ -830,7 +830,7 @@ impl DesktopApp {
             Some(Destination::Data { address, length }) => {
                 self.open_search_data(address, length, context)
             }
-            None => self.status = "Address is outside mapped program memory".into(),
+            None => self.live_note("Address is outside mapped program memory".into()),
         }
     }
 
@@ -970,7 +970,7 @@ impl DesktopApp {
                 self.live.frame_keys = true;
             }
             LiveAction::MemoryAt(runtime) => self.live.memory.show(runtime),
-            LiveAction::InvalidAddress => self.status = "Enter a hexadecimal address".into(),
+            LiveAction::InvalidAddress => self.live_note("Enter a hexadecimal address".into()),
         }
     }
 
@@ -2618,12 +2618,23 @@ mod tests {
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some((
                     text.galley.text().to_owned(),
-                    text.fallback_color,
+                    drawn_color(text),
                     text.pos + text.galley.rect.center().to_vec2(),
                 )),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The color a text shape is actually drawn in: an override, else its
+    /// first section's color, else the painter's fallback.
+    fn drawn_color(text: &egui::epaint::TextShape) -> egui::Color32 {
+        text.override_text_color
+            .or_else(|| {
+                let color = text.galley.job.sections.first()?.format.color;
+                (color != egui::Color32::PLACEHOLDER).then_some(color)
+            })
+            .unwrap_or(text.fallback_color)
     }
 
     fn color_of(output: &egui::FullOutput, needle: &str) -> Option<egui::Color32> {
@@ -2673,7 +2684,7 @@ mod tests {
         assert_eq!(app.selected, Some(0x1006));
         assert_eq!(
             color_of(&output, "0x0000000000000002"),
-            Some(theme::WARNING)
+            Some(theme::LIVE_CHANGED)
         );
         assert_eq!(color_of(&output, "0x0000000000000007"), Some(theme::TEXT));
         // A new session compares nothing with the previous one.
@@ -3406,6 +3417,42 @@ mod tests {
         assert_eq!(
             &bytes[offset..offset + instruction.bytes.len()],
             &instruction.bytes[..]
+        );
+        // F11 on the Registers tab: rip changes and is drawn tinted in the
+        // real theme, while an unchanged register is not.
+        app.tab = Tab::Registers;
+        keys(&mut app, key(egui::Key::F11, egui::Modifiers::NONE, false));
+        settle(&mut app, "step", &|app| {
+            app.live.phase() == Some(Phase::Stopped)
+                && app.live.stop.as_ref().is_some_and(|stop| stop.stop_seq > 2)
+        });
+        assert_eq!(app.tab, Tab::Registers);
+        let themed = scaled_context();
+        frame(&themed, &mut app, vec![]);
+        let output = frame(&themed, &mut app, vec![]);
+        let registers = app
+            .live
+            .stop
+            .as_deref()
+            .unwrap()
+            .registers
+            .as_ref()
+            .unwrap();
+        let value = |name: &str| {
+            registers
+                .iter()
+                .find(|register| register.name == name)
+                .unwrap()
+                .value
+        };
+        assert_ne!(value("rip"), rip);
+        assert_eq!(
+            color_of(&output, &format!("{:#018x}", value("rip"))),
+            Some(theme::LIVE_CHANGED)
+        );
+        assert_eq!(
+            color_of(&output, &format!("{:#018x}", value("cs"))),
+            Some(theme::TEXT)
         );
         keys(&mut app, key(egui::Key::F5, egui::Modifiers::SHIFT, false));
         settle(&mut app, "end", &|app| app.live.session.is_none());

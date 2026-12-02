@@ -1,9 +1,9 @@
 - Show Registers, Stack and Memory tabs during live debugging on Linux
   x86-64. They appear with the first session for an opened binary, stay after
   the target exits, and leave when the binary changes.
-- Tint registers that changed since the previous stop of the same session,
-  and name a register's function and offset only when the debugger maps its
-  value into the executable. Right-click a register to copy it, show it in
+- Show register values that changed since the previous stop of the same
+  session in orange, and name a register's function and offset only when the
+  debugger maps its value into the executable. Right-click a register to copy it, show it in
   Memory, or go to its mapped address.
 - Name stack frames in the executable with the app's own function names. A
   caller is named by its decoded call instruction, so a call that ends a

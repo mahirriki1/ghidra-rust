@@ -37,6 +37,8 @@ pub const RELATED: Color32 = Color32::from_rgb(52, 42, 34);
 pub const LIVE_PC: Color32 = NODE_ENTRY;
 /// A live debug breakpoint mark.
 pub const BREAKPOINT: Color32 = ERROR;
+/// A live register value that changed since the previous stop.
+pub const LIVE_CHANGED: Color32 = ACCENT;
 /// Width of the Listing's breakpoint/PC gutter for debuggable binaries.
 pub const LISTING_GUTTER: f32 = 14.0;
 /// Height of one dense listing or table row; virtualized lists rely on it.
