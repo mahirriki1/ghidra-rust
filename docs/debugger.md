@@ -35,9 +35,11 @@ shortcuts, the keys do nothing while you type in a field, while a dialog or
 menu is open, or during a file operation. While a binary opens or reopens,
 only Pause and Stop respond. A held key acts once.
 
-The first start of each opened binary asks you to confirm **Run program**.
-Enter does not confirm it. The confirmation lasts until you open or reopen a
-binary, close it, or open a project.
+The first start of each opened binary asks you to confirm **Run program**,
+with a reminder that the program runs with your permissions, outside any
+sandbox. [Execution limits](#execution-limits) explains what that means and
+how to run untrusted programs. Enter does not confirm it. The confirmation
+lasts until you open or reopen a binary, close it, or open a project.
 
 Breakpoints go on exact decoded instruction starts: the selected instruction
 in the Function listing, or the cursor row in the Program listing. Right-click
@@ -218,17 +220,46 @@ request a repaint.
 
 ## Execution limits
 
-Launch only executables you trust to run under your account. Live sessions
-execute the selected program with your permissions, outside the static
-analysis worker's sandbox. GDB initialization files, auto-load scripts, and
-debuginfod are disabled. This first backend supports one locally launched
-process with all threads stopped for inspection. Standard input and output
-for the target go to `/dev/null`. The API tracks and cleans up the direct
-debuggee. If that process replaces its executable with `exec`, the session
-ends before the replacement runs. Child processes are outside its supervision.
-If the host process crashes rather than ending the session, GDB exits and the
-detached target can keep running. Debugging requires Linux x86-64; Windows
-and other platforms have no live debugger.
+Opening and analyzing a binary never runs it. The analysis worker reads the
+file as data, and on Linux it does so inside its bubblewrap sandbox. Starting
+a live session is different: the program runs as an ordinary process under
+your account, with your permissions, outside that sandbox. It can read and
+change your files, use the network, and start other programs, exactly as if
+you had run it from a shell. Launch only executables you trust to run under
+your account, and use a disposable VM for the rest.
+
+GDB initialization files, auto-load scripts, and debuginfod are disabled.
+This first backend supports one locally launched process with all threads
+stopped for inspection. Standard input and output for the target go to
+`/dev/null`. The API tracks and cleans up the direct debuggee. If that
+process replaces its executable with `exec`, the session ends before the
+replacement runs. Child processes are outside its supervision, so they can
+keep running after the session ends. If the host process crashes rather than
+ending the session, GDB exits and the detached target can keep running.
+Debugging requires Linux x86-64; Windows and other platforms have no live
+debugger.
+
+### Run untrusted programs in a disposable VM
+
+The desktop cannot yet debug a program inside a VM from the host. Until
+remote debugging ships, run the whole desktop inside the VM. Live debugging
+currently needs Linux x86-64, so the VM must be a Linux x86-64 guest, even
+when your host runs Windows.
+
+1. Prepare a VM you can throw away. Install the desktop and GDB in it, and
+   copy the executable in before you isolate the VM.
+2. Turn off shared folders, the shared clipboard, drag and drop, and drive
+   or USB redirection. These are the most direct paths to your host files.
+3. Remove the VM's network adapter, or attach it to an isolated network with
+   no route to the host or the internet. NAT and host-only networks still
+   reach services on the host. If the program needs a network, simulate it
+   inside that isolated network.
+4. Take a snapshot immediately before you start the program.
+5. Debug inside the VM. When you finish, power the VM off and revert it to
+   the snapshot.
+
+Anything you copy out of the VM after the program ran may have been changed
+by it. Treat such files, including saved projects, as untrusted.
 
 Attach, remote targets, live memory writes, saved traces, emulation, and
 Windows debugger support are outside this backend's scope. The desktop
