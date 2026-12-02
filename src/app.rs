@@ -18,7 +18,7 @@ use crate::function_presentation::{
     DecompilationError, Listing, PreparedDecompilation, PreparedGraph,
 };
 use crate::function_results::{FunctionResults, ResultBinding};
-use crate::graph::{GraphAction, GraphCanvas};
+use crate::graph::{GraphAction, GraphCanvas, LiveMarks};
 use crate::hex_ui::{HexAction, HexPanel};
 use crate::model::*;
 use crate::project::{EmbeddedBinary, LoadedProject, ProjectData};
@@ -7962,17 +7962,36 @@ impl DesktopApp {
             .take()
             .and_then(|address| self.comment_rows.comment_rows.get(&address).copied());
         let glyph = theme::glyph_width(ui);
+        // Debuggable binaries reserve the Listing's gutter here too, so code
+        // does not shift when a session starts or ends.
+        let gutter = self.live_gutter().then(|| {
+            let ppp = ui.pixels_per_point();
+            egui::Rangef::new(0.0, (theme::LISTING_GUTTER * ppp).round() / ppp)
+        });
+        let inset = 6.0 + gutter.map_or(0.0, |gutter| gutter.max);
+        if gutter.is_some() {
+            self.live
+                .update_code_marks(&self.code, &self.semantic.mappings);
+        }
         theme::rows::<()>(
             ui,
             ("decompiler-text", self.view().map(|view| view.address)),
             self.comment_rows.rows.len(),
             CODE_ROW_HEIGHT,
-            self.code_chars as f32 * glyph + 12.0,
+            self.code_chars as f32 * glyph + 6.0 + inset,
             comment_target.or(code_target),
             |ui, display_row, rect| {
+                let marks = match (gutter, &self.comment_rows.rows[display_row]) {
+                    (Some(_), CodeRow::Source(line)) => self.live.code_line_marks(*line),
+                    _ => (None, false),
+                };
+                // Behind the text: syntax colors and selection spans stay.
+                if marks.1 {
+                    theme::paint_live_pc_row(ui, rect, false);
+                }
                 let builder = egui::UiBuilder::new()
                     .id_salt(("code-row", display_row, self.code_text_revision))
-                    .max_rect(rect.with_min_x(rect.left() + 6.0))
+                    .max_rect(rect.with_min_x(rect.left() + inset))
                     .layout(egui::Layout::left_to_right(egui::Align::Center));
                 ui.scope_builder(builder, |ui| {
                     let index = match self.comment_rows.rows[display_row] {
@@ -8086,6 +8105,14 @@ impl DesktopApp {
                         response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
                     }
                 });
+                // Over the text: the gutter stays put when code scrolls right.
+                if let Some(gutter) = gutter {
+                    let (mark, pc) = marks;
+                    theme::paint_sticky_gutter(ui, rect, gutter, pc);
+                    let pointer = pc.then_some(theme::LivePointer::Pc);
+                    let left = rect.left().max(ui.clip_rect().left());
+                    theme::paint_live_gutter(ui, rect.with_min_x(left), gutter, mark, pointer);
+                }
                 None
             },
         );
@@ -9574,6 +9601,7 @@ impl DesktopApp {
                             });
                         });
                     }
+                    let gutter = self.live_gutter();
                     if let Some(canvas) = &mut self.canvas {
                         let call_index = self.call_index.as_deref();
                         let info = self.info.as_ref();
@@ -9600,11 +9628,21 @@ impl DesktopApp {
                             });
                             xref_menu_items(ui, &targets, Some(view.address), &mut xrefs);
                         };
+                        let breakpoint = |address| self.live.mark(address);
+                        let live = if gutter {
+                            LiveMarks {
+                                pc: self.live.pc(),
+                                breakpoint: Some(&breakpoint),
+                            }
+                        } else {
+                            LiveMarks::default()
+                        };
                         if let Some(action) = canvas.show_selected(
                             ui,
                             view,
                             self.selected,
                             &self.semantic.addresses,
+                            live,
                             menu,
                         ) {
                             match action {
@@ -9626,6 +9664,7 @@ impl DesktopApp {
                 }
             }
             Tab::Listing => {
+                self.live_resolve_selected_frame();
                 self.listing_cursor_input(ui);
                 let mut listing_xrefs = None;
                 if let Some(pc) = self.undisplayed_call {

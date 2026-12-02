@@ -1855,15 +1855,24 @@ pub enum BreakpointMark {
     Failed,
 }
 
-/// Paints the breakpoint and PC marks in `gutter` (row-relative) of `rect`.
+/// The live debug pointer drawn on a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePointer {
+    /// The stopped PC: a filled arrow.
+    Pc,
+    /// The call of the selected caller frame: a hollow arrow.
+    Frame,
+}
+
+/// Paints the breakpoint and pointer marks in `gutter` (row-relative) of `rect`.
 pub fn paint_live_gutter(
     ui: &Ui,
     rect: egui::Rect,
     gutter: egui::Rangef,
     breakpoint: Option<BreakpointMark>,
-    pc: bool,
+    pointer: Option<LivePointer>,
 ) {
-    if (breakpoint.is_none() && !pc) || !ui.is_rect_visible(rect) {
+    if (breakpoint.is_none() && pointer.is_none()) || !ui.is_rect_visible(rect) {
         return;
     }
     let cell = egui::Rect::from_x_y_ranges(
@@ -1871,19 +1880,33 @@ pub fn paint_live_gutter(
         rect.y_range(),
     );
     let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
-    let center = cell.center();
-    let radius = 4.0;
+    paint_live_mark(&painter, cell.center(), 1.0, breakpoint, pointer);
+}
+
+/// Paints a breakpoint mark and pointer centered on `center`, `scale` times
+/// the Listing gutter's size. With both, the arrow shrinks inside a slightly
+/// larger mark, so a ring of the breakpoint stays visible around it.
+pub fn paint_live_mark(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    scale: f32,
+    breakpoint: Option<BreakpointMark>,
+    pointer: Option<LivePointer>,
+) {
+    let both = breakpoint.is_some() && pointer.is_some();
+    let radius = if both { 5.0 } else { 4.0 } * scale;
+    let line = (1.5 * scale).max(1.0);
     match breakpoint {
         Some(BreakpointMark::Set) => {
             painter.circle_filled(center, radius, BREAKPOINT);
         }
         Some(BreakpointMark::Pending) => {
-            painter.circle_stroke(center, radius, Stroke::new(1.5, BREAKPOINT));
+            painter.circle_stroke(center, radius, Stroke::new(line, BREAKPOINT));
         }
         Some(BreakpointMark::Failed) => {
-            let stroke = Stroke::new(1.5, MUTED);
+            let stroke = Stroke::new(line, MUTED);
             painter.circle_stroke(center, radius, stroke);
-            let arm = egui::vec2(2.5, 2.5);
+            let arm = egui::vec2(2.5, 2.5) * scale;
             painter.line_segment([center - arm, center + arm], stroke);
             painter.line_segment(
                 [
@@ -1895,18 +1918,41 @@ pub fn paint_live_gutter(
         }
         None => {}
     }
-    if pc {
-        let points = vec![
-            center + egui::vec2(-3.5, -5.0),
-            center + egui::vec2(4.5, 0.0),
-            center + egui::vec2(-3.5, 5.0),
-        ];
-        painter.add(egui::Shape::convex_polygon(
-            points,
-            EDGE_TRUE,
-            Stroke::new(1.0, VIEW),
-        ));
+    let Some(pointer) = pointer else {
+        return;
+    };
+    let size = if both { 0.55 } else { 1.0 } * scale;
+    let points = vec![
+        center + egui::vec2(-3.5, -5.0) * size,
+        center + egui::vec2(4.5, 0.0) * size,
+        center + egui::vec2(-3.5, 5.0) * size,
+    ];
+    // Inside a breakpoint mark the arrow has no outline, which would eat
+    // into the ring around it.
+    let outline = if both {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, VIEW)
+    };
+    painter.add(match pointer {
+        LivePointer::Pc => egui::Shape::convex_polygon(points, EDGE_TRUE, outline),
+        LivePointer::Frame => egui::Shape::closed_line(points, Stroke::new(line, EDGE_TRUE)),
+    });
+}
+
+/// Covers code scrolled under a horizontally scrolled row's `gutter`, which
+/// stays at the visible left edge; a PC row keeps its fill there.
+pub fn paint_sticky_gutter(ui: &Ui, rect: egui::Rect, gutter: egui::Rangef, pc: bool) {
+    let left = ui.clip_rect().left();
+    if left <= rect.left() + gutter.min || !ui.is_rect_visible(rect) {
+        return;
     }
+    let cell = egui::Rect::from_x_y_ranges(
+        egui::Rangef::new(left + gutter.min, left + gutter.max),
+        rect.y_range(),
+    );
+    ui.painter()
+        .rect_filled(cell, 0, if pc { LIVE_PC } else { VIEW });
 }
 
 /// The stopped PC's row fill; a selected or related row keeps its own fill.

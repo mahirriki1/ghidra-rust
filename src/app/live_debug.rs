@@ -5,7 +5,7 @@
 //! GUI only sends commands and drains events. A session is bound to the binary
 //! generation and SHA-256 it launched, and ends as soon as either changes.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eframe::egui::{self, RichText};
@@ -15,7 +15,10 @@ use crate::debugger::controller::{
     BreakpointStatus, Command, Controller, Event, Launch, Snapshot, StepKind,
 };
 use crate::debugger::{MAX_BREAKPOINTS, Register, SUPPORTED};
+use crate::function_presentation::PreparedDecompilation;
 use crate::live_debug_ui::{self, FrameRow, LiveAction, RegisterRow};
+use crate::model::CodeMapping;
+use crate::result_store::Shared;
 use crate::search_jobs::Destination;
 use crate::theme;
 
@@ -139,6 +142,38 @@ struct LiveLabels {
     frames: Vec<(Option<String>, Option<FrameTarget>)>,
 }
 
+/// What the decompiler's live marks were computed from.
+struct CodeMarksKey {
+    code: Option<Weak<crate::result_store::Stored<PreparedDecompilation>>>,
+    mappings: Weak<[CodeMapping]>,
+    pc: Option<u64>,
+    breakpoint_revision: u64,
+    status_epoch: u64,
+}
+
+impl CodeMarksKey {
+    fn matches(&self, other: &Self) -> bool {
+        let code = match (&self.code, &other.code) {
+            (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        code && Weak::ptr_eq(&self.mappings, &other.mappings)
+            && (self.pc, self.breakpoint_revision, self.status_epoch)
+                == (other.pc, other.breakpoint_revision, other.status_epoch)
+    }
+}
+
+/// Decompiler lines whose engine mappings contain the PC or a breakpoint.
+/// Weak keys hold no decompilation alive but keep its address unreused.
+struct CodeMarks {
+    key: CodeMarksKey,
+    /// Sorted, distinct line indices.
+    pc_lines: Vec<usize>,
+    /// Sorted, distinct `(line, breakpoint address)` pairs.
+    breakpoint_lines: Vec<(usize, u64)>,
+}
+
 #[derive(Default)]
 pub(super) struct LiveDebug {
     /// Desired breakpoints of binary generation `generation`: static
@@ -175,6 +210,9 @@ pub(super) struct LiveDebug {
     frame_keys: bool,
     memory: LiveMemory,
     labels: Option<LiveLabels>,
+    /// Bumped whenever `breakpoint_status` changes.
+    status_epoch: u64,
+    code_marks: Option<CodeMarks>,
 }
 
 impl LiveDebug {
@@ -246,7 +284,7 @@ impl LiveDebug {
         }
     }
 
-    fn mark(&self, address: u64) -> Option<theme::BreakpointMark> {
+    pub(super) fn mark(&self, address: u64) -> Option<theme::BreakpointMark> {
         let status = self.breakpoint_status.get(&address);
         if !self.breakpoints.contains(&address) {
             // An undesired address whose removal failed is still armed, and
@@ -285,8 +323,115 @@ impl LiveDebug {
         }
         if self.pc() == Some(address) {
             lines.push("PC".into());
+        } else if let Some((index, _)) = self.frame_call().filter(|(_, call)| *call == address) {
+            lines.push(format!("Frame {index}"));
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn set_breakpoint_status(&mut self, status: BTreeMap<u64, BreakpointStatus>) {
+        self.breakpoint_status = status;
+        self.status_epoch = self.status_epoch.wrapping_add(1);
+    }
+
+    /// The selected caller frame's index and the decoded call instruction
+    /// its return address follows. Frame 0 is the PC, never a caller.
+    pub(super) fn frame_call(&self) -> Option<(usize, u64)> {
+        let snapshot = self.stopped()?;
+        let index = self.frame.filter(|index| *index > 0)?;
+        let labels = self
+            .labels
+            .as_ref()
+            .filter(|labels| labels.key.stop_seq == snapshot.stop_seq)?;
+        match labels.frames.get(index)?.1? {
+            FrameTarget::Code { address, .. } => Some((index, address)),
+            FrameTarget::Static(_) | FrameTarget::Data(_) => None,
+        }
+    }
+
+    /// Recomputes the decompiler's live lines when the displayed code, its
+    /// mappings, the PC or the breakpoints changed. Lines come only from
+    /// engine mappings whose addresses contain the exact address.
+    pub(super) fn update_code_marks(
+        &mut self,
+        code: &Option<Shared<PreparedDecompilation>>,
+        mappings: &Arc<[CodeMapping]>,
+    ) {
+        let key = CodeMarksKey {
+            code: code.as_ref().map(Arc::downgrade),
+            mappings: Arc::downgrade(mappings),
+            pc: self.pc(),
+            breakpoint_revision: self.breakpoint_revision,
+            status_epoch: self.status_epoch,
+        };
+        if self
+            .code_marks
+            .as_ref()
+            .is_some_and(|marks| marks.key.matches(&key))
+        {
+            return;
+        }
+        let lines = super::code_lines(code);
+        let mut pc_lines = Vec::new();
+        let mut breakpoint_lines = Vec::new();
+        let marked = |address: &u64| {
+            self.breakpoints.contains(address) || self.breakpoint_status.contains_key(address)
+        };
+        let any_breakpoint = !self.breakpoints.is_empty() || !self.breakpoint_status.is_empty();
+        if key.pc.is_some() || any_breakpoint {
+            for mapping in mappings.iter() {
+                let first = lines.partition_point(|(_, end)| *end <= mapping.start);
+                let last = lines.partition_point(|(start, _)| *start < mapping.end);
+                if first >= last {
+                    continue;
+                }
+                if key.pc.is_some_and(|pc| mapping.addresses.contains(&pc)) {
+                    pc_lines.extend(first..last);
+                }
+                if any_breakpoint {
+                    for &address in mapping.addresses.iter().filter(|a| marked(a)) {
+                        breakpoint_lines.extend((first..last).map(|line| (line, address)));
+                    }
+                }
+            }
+        }
+        pc_lines.sort_unstable();
+        pc_lines.dedup();
+        breakpoint_lines.sort_unstable();
+        breakpoint_lines.dedup();
+        self.code_marks = Some(CodeMarks {
+            key,
+            pc_lines,
+            breakpoint_lines,
+        });
+    }
+
+    /// The breakpoint mark and PC of decompiler line `line`, from the marks
+    /// last computed by [`Self::update_code_marks`]. A line shows its most
+    /// urgent breakpoint: failed, then pending, then set.
+    pub(super) fn code_line_marks(&self, line: usize) -> (Option<theme::BreakpointMark>, bool) {
+        let Some(marks) = &self.code_marks else {
+            return (None, false);
+        };
+        let pc = marks.pc_lines.binary_search(&line).is_ok();
+        let first = marks.breakpoint_lines.partition_point(|(l, _)| *l < line);
+        let mark = marks.breakpoint_lines[first..]
+            .iter()
+            .take_while(|(l, _)| *l == line)
+            .filter_map(|(_, address)| self.mark(*address))
+            .max_by_key(|mark| match mark {
+                theme::BreakpointMark::Set => 0,
+                theme::BreakpointMark::Pending => 1,
+                theme::BreakpointMark::Failed => 2,
+            });
+        (mark, pc)
+    }
+
+    #[cfg(test)]
+    fn pc_lines(&self) -> &[usize] {
+        self.code_marks
+            .as_ref()
+            .map_or(&[], |marks| marks.pc_lines.as_slice())
     }
 
     /// The status-bar token, its hover, and whether it reports a fault.
@@ -407,7 +552,15 @@ impl DesktopApp {
         if pc {
             theme::paint_live_pc_row(ui, rect, selected || related);
         }
-        theme::paint_live_gutter(ui, rect, gutter, mark, pc);
+        let pointer = if pc {
+            Some(theme::LivePointer::Pc)
+        } else {
+            self.live
+                .frame_call()
+                .filter(|(_, call)| *call == address)
+                .map(|_| theme::LivePointer::Frame)
+        };
+        theme::paint_live_gutter(ui, rect, gutter, mark, pointer);
     }
 
     /// The exact decoded instruction start at the selection, with the
@@ -552,7 +705,7 @@ impl DesktopApp {
         self.retire_live_note();
         let live = &mut self.live;
         live.generation = self.generation;
-        live.breakpoint_status.clear();
+        live.set_breakpoint_status(BTreeMap::new());
         live.stop = None;
         live.exit = None;
         live.tabs = true;
@@ -699,7 +852,7 @@ impl DesktopApp {
             }
             Event::Breakpoints { revision, status } => {
                 if revision == live.breakpoint_revision {
-                    live.breakpoint_status = status;
+                    live.set_breakpoint_status(status);
                 }
                 false
             }
@@ -757,7 +910,7 @@ impl DesktopApp {
                 live.session = None;
                 live.stop = None;
                 live.memory.pending = None;
-                live.breakpoint_status.clear();
+                live.set_breakpoint_status(BTreeMap::new());
                 note = match error {
                     Some(error) => Some(crop(&error, 1024)),
                     None if live.exit.is_none() => Some("Debug session ended".into()),
@@ -872,6 +1025,14 @@ impl DesktopApp {
             symbols: self
                 .symbols()
                 .map_or(0, |symbols| std::ptr::from_ref(symbols) as usize),
+        }
+    }
+
+    /// Resolves a selected caller frame's call for the Listing's frame arrow
+    /// against the listings shown now, whichever tab resolved it before.
+    pub(super) fn live_resolve_selected_frame(&mut self) {
+        if self.live.frame.is_some() {
+            self.live_update_labels();
         }
     }
 
@@ -3262,6 +3423,607 @@ mod tests {
         );
     }
 
+    /// Lines 1–4 of this code map 0x1001 and 0x1006, one instruction to
+    /// several expressions; 0x1000 has no mapping.
+    const MARKED_SOURCE: &str = "int entry() {\n  a = 1;\n  b = f(\n    a);\n  return b;\n}\n";
+
+    fn marked_app() -> DesktopApp {
+        let mut app = debuggable();
+        let at = |needle: &str| MARKED_SOURCE.find(needle).unwrap();
+        fixture::show_code(
+            &mut app,
+            MARKED_SOURCE,
+            vec![
+                CodeMapping {
+                    start: at("a = 1;"),
+                    end: at("a = 1;") + 6,
+                    addresses: vec![0x1006],
+                },
+                CodeMapping {
+                    start: at("b = f("),
+                    end: at("a);") + 3,
+                    addresses: vec![0x1001, 0x1006],
+                },
+                CodeMapping {
+                    start: at("return b;"),
+                    end: at("return b;") + 9,
+                    addresses: vec![0x1001],
+                },
+            ],
+            Default::default(),
+        );
+        app
+    }
+
+    /// The screen rectangle of the last text shape `matches` accepts; the
+    /// center views draw after the side panels.
+    fn text_rect(output: &egui::FullOutput, matches: impl Fn(&str) -> bool) -> egui::Rect {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if matches(text.galley.text()) => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .last()
+            .expect("text drawn")
+    }
+
+    /// Whether `point` is in the gutter or margin just left of `row`.
+    fn before(row: egui::Rect, point: egui::Pos2) -> bool {
+        let gutter = theme::LISTING_GUTTER + 24.0;
+        point.x < row.left()
+            && point.x > row.left() - gutter
+            && (point.y - row.center().y).abs() < row.height()
+    }
+
+    fn filled_at(output: &egui::FullOutput, fill: egui::Color32, at: egui::Pos2) -> bool {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == fill && rect.rect.contains(at))
+        })
+    }
+
+    /// Circles of `fill` (or rings of that stroke) left of `row` on its line.
+    fn dots_before(output: &egui::FullOutput, color: egui::Color32, row: egui::Rect) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) => {
+                    (circle.fill == color || circle.stroke.color == color)
+                        && before(row, circle.center)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    /// Filled PC arrows (or hollow frame arrows) left of `row` on its line.
+    fn arrows_before(output: &egui::FullOutput, hollow: bool, row: egui::Rect) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|shape| match &shape.shape {
+                egui::Shape::Path(path) => {
+                    let kind = if hollow {
+                        path.fill == egui::Color32::TRANSPARENT
+                            && path.stroke.color == egui::epaint::ColorMode::Solid(theme::EDGE_TRUE)
+                    } else {
+                        path.fill == theme::EDGE_TRUE
+                    };
+                    kind && path.points.iter().all(|point| before(row, *point))
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    #[test]
+    fn pc_lines_are_exactly_the_lines_of_mappings_that_contain_the_pc() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let wire = fake_session(&mut app, Phase::Running);
+        let cases: [(u64, Option<u64>, &[usize]); 4] = [
+            // Many instructions to one expression, and one to several.
+            (2, Some(0x1001), &[2, 3, 4]),
+            (3, Some(0x1006), &[1, 2, 3]),
+            // No mapping: no line, however close the address.
+            (4, Some(0x1000), &[]),
+            // Outside the image.
+            (5, None, &[]),
+        ];
+        for (stop_seq, pc, lines) in cases {
+            wire.emit(Event::Running);
+            wire.emit(stopped(stop_seq, pc, None));
+            frame(&context, &mut app, vec![]);
+            assert_eq!(app.live.pc_lines(), lines, "{pc:x?}");
+        }
+        // No PC while the target runs.
+        wire.emit(Event::Running);
+        wire.emit(stopped(6, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        assert_eq!(app.live.pc_lines(), [2, 3, 4]);
+        app.live_run(&context);
+        frame(&context, &mut app, vec![]);
+        assert!(app.live.pc_lines().is_empty());
+    }
+
+    #[test]
+    fn decompiler_marks_stay_after_selecting_elsewhere_and_leave_with_the_session() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::from([(0x1006, BreakpointStatus::Set)]),
+        });
+        wire.emit(stopped(2, Some(0x1001), None));
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(app.selected, Some(0x1001));
+        // The user clicks another Listing row.
+        let other = text_rect(&output, |text| text == "00001006");
+        frame(&context, &mut app, click_at(other.center()));
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(app.selected, Some(0x1006));
+        let line = |text: &str| text_rect(&output, |drawn| drawn == text);
+        for text in ["  b = f(", "    a);", "  return b;"] {
+            let row = line(text);
+            assert!(filled_at(&output, theme::LIVE_PC, row.center()), "{text}");
+            assert_eq!(arrows_before(&output, false, row), 1, "{text}");
+        }
+        for text in ["int entry() {", "  a = 1;"] {
+            let row = line(text);
+            assert!(!filled_at(&output, theme::LIVE_PC, row.center()), "{text}");
+            assert_eq!(arrows_before(&output, false, row), 0, "{text}");
+        }
+        // The breakpoint's lines are its mappings' lines.
+        for (text, dots) in [
+            ("  a = 1;", 1),
+            ("  b = f(", 1),
+            ("    a);", 1),
+            ("  return b;", 0),
+        ] {
+            assert_eq!(
+                dots_before(&output, theme::BREAKPOINT, line(text)),
+                dots,
+                "{text}"
+            );
+        }
+        // The fill is background only: syntax colors and the selection's
+        // spans are drawn over it.
+        let sections = |text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(drawn) if drawn.galley.text() == text => {
+                        Some(drawn.galley.job.sections.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(
+            sections("  b = f(")
+                .iter()
+                .any(|section| section.format.background == theme::CURRENT_LINE)
+        );
+        assert!(
+            sections("  return b;")
+                .iter()
+                .any(|section| section.format.color == theme::SYNTAX_KEYWORD)
+        );
+        // The Listing's PC row is no longer selected and shows its fill.
+        let pc_row = text_rect(&output, |text| text == "00001001");
+        assert!(filled_at(&output, theme::LIVE_PC, pc_row.center()));
+        assert_eq!(arrows_before(&output, false, pc_row), 1);
+
+        // The session's end takes the PC marks; the wanted breakpoint stays.
+        wire.emit(Event::Ended { error: None });
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let line = |text: &str| text_rect(&output, |drawn| drawn == text);
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == theme::LIVE_PC
+        )));
+        assert_eq!(arrows_before(&output, false, line("  return b;")), 0);
+        assert_eq!(dots_before(&output, theme::BREAKPOINT, line("  a = 1;")), 1);
+        // A binary change takes everything.
+        app.clear_binary();
+        let output = frame(&context, &mut app, vec![]);
+        assert!(app.live.pc_lines().is_empty() && app.live.breakpoints.is_empty());
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Circle(circle) if circle.fill == theme::BREAKPOINT
+        )));
+    }
+
+    #[test]
+    fn graph_rows_show_the_pc_and_breakpoints_of_exact_instructions() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.tab = Tab::Graph;
+        app.select_instruction(0x1000);
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let row = |address: u64| {
+            let prefix = format!("{address:08x}  ");
+            text_rect(&output, |text| text.starts_with(&prefix))
+        };
+        // Not applied yet, so a ring: still a breakpoint mark on its row.
+        assert_eq!(dots_before(&output, theme::BREAKPOINT, row(0x1006)), 1);
+        assert_eq!(dots_before(&output, theme::BREAKPOINT, row(0x1001)), 0);
+        assert_eq!(arrows_before(&output, false, row(0x1001)), 1);
+        assert_eq!(arrows_before(&output, false, row(0x1006)), 0);
+        assert!(filled_at(&output, theme::LIVE_PC, row(0x1001).center()));
+        // The selected row keeps its own fill.
+        assert!(!filled_at(&output, theme::LIVE_PC, row(0x1000).center()));
+        assert_eq!(arrows_before(&output, false, row(0x1000)), 0);
+    }
+
+    #[test]
+    fn a_selected_caller_frame_marks_its_call_in_the_listing_only() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.tab = Tab::Stack;
+        let wire = fake_session(&mut app, Phase::Running);
+        // Stopped at 0x1000, called by the 5-byte call at 0x1001.
+        wire.emit(with_frames(
+            stopped(2, Some(0x1000), None),
+            &[
+                (RUNTIME + 0x1000, Some(0x1000), "entry"),
+                (RUNTIME + 0x1006, Some(0x1006), "entry"),
+            ],
+        ));
+        frame(&context, &mut app, vec![]);
+        assert_eq!(app.live.frame_call(), None, "frame 0 is the PC");
+        app.live_action(LiveAction::SelectFrame(0), &context);
+        assert_eq!(app.live.frame_call(), None);
+        app.live_action(LiveAction::SelectFrame(1), &context);
+        assert_eq!(app.live.frame_call(), Some((1, 0x1001)));
+        assert_eq!(app.live_hover(0x1001).as_deref(), Some("Frame 1"));
+        app.tab = Tab::Listing;
+        let output = frame(&context, &mut app, vec![]);
+        let row = |address: u64| text_rect(&output, |text| text == format!("{address:08x}"));
+        assert_eq!(arrows_before(&output, true, row(0x1001)), 1);
+        assert_eq!(arrows_before(&output, false, row(0x1001)), 0);
+        assert_eq!(arrows_before(&output, false, row(0x1000)), 1);
+        // The call is not the PC: no fill, and nothing in the decompiler.
+        assert!(!filled_at(&output, theme::LIVE_PC, row(0x1001).center()));
+        let code = text_rect(&output, |text| text == "  return b;");
+        assert_eq!(arrows_before(&output, true, code), 0);
+        // The next stop forgets the frame.
+        app.live_step();
+        wire.emit(Event::Running);
+        wire.emit(stopped(3, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        assert_eq!(app.live.frame_call(), None);
+    }
+
+    #[test]
+    fn go_to_pc_from_the_status_bar_records_history_and_shows_the_listing() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1006), None));
+        frame(&context, &mut app, vec![]);
+        assert_eq!(app.selected, Some(0x1006));
+        app.tab = Tab::Registers;
+        app.select_instruction(0x1000);
+        let history = (app.history.clone(), app.history_index);
+        let output = frame(&context, &mut app, vec![]);
+        let token = text_rect(&output, |text| text == "Stopped @ 1006");
+        frame(&context, &mut app, click_at(token.center()));
+        assert_eq!(app.selected, Some(0x1006));
+        assert_eq!(app.tab, Tab::Listing);
+        assert_ne!((app.history.clone(), app.history_index), history);
+    }
+
+    /// The breakpoint ring left visible around the PC arrow on `row`: the
+    /// dot's radius less the arrow's farthest point from its center.
+    fn ring_around_arrow(output: &egui::FullOutput, row: egui::Rect) -> f32 {
+        let on_row = |point: egui::Pos2| before(row, point);
+        let dot = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle)
+                    if circle.fill == theme::BREAKPOINT && on_row(circle.center) =>
+                {
+                    Some(*circle)
+                }
+                _ => None,
+            })
+            .expect("breakpoint dot");
+        assert!(dot.radius * 2.0 <= theme::LISTING_GUTTER);
+        let arrow = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path)
+                    if path.fill == theme::EDGE_TRUE && path.points.iter().all(|p| on_row(*p)) =>
+                {
+                    Some((path.points.clone(), path.stroke.width))
+                }
+                _ => None,
+            })
+            .expect("PC arrow");
+        // An outline reaches half its width past the points.
+        let reach = arrow
+            .0
+            .iter()
+            .map(|point| point.distance(dot.center))
+            .fold(0.0, f32::max)
+            + arrow.1 * 0.5;
+        dot.radius - reach
+    }
+
+    #[test]
+    fn a_breakpoint_on_the_pc_stays_visible_around_the_arrow() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.toggle_breakpoint_at(0x1001, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::from([(0x1001, BreakpointStatus::Set)]),
+        });
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.select_instruction(0x1000);
+        let output = frame(&context, &mut app, vec![]);
+        // At least a physical pixel and a half of red at 1.25×.
+        let visible = 1.5 / 1.25;
+        let listing = text_rect(&output, |text| text == "00001001");
+        assert!(ring_around_arrow(&output, listing) >= visible);
+        let code = text_rect(&output, |text| text == "  return b;");
+        assert!(ring_around_arrow(&output, code) >= visible);
+        app.tab = Tab::Graph;
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let graph = text_rect(&output, |text| text.starts_with("00001001  "));
+        assert!(ring_around_arrow(&output, graph) >= 1.0 / 1.25);
+    }
+
+    #[test]
+    fn a_caller_frame_arrow_follows_the_listing_shown_after_selecting_it() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let entry = app.view().unwrap().clone();
+        // `next` is shown when the Stack resolves its frames, so no
+        // decoded listing shows the caller's call yet.
+        fixture::show_view(
+            &mut app,
+            FunctionView {
+                address: 0x1040,
+                blocks: vec![BasicBlock {
+                    address: 0x1040,
+                    instructions: vec![instruction(0x1040, 1)],
+                }],
+                edges: vec![],
+                calls: vec![],
+                warnings: vec![],
+            },
+        );
+        app.tab = Tab::Stack;
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(with_frames(
+            stopped(2, None, None),
+            &[
+                (0x7fff_f7c4_5000, None, "libc"),
+                (RUNTIME + 0x1006, Some(0x1006), "entry"),
+            ],
+        ));
+        frame(&context, &mut app, vec![]);
+        app.live_action(LiveAction::SelectFrame(1), &context);
+        assert_eq!(app.live.frame_call(), None);
+        // The user opens entry by other means and looks at the Listing.
+        fixture::show_view(&mut app, entry);
+        app.tab = Tab::Listing;
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(app.live.frame_call(), Some((1, 0x1001)));
+        let row = text_rect(&output, |text| text == "00001001");
+        assert_eq!(arrows_before(&output, true, row), 1);
+    }
+
+    #[test]
+    fn the_decompiler_gutter_stays_put_when_code_scrolls_right() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        // A long line makes the code scroll horizontally.
+        let source = MARKED_SOURCE.replace("}\n", &format!("}} // {}\n", "x".repeat(600)));
+        let mappings = app.semantic.mappings.to_vec();
+        fixture::show_code(&mut app, &source, mappings, Default::default());
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.select_instruction(0x1000);
+        let output = frame(&context, &mut app, vec![]);
+        let code = text_rect(&output, |text| text == "  return b;");
+        let dot = text_rect(&output, |text| text == "  a = 1;");
+        let long = text_rect(&output, |text| text.starts_with("} // "));
+        let arrow = |output: &egui::FullOutput, row: egui::Rect| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path)
+                        if path.fill == theme::EDGE_TRUE
+                            && path
+                                .points
+                                .iter()
+                                .all(|p| (p.y - row.center().y).abs() < row.height()) =>
+                    {
+                        Some(path.points[1].x)
+                    }
+                    _ => None,
+                })
+                .expect("PC arrow")
+        };
+        let at = arrow(&output, code);
+        let pointer = egui::pos2(code.left() + 40.0, code.center().y);
+        for _ in 0..8 {
+            frame(
+                &context,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        delta: egui::vec2(-120.0, 0.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let output = frame(&context, &mut app, vec![]);
+        // The short lines scrolled out of view; rows keep their height.
+        let scrolled = text_rect(&output, |text| text.starts_with("} // "));
+        assert!(
+            scrolled.left() < long.left() - 100.0,
+            "{scrolled:?} {long:?}"
+        );
+        assert!((scrolled.top() - long.top()).abs() < 0.5);
+        // The marks stay at the visible left edge, over the scrolled code.
+        assert!((arrow(&output, code) - at).abs() < 0.5);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            // Not applied yet, so the pending ring.
+            egui::Shape::Circle(circle) if circle.stroke.color == theme::BREAKPOINT
+                && (circle.center.y - dot.center().y).abs() < dot.height()
+                && circle.center.x < at + theme::LISTING_GUTTER
+                && circle.center.x > at - theme::LISTING_GUTTER
+        )));
+    }
+
+    #[test]
+    fn decompiler_marks_follow_new_mappings_for_the_same_text() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.select_instruction(0x1000);
+        let output = frame(&context, &mut app, vec![]);
+        let line = |output: &egui::FullOutput, text: &str| {
+            filled_at(
+                output,
+                theme::LIVE_PC,
+                text_rect(output, |drawn| drawn == text).center(),
+            )
+        };
+        assert!(line(&output, "  return b;") && !line(&output, "  a = 1;"));
+        // An upgrade re-emits the same text with other mappings.
+        let revision = app.code_text_revision;
+        let at = MARKED_SOURCE.find("a = 1;").unwrap();
+        fixture::show_code(
+            &mut app,
+            MARKED_SOURCE,
+            vec![CodeMapping {
+                start: at,
+                end: at + 6,
+                addresses: vec![0x1001],
+            }],
+            Default::default(),
+        );
+        assert_eq!(app.code_text_revision, revision);
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        assert!(!line(&output, "  return b;") && line(&output, "  a = 1;"));
+    }
+
+    #[test]
+    fn a_breakpoint_removed_while_running_keeps_a_decompiler_ring_until_it_applies() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::from([(0x1006, BreakpointStatus::Set)]),
+        });
+        frame(&context, &mut app, vec![]);
+        let rings = |output: &egui::FullOutput| {
+            let row = text_rect(output, |text| text == "  a = 1;");
+            output
+                .shapes
+                .iter()
+                .filter(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) => {
+                        circle.fill == egui::Color32::TRANSPARENT
+                            && circle.stroke.color == theme::BREAKPOINT
+                            && before(row, circle.center)
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        // Removed while running: armed until the next stop applies it.
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        assert!(app.live.breakpoints.is_empty());
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(rings(&output), 1);
+        assert_eq!(
+            dots_before(
+                &output,
+                theme::BREAKPOINT,
+                text_rect(&output, |t| t == "  return b;")
+            ),
+            0
+        );
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::new(),
+        });
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let row = text_rect(&output, |text| text == "  a = 1;");
+        assert_eq!(dots_before(&output, theme::BREAKPOINT, row), 0);
+    }
+
     /// Real GDB: a listing breakpoint stops the fixture and selects the PC.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
@@ -3454,6 +4216,46 @@ mod tests {
             color_of(&output, &format!("{:#018x}", value("cs"))),
             Some(theme::TEXT)
         );
+        // The Decompiler marks the PC's lines only through the engine's own
+        // mappings: step until the PC is an instruction the engine maps.
+        settle(&mut app, "decompile", &|app| app.code.is_some());
+        let mapped = |app: &DesktopApp| {
+            app.live.pc().is_some_and(|pc| {
+                app.semantic
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.addresses.contains(&pc))
+            })
+        };
+        for _ in 0..16 {
+            if mapped(&app) {
+                break;
+            }
+            app.live
+                .update_code_marks(&app.code, &app.semantic.mappings);
+            assert!(
+                app.live.pc_lines().is_empty(),
+                "an unmapped PC marks no line"
+            );
+            keys(&mut app, key(egui::Key::F11, egui::Modifiers::NONE, false));
+            settle(&mut app, "step", &|app| {
+                app.live.phase() == Some(Phase::Stopped) || app.live.session.is_none()
+            });
+        }
+        assert!(mapped(&app), "{}", app.status);
+        let pc = app.live.pc().unwrap();
+        app.live
+            .update_code_marks(&app.code, &app.semantic.mappings);
+        let lines = app.live.pc_lines().to_vec();
+        assert!(!lines.is_empty());
+        let code = app.code.as_deref().unwrap();
+        for line in lines {
+            let (start, end) = code.lines()[line];
+            assert!(
+                (start..end).any(|byte| app.semantic.addresses_at(byte).contains(&pc)),
+                "line {line} holds no expression mapped to {pc:#x}"
+            );
+        }
         keys(&mut app, key(egui::Key::F5, egui::Modifiers::SHIFT, false));
         settle(&mut app, "end", &|app| app.live.session.is_none());
         assert!(
