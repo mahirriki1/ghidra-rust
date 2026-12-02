@@ -12003,10 +12003,8 @@ mod tests {
                 app.select_decompiled_line(0, None);
                 assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1004)));
             }
-            // As a signature edit drops the displayed function to rebuild it.
-            app.graph = None;
-            app.canvas = None;
-            app.clear_decompilation();
+            // The real invalidation a signature edit runs before rebuilding.
+            app.invalidate_signature_analysis();
             app.signature_restore_pc = Some((0x1000, old));
             let pending = Pending {
                 id: 1,
