@@ -2349,7 +2349,8 @@ impl DesktopApp {
     }
 
     /// Opens the function at `address`. `focus` is an exact instruction to
-    /// select once its graph is displayed, now or when a reply arrives.
+    /// select once its graph is displayed, now or when a reply arrives. An
+    /// explicit navigation: comments follow the selected address again.
     fn navigate_to(
         &mut self,
         address: u64,
@@ -2357,10 +2358,13 @@ impl DesktopApp {
         record: bool,
         context: &egui::Context,
     ) {
+        self.comment_origin = CommentOrigin::AddressSelection;
         self.navigate_action(address, focus, record, ScheduledAction::Ordinary, context);
     }
 
-    /// [`Self::navigate_to`] whose resulting requests carry `intent`.
+    /// [`Self::navigate_to`] whose resulting requests carry `intent`. It
+    /// keeps the comment origin, so refresh and re-resolution leave a line
+    /// owner expired rather than handing its command to the entry.
     fn navigate_action(
         &mut self,
         address: u64,
@@ -2391,10 +2395,8 @@ impl DesktopApp {
         // An explicit selection; a quiet re-resolution restores the row.
         self.program.cursor = None;
         self.selected = Some(address);
-        self.comment_origin = CommentOrigin::AddressSelection;
         self.address = format!("{address:x}");
         self.editor_address = None;
-        self.comment_draft_address = None;
         self.clear_decompilation();
         self.pending_listing_scroll = None;
         self.saved_analysis = false;
@@ -2558,7 +2560,7 @@ impl DesktopApp {
             };
             self.selected = Some(pc);
             self.address = format!("{pc:x}");
-            self.select_instruction(pc);
+            self.restore_instruction(pc);
             self.pending_listing_scroll = self.listing().position(pc);
             self.note_restore_scroll();
         }
@@ -2567,7 +2569,7 @@ impl DesktopApp {
         if let Some((caller, pc)) = self.reference_focus.take()
             && caller == address
         {
-            self.select_instruction(pc);
+            self.restore_instruction(pc);
             if let Some(row) = self.listing().position(pc) {
                 self.pending_listing_scroll = Some(row);
                 self.note_focus_scroll();
@@ -2625,9 +2627,17 @@ impl DesktopApp {
         semantics_of(&self.code)
     }
 
+    /// An explicit instruction selection; comments follow it.
     fn select_instruction(&mut self, address: u64) {
+        self.comment_origin = CommentOrigin::AddressSelection;
+        self.restore_instruction(address);
+    }
+
+    /// [`Self::select_instruction`] keeping the comment origin: restoring a
+    /// selection after a rebuild is not a new choice of comment target.
+    fn restore_instruction(&mut self, address: u64) {
         self.data_location = None;
-        self.set_selected_address(address);
+        self.update_selected_address(address);
         self.pending_comment_scroll = Some(address);
         self.semantic.select_instruction(address);
         self.pending_code_scroll =
@@ -2636,7 +2646,13 @@ impl DesktopApp {
             });
     }
 
+    /// An explicit address selection; comments follow it.
     fn set_selected_address(&mut self, address: u64) {
+        self.comment_origin = CommentOrigin::AddressSelection;
+        self.update_selected_address(address);
+    }
+
+    fn update_selected_address(&mut self, address: u64) {
         self.string_focus = None;
         self.linkage_focus = false;
         self.selected_call = None;
@@ -2651,10 +2667,15 @@ impl DesktopApp {
             self.program.cursor = None;
         }
         self.selected = Some(address);
-        self.comment_origin = CommentOrigin::AddressSelection;
         self.address = format!("{address:x}");
         self.editor_address = None;
-        self.comment_draft_address = None;
+    }
+
+    /// A primary click on a decompiler row owns the comment command, also
+    /// over a Program Listing follow still armed from an earlier cursor move.
+    fn take_line_comment_ownership(&mut self, target: Option<u64>) {
+        self.comment_origin = CommentOrigin::CodeLine(target);
+        self.program.follow = None;
     }
 
     /// A code line's comment target never survives an in-place loss or
@@ -2708,7 +2729,8 @@ impl DesktopApp {
         self.linkage_focus = false;
         self.xref_choices = None;
         self.pending_comment_scroll = None;
-        self.decompiler_rename_context = true;
+        // A row-only click names a comment line, not a rename target.
+        self.decompiler_rename_context = byte.is_some();
         let token = byte
             .and_then(|byte| self.semantics().token_at(byte))
             .map(|token| match token.kind {
@@ -2721,13 +2743,14 @@ impl DesktopApp {
             .filter(|(_, call, _)| call.is_some())
             .map(|(_, _, start)| start);
         let primary = byte.and_then(|byte| self.semantic.select_code(byte));
-        self.comment_origin = CommentOrigin::CodeLine(self.comment_rows.target_on_line(
+        let target = self.comment_rows.target_on_line(
             code_lines(&self.code),
             &self.semantic.mappings,
             line,
             byte,
             primary,
-        ));
+        );
+        self.take_line_comment_ownership(target);
         let Some(primary) = primary else {
             self.semantic.addresses.clear();
             self.semantic.ranges.clear();
@@ -2741,7 +2764,6 @@ impl DesktopApp {
         self.selected = Some(primary);
         self.address = format!("{primary:x}");
         self.editor_address = None;
-        self.comment_draft_address = None;
         self.pending_listing_scroll = self.listing().position(primary);
         if self.pending_listing_scroll.is_none() {
             self.status =
@@ -6333,7 +6355,6 @@ impl DesktopApp {
         note.label = name.into();
         self.edit_annotation(address, note);
         self.editor_address = None;
-        self.comment_draft_address = None;
         self.rebuild_filter();
         if function {
             self.clear_decompilation();
@@ -7945,6 +7966,7 @@ impl DesktopApp {
         }
         let mut navigate = None;
         let mut select_code = None;
+        let mut select_heading = false;
         let mut edit_comment = None;
         let mut select_comment = None;
         let mut menu_opened = None;
@@ -7974,10 +7996,27 @@ impl DesktopApp {
                     .max_rect(rect.with_min_x(rect.left() + 6.0))
                     .layout(egui::Layout::left_to_right(egui::Align::Center));
                 ui.scope_builder(builder, |ui| {
+                    // The whole row, under its label and pointer-only so it
+                    // is never a keyboard stop: indentation, trailing width
+                    // and empty lines still choose this line.
+                    let background = ui.interact(
+                        rect.intersect(ui.clip_rect()),
+                        ui.scope_id().with("line"),
+                        egui::Sense::CLICK,
+                    );
                     let index = match self.comment_rows.rows[display_row] {
                         CodeRow::Source(index) => index,
                         CodeRow::UnmappedHeading => {
-                            ui.colored_label(theme::WARNING, "Comments without visible code");
+                            let heading = ui.add(
+                                egui::Label::new(
+                                    RichText::new("Comments without visible code")
+                                        .color(theme::WARNING),
+                                )
+                                .selectable(false)
+                                .sense(egui::Sense::CLICK),
+                            );
+                            select_heading = heading.clicked_by(egui::PointerButton::Primary)
+                                || background.clicked_by(egui::PointerButton::Primary);
                             return;
                         }
                         CodeRow::Comment(address) => {
@@ -8012,14 +8051,6 @@ impl DesktopApp {
                     let Some(code) = self.code.as_deref() else {
                         return;
                     };
-                    // The whole row, under the label so the label keeps text
-                    // selection: indentation, trailing width and empty lines
-                    // still choose this line.
-                    let background = ui.interact(
-                        rect.intersect(ui.clip_rect()),
-                        ui.scope_id().with("line"),
-                        egui::Sense::click(),
-                    );
                     let (start, end) = code.lines()[index];
                     let line = code.text()[start..end].trim_end_matches(['\n', '\r']);
                     let visible = line
@@ -8079,9 +8110,9 @@ impl DesktopApp {
                             }
                         }
                     }
-                    if response.clicked() {
+                    if response.clicked_by(egui::PointerButton::Primary) {
                         select_code = Some((index, pointer_byte));
-                    } else if background.clicked() {
+                    } else if background.clicked_by(egui::PointerButton::Primary) {
                         select_code = Some((index, None));
                     }
                     // Egui retains context menus after the pointer leaves the row,
@@ -8119,6 +8150,8 @@ impl DesktopApp {
                 self.status =
                     "Local rename unsupported: select a verified local-variable token; refresh legacy pseudocode if needed".into();
             }
+        } else if select_heading {
+            self.take_line_comment_ownership(None);
         }
     }
 
@@ -10446,6 +10479,11 @@ impl DesktopApp {
         egui::CentralPanel::default()
             .frame(theme::view_frame())
             .show(ui, |ui| self.main_panel(ui));
+        // A draft belongs to one comment target, also when that target
+        // changes while the editor is hidden.
+        if !self.annotations_open && self.comment_draft_address != self.current_comment_address() {
+            self.comment_draft_address = None;
+        }
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
             .open(&mut annotations_open)
@@ -11953,11 +11991,22 @@ mod tests {
 
     #[test]
     fn refreshed_signature_selection_requires_an_instruction_in_the_fresh_graph() {
-        for (old, expected) in [(0x1004, 0x1004), (0x1010, 0x1000)] {
+        for ((old, expected), line) in [(0x1004, 0x1004), (0x1010, 0x1000)]
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let mut app = semantic_app();
             app.auto_decompile = false;
             let view = app.view().unwrap().clone();
-            app.selected = Some(old);
+            app.select_instruction(old);
+            if line {
+                app.select_decompiled_line(0, None);
+                assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1004)));
+            }
+            // As a signature edit drops the displayed function to rebuild it.
+            app.graph = None;
+            app.canvas = None;
+            app.clear_decompilation();
             app.signature_restore_pc = Some((0x1000, old));
             let pending = Pending {
                 id: 1,
@@ -11973,6 +12022,10 @@ mod tests {
             app.settle_graph();
             assert_eq!(app.selected, Some(expected));
             assert!(app.signature_restore_pc.is_none());
+            // Restoring the machine selection never revives a line's command.
+            assert_eq!(app.current_comment_address(), (!line).then_some(expected));
+            app.begin_comment_edit();
+            assert_eq!(app.focus_comment, !line);
         }
     }
 
@@ -15433,12 +15486,12 @@ mod tests {
         comments
     }
 
-    fn comment_at(app: &DesktopApp, address: u64) -> Option<String> {
+    pub(super) fn comment_at(app: &DesktopApp, address: u64) -> Option<String> {
         let note = app.session.as_ref()?.annotations.get(&address)?;
         Some(note.comment.clone())
     }
 
-    fn text_rect(output: &egui::FullOutput, needle: &str) -> egui::Rect {
+    pub(super) fn text_rect(output: &egui::FullOutput, needle: &str) -> egui::Rect {
         output
             .shapes
             .iter()
@@ -15451,22 +15504,32 @@ mod tests {
             .expect("rendered target text")
     }
 
-    /// Whole-window frames with advancing time, so successive clicks are
-    /// never double clicks.
-    struct DesktopFrames {
-        context: egui::Context,
-        time: f64,
+    /// Whole-window frames with advancing time (`step` seconds per frame,
+    /// by default long enough that successive clicks are never double
+    /// clicks).
+    pub(super) struct DesktopFrames {
+        pub(super) context: egui::Context,
+        pub(super) time: f64,
+        pub(super) step: f64,
     }
 
     impl DesktopFrames {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let context = egui::Context::default();
             theme::install(&context);
-            Self { context, time: 0.0 }
+            Self {
+                context,
+                time: 0.0,
+                step: 1.0,
+            }
         }
 
-        fn run(&mut self, app: &mut DesktopApp, events: Vec<egui::Event>) -> egui::FullOutput {
-            self.time += 1.0;
+        pub(super) fn run(
+            &mut self,
+            app: &mut DesktopApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            self.time += self.step;
             let mut output = self.context.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -15483,12 +15546,20 @@ mod tests {
             output
         }
 
-        fn click(&mut self, app: &mut DesktopApp, point: egui::Pos2) {
+        pub(super) fn click(&mut self, app: &mut DesktopApp, point: egui::Pos2) {
             self.run(app, pointer_events(point));
         }
 
+        /// Two clicks 0.1 s apart.
+        fn double_click(&mut self, app: &mut DesktopApp, point: egui::Pos2) {
+            let step = std::mem::replace(&mut self.step, 0.1);
+            self.click(app, point);
+            self.click(app, point);
+            self.step = step;
+        }
+
         /// A press and release, so the next press is not a repeat.
-        fn key(&mut self, app: &mut DesktopApp, key: egui::Key) {
+        pub(super) fn key(&mut self, app: &mut DesktopApp, key: egui::Key) {
             self.run(app, vec![key_event(key, egui::Modifiers::NONE)]);
             let release = egui::Event::Key {
                 key,
@@ -15500,18 +15571,28 @@ mod tests {
             self.run(app, vec![release]);
         }
 
+        /// Chooses `item` from the menu bar's `menu`.
+        pub(super) fn menu(&mut self, app: &mut DesktopApp, menu: &str, item: &str) {
+            let output = self.run(app, vec![]);
+            self.click(app, exact_text(&output, menu)[0]);
+            let output = self.run(app, vec![]);
+            self.click(app, exact_text(&output, item)[0]);
+        }
+
         /// Edit → Edit comment….
-        fn edit_menu_comment(&mut self, app: &mut DesktopApp) {
-            let output = self.run(app, vec![]);
-            self.click(app, exact_text(&output, "Edit")[0]);
-            let output = self.run(app, vec![]);
-            self.click(app, exact_text(&output, "Edit comment…")[0]);
+        pub(super) fn edit_menu_comment(&mut self, app: &mut DesktopApp) {
+            self.menu(app, "Edit", "Edit comment…");
+        }
+
+        /// Types into the focused comment field without applying it.
+        pub(super) fn type_draft(&mut self, app: &mut DesktopApp, text: &str) {
+            self.run(app, vec![]);
+            self.run(app, vec![egui::Event::Text(text.into())]);
         }
 
         /// Types into the focused comment field and applies it.
-        fn type_and_apply(&mut self, app: &mut DesktopApp, text: &str) {
-            self.run(app, vec![]);
-            self.run(app, vec![egui::Event::Text(text.into())]);
+        pub(super) fn type_and_apply(&mut self, app: &mut DesktopApp, text: &str) {
+            self.type_draft(app, text);
             let output = self.run(app, vec![]);
             self.click(app, exact_text(&output, "Apply comment")[0]);
         }
@@ -15673,6 +15754,386 @@ mod tests {
             comment_at(&app, 0x1000)
                 .is_some_and(|note| note.contains("entry note") && note.contains("kept"))
         );
+    }
+
+    fn notes(app: &DesktopApp) -> Vec<(u64, String)> {
+        app.session.as_ref().map_or_else(Vec::new, |session| {
+            session
+                .annotations
+                .iter()
+                .map(|(address, note)| (*address, note.comment.clone()))
+                .collect()
+        })
+    }
+
+    /// Both comment commands report a line miss, open no editable field and
+    /// change no note.
+    pub(super) fn assert_line_miss(frames: &mut DesktopFrames, app: &mut DesktopApp, case: &str) {
+        let before = notes(app);
+        for menu in [false, true] {
+            app.status.clear();
+            if menu {
+                frames.edit_menu_comment(app);
+            } else {
+                frames.key(app, egui::Key::Semicolon);
+            }
+            assert_eq!(
+                app.status, "No comment address on this line.",
+                "{case} {menu}"
+            );
+            assert!(!app.focus_comment, "{case} {menu}");
+            let output = frames.run(app, vec![]);
+            assert!(
+                exact_text(&output, "Apply comment").is_empty(),
+                "{case} {menu}"
+            );
+        }
+        assert_eq!(notes(app), before, "{case}");
+    }
+
+    /// The live request `app` would send for `request` now.
+    fn live_pending(app: &DesktopApp, request: Request) -> Pending {
+        Pending {
+            id: 1,
+            request,
+            started: Instant::now(),
+            selection: app.selection_generation,
+            revision: app.revision,
+            byte_origin: (app.selected, app.tab),
+            bytes: None,
+            result: None,
+        }
+    }
+
+    /// Delivers the multiline fixture's graph and pseudocode as fresh replies.
+    fn deliver_multiline(app: &mut DesktopApp, view: &FunctionView, mappings: &[CodeMapping]) {
+        let context = egui::Context::default();
+        let pending = live_pending(app, Request::Graph { address: 0x1000 });
+        let view = view.clone();
+        app.receive(pending, Response::Graph { view }, &context);
+        app.settle_graph();
+        assert!(app.view().is_some());
+        let pending = live_pending(app, Request::Decompile { address: 0x1000 });
+        app.receive(
+            pending,
+            Response::Decompiled {
+                address: 0x1000,
+                text: MULTILINE_SOURCE.into(),
+                mappings: mappings.to_vec(),
+                semantics: Default::default(),
+            },
+            &context,
+        );
+        assert_eq!(app.decompiled(), MULTILINE_SOURCE);
+    }
+
+    #[test]
+    fn refresh_function_never_returns_a_line_comment_command_to_the_entry() {
+        for case in ["blank", "statement"] {
+            let mut frames = DesktopFrames::new();
+            let mut app = multiline_comment_app(true);
+            let view = app.view().unwrap().clone();
+            let mappings = app.semantic.mappings.to_vec();
+            app.edit_annotation(
+                0x1000,
+                Annotation {
+                    comment: "entry note".into(),
+                    ..Default::default()
+                },
+            );
+            let output = frames.run(&mut app, vec![]);
+            let point = if case == "blank" {
+                let above = text_rect(&output, "  }");
+                let below = exact_text(&output, "}")[0];
+                egui::pos2(below.x, (above.center().y + below.y) / 2.0)
+            } else {
+                text_position(&output, "    café = café", 1)
+            };
+            frames.click(&mut app, point);
+            let target = (case == "statement").then_some(0x1008);
+            assert_eq!(
+                app.comment_origin,
+                CommentOrigin::CodeLine(target),
+                "{case}"
+            );
+            assert_eq!(app.selected, Some(0x1000));
+
+            frames.menu(&mut app, "Analysis", "Refresh function");
+            assert!(app.view().is_none() && app.code.is_none(), "{case}");
+            assert_eq!(app.selected, Some(0x1000));
+            assert_line_miss(&mut frames, &mut app, case);
+            deliver_multiline(&mut app, &view, &mappings);
+            assert_eq!(app.selected, Some(0x1000));
+            assert_line_miss(&mut frames, &mut app, case);
+            assert_eq!(comment_at(&app, 0x1000).as_deref(), Some("entry note"));
+
+            // Explicitly selecting the same address edits it again.
+            app.select_instruction(0x1000);
+            frames.key(&mut app, egui::Key::Semicolon);
+            frames.run(&mut app, vec![]);
+            assert_eq!(app.comment_edit, "entry note", "{case}");
+
+            // An address-owned refresh keeps editing the selection.
+            app.select_instruction(0x1008);
+            frames.menu(&mut app, "Analysis", "Refresh function");
+            deliver_multiline(&mut app, &view, &mappings);
+            assert_eq!(app.comment_origin, CommentOrigin::AddressSelection);
+            assert_eq!(app.current_comment_address(), Some(0x1000));
+
+            // Back returns to an explicit address after a line miss.
+            app.navigate_location(0x100c, Some(0x1000), true, &frames.context.clone());
+            let output = frames.run(&mut app, vec![]);
+            frames.click(&mut app, exact_text(&output, "}")[0]);
+            assert_eq!(app.comment_origin, CommentOrigin::CodeLine(None));
+            frames.run(
+                &mut app,
+                vec![key_event(egui::Key::ArrowLeft, egui::Modifiers::ALT)],
+            );
+            assert_eq!(app.comment_origin, CommentOrigin::AddressSelection);
+            assert_eq!(app.selected, Some(0x1000));
+            frames.run(&mut app, vec![]);
+            frames.key(&mut app, egui::Key::Semicolon);
+            frames.run(&mut app, vec![]);
+            assert_eq!(app.comment_edit, "entry note", "{case}");
+        }
+    }
+
+    #[test]
+    fn same_target_click_keeps_an_unapplied_comment_draft() {
+        let mut frames = DesktopFrames::new();
+        let mut app = multiline_comment_app(true);
+        for (address, comment) in [(0x1000, "entry note"), (0x1004, "earlier note")] {
+            app.edit_annotation(
+                address,
+                Annotation {
+                    comment: comment.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "    café = café", 1));
+        assert_eq!(app.selected, Some(0x1000));
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
+        frames.key(&mut app, egui::Key::Semicolon);
+        frames.type_draft(&mut app, "unapplied draft");
+        assert_eq!(app.comment_edit, "unapplied draft");
+
+        // A mapped character of the same statement moves the machine
+        // selection, not the comment destination or its draft.
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "    café = café", 5));
+        assert_eq!(app.selected, Some(0x1008));
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
+        let output = frames.run(&mut app, vec![]);
+        assert_eq!(app.comment_edit, "unapplied draft");
+        frames.click(&mut app, exact_text(&output, "Apply comment")[0]);
+        assert_eq!(comment_at(&app, 0x1008).as_deref(), Some("unapplied draft"));
+        assert_eq!(comment_at(&app, 0x1000).as_deref(), Some("entry note"));
+
+        // Another target loads its own saved text.
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "  if (café)", 1));
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1004)));
+        frames.run(&mut app, vec![]);
+        assert_eq!(app.comment_edit, "earlier note");
+
+        // A target change while the editor is hidden still ends the draft.
+        frames.key(&mut app, egui::Key::Semicolon);
+        frames.type_draft(&mut app, " hidden");
+        assert_eq!(app.comment_edit, "earlier note hidden");
+        app.annotations_open = false;
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "    café = café", 1));
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "  if (café)", 1));
+        frames.key(&mut app, egui::Key::Semicolon);
+        frames.run(&mut app, vec![]);
+        assert_eq!(app.comment_edit, "earlier note");
+    }
+
+    #[test]
+    fn source_row_backgrounds_are_pointer_only() {
+        let context = egui::Context::default();
+        theme::install(&context);
+        let mut app = multiline_comment_app(true);
+        // Returns the output and the ids of the controls around the pane.
+        let frame = |app: &mut DesktopApp, events: Vec<egui::Event>, time: f64| {
+            let mut ids = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let before = ui.button("before");
+                    ui.allocate_ui(egui::vec2(880.0, 500.0), |ui| app.side_panel(ui));
+                    let after = ui.button("after");
+                    if time == 1.0 {
+                        before.request_focus();
+                    }
+                    ids = Some((before.id, after.id));
+                },
+            );
+            output.textures_delta.clear();
+            (output, ids.unwrap())
+        };
+        let (output, (before, after)) = frame(&mut app, vec![], 1.0);
+        let rows =
+            text_rect(&output, "int entry(void)").union(text_rect(&output, "    return café + 1;"));
+        assert!(text_rect(&output, "  int café = 1;").intersects(rows));
+        assert_eq!(context.memory(|memory| memory.focused()), Some(before));
+        // Tab passes the header controls, then leaves the pane in one step.
+        let mut visited = Vec::new();
+        for step in 0..40 {
+            frame(
+                &mut app,
+                vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                2.0 + f64::from(step),
+            );
+            let focused = context.memory(|memory| memory.focused()).unwrap();
+            if focused == after {
+                break;
+            }
+            let rect = context.read_response(focused).unwrap().rect;
+            assert!(
+                rect.bottom() <= rows.top(),
+                "a source row took focus at {rect:?}"
+            );
+            visited.push(focused);
+        }
+        assert_eq!(context.memory(|memory| memory.focused()), Some(after));
+        assert!(!visited.is_empty(), "the header controls stay reachable");
+
+        // A pointer click on unused width chooses the line and leaves Space
+        // to switch the Listing to the Graph.
+        let mut frames = DesktopFrames::new();
+        let mut app = multiline_comment_app(true);
+        app.tab = Tab::Listing;
+        let output = frames.run(&mut app, vec![]);
+        let row = text_rect(&output, "    café = café");
+        frames.click(&mut app, egui::pos2(row.right() + 40.0, row.center().y));
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
+        assert!(frames.context.memory(|memory| memory.focused()).is_none());
+        frames.key(&mut app, egui::Key::Space);
+        assert_eq!(app.tab, Tab::Graph);
+    }
+
+    #[test]
+    fn unmapped_comments_heading_clears_the_line_target() {
+        let mut frames = DesktopFrames::new();
+        let mut app = multiline_comment_app(true);
+        push_instruction(
+            &mut app,
+            Instruction {
+                address: 0x1010,
+                bytes: vec![0x90],
+                mnemonic: "nop".into(),
+                operands: String::new(),
+            },
+        );
+        app.comment_rows_key = None;
+        for (address, comment) in [(0x1000, "entry note"), (0x1010, "orphan note")] {
+            app.edit_annotation(
+                address,
+                Annotation {
+                    comment: comment.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        // An annotatable line with an open draft.
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "    café = café", 1));
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
+        frames.key(&mut app, egui::Key::Semicolon);
+        frames.type_draft(&mut app, "line draft");
+
+        let output = frames.run(&mut app, vec![]);
+        let heading = exact_text(&output, "Comments without visible code");
+        assert_eq!(heading.len(), 1);
+        frames.click(&mut app, heading[0]);
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(None));
+        assert_eq!(app.selected, Some(0x1000));
+        assert_line_miss(&mut frames, &mut app, "heading");
+        assert_eq!(comment_at(&app, 0x1008), None);
+
+        // The comment beneath still selects and edits its own address.
+        let output = frames.run(&mut app, vec![]);
+        let note = text_rect(&output, "orphan note").center();
+        frames.click(&mut app, note);
+        assert_eq!(app.selected, Some(0x1010));
+        assert_eq!(app.comment_origin, CommentOrigin::AddressSelection);
+        frames.double_click(&mut app, note);
+        frames.run(&mut app, vec![]);
+        assert_eq!(app.current_comment_address(), Some(0x1010));
+        assert_eq!(app.comment_edit, "orphan note");
+        assert!(app.annotations_open);
+    }
+
+    #[test]
+    fn row_only_clicks_leave_l_on_the_selected_address() {
+        let mut frames = DesktopFrames::new();
+        let mut app = multiline_comment_app(true);
+        let rename_target = |app: &DesktopApp| match app.browser_dialog.as_ref().map(|d| &d.kind) {
+            Some(BrowserDialogKind::Rename { address, .. }) => Some(*address),
+            _ => None,
+        };
+        let beside = |frames: &mut DesktopFrames, app: &mut DesktopApp| {
+            let output = frames.run(app, vec![]);
+            let row = text_rect(&output, "    café = café");
+            frames.click(app, egui::pos2(row.right() + 40.0, row.center().y));
+            assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
+            assert!(!app.decompiler_rename_context && app.selected_local.is_none());
+        };
+
+        // Selected in the Listing; a click beside a statement keeps L there.
+        app.select_instruction(0x1000);
+        beside(&mut frames, &mut app);
+        frames.key(&mut app, egui::Key::L);
+        assert_eq!(rename_target(&app), Some(0x1000));
+        frames.key(&mut app, egui::Key::Escape);
+        assert!(app.browser_dialog.is_none());
+        frames.key(&mut app, egui::Key::Semicolon);
+        let output = frames.run(&mut app, vec![]);
+        assert_eq!(exact_text(&output, "Comment at 0x1008").len(), 1);
+        app.annotations_open = false;
+
+        // A verified local chosen earlier is not renamed by a row click.
+        let identity = LocalIdentity {
+            function: 0x1000,
+            engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+            storage: crate::semantic::LocalStorage::Register,
+            offset: 0,
+            size: 4,
+            verification: "a".repeat(64),
+        };
+        let byte = MULTILINE_SOURCE.find("café").unwrap();
+        edit_semantics(&mut app, |semantics| {
+            semantics.locals.push(crate::semantic::LocalVariable {
+                identity: identity.clone(),
+                name: "café".into(),
+                signature_parameter: None,
+            });
+            semantics.tokens.push(crate::semantic::SemanticToken {
+                start: byte,
+                end: byte + "café".len(),
+                kind: TokenKind::Local { local: Some(0) },
+            });
+        });
+        app.comment_rows_key = None;
+        let output = frames.run(&mut app, vec![]);
+        frames.click(&mut app, text_position(&output, "  int café", 7));
+        assert_eq!(app.selected_local, Some(0));
+        assert_eq!(app.selected, Some(0x1000));
+        beside(&mut frames, &mut app);
+        frames.key(&mut app, egui::Key::L);
+        assert_eq!(rename_target(&app), Some(0x1000));
     }
 
     #[test]
@@ -20195,7 +20656,7 @@ mod tests {
     }
 
     /// Centers of every galley whose whole text is `text`, top to bottom.
-    fn exact_text(output: &egui::FullOutput, text: &str) -> Vec<egui::Pos2> {
+    pub(super) fn exact_text(output: &egui::FullOutput, text: &str) -> Vec<egui::Pos2> {
         let mut found: Vec<egui::Pos2> = output
             .shapes
             .iter()
