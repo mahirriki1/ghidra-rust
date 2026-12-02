@@ -87,6 +87,9 @@ pub(super) struct LiveDebug {
     stop: Option<Box<Snapshot>>,
     /// How the last session's target ended, until a new session or binary.
     exit: Option<String>,
+    /// The status message the debugger last set, retired by the next
+    /// session or stop unless something else replaced it.
+    note: Option<String>,
 }
 
 impl LiveDebug {
@@ -435,11 +438,12 @@ impl DesktopApp {
         let sha256 = info.sha256.clone();
         match Controller::launch(launch) {
             Ok(controller) => self.adopt_live_port(Box::new(controller), sha256, run),
-            Err(error) => self.status = crop(&error.to_string(), 1024),
+            Err(error) => self.live_note(crop(&error.to_string(), 1024)),
         }
     }
 
     fn adopt_live_port(&mut self, port: Box<dyn SessionPort>, sha256: String, run: bool) {
+        self.retire_live_note();
         let live = &mut self.live;
         live.generation = self.generation;
         live.breakpoint_status.clear();
@@ -451,6 +455,25 @@ impl DesktopApp {
             port,
             phase: Phase::Launching { run },
         });
+    }
+
+    /// Shows a debugger message in the status bar.
+    fn live_note(&mut self, text: String) {
+        self.status = text.clone();
+        self.live.note = Some(text);
+    }
+
+    /// Replaces a debugger message that is still the status, such as an
+    /// earlier exit, once a new session starts or the target stops.
+    fn retire_live_note(&mut self) {
+        if self
+            .live
+            .note
+            .take()
+            .is_some_and(|note| note == self.status)
+        {
+            self.status = "Ready".into();
+        }
     }
 
     /// Drains the session's events. Only the last stop of the batch is
@@ -521,7 +544,9 @@ impl DesktopApp {
         let Some(session) = &mut live.session else {
             return false;
         };
-        match event {
+        let mut note = None;
+        let mut stopped = false;
+        let follow = match event {
             Event::Stopped(snapshot) => {
                 // A run launch resumes past its loader stop by itself.
                 let loader = matches!(session.phase, Phase::Launching { run: true })
@@ -530,6 +555,7 @@ impl DesktopApp {
                     session.phase = Phase::Stopped;
                 }
                 live.stop = Some(snapshot);
+                stopped = !loader;
                 !loader
             }
             Event::Running => {
@@ -555,12 +581,12 @@ impl DesktopApp {
                     Phase::Launching { .. } if live.stop.is_some() => Phase::Stopped,
                     phase => phase,
                 };
-                self.status = crop(&message, 1024);
+                note = Some(crop(&message, 1024));
                 false
             }
             Event::Exited { code, signal } => {
                 let text = exit_text(code, signal);
-                self.status = text.clone();
+                note = Some(text.clone());
                 live.exit = Some(text);
                 live.stop = None;
                 session.phase = Phase::Stopping;
@@ -570,14 +596,21 @@ impl DesktopApp {
                 live.session = None;
                 live.stop = None;
                 live.breakpoint_status.clear();
-                match error {
-                    Some(error) => self.status = crop(&error, 1024),
-                    None if live.exit.is_none() => self.status = "Debug session ended".into(),
-                    None => {}
-                }
+                note = match error {
+                    Some(error) => Some(crop(&error, 1024)),
+                    None if live.exit.is_none() => Some("Debug session ended".into()),
+                    None => None,
+                };
                 false
             }
+        };
+        if stopped {
+            self.retire_live_note();
         }
+        if let Some(note) = note {
+            self.live_note(note);
+        }
+        follow
     }
 
     /// The function whose decoded listing exactly contains `pc`, from the
@@ -1737,6 +1770,293 @@ mod tests {
         assert_eq!(app.status, "Binary closed · Debug session ended");
         app.clear_binary();
         assert_eq!(app.status, "Binary closed");
+    }
+
+    #[test]
+    fn a_new_session_or_stop_retires_the_previous_debugger_message() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = egui::Context::default();
+        let mut app = debuggable();
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(Event::Exited {
+            code: Some(19),
+            signal: None,
+        });
+        wire.emit(Event::Ended { error: None });
+        app.poll_live_debug(&context);
+        assert_eq!(app.status, "Exited 19");
+        // A new session retires it, and its stop shows only in the token.
+        let wire = fake_session(&mut app, Phase::Running);
+        assert_eq!(app.status, "Ready");
+        wire.emit(Event::Refused {
+            message: "The target is already running".into(),
+        });
+        app.poll_live_debug(&context);
+        assert_eq!(app.status, "The target is already running");
+        wire.emit(stopped(2, Some(0x1006), None));
+        app.poll_live_debug(&context);
+        assert_eq!(app.status, "Ready");
+        // A message set by something else stays.
+        app.live_step();
+        wire.emit(Event::Refused {
+            message: "nope".into(),
+        });
+        app.poll_live_debug(&context);
+        app.status = "Binary loaded".into();
+        app.live_run(&context);
+        wire.emit(Event::Running);
+        wire.emit(stopped(3, Some(0x1006), None));
+        app.poll_live_debug(&context);
+        assert_eq!(app.status, "Binary loaded");
+    }
+
+    /// Real worker, GDB and in-app chooser, driven only through `draw` with
+    /// real input: the native G7b and G11 sequences.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn debug_keys_keep_working_after_an_exit_and_after_a_chooser_reopen() {
+        use super::super::Intent;
+        use std::time::Instant;
+        if !std::path::Path::new(crate::debugger::GDB_PATH).exists() {
+            eprintln!("skipping: {} is not installed", crate::debugger::GDB_PATH);
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("fixture");
+        assert!(
+            std::process::Command::new("cc")
+                .args([
+                    "-O0",
+                    "-g",
+                    "-fPIE",
+                    "-pie",
+                    "tests/fixtures/debugger.c",
+                    "-o"
+                ])
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let none = egui::Modifiers::NONE;
+        let context = scaled_context();
+        let mut app = DesktopApp::empty(None);
+        let tap = |key: egui::Key, modifiers: egui::Modifiers| {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+            ]
+        };
+        let settle = |app: &mut DesktopApp, step: &str, done: &dyn Fn(&DesktopApp) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let output = frame(&context, app, vec![]);
+                if done(app) {
+                    return output;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{step} did not settle: {} phase={:?} dialog={:?} selected={:?} view={:?}",
+                    app.status,
+                    app.live.phase(),
+                    app.browser_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.text.clone()),
+                    app.selected,
+                    app.view().map(|view| view.address)
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let opened = |app: &DesktopApp| {
+            app.info.is_some()
+                && app.opening.is_none()
+                && app.file_job.is_none()
+                && app.analyze_prompt.is_some()
+        };
+        // The row of `address` in the Listing, not its function header.
+        let row = |output: &egui::FullOutput, address: u64| {
+            let label = format!("{address:08x}");
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap_or_else(|| panic!("row {label} is not shown"))
+        };
+
+        app.request_intent(Intent::OpenPath(binary.clone()), &context);
+        settle(&mut app, "open", &opened);
+        app.analyze_prompt = None;
+        // The closed modal stays egui's top modal layer for one frame.
+        frame(&context, &mut app, vec![]);
+        let point = app
+            .info
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .find(|function| function.name == "debug_point")
+            .unwrap()
+            .address;
+        // G, type the name, Enter.
+        frame(&context, &mut app, tap(egui::Key::G, none));
+        assert!(app.browser_dialog.is_some(), "G opens Go To");
+        frame(&context, &mut app, vec![]);
+        frame(
+            &context,
+            &mut app,
+            vec![egui::Event::Text("debug_point".into())],
+        );
+        frame(&context, &mut app, tap(egui::Key::Enter, none));
+        let output = settle(&mut app, "go to", &|app| {
+            app.browser_dialog.is_none()
+                && app.selected == Some(point)
+                && app.view().is_some_and(|view| view.address == point)
+        });
+        // G7b: F5 with no breakpoints, confirm, run to the exit.
+        frame(
+            &context,
+            &mut app,
+            crate::app::tests::pointer_events(row(&output, point)),
+        );
+        frame(&context, &mut app, tap(egui::Key::F5, none));
+        assert!(app.live.prompt.is_some(), "F5 asks to run: {}", app.status);
+        // A modal paints from its second frame.
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let run = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Run" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("Run button");
+        frame(&context, &mut app, crate::app::tests::pointer_events(run));
+        let output = settle(&mut app, "exit", &|app| {
+            app.live.exit.is_some() && app.live.session.is_none()
+        });
+        assert_eq!(app.live.exit.as_deref(), Some("Exited 19"));
+        assert!(app.live.session.is_none());
+        // Click the row and press F9, then F5: both still respond.
+        frame(
+            &context,
+            &mut app,
+            crate::app::tests::pointer_events(row(&output, point)),
+        );
+        frame(&context, &mut app, tap(egui::Key::F9, none));
+        assert!(app.live.breakpoints.contains(&point), "F9: {}", app.status);
+        frame(&context, &mut app, tap(egui::Key::F5, none));
+        assert!(
+            app.live.session.is_some(),
+            "F5 after the exit: {}",
+            app.status
+        );
+        settle(&mut app, "stop", &|app| app.live.pc() == Some(point));
+        // A new stop replaces the earlier exit message.
+        assert_ne!(app.status, "Exited 19");
+        frame(
+            &context,
+            &mut app,
+            tap(egui::Key::F5, egui::Modifiers::SHIFT),
+        );
+        settle(&mut app, "end", &|app| app.live.session.is_none());
+
+        // G11: close, reopen through the in-app chooser, click a row, F5.
+        app.request_intent(Intent::Close, &context);
+        assert!(app.info.is_none() && app.live.breakpoints.is_empty());
+        app.request_intent(Intent::OpenDialog, &context);
+        settle(&mut app, "chooser", &|app| app.file_dialogs.is_open());
+        // Ctrl+L, type the fixture's folder, Enter, then double-click it.
+        frame(&context, &mut app, vec![]);
+        frame(
+            &context,
+            &mut app,
+            tap(egui::Key::L, egui::Modifiers::COMMAND),
+        );
+        frame(&context, &mut app, vec![]);
+        frame(
+            &context,
+            &mut app,
+            vec![egui::Event::Text(
+                directory.path().to_string_lossy().into_owned(),
+            )],
+        );
+        frame(&context, &mut app, tap(egui::Key::Enter, none));
+        let mut name = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while name.is_none() {
+            let output = frame(&context, &mut app, vec![]);
+            assert!(
+                Instant::now() < deadline,
+                "the chooser lists the fixture: {:?}",
+                crate::app::tests::rendered_text(&output)
+            );
+            name = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "fixture" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                _ => None,
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let name = name.unwrap();
+        frame(&context, &mut app, crate::app::tests::pointer_events(name));
+        frame(&context, &mut app, crate::app::tests::pointer_events(name));
+        settle(&mut app, "reopen", &opened);
+        app.analyze_prompt = None;
+        frame(&context, &mut app, vec![]);
+        let output = settle(&mut app, "reopened view", &|app| app.view().is_some());
+        let shown = app.selected.unwrap();
+        frame(
+            &context,
+            &mut app,
+            crate::app::tests::pointer_events(row(&output, shown)),
+        );
+        assert!(
+            !context.egui_wants_keyboard_input(),
+            "focus after the chooser"
+        );
+        frame(&context, &mut app, tap(egui::Key::F9, none));
+        assert!(app.live.breakpoints.contains(&shown), "F9 after reopen");
+        frame(&context, &mut app, tap(egui::Key::F5, none));
+        assert!(app.live.prompt.is_some(), "F5 after reopen: {}", app.status);
+        // Run, then Shift+F5 ends the stopped session.
+        app.live.prompt = None;
+        app.live.trusted = Some((app.generation, app.info.as_ref().unwrap().sha256.clone()));
+        frame(&context, &mut app, tap(egui::Key::F5, none));
+        settle(&mut app, "reopen stop", &|app| {
+            app.live.phase() == Some(Phase::Stopped) || app.live.session.is_none()
+        });
+        assert!(app.live.session.is_some(), "{}", app.status);
+        frame(
+            &context,
+            &mut app,
+            tap(egui::Key::F5, egui::Modifiers::SHIFT),
+        );
+        settle(&mut app, "reopen end", &|app| app.live.session.is_none());
     }
 
     /// Real GDB: a listing breakpoint stops the fixture and selects the PC.
