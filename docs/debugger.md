@@ -242,14 +242,18 @@ debugger.
 ### Run untrusted programs in a disposable VM
 
 The desktop cannot yet debug a program inside a VM from the host. Until
-remote debugging ships, run the whole desktop inside the VM:
+remote debugging ships, run the whole desktop inside the VM. Live debugging
+currently needs Linux x86-64, so the VM must be a Linux x86-64 guest, even
+when your host runs Windows.
 
 1. Prepare a VM you can throw away. Install the desktop and GDB in it, and
    copy the executable in before you isolate the VM.
 2. Turn off shared folders, the shared clipboard, drag and drop, and drive
-   or USB redirection, so the program cannot reach the host.
-3. Turn off external networking. If the program needs a network, simulate
-   it on an isolated network inside the lab.
+   or USB redirection. These are the most direct paths to your host files.
+3. Remove the VM's network adapter, or attach it to an isolated network with
+   no route to the host or the internet. NAT and host-only networks still
+   reach services on the host. If the program needs a network, simulate it
+   inside that isolated network.
 4. Take a snapshot immediately before you start the program.
 5. Debug inside the VM. When you finish, power the VM off and revert it to
    the snapshot.

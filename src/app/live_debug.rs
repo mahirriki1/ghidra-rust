@@ -1334,8 +1334,13 @@ impl DesktopApp {
         let mut run = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("live-debug-trust")).show(context, |ui| {
-            // Never wider than the window, so the warning wraps to fit.
-            ui.set_max_width(ui.available_width().min(520.0));
+            // Follow the current window every frame: egui keeps a modal's
+            // first measured size, so `available_width` would pin it.
+            ui.set_max_width(
+                520.0_f32
+                    .min(context.content_rect().width() - 48.0)
+                    .max(0.0),
+            );
             ui.heading("Run program");
             ui.add(egui::Label::new(RichText::new(crop(&name, 120)).monospace()).truncate())
                 .on_hover_text(path.to_string_lossy());
@@ -2255,28 +2260,42 @@ mod tests {
         }
         let context = scaled_context();
         let mut app = debuggable();
-        let width = 320.0;
-        sized_frame(&context, &mut app, vec![], width);
-        app.live_start(true, &context);
-        sized_frame(&context, &mut app, vec![], width);
-        let output = sized_frame(&context, &mut app, vec![], width);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
-        let rect = |wanted: &str| {
-            output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == wanted => {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{wanted} is painted"))
-        };
-        for wanted in [RUN_WARNING, "Run", "Cancel"] {
-            let shown = rect(wanted);
-            assert!(screen.contains_rect(shown), "{wanted} at {shown:?}");
+        // Reopen at changing widths: the prompt must follow the window both
+        // ways, not keep the size of its first showing.
+        let mut warning_widths = Vec::new();
+        for width in [1400.0, 320.0, 1400.0] {
+            sized_frame(&context, &mut app, vec![], width);
+            app.live_start(true, &context);
+            sized_frame(&context, &mut app, vec![], width);
+            let output = sized_frame(&context, &mut app, vec![], width);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+            let rect = |wanted: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == wanted => {
+                            Some(text.galley.rect.translate(text.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{wanted} is painted at {width}"))
+            };
+            for wanted in [RUN_WARNING, "Run", "Cancel"] {
+                let shown = rect(wanted);
+                assert!(
+                    screen.contains_rect(shown),
+                    "{wanted} at {shown:?} in {width}"
+                );
+            }
+            warning_widths.push(rect(RUN_WARNING).width());
+            app.live.prompt = None;
+            sized_frame(&context, &mut app, vec![], width);
         }
+        assert!(
+            warning_widths[2] > warning_widths[1],
+            "the prompt widens again: {warning_widths:?}"
+        );
     }
 
     #[test]
