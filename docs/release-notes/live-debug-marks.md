@@ -6,8 +6,9 @@
 - Show breakpoints in the Decompiler gutter, on the lines the engine maps
   their instructions to, and in the Function Graph's instruction rows, with
   the same set, pending and failed marks as the Listing. Debuggable binaries
-  reserve the Decompiler gutter, so code does not shift when a session starts
-  or ends.
+  reserve the Decompiler gutter and a margin in graph rows, so code does not
+  shift when a session starts or ends. The Decompiler gutter stays in view
+  when long lines scroll sideways.
 - Keep a breakpoint visible on the stopped row: the PC arrow now sits inside
   the breakpoint mark instead of covering it, in the Listing, Decompiler and
   Function Graph.

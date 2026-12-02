@@ -58,7 +58,8 @@ binaries, so their columns do not move when a session starts or ends:
   breakpoint, a smaller arrow sits inside the breakpoint mark, so both stay
   visible.
 - A hollow green arrow marks the call of the caller frame selected in the
-  Stack tab. It appears in the Listing only and is not the PC.
+  Stack tab. It appears in the Listing only and is not the PC. A caller
+  whose call no decoded listing shows yet gets the arrow once one does.
 
 These marks stay while you select other rows, and the PC marks leave when
 the target runs or the session ends. The Decompiler marks a line only when
@@ -66,8 +67,9 @@ the engine maps the PC or a breakpoint's instruction to an expression on
 that line. One instruction can mark several lines, and an instruction with
 no engine mapping marks none: the app never guesses a nearby line. A line
 with several breakpoints shows the one that most needs attention: failed,
-then pending, then set. The Function Graph marks the exact instruction rows
-the same way, with the dot and arrow in each row's left margin. When the
+then pending, then set. The Decompiler gutter stays in view when long lines
+scroll sideways. The Function Graph marks the exact instruction rows the
+same way, in a left margin that graph rows of debuggable binaries reserve. When the
 graph is zoomed out too far for text, the PC row shows as a green bar.
 
 At each stop, the Listing selects the PC when a known function's decoded

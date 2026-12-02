@@ -7981,16 +7981,13 @@ impl DesktopApp {
             self.code_chars as f32 * glyph + 6.0 + inset,
             comment_target.or(code_target),
             |ui, display_row, rect| {
+                let marks = match (gutter, &self.comment_rows.rows[display_row]) {
+                    (Some(_), CodeRow::Source(line)) => self.live.code_line_marks(*line),
+                    _ => (None, false),
+                };
                 // Behind the text: syntax colors and selection spans stay.
-                if let Some(gutter) = gutter
-                    && let CodeRow::Source(line) = self.comment_rows.rows[display_row]
-                {
-                    let (mark, pc) = self.live.code_line_marks(line);
-                    if pc {
-                        theme::paint_live_pc_row(ui, rect, false);
-                    }
-                    let pointer = pc.then_some(theme::LivePointer::Pc);
-                    theme::paint_live_gutter(ui, rect, gutter, mark, pointer);
+                if marks.1 {
+                    theme::paint_live_pc_row(ui, rect, false);
                 }
                 let builder = egui::UiBuilder::new()
                     .id_salt(("code-row", display_row, self.code_text_revision))
@@ -8108,6 +8105,14 @@ impl DesktopApp {
                         response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
                     }
                 });
+                // Over the text: the gutter stays put when code scrolls right.
+                if let Some(gutter) = gutter {
+                    let (mark, pc) = marks;
+                    theme::paint_sticky_gutter(ui, rect, gutter, pc);
+                    let pointer = pc.then_some(theme::LivePointer::Pc);
+                    let left = rect.left().max(ui.clip_rect().left());
+                    theme::paint_live_gutter(ui, rect.with_min_x(left), gutter, mark, pointer);
+                }
                 None
             },
         );
@@ -9659,6 +9664,7 @@ impl DesktopApp {
                 }
             }
             Tab::Listing => {
+                self.live_resolve_selected_frame();
                 self.listing_cursor_input(ui);
                 let mut listing_xrefs = None;
                 if let Some(pc) = self.undisplayed_call {

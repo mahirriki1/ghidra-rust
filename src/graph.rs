@@ -29,6 +29,9 @@ const ARROWHEAD_ZOOM: f32 = 0.35;
 const HEADER_TEXT_ZOOM: f32 = 0.65;
 const ROW_TEXT_ZOOM: f32 = 0.75;
 const ROW_GAP: f32 = 100.0;
+/// Text inset of graph rows; debuggable binaries reserve a mark margin too.
+const ROW_TEXT_INSET: f32 = 8.0;
+const LIVE_MARGIN: f32 = 10.0;
 /// Overview row marks are at least this many physical pixels apart; denser
 /// rows share one mark.
 const MARK_PIXELS: f32 = 2.0;
@@ -214,7 +217,9 @@ struct Painted {
 pub struct LiveMarks<'a> {
     /// The stopped PC's static address.
     pub pc: Option<u64>,
-    /// The breakpoint mark of an instruction address.
+    /// The breakpoint mark of an instruction address. Present for every
+    /// debuggable binary, whether or not a session runs, and then rows
+    /// reserve a margin for the marks, so text does not shift.
     pub breakpoint: Option<&'a dyn Fn(u64) -> Option<theme::BreakpointMark>>,
 }
 
@@ -511,6 +516,12 @@ impl GraphCanvas {
         );
         let ppp = ui.ctx().pixels_per_point();
         let text_rows = zoom >= ROW_TEXT_ZOOM;
+        let text_inset = ROW_TEXT_INSET
+            + if live.breakpoint.is_some() {
+                LIVE_MARGIN
+            } else {
+                0.0
+            };
         let margin = 24.0 / zoom;
         for edge in &layout.edges {
             if !edge.bounds.expand(margin).intersects(world) {
@@ -668,11 +679,13 @@ impl GraphCanvas {
                         .filter(|_| instruction)
                         .and_then(|mark| mark(line.address));
                     if breakpoint.is_some() || pc {
-                        // In the row's left margin, before the text.
+                        // Full Listing size in the reserved margin: clear of
+                        // a selected node's border and the text, with a
+                        // visible ring at every zoom that shows text.
                         theme::paint_live_mark(
                             &node_painter,
-                            pos2(area.left() + 4.5 * zoom, area.center().y),
-                            0.75 * zoom,
+                            pos2(area.left() + LIVE_MARGIN * zoom, area.center().y),
+                            zoom,
                             breakpoint,
                             pc.then_some(theme::LivePointer::Pc),
                         );
@@ -705,7 +718,7 @@ impl GraphCanvas {
                     }
                     let galley = node_painter.layout_job(job);
                     node_painter.galley(
-                        area.left_center() + vec2(8.0 * zoom, -galley.size().y * 0.5),
+                        area.left_center() + vec2(text_inset * zoom, -galley.size().y * 0.5),
                         galley,
                         theme::TEXT,
                     );
@@ -2488,6 +2501,77 @@ mod tests {
         let (at, next) = (row(pc), row(pc + 4));
         assert!(dots[0].x < at.x);
         assert!((dots[0].y - at.y).abs() < (dots[0].y - next.y).abs());
+    }
+
+    #[test]
+    fn a_breakpoint_on_the_pc_keeps_a_ring_and_stays_inside_the_node_at_every_text_zoom() {
+        let view = tall_fixture();
+        let pc = view.blocks[0].instructions[3].address;
+        let breakpoints = |address: u64| (address == pc).then_some(theme::BreakpointMark::Set);
+        let marks = LiveMarks {
+            pc: Some(pc),
+            breakpoint: Some(&breakpoints),
+        };
+        for scale in [1.0, 1.25] {
+            for zoom in [ROW_TEXT_ZOOM, 1.0, 2.0] {
+                let context = context(scale);
+                let size = vec2(760.0, 600.0);
+                let mut graph = GraphCanvas::new(&view);
+                graph.needs_initial_view = false;
+                graph.zoom = zoom;
+                graph.pan = vec2(40.0, 40.0);
+                // Selected, so the node has its wide border.
+                let (output, _) =
+                    paint_live(&context, &mut graph, &view, size, vec![], Some(pc), marks);
+                let dot = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(circle) if circle.fill == theme::BREAKPOINT => {
+                            Some(*circle)
+                        }
+                        _ => None,
+                    })
+                    .expect("breakpoint dot");
+                let (arrow, stroke) = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Path(path) if path.fill == theme::EDGE_TRUE => {
+                            Some((path.points.clone(), path.stroke.width))
+                        }
+                        _ => None,
+                    })
+                    .expect("PC arrow");
+                let reach = arrow
+                    .iter()
+                    .map(|point| point.distance(dot.center))
+                    .fold(0.0, f32::max)
+                    + stroke * 0.5;
+                assert!(
+                    (dot.radius - reach) * scale >= 1.0,
+                    "zoom {zoom} at {scale}x: ring {}",
+                    dot.radius - reach
+                );
+                let node = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == theme::VIEW && rect.rect.contains(dot.center) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("node");
+                // Clear of the selected node's 2 px border.
+                assert!(
+                    dot.center.x - dot.radius >= node.left() + 2.0,
+                    "zoom {zoom}"
+                );
+            }
+        }
     }
 
     #[test]

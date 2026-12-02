@@ -1028,6 +1028,14 @@ impl DesktopApp {
         }
     }
 
+    /// Resolves a selected caller frame's call for the Listing's frame arrow
+    /// against the listings shown now, whichever tab resolved it before.
+    pub(super) fn live_resolve_selected_frame(&mut self) {
+        if self.live.frame.is_some() {
+            self.live_update_labels();
+        }
+    }
+
     /// Resolves the current stop's register and frame labels unless the
     /// cached ones still apply.
     fn live_update_labels(&mut self) {
@@ -3759,15 +3767,18 @@ mod tests {
                 egui::Shape::Path(path)
                     if path.fill == theme::EDGE_TRUE && path.points.iter().all(|p| on_row(*p)) =>
                 {
-                    Some(path.points.clone())
+                    Some((path.points.clone(), path.stroke.width))
                 }
                 _ => None,
             })
             .expect("PC arrow");
+        // An outline reaches half its width past the points.
         let reach = arrow
+            .0
             .iter()
             .map(|point| point.distance(dot.center))
-            .fold(0.0, f32::max);
+            .fold(0.0, f32::max)
+            + arrow.1 * 0.5;
         dot.radius - reach
     }
 
@@ -3798,7 +3809,219 @@ mod tests {
         frame(&context, &mut app, vec![]);
         let output = frame(&context, &mut app, vec![]);
         let graph = text_rect(&output, |text| text.starts_with("00001001  "));
-        assert!(ring_around_arrow(&output, graph) >= visible * 0.5);
+        assert!(ring_around_arrow(&output, graph) >= 1.0 / 1.25);
+    }
+
+    #[test]
+    fn a_caller_frame_arrow_follows_the_listing_shown_after_selecting_it() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let entry = app.view().unwrap().clone();
+        // `next` is shown when the Stack resolves its frames, so no
+        // decoded listing shows the caller's call yet.
+        fixture::show_view(
+            &mut app,
+            FunctionView {
+                address: 0x1040,
+                blocks: vec![BasicBlock {
+                    address: 0x1040,
+                    instructions: vec![instruction(0x1040, 1)],
+                }],
+                edges: vec![],
+                calls: vec![],
+                warnings: vec![],
+            },
+        );
+        app.tab = Tab::Stack;
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(with_frames(
+            stopped(2, None, None),
+            &[
+                (0x7fff_f7c4_5000, None, "libc"),
+                (RUNTIME + 0x1006, Some(0x1006), "entry"),
+            ],
+        ));
+        frame(&context, &mut app, vec![]);
+        app.live_action(LiveAction::SelectFrame(1), &context);
+        assert_eq!(app.live.frame_call(), None);
+        // The user opens entry by other means and looks at the Listing.
+        fixture::show_view(&mut app, entry);
+        app.tab = Tab::Listing;
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(app.live.frame_call(), Some((1, 0x1001)));
+        let row = text_rect(&output, |text| text == "00001001");
+        assert_eq!(arrows_before(&output, true, row), 1);
+    }
+
+    #[test]
+    fn the_decompiler_gutter_stays_put_when_code_scrolls_right() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        // A long line makes the code scroll horizontally.
+        let source = MARKED_SOURCE.replace("}\n", &format!("}} // {}\n", "x".repeat(600)));
+        let mappings = app.semantic.mappings.to_vec();
+        fixture::show_code(&mut app, &source, mappings, Default::default());
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.select_instruction(0x1000);
+        let output = frame(&context, &mut app, vec![]);
+        let code = text_rect(&output, |text| text == "  return b;");
+        let dot = text_rect(&output, |text| text == "  a = 1;");
+        let long = text_rect(&output, |text| text.starts_with("} // "));
+        let arrow = |output: &egui::FullOutput, row: egui::Rect| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path)
+                        if path.fill == theme::EDGE_TRUE
+                            && path
+                                .points
+                                .iter()
+                                .all(|p| (p.y - row.center().y).abs() < row.height()) =>
+                    {
+                        Some(path.points[1].x)
+                    }
+                    _ => None,
+                })
+                .expect("PC arrow")
+        };
+        let at = arrow(&output, code);
+        let pointer = egui::pos2(code.left() + 40.0, code.center().y);
+        for _ in 0..8 {
+            frame(
+                &context,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        delta: egui::vec2(-120.0, 0.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let output = frame(&context, &mut app, vec![]);
+        // The short lines scrolled out of view; rows keep their height.
+        let scrolled = text_rect(&output, |text| text.starts_with("} // "));
+        assert!(
+            scrolled.left() < long.left() - 100.0,
+            "{scrolled:?} {long:?}"
+        );
+        assert!((scrolled.top() - long.top()).abs() < 0.5);
+        // The marks stay at the visible left edge, over the scrolled code.
+        assert!((arrow(&output, code) - at).abs() < 0.5);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            // Not applied yet, so the pending ring.
+            egui::Shape::Circle(circle) if circle.stroke.color == theme::BREAKPOINT
+                && (circle.center.y - dot.center().y).abs() < dot.height()
+                && circle.center.x < at + theme::LISTING_GUTTER
+                && circle.center.x > at - theme::LISTING_GUTTER
+        )));
+    }
+
+    #[test]
+    fn decompiler_marks_follow_new_mappings_for_the_same_text() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(stopped(2, Some(0x1001), None));
+        frame(&context, &mut app, vec![]);
+        app.select_instruction(0x1000);
+        let output = frame(&context, &mut app, vec![]);
+        let line = |output: &egui::FullOutput, text: &str| {
+            filled_at(
+                output,
+                theme::LIVE_PC,
+                text_rect(output, |drawn| drawn == text).center(),
+            )
+        };
+        assert!(line(&output, "  return b;") && !line(&output, "  a = 1;"));
+        // An upgrade re-emits the same text with other mappings.
+        let revision = app.code_text_revision;
+        let at = MARKED_SOURCE.find("a = 1;").unwrap();
+        fixture::show_code(
+            &mut app,
+            MARKED_SOURCE,
+            vec![CodeMapping {
+                start: at,
+                end: at + 6,
+                addresses: vec![0x1001],
+            }],
+            Default::default(),
+        );
+        assert_eq!(app.code_text_revision, revision);
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        assert!(!line(&output, "  return b;") && line(&output, "  a = 1;"));
+    }
+
+    #[test]
+    fn a_breakpoint_removed_while_running_keeps_a_decompiler_ring_until_it_applies() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = marked_app();
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        let wire = fake_session(&mut app, Phase::Running);
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::from([(0x1006, BreakpointStatus::Set)]),
+        });
+        frame(&context, &mut app, vec![]);
+        let rings = |output: &egui::FullOutput| {
+            let row = text_rect(output, |text| text == "  a = 1;");
+            output
+                .shapes
+                .iter()
+                .filter(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) => {
+                        circle.fill == egui::Color32::TRANSPARENT
+                            && circle.stroke.color == theme::BREAKPOINT
+                            && before(row, circle.center)
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        // Removed while running: armed until the next stop applies it.
+        app.toggle_breakpoint_at(0x1006, 0x1000);
+        assert!(app.live.breakpoints.is_empty());
+        let output = frame(&context, &mut app, vec![]);
+        assert_eq!(rings(&output), 1);
+        assert_eq!(
+            dots_before(
+                &output,
+                theme::BREAKPOINT,
+                text_rect(&output, |t| t == "  return b;")
+            ),
+            0
+        );
+        wire.emit(Event::Breakpoints {
+            revision: app.live.breakpoint_revision,
+            status: BTreeMap::new(),
+        });
+        frame(&context, &mut app, vec![]);
+        let output = frame(&context, &mut app, vec![]);
+        let row = text_rect(&output, |text| text == "  a = 1;");
+        assert_eq!(dots_before(&output, theme::BREAKPOINT, row), 0);
     }
 
     /// Real GDB: a listing breakpoint stops the fixture and selects the PC.

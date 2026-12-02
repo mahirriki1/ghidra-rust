@@ -1927,10 +1927,32 @@ pub fn paint_live_mark(
         center + egui::vec2(4.5, 0.0) * size,
         center + egui::vec2(-3.5, 5.0) * size,
     ];
+    // Inside a breakpoint mark the arrow has no outline, which would eat
+    // into the ring around it.
+    let outline = if both {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, VIEW)
+    };
     painter.add(match pointer {
-        LivePointer::Pc => egui::Shape::convex_polygon(points, EDGE_TRUE, Stroke::new(1.0, VIEW)),
+        LivePointer::Pc => egui::Shape::convex_polygon(points, EDGE_TRUE, outline),
         LivePointer::Frame => egui::Shape::closed_line(points, Stroke::new(line, EDGE_TRUE)),
     });
+}
+
+/// Covers code scrolled under a horizontally scrolled row's `gutter`, which
+/// stays at the visible left edge; a PC row keeps its fill there.
+pub fn paint_sticky_gutter(ui: &Ui, rect: egui::Rect, gutter: egui::Rangef, pc: bool) {
+    let left = ui.clip_rect().left();
+    if left <= rect.left() + gutter.min || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let cell = egui::Rect::from_x_y_ranges(
+        egui::Rangef::new(left + gutter.min, left + gutter.max),
+        rect.y_range(),
+    );
+    ui.painter()
+        .rect_filled(cell, 0, if pc { LIVE_PC } else { VIEW });
 }
 
 /// The stopped PC's row fill; a selected or related row keeps its own fill.
