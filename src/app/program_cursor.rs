@@ -227,6 +227,7 @@ impl DesktopApp {
     /// Rows of the displayed function select as a click would; others clear
     /// the pseudocode highlight, which only the displayed mappings provide.
     pub(super) fn move_program_cursor(&mut self, row: Row, context: &egui::Context) {
+        self.comment_origin = super::CommentOrigin::AddressSelection;
         let position = row.position();
         let address = position.address;
         let owner = row.function();
