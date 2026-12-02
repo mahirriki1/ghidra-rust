@@ -22,6 +22,10 @@ use crate::result_store::Shared;
 use crate::search_jobs::Destination;
 use crate::theme;
 
+/// The run confirmation's warning. `docs/debugger.md` holds the detail.
+const RUN_WARNING: &str = "This program runs with your permissions, outside any sandbox. \
+                           Use a disposable VM for programs you don't trust.";
+
 /// One live session's command and event channels.
 trait SessionPort {
     /// Returns `false` once the session thread has ended.
@@ -1330,10 +1334,12 @@ impl DesktopApp {
         let mut run = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("live-debug-trust")).show(context, |ui| {
-            ui.set_max_width(520.0);
+            // Never wider than the window, so the warning wraps to fit.
+            ui.set_max_width(ui.available_width().min(520.0));
             ui.heading("Run program");
             ui.add(egui::Label::new(RichText::new(crop(&name, 120)).monospace()).truncate())
                 .on_hover_text(path.to_string_lossy());
+            ui.add(egui::Label::new(RichText::new(RUN_WARNING).color(theme::WARNING)).wrap());
             ui.horizontal(|ui| {
                 run = ui.button("Run").clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -2129,7 +2135,17 @@ mod tests {
         let context = scaled_context();
         let mut app = debuggable();
         frame(&context, &mut app, vec![]);
-        app.live_start(true, &context);
+        // An Enter that arrives with F5, or is held while the modal opens,
+        // is not consent.
+        let none = egui::Modifiers::NONE;
+        frame(
+            &context,
+            &mut app,
+            vec![
+                key(egui::Key::F5, none, false),
+                key(egui::Key::Enter, none, false),
+            ],
+        );
         assert_eq!(
             app.live.prompt,
             Some(LaunchPrompt {
@@ -2138,11 +2154,19 @@ mod tests {
             })
         );
         // A modal paints from its second frame, after sizing.
-        frame(&context, &mut app, vec![]);
-        let output = frame(&context, &mut app, vec![]);
+        frame(&context, &mut app, vec![key(egui::Key::Enter, none, true)]);
+        let output = frame(&context, &mut app, vec![key(egui::Key::Enter, none, true)]);
+        frame(
+            &context,
+            &mut app,
+            vec![release(egui::Key::F5), release(egui::Key::Enter)],
+        );
+        assert!(app.live.prompt.is_some() && app.live.session.is_none());
+        assert!(app.live.trusted.is_none());
         let text = fixture::rendered_text(&output);
         assert!(text.iter().any(|t| t == "Run program"), "{text:?}");
         assert!(text.iter().any(|t| t == "fixture"));
+        assert!(text.iter().any(|t| t == RUN_WARNING));
         // Other shortcuts stay inert behind it, and Enter does not confirm.
         frame(
             &context,
@@ -2222,6 +2246,37 @@ mod tests {
         app.live.bind(app.generation, &"a".repeat(64));
         app.live_start(true, &context);
         assert!(app.live.prompt.is_some());
+    }
+
+    #[test]
+    fn launch_prompt_fits_a_narrow_window_at_fractional_scale() {
+        if !SUPPORTED {
+            return;
+        }
+        let context = scaled_context();
+        let mut app = debuggable();
+        let width = 320.0;
+        sized_frame(&context, &mut app, vec![], width);
+        app.live_start(true, &context);
+        sized_frame(&context, &mut app, vec![], width);
+        let output = sized_frame(&context, &mut app, vec![], width);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+        let rect = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == wanted => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted} is painted"))
+        };
+        for wanted in [RUN_WARNING, "Run", "Cancel"] {
+            let shown = rect(wanted);
+            assert!(screen.contains_rect(shown), "{wanted} at {shown:?}");
+        }
     }
 
     #[test]
