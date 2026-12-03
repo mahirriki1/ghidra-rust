@@ -725,6 +725,7 @@ impl DesktopApp {
                 .is_some_and(|previous| previous.mappings() == code.mappings());
         if !same_rows {
             self.comment_rows_key = None;
+            self.expire_code_comment_target();
         }
         self.semantic.mappings = code.mappings().clone();
         self.semantic.rebind(self.selected);
@@ -1204,6 +1205,79 @@ mod tests {
         assert_eq!(app.status, status);
         assert!(app.abandoned_replies.is_empty());
         assert!(app.code.is_none());
+    }
+
+    /// A clicked line's comment target lasts only while its exact rows do:
+    /// identical replacements keep it, changed mappings, refreshes,
+    /// navigation and a reopened binary end it until a fresh click.
+    #[test]
+    fn code_comment_target_expires_on_mapping_replacement_and_navigation() {
+        let context = egui::Context::default();
+        let mut app = semantic_app();
+        let replacement = |app: &mut DesktopApp, addresses: Vec<u64>| {
+            app.results.admit_decompilation(
+                None,
+                PreparedDecompilation::prepare(
+                    0x1000,
+                    BASELINE.into(),
+                    mapping(BASELINE, addresses),
+                    SemanticInfo::default(),
+                ),
+                ResultOrigin::Computed,
+                None,
+            )
+        };
+        let code = replacement(&mut app, vec![0x1004, 0x1008]);
+        app.adopt_decompilation(code, ResultOrigin::Computed);
+        app.select_instruction(0x1000);
+        app.select_decompiled_line(0, None);
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1004)));
+        assert_eq!(app.selected, Some(0x1000));
+
+        // Identical text and mappings keep the resolved target.
+        let code = replacement(&mut app, vec![0x1004, 0x1008]);
+        app.replace_decompilation(code, true, "");
+        assert_eq!(app.current_comment_address(), Some(0x1004));
+
+        // The same text with other mappings rejects the next comment.
+        let code = replacement(&mut app, vec![0x1008]);
+        app.replace_decompilation(code, true, "");
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(None));
+        app.begin_comment_edit();
+        assert!(!app.annotations_open && !app.focus_comment);
+        assert_eq!(app.status, "No comment address on this line.");
+        app.select_decompiled_line(0, None);
+        assert_eq!(app.current_comment_address(), Some(0x1008));
+
+        // A refresh clears and re-adopts the pseudocode without re-arming
+        // the old line or the selected machine address.
+        app.clear_decompilation();
+        let code = replacement(&mut app, vec![0x1004, 0x1008]);
+        app.adopt_decompilation(code, ResultOrigin::Computed);
+        assert_eq!(app.comment_origin, CommentOrigin::CodeLine(None));
+        assert_eq!(app.selected, Some(0x1000));
+        assert_eq!(app.current_comment_address(), None);
+
+        // Navigating to another function makes its entry the target.
+        app.select_decompiled_line(0, None);
+        app.navigate(0x1040, true, &context);
+        assert_eq!(app.comment_origin, CommentOrigin::AddressSelection);
+        assert_eq!(app.current_comment_address(), Some(0x1040));
+
+        // A reopened binary reusing the same PCs starts without a target.
+        let mut app = semantic_app();
+        app.select_decompiled_line(0, None);
+        assert_eq!(app.current_comment_address(), Some(0x1004));
+        app.generation = app.generation.wrapping_add(1);
+        app.clear_views();
+        let reopened = semantic_app();
+        app.graph = reopened.graph.clone();
+        app.code = reopened.code.clone();
+        app.semantic.mappings = reopened.semantic.mappings.clone();
+        assert_eq!(app.comment_origin, CommentOrigin::AddressSelection);
+        assert_eq!(app.current_comment_address(), None);
+        app.begin_comment_edit();
+        assert!(!app.annotations_open && !app.focus_comment);
     }
 
     #[test]

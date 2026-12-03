@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{DesktopApp, MAX_HOVER_NAME, Pending, Tab, crop, hex, name_hover};
+use super::{DesktopApp, MAX_HOVER_NAME, Pending, ScheduledAction, Tab, crop, hex, name_hover};
 use crate::function_presentation::{Listing, PreparedGraph};
 use crate::function_results::ResultBinding;
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
@@ -1432,7 +1432,9 @@ impl DesktopApp {
         );
         let undisplayed = self.undisplayed_call;
         self.program.quiet = Some(self.selection_generation.wrapping_add(1));
-        self.navigate_to(address, focus, false, context);
+        // Not a new choice of comment target: a line owner expires with the
+        // rebuilt pseudocode instead of returning the command to an address.
+        self.navigate_action(address, focus, false, ScheduledAction::Ordinary, context);
         self.program.reveal = reveal;
         self.program.follow = follow;
         self.program.cursor = cursor;
@@ -1447,7 +1449,7 @@ impl DesktopApp {
     /// (also on another function's row) and any follow it armed.
     pub(super) fn reopen_after_rename(&mut self, address: u64, context: &egui::Context) {
         if !self.program_scope() {
-            self.navigate(address, false, context);
+            self.navigate_action(address, None, false, ScheduledAction::Ordinary, context);
             return;
         }
         self.reresolve_displayed(address, self.selected, context);
@@ -2351,9 +2353,39 @@ mod tests {
         }
     }
 
+    /// Shows pseudocode for 0x1000 whose line 2 holds 0x1008, selects
+    /// 0x1010 and clicks beside line 2: the line owns the comment command.
+    fn own_comment_line(app: &mut DesktopApp) {
+        let text = "int entry(void)\n{\n  a = 1;\n}\n";
+        let start = text.find("a = 1;").unwrap();
+        fixture::show_code(
+            app,
+            text,
+            vec![crate::model::CodeMapping {
+                start,
+                end: start + "a = 1;".len(),
+                addresses: vec![0x1008],
+            }],
+            Default::default(),
+        );
+        app.comment_rows_key = None;
+        app.select_instruction(0x1010);
+        app.select_decompiled_line(2, None);
+        assert_eq!(app.current_comment_address(), Some(0x1008));
+    }
+
+    /// The comment command reports a line miss.
+    fn assert_comment_miss(app: &mut DesktopApp) {
+        assert_eq!(app.current_comment_address(), None);
+        app.begin_comment_edit();
+        assert!(!app.focus_comment);
+        assert_eq!(app.status, "No comment address on this line.");
+    }
+
     #[test]
     fn result_input_changes_re_resolve_without_moving_the_program_view() {
         let mut h = Harness::new(long_app());
+        own_comment_line(&mut h.app);
         // As a user scroll would: it ends the initial reveal's pin.
         h.app.program.pin = None;
         h.app.program.top = Some(Position::new(0x2000, Rank::Section));
@@ -2396,11 +2428,21 @@ mod tests {
         );
         h.app.settle_graph();
         assert!(h.app.view().is_some());
-        assert_eq!(h.app.selected, Some(0x1000));
+        assert_eq!(h.app.selected, Some(0x1010));
+        // The rebuilt view restores the selection, not the line's command.
+        assert_comment_miss(&mut h.app);
         for _ in 0..3 {
             h.frame(vec![]);
             assert_eq!(h.top(), away, "the Program view stays where it was");
         }
+        // A stored graph adopts during the re-resolution itself.
+        own_comment_line(&mut h.app);
+        h.app.reresolve_displayed(0x1000, h.app.selected, &context);
+        assert!(h.app.view().is_some(), "a store hit");
+        assert_eq!(h.app.selected, Some(0x1010));
+        assert_comment_miss(&mut h.app);
+        h.frame(vec![]);
+        assert_eq!(h.top(), away);
         // A user navigation still reveals its destination.
         h.app.navigate(0x1000, true, &context);
         h.frame(vec![]);

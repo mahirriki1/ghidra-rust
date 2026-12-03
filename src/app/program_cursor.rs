@@ -227,6 +227,7 @@ impl DesktopApp {
     /// Rows of the displayed function select as a click would; others clear
     /// the pseudocode highlight, which only the displayed mappings provide.
     pub(super) fn move_program_cursor(&mut self, row: Row, context: &egui::Context) {
+        self.comment_origin = super::CommentOrigin::AddressSelection;
         let position = row.position();
         let address = position.address;
         let owner = row.function();
@@ -679,6 +680,111 @@ mod tests {
         up.reverse();
         assert_eq!(up, down);
         assert_eq!(h.cursor(), Some(Row::Function { entry: 0x1000 }));
+    }
+
+    /// A later decompiler click in the displayed function wins over a
+    /// Program Listing follow armed before it, also when the follow falls
+    /// due in the frame of the comment shortcut.
+    #[test]
+    fn decompiler_click_supersedes_an_armed_cursor_follow() {
+        const SOURCE: &str = "int entry(void)\n{\n  a = 1;\n  b = 2;\n}\n";
+        for line_hit in [true, false] {
+            let mut frames = fixture::DesktopFrames::new();
+            frames.step = 0.02;
+            let mut app = program_app();
+            let span = |needle: &str, address| crate::model::CodeMapping {
+                start: SOURCE.find(needle).unwrap(),
+                end: SOURCE.find(needle).unwrap() + needle.len(),
+                addresses: vec![address],
+            };
+            fixture::show_code(
+                &mut app,
+                SOURCE,
+                vec![span("a = 1;", 0x1004), span("b = 2;", 0x1008)],
+                Default::default(),
+            );
+            app.comment_rows_key = None;
+            app.edit_annotation(
+                0x1040,
+                crate::session::Annotation {
+                    comment: "next note".into(),
+                    ..Default::default()
+                },
+            );
+            // Activate the Program Listing on A's last row, then key into B.
+            let output = frames.run(&mut app, vec![]);
+            let row = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.text().split_whitespace().next() == Some("0000100c") =>
+                    {
+                        Some(text.pos + text.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .expect("A's last row");
+            frames.click(&mut app, row);
+            assert_eq!(app.selected, Some(0x100c));
+            let history = app.history.clone();
+            for _ in 0..4 {
+                if app.program.follow.is_some() {
+                    break;
+                }
+                frames.key(&mut app, egui::Key::ArrowDown);
+            }
+            let follow = app.program.follow.expect("an armed follow into B");
+            assert_eq!(app.selected, Some(follow.address));
+            assert!((0x1040..0x1048).contains(&follow.address));
+            assert_eq!(app.view().map(|view| view.address), Some(0x1000));
+
+            // Before its deadline, click A's indentation or its brace line.
+            let output = frames.run(&mut app, vec![]);
+            let point = if line_hit {
+                fixture::text_position(&output, "  a = 1;", 1)
+            } else {
+                fixture::exact_text(&output, "}")[0]
+            };
+            frames.click(&mut app, point);
+            assert!(frames.time < follow.due);
+            let target = line_hit.then_some(0x1004);
+            assert_eq!(
+                app.comment_origin,
+                super::super::CommentOrigin::CodeLine(target)
+            );
+            assert_eq!(app.selected, Some(follow.address), "the cursor stays");
+
+            // The shortcut's press falls at the old deadline.
+            frames.time = follow.due - frames.step;
+            if line_hit {
+                frames.key(&mut app, egui::Key::Semicolon);
+                frames.type_and_apply(&mut app, "line of A");
+                assert_eq!(
+                    fixture::comment_at(&app, 0x1004).as_deref(),
+                    Some("line of A")
+                );
+            } else {
+                fixture::assert_line_miss(&mut frames, &mut app, "brace");
+            }
+            for _ in 0..3 {
+                frames.run(&mut app, vec![]);
+            }
+            assert_eq!(app.view().map(|view| view.address), Some(0x1000));
+            assert_eq!(app.result_scope, Some(0x1000));
+            assert!(app.program.follow.is_none());
+            assert!(
+                !app.queue
+                    .iter()
+                    .any(|q| matches!(q.request, Request::Graph { .. }))
+            );
+            assert!(app.pending.is_none());
+            assert_eq!(app.history, history);
+            assert_eq!(
+                fixture::comment_at(&app, 0x1040).as_deref(),
+                Some("next note")
+            );
+        }
     }
 
     #[test]

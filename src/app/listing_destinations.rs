@@ -175,8 +175,13 @@ impl DesktopApp {
             return;
         }
         self.program.landing = None;
-        if self.place_listing_cursor(landing.address, landing.length, None, false, context)
-            == Outcome::Pending
+        // Arriving rows are no user selection: whatever owns the comment
+        // command now (such as a later decompiler line click) keeps it.
+        let comment_origin = self.comment_origin;
+        let outcome =
+            self.place_listing_cursor(landing.address, landing.length, None, false, context);
+        self.comment_origin = comment_origin;
+        if outcome == Outcome::Pending
             && let Some(landing) = &mut self.program.landing
         {
             landing.serial = self.program.rows_serial;
@@ -847,6 +852,32 @@ mod tests {
             assert!(h.app.program.follow.is_none());
             assert_eq!(h.graph_requests(), 0);
         }
+    }
+
+    #[test]
+    fn a_resumed_landing_leaves_a_later_decompiler_line_the_comment_target() {
+        for line_target in [None, Some(0x1004)] {
+            let mut h = queueing(dest_app());
+            h.go_to("1088");
+            assert!(h.app.program.landing.is_some());
+            assert_eq!(h.app.current_comment_address(), Some(0x1088));
+            // A decompiler row click (hit or miss) while the body is pending.
+            h.app.take_line_comment_ownership(line_target);
+            h.frame();
+            deliver(&mut h.app, vec![view(0x1080, 4)]);
+            h.frame();
+            assert!(h.app.program.landing.is_none());
+            assert!(h.cursor().is_some(), "the landing still places the cursor");
+            assert_eq!(h.app.current_comment_address(), line_target);
+        }
+        // Control: with no later click the landed address keeps the command.
+        let mut h = queueing(dest_app());
+        h.go_to("1088");
+        h.frame();
+        deliver(&mut h.app, vec![view(0x1080, 4)]);
+        h.frame();
+        assert!(h.cursor().is_some());
+        assert_eq!(h.app.current_comment_address(), Some(0x1088));
     }
 
     #[test]
