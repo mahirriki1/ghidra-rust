@@ -525,7 +525,7 @@ impl DesktopApp {
             .session
             .as_ref()
             .and_then(|session| session.annotations.get(&address))
-            .is_some_and(|note| !note.label.is_empty() || !note.comment.is_empty());
+            .is_some_and(|note| !note.label.is_empty() || note.has_comment());
         let evidence = &mut self.program.evidence;
         if marked {
             evidence.index.add_mark(address);
@@ -589,6 +589,16 @@ impl DesktopApp {
         if let Some(comment) = note.comment {
             line.push_str("  ; ");
             line.push_str(&crop(comment, 120));
+        }
+        if let Some(pre) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.annotations.get(&address))
+            .map(|note| note.pre_comment.as_str())
+            .filter(|pre| !pre.is_empty())
+        {
+            line.push_str("  ↑ ");
+            line.push_str(&crate::annotation_display::preview(pre, 120));
         }
         line
     }
@@ -1018,12 +1028,9 @@ impl DesktopApp {
                         .session
                         .as_ref()
                         .and_then(|session| session.annotations.get(&start))
+                        .and_then(crate::annotation_display::annotation_hover)
                     {
-                        hover.push(format!(
-                            "{}\n{}",
-                            crate::annotation_display::preview(&note.label, 80),
-                            crate::annotation_display::preview(&note.comment, 400)
-                        ));
+                        hover.push(note);
                     }
                     if let Some(evidence) = call.and_then(|call| call.no_return) {
                         hover.push(evidence.description());

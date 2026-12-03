@@ -70,7 +70,10 @@ pub enum TextSourceKey {
     Import(u32),
     Export(u32),
     Label(u64),
+    /// An end-of-line comment (the session's `comment` key).
     Comment(u64),
+    /// Ordered after every end-of-line comment so corpus keys stay increasing.
+    PreComment(u64),
     String(usize),
 }
 impl TextSourceKey {
@@ -80,7 +83,7 @@ impl TextSourceKey {
             Self::Import(_) => TextSources::IMPORTS,
             Self::Export(_) => TextSources::EXPORTS,
             Self::Label(_) => TextSources::LABELS,
-            Self::Comment(_) => TextSources::COMMENTS,
+            Self::Comment(_) | Self::PreComment(_) => TextSources::COMMENTS,
             Self::String(_) => TextSources::STRINGS,
         }
     }
@@ -197,7 +200,7 @@ impl TextCorpusBuilder {
         self.corpus.partial = true;
     }
 
-    /// Capture mutable fields only, in key order (Names, Labels, Comments,
+    /// Capture mutable fields only, in key order (Names, Labels, Comments, Pre comments,
     /// Strings). The admission callback must grow this builder's reservation.
     /// False means stop capture: no part of that record was copied.
     pub fn push(
@@ -213,13 +216,17 @@ impl TextCorpusBuilder {
         }
         if matches!(key, TextSourceKey::Import(_) | TextSourceKey::Export(_))
             || self.last.is_some_and(|last| last >= key)
-            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) if a != address)
+            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) | TextSourceKey::PreComment(a) if a != address)
         {
             return Err("Invalid mutable text record identity/order".into());
         }
         let count_limit = match key {
             TextSourceKey::Name(_) => MAX_FUNCTIONS,
-            TextSourceKey::Label(_) | TextSourceKey::Comment(_) => crate::session::MAX_ANNOTATIONS,
+            TextSourceKey::Label(_) => crate::session::MAX_ANNOTATIONS,
+            // Both comment kinds of an annotation share the comments source.
+            TextSourceKey::Comment(_) | TextSourceKey::PreComment(_) => {
+                2 * crate::session::MAX_ANNOTATIONS
+            }
             TextSourceKey::String(index) if index < MAX_PROJECT_STRINGS => MAX_PROJECT_STRINGS,
             _ => return Err("Invalid captured text source".into()),
         };

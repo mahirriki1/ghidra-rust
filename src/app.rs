@@ -4597,6 +4597,8 @@ impl DesktopApp {
                 .as_ref()
                 .is_some_and(|info| function_at(&info.functions, address).is_some());
         let before = session.annotations.insert(address, annotation);
+        // A pre comment needs session version 4; versions never downgrade.
+        session.upgrade_version();
         if name_changed {
             self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
             self.result_revision = self.result_revision.wrapping_add(1);
@@ -4665,6 +4667,7 @@ impl DesktopApp {
                     session.annotations.remove(&edit.address);
                 }
             }
+            session.upgrade_version();
             self.revision = self.revision.wrapping_add(1);
             self.editor_address = None;
             self.comment_draft_address = None;
@@ -7788,8 +7791,7 @@ impl DesktopApp {
                             }
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("{}  {}", entry.label, entry.comment))
-                                        .color(theme::SYNTAX_COMMENT),
+                                    RichText::new(entry.text()).color(theme::SYNTAX_COMMENT),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
@@ -9814,12 +9816,9 @@ impl DesktopApp {
                             .session
                             .as_ref()
                             .and_then(|session| session.annotations.get(&instruction.address))
+                            .and_then(crate::annotation_display::annotation_hover)
                         {
-                            hover.push(format!(
-                                "{}\n{}",
-                                crate::annotation_display::preview(&note.label, 80),
-                                crate::annotation_display::preview(&note.comment, 400)
-                            ));
+                            hover.push(note);
                         }
                         if let Some(evidence) = call.and_then(|call| call.no_return) {
                             hover.push(evidence.description());
@@ -11277,7 +11276,8 @@ impl DesktopApp {
                     }
                     TextSourceKey::Name(_)
                     | TextSourceKey::Label(_)
-                    | TextSourceKey::Comment(_) => {
+                    | TextSourceKey::Comment(_)
+                    | TextSourceKey::PreComment(_) => {
                         return crate::search_jobs::resolve(info, hit.address?, 1, observed)
                             .map(SearchTarget::Address);
                     }
@@ -11445,6 +11445,7 @@ fn edit_size(edit: &Edit) -> usize {
         + edit.before.as_ref().map_or(0, |annotation| {
             annotation.label.len()
                 + annotation.comment.len()
+                + annotation.pre_comment.len()
                 + annotation
                     .decoded
                     .iter()
@@ -13424,6 +13425,51 @@ mod tests {
                 .annotations
                 .contains_key(&0x1004)
         );
+    }
+
+    #[test]
+    fn pre_comment_edit_upgrades_session_and_undo_restores_both_kinds() {
+        let mut app = keyboard_app();
+        let context = egui::Context::default();
+        let session = |app: &DesktopApp| app.session.clone().unwrap();
+        assert_eq!(session(&app).version, 1);
+        app.edit_annotation(
+            0x1004,
+            Annotation {
+                label: "loop_body".into(),
+                comment: "end of line".into(),
+                pre_comment: "above".into(),
+                decoded: Vec::new(),
+            },
+        );
+        // The edited session is saveable without a separate upgrade.
+        assert_eq!(session(&app).version, 4);
+        session(&app).validate().unwrap();
+
+        // Editing the comment keeps the pre comment and the label, as one step.
+        app.comment_edit = "changed".into();
+        app.apply_comment(0x1004);
+        let note = &session(&app).annotations[&0x1004];
+        assert_eq!(
+            (
+                note.label.as_str(),
+                note.comment.as_str(),
+                note.pre_comment.as_str()
+            ),
+            ("loop_body", "changed", "above")
+        );
+        app.undo(&context);
+        let note = &session(&app).annotations[&0x1004];
+        assert_eq!(
+            (note.comment.as_str(), note.pre_comment.as_str()),
+            ("end of line", "above")
+        );
+        assert!(app.comment_draft_address.is_none());
+        app.undo(&context);
+        assert!(session(&app).annotations.is_empty());
+        // Undo never downgrades below what the session already declared.
+        assert_eq!(session(&app).version, 4);
+        session(&app).validate().unwrap();
     }
 
     #[test]

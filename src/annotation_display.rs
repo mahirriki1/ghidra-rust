@@ -131,32 +131,111 @@ impl CommentRows {
     }
 }
 
+/// Maps characters that would hide text, reorder it or break a row to a
+/// space: controls, line/paragraph separators and invisible format characters
+/// (soft hyphen, zero-width and bidi controls, BOM, annotation anchors).
+fn display_char(ch: char) -> char {
+    if ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+    {
+        ' '
+    } else {
+        ch
+    }
+}
+
 /// A bounded single-line preview, rendered literally by egui, never parsed as C
 /// or markup. The full value remains available in the annotation editor.
 pub(crate) fn preview(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
-    let mut result: String = chars
-        .by_ref()
-        .take(limit)
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
+    let mut result: String = chars.by_ref().take(limit).map(display_char).collect();
     if chars.next().is_some() {
         result.push('…');
     }
     result
 }
 
+const HOVER_COMMENT_CHARS: usize = 4000;
+const HOVER_COMMENT_LINES: usize = 40;
+
+/// A bounded multi-line hover: keeps line breaks, sanitizes everything else.
+pub(crate) fn hover_text(text: &str) -> String {
+    let mut result = String::new();
+    let (mut chars, mut lines) = (0, 1);
+    let mut rest = text.chars().peekable();
+    while let Some(ch) = rest.next() {
+        if chars == HOVER_COMMENT_CHARS {
+            result.push('…');
+            break;
+        }
+        if ch == '\r' && rest.peek() == Some(&'\n') {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r') {
+            if lines == HOVER_COMMENT_LINES {
+                result.push('…');
+                break;
+            }
+            lines += 1;
+            result.push('\n');
+        } else {
+            result.push(display_char(ch));
+        }
+        chars += 1;
+    }
+    result
+}
+
+/// The Listing hover text of an annotation: its label and each non-empty
+/// comment kind, pre comments marked `↑`. `None` when nothing is shown.
+pub(crate) fn annotation_hover(note: &Annotation) -> Option<String> {
+    let mut parts = Vec::new();
+    if !note.label.is_empty() {
+        parts.push(preview(&note.label, 80));
+    }
+    if !note.comment.is_empty() {
+        parts.push(format!("; {}", hover_text(&note.comment)));
+    }
+    if !note.pre_comment.is_empty() {
+        parts.push(format!("↑ {}", hover_text(&note.pre_comment)));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 pub(crate) struct BrowserEntry {
     pub address: u64,
     pub label: String,
     pub comment: String,
+    pub pre: String,
     search: String,
+}
+
+impl BrowserEntry {
+    /// One row: label, comment, then `↑ pre`, omitting empty parts.
+    pub fn text(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if !self.label.is_empty() {
+            parts.push(self.label.clone());
+        }
+        if !self.comment.is_empty() {
+            parts.push(self.comment.clone());
+        }
+        if !self.pre.is_empty() {
+            parts.push(format!("↑ {}", self.pre));
+        }
+        parts.join("  ")
+    }
 }
 
 #[derive(Default)]
@@ -168,7 +247,8 @@ pub(crate) struct AnnotationBrowser {
     comments_only_used: bool,
     pub entries: Vec<BrowserEntry>,
     pub filtered: Vec<usize>,
-    /// Also shared with listing/CFG to avoid rebuilding previews every frame.
+    /// End-of-line comment previews, shared with listing/CFG to avoid
+    /// rebuilding previews every frame.
     pub comments: BTreeMap<u64, String>,
 }
 
@@ -182,15 +262,19 @@ impl AnnotationBrowser {
                 if !note.comment.is_empty() {
                     self.comments.insert(address, preview(&note.comment, 160));
                 }
-                if note.label.is_empty() && note.comment.is_empty() && note.decoded.is_empty() {
+                if note.label.is_empty() && !note.has_comment() && note.decoded.is_empty() {
                     continue;
                 }
                 self.entries.push(BrowserEntry {
                     address,
                     label: preview(&note.label, 80),
                     comment: preview(&note.comment, 160),
-                    search: format!("{address:08x} {address:#x} {} {}", note.label, note.comment)
-                        .to_lowercase(),
+                    pre: preview(&note.pre_comment, 160),
+                    search: format!(
+                        "{address:08x} {address:#x} {} {} {}",
+                        note.label, note.comment, note.pre_comment
+                    )
+                    .to_lowercase(),
                 });
             }
             self.key = Some((generation, revision));
@@ -203,7 +287,7 @@ impl AnnotationBrowser {
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    (!self.comments_only || !entry.comment.is_empty())
+                    (!self.comments_only || !entry.comment.is_empty() || !entry.pre.is_empty())
                         && (query.is_empty() || entry.search.contains(&query))
                 })
                 .map(|(index, _)| index)
@@ -384,5 +468,88 @@ mod tests {
         browser.update(1, 2, &notes);
         assert!(browser.entries.is_empty() && browser.comments.is_empty());
         assert_eq!(preview("*/\n\t🦀", 4), "*/  …");
+
+        // A pre-only note is listed, searchable and counts as a comment,
+        // but never becomes an end-of-line preview.
+        notes.insert(
+            2,
+            Annotation {
+                pre_comment: format!("{}\nPre Needle", "é".repeat(200)),
+                ..Default::default()
+            },
+        );
+        notes.insert(
+            3,
+            Annotation {
+                label: "only_label".into(),
+                ..Default::default()
+            },
+        );
+        browser.query = "pre needle".into();
+        browser.comments_only = true;
+        browser.update(1, 3, &notes);
+        assert_eq!(browser.filtered.len(), 1);
+        let entry = &browser.entries[browser.filtered[0]];
+        assert_eq!(entry.address, 2);
+        assert!(entry.text().starts_with("↑ éé") && entry.comment.is_empty());
+        assert!(browser.comments.is_empty());
+        browser.query.clear();
+        browser.update(1, 3, &notes);
+        assert_eq!(browser.filtered.len(), 1);
+        browser.comments_only = false;
+        browser.update(1, 3, &notes);
+        assert_eq!(browser.filtered.len(), 2);
+        notes.get_mut(&2).unwrap().comment = "eol".into();
+        notes.get_mut(&2).unwrap().label = "both".into();
+        browser.update(1, 4, &notes);
+        assert!(browser.entries[0].text().starts_with("both  eol  ↑ éé"));
+        assert_eq!(browser.comments[&2], "eol");
+        notes.get_mut(&2).unwrap().pre_comment.clear();
+        notes.get_mut(&2).unwrap().comment.clear();
+        browser.comments_only = true;
+        browser.update(1, 5, &notes);
+        assert!(browser.filtered.is_empty());
+    }
+
+    #[test]
+    fn previews_and_hovers_never_carry_controls_or_bidi_overrides() {
+        assert_eq!(
+            preview("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}", 10),
+            "a b c d "
+        );
+        assert_eq!(preview("x\u{2028}y\u{00AD}z", 10), "x y z");
+        let long = "é".repeat(200);
+        let cut = preview(&long, 120);
+        assert_eq!(cut.chars().count(), 121);
+        assert!(cut.ends_with('…'));
+        // Hovers keep line structure but nothing invisible or reordering.
+        assert_eq!(
+            hover_text("one\u{202E}\r\ntwo\rthree\t!"),
+            "one \ntwo\nthree !"
+        );
+        let many = (0..100)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hover = hover_text(&many);
+        assert_eq!(hover.lines().count(), 40);
+        assert!(hover.ends_with("39…"));
+        let hover = hover_text(&"x".repeat(5000));
+        assert_eq!(hover.chars().count(), 4001);
+        assert!(hover.ends_with('…'));
+        // A listing hover names only the parts that exist.
+        let note = |label: &str, comment: &str, pre: &str| Annotation {
+            label: label.into(),
+            comment: comment.into(),
+            pre_comment: pre.into(),
+            ..Default::default()
+        };
+        assert_eq!(annotation_hover(&note("", "", "")), None);
+        assert_eq!(annotation_hover(&note("", "a\nb", "")).unwrap(), "; a\nb");
+        assert_eq!(annotation_hover(&note("", "", "above")).unwrap(), "↑ above");
+        assert_eq!(
+            annotation_hover(&note("name", "eol", "pre")).unwrap(),
+            "name\n; eol\n↑ pre"
+        );
     }
 }

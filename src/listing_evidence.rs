@@ -160,7 +160,7 @@ impl ListingEvidence {
         }
         if let Some(session) = session {
             for (&address, annotation) in session.annotations.iter().take(MAX_ANNOTATIONS) {
-                if !annotation.label.is_empty() || !annotation.comment.is_empty() {
+                if !annotation.label.is_empty() || annotation.has_comment() {
                     index.add_mark(address);
                 }
             }
@@ -216,7 +216,7 @@ impl ListingEvidence {
         true
     }
 
-    /// Clear the annotation mark only after BOTH label and comment are empty.
+    /// Clear the annotation mark only after the label and both comment kinds are empty.
     /// Marks belonging to references, exports or legacy strings are preserved.
     pub fn remove_mark(&mut self, address: u64) {
         if let Some(flags) = self.marks.get_mut(&address)

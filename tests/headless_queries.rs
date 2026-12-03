@@ -1234,6 +1234,88 @@ fn integer_spellings_follow_the_v1_wire_rule() {
 }
 
 #[test]
+fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let project = f.folder.join("comment-kinds.grproj");
+    let mut console = Console::binary(
+        &f,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    console.ok(json!({"kind":"save_project"}));
+    let fresh = console.ok(json!({"kind":"annotations"}));
+    assert_eq!(fresh["session"]["version"], 1);
+    console.finish();
+
+    let mut data = editable_project(&f.path, &project);
+    data.session.annotations.insert(
+        f.function,
+        ghidra_rust::session::Annotation {
+            comment: "end of line review_kind".into(),
+            pre_comment: "é above review_kind\nsecond line".into(),
+            ..Default::default()
+        },
+    );
+    data.session.annotations.insert(
+        f.message,
+        ghidra_rust::session::Annotation {
+            comment: "legacy review_kind".into(),
+            ..Default::default()
+        },
+    );
+    data.session.upgrade_version();
+    write_project(&f.path, &project, &data);
+
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    let hits = console.indexed(
+        json!({"kind":"search_text","query":"review_kind","sources":["comments"]}),
+        "hits",
+    );
+    let kinds: Vec<_> = hits
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit["source"], "comments");
+            assert_eq!(hit["field"], "text");
+            (
+                hit["address"].as_u64().unwrap(),
+                hit["comment_kind"].as_str().unwrap(),
+                hit["range"]["start"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // Hits are in address order; an address's comment precedes its pre comment.
+    let mut expected = vec![
+        (f.function, "end_of_line", 12),
+        (f.function, "pre", 9),
+        (f.message, "end_of_line", 7),
+    ];
+    expected.sort_by_key(|hit| hit.0);
+    assert_eq!(kinds, expected);
+    // Other sources never name a comment kind.
+    let labels = console.ok(json!({"kind":"search_text","query":"main","sources":["names"]}));
+    assert!(
+        labels["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit.get("comment_kind").is_none())
+    );
+    let session = &console.ok(json!({"kind":"annotations"}))["session"];
+    assert_eq!(session["version"], 4);
+    let note = &session["annotations"][f.function.to_string()];
+    assert_eq!(note["comment"], "end of line review_kind");
+    assert_eq!(note["pre_comment"], "é above review_kind\nsecond line");
+    let legacy = &session["annotations"][f.message.to_string()];
+    assert_eq!(legacy["comment"], "legacy review_kind");
+    assert!(legacy.get("pre_comment").is_none());
+    console.finish();
+}
+
+#[test]
 fn incompatible_checkpoints_keep_saved_labels_saved() {
     let Some(f) = fixture() else {
         return;

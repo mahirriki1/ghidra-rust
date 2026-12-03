@@ -242,12 +242,50 @@ impl BinaryProtection {
     }
 }
 
+/// Which comment of an address. The JSON key `comment` predates comment kinds
+/// and keeps its end-of-line meaning, so legacy files need no rewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentKind {
+    EndOfLine,
+    Pre,
+}
+
+impl CommentKind {
+    pub fn field(self, annotation: &Annotation) -> &str {
+        match self {
+            Self::EndOfLine => &annotation.comment,
+            Self::Pre => &annotation.pre_comment,
+        }
+    }
+
+    pub fn field_mut(self, annotation: &mut Annotation) -> &mut String {
+        match self {
+            Self::EndOfLine => &mut annotation.comment,
+            Self::Pre => &mut annotation.pre_comment,
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub label: String,
+    /// End-of-line comment. The JSON key predates comment kinds and is always
+    /// written, because earlier releases require it.
     pub comment: String,
+    /// Rendered above its line. Requires session version 4; omitted when empty
+    /// so sessions without one keep their earlier version and exact shape.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_comment: String,
     #[serde(deserialize_with = "deserialize_decoded")]
     pub decoded: Vec<DecodedAnnotation>,
+}
+
+impl Annotation {
+    /// True when either comment kind has text.
+    pub fn has_comment(&self) -> bool {
+        !self.comment.is_empty() || !self.pre_comment.is_empty()
+    }
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -290,7 +328,14 @@ impl Session {
 
     /// Minimum format that can preserve every annotation in this session.
     pub fn needed_version(&self) -> u32 {
-        if !self.signatures.is_empty()
+        // Versions are cumulative: version 4 may also carry signatures.
+        if self
+            .annotations
+            .values()
+            .any(|annotation| !annotation.pre_comment.is_empty())
+        {
+            4
+        } else if !self.signatures.is_empty()
             || self
                 .local_renames
                 .iter()
@@ -513,19 +558,22 @@ impl Session {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=3) {
+        if !matches!(self.version, 1..=4) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 3)",
+                "Unsupported session version {} (expected 1 to 4)",
                 self.version
             ));
         }
         if self.version == 1 && !self.local_renames.is_empty() {
             return Err("Session v1 cannot contain local names; use version 2".into());
         }
-        if self.version < self.needed_version() {
-            return Err(
-                "Session signatures and signature-context local names require version 3".into(),
-            );
+        let needed = self.needed_version();
+        if self.version < needed {
+            return Err(if needed == 4 {
+                "Session pre comments require version 4".into()
+            } else {
+                "Session signatures and signature-context local names require version 3".into()
+            });
         }
         crate::semantic::validate_renames(&self.local_renames, None)?;
         crate::signatures::validate_signatures(&self.signatures)?;
@@ -538,6 +586,11 @@ impl Session {
             check_field(
                 "Annotation comment",
                 annotation.comment.len(),
+                MAX_COMMENT_BYTES,
+            )?;
+            check_field(
+                "Annotation pre comment",
+                annotation.pre_comment.len(),
                 MAX_COMMENT_BYTES,
             )?;
             if annotation.decoded.len() > MAX_DECODED_PER_ANNOTATION {
@@ -959,6 +1012,126 @@ mod tests {
     }
 
     #[test]
+    fn legacy_comment_is_end_of_line_and_keeps_its_version_and_shape() {
+        let directory = TestDirectory::new();
+        let path = directory.path("legacy.json");
+        let hash = fixture_hash();
+        let annotations = r#"{"4198400":{"label":"entry","comment":"saved\nnote","decoded":[]}}"#;
+        let mut v3 = Session::new(hash.clone());
+        v3.version = 3;
+        v3.signatures.push(signature(0x1000));
+        let signatures = serde_json::to_string(&v3.signatures).unwrap();
+        for (version, extra) in [
+            (1, String::new()),
+            (3, format!(r#","signatures":{signatures}"#)),
+        ] {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{annotations}{extra}}}"#
+                ),
+            )
+            .unwrap();
+            let mut loaded = Session::load(&path, &hash).unwrap();
+            let note = &loaded.annotations[&0x401000];
+            assert_eq!(CommentKind::EndOfLine.field(note), "saved\nnote");
+            assert_eq!(CommentKind::Pre.field(note), "");
+            loaded.upgrade_version();
+            assert_eq!(loaded.version, version);
+            loaded.save(&path, &directory.protection()).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["version"], version);
+            assert_eq!(
+                saved["annotations"]["4198400"],
+                serde_json::json!({"label": "entry", "comment": "saved\nnote", "decoded": []})
+            );
+            let reloaded = Session::load(&path, &hash).unwrap();
+            assert_eq!(reloaded.annotations[&0x401000].comment, "saved\nnote");
+            assert!(reloaded.annotations[&0x401000].pre_comment.is_empty());
+            assert_eq!(reloaded.signatures, loaded.signatures);
+        }
+    }
+
+    #[test]
+    fn pre_comments_require_version_4_and_round_trip() {
+        let directory = TestDirectory::new();
+        let path = directory.path("pre.json");
+        let hash = fixture_hash();
+        let mut session = populated_session(hash.clone());
+        assert_eq!(session.needed_version(), 1);
+        *CommentKind::Pre.field_mut(session.annotations.get_mut(&0x401000).unwrap()) =
+            "Decrypts the payload\nusing key 0x2a".into();
+        assert_eq!(session.needed_version(), 4);
+        assert!(session.save(&path, &directory.protection()).is_err());
+        assert!(!path.exists());
+        session.upgrade_version();
+        assert_eq!(session.version, 4);
+        session.save(&path, &directory.protection()).unwrap();
+        let loaded = Session::load(&path, &hash).unwrap();
+        assert_eq!(loaded.version, 4);
+        let note = &loaded.annotations[&0x401000];
+        assert_eq!(note.comment, "Reads the configuration");
+        assert_eq!(note.pre_comment, "Decrypts the payload\nusing key 0x2a");
+        assert_eq!(note.label, "decode_payload");
+        assert_eq!(note.decoded.len(), 1);
+        // Removing the only pre comment never downgrades the session.
+        session
+            .annotations
+            .get_mut(&0x401000)
+            .unwrap()
+            .pre_comment
+            .clear();
+        session.upgrade_version();
+        assert_eq!(session.version, 4);
+        session.save(&path, &directory.protection()).unwrap();
+        assert_eq!(Session::load(&path, &hash).unwrap().version, 4);
+    }
+
+    #[test]
+    fn misversioned_or_unknown_comment_fields_are_rejected() {
+        let directory = TestDirectory::new();
+        let path = directory.path("misversioned.json");
+        let hash = fixture_hash();
+        let write = |version: u32, annotation: &str| {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{"4096":{annotation}}}}}"#
+                ),
+            )
+            .unwrap();
+            Session::load(&path, &hash)
+        };
+        let pre = r#"{"label":"","comment":"","pre_comment":"above","decoded":[]}"#;
+        for version in 1..=3 {
+            let error = write(version, pre).unwrap_err();
+            assert!(error.contains("require version 4"), "{error}");
+        }
+        assert_eq!(
+            write(4, pre).unwrap().annotations[&0x1000].pre_comment,
+            "above"
+        );
+        let error = write(5, pre).unwrap_err();
+        assert!(error.contains("Unsupported session version"), "{error}");
+        let error = write(
+            1,
+            r#"{"label":"","comment":"","repeatable":"x","decoded":[]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("repeatable"), "{error}");
+        // The legacy key stays required, since earlier releases read it.
+        assert!(write(4, r#"{"label":"","pre_comment":"x","decoded":[]}"#).is_err());
+        let oversized = "x".repeat(MAX_COMMENT_BYTES + 1);
+        let error = write(
+            4,
+            &format!(r#"{{"label":"","comment":"","pre_comment":"{oversized}","decoded":[]}}"#),
+        )
+        .unwrap_err();
+        assert!(error.contains("pre comment"), "{error}");
+    }
+
+    #[test]
     fn signatures_and_context_local_identities_cannot_use_legacy_versions() {
         let directory = TestDirectory::new();
         let path = directory.path("misversioned.json");
@@ -1199,6 +1372,7 @@ mod tests {
             Annotation {
                 label: "decode_payload".into(),
                 comment: "Reads the configuration".into(),
+                pre_comment: String::new(),
                 decoded: vec![DecodedAnnotation {
                     operation: "xor".into(),
                     source_address: 0x402000,
@@ -1423,7 +1597,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 4, u32::MAX] {
+        for version in [0, 5, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1483,7 +1657,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 4;
+        replacement.version = 5;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);

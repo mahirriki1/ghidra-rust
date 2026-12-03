@@ -634,6 +634,7 @@ fn contained_aarch64_workers_analyze_elf_pe_macho_and_reopen_projects() {
             Annotation {
                 label: "renamed_sum".into(),
                 comment: "AArch64 project round trip".into(),
+                pre_comment: String::new(),
                 decoded: vec![],
             },
         );

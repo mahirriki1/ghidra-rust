@@ -52,7 +52,7 @@ Startup and transport failures return a failing process exit status.
 | Command kind | Fields | Result |
 | --- | --- | --- |
 | `info` | — | Verified image metadata, debug setting and status, known functions, unapplied saved signatures |
-| `annotations` | — | Session annotations, local overrides, and signatures |
+| `annotations` | — | Session annotations, local overrides, and signatures. An annotation may carry a `pre_comment` beside its end-of-line `comment`; such sessions are version 4 |
 | `function` | `address`, optional `refresh` (false) | Listing/CFG, pseudocode, mappings, semantic data, origins, cache status |
 | `discover` | — | One bounded discovery step, committed snapshot, and `complete` |
 | `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16LE results, with truncation status |
@@ -177,6 +177,7 @@ the value shown only illustrates the form.
   raw, display order. A first page runs the search; its continuations need
   the same query and unchanged sources. A new first page, a `strings` scan
   or a discovery step that changes the inventory invalidates them.
+  Comment hits name `comment_kind`: `end_of_line` or `pre`.
 - **Listing** returns rows that start in `[address, address + length)`,
   with `length` up to 64 KiB: `section` and `function` headers,
   `instruction`, `undefined`, `zero_fill`, `pending`, and `data` rows. Rows
