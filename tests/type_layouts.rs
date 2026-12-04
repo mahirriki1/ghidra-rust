@@ -157,16 +157,28 @@ impl Suite {
         }
     }
     fn dir(self) -> PathBuf {
+        self.dir_in(&fixtures())
+    }
+    /// The suite's directory below a fixture root laid out like `fixtures()`.
+    fn dir_in(self, root: &Path) -> PathBuf {
         match self {
-            Suite::C11 => fixtures(),
-            Suite::Enums => fixtures().join("enums"),
+            Suite::C11 => root.to_path_buf(),
+            Suite::Enums => root.join("enums"),
         }
     }
     fn authority_path(self, t: &Target) -> PathBuf {
-        self.dir().join(format!("{}.txt", t.triple))
+        self.authority_path_in(&fixtures(), t)
+    }
+    fn authority_path_in(self, root: &Path, t: &Target) -> PathBuf {
+        self.dir_in(root).join(format!("{}.txt", t.triple))
     }
     fn companion_path(self, t: &Target) -> PathBuf {
-        self.dir().join("clang").join(format!("{}.txt", t.triple))
+        self.companion_path_in(&fixtures(), t)
+    }
+    fn companion_path_in(self, root: &Path, t: &Target) -> PathBuf {
+        self.dir_in(root)
+            .join("clang")
+            .join(format!("{}.txt", t.triple))
     }
     /// The file live Clang output is compared with.
     fn clang_path(self, t: &Target) -> PathBuf {
@@ -387,6 +399,7 @@ impl Builder {
             alignment: align,
             size: 0,
             fields,
+            align_floor: 1,
         };
         let kind = if union {
             Kind::Union(c)
@@ -1282,6 +1295,40 @@ fn extras(bld: &mut Builder) {
         none,
         vec![c(), f("x", b(B::LongLong)), bf("b", b(B::Int), 3)],
     );
+
+    // Explicit-layout floor mirrors: an unannotated 8-aligned record by
+    // value under pack(1), as a struct and a union member.
+    let plain = bld.st("m_plain", vec![f("x", b(B::LongLong))]);
+    bld.composite(
+        "m_plain_pack1",
+        false,
+        pack1,
+        none,
+        vec![c(), f("n", u(plain)), tail()],
+    );
+    bld.composite(
+        "m_plain_union_pack1",
+        true,
+        pack1,
+        none,
+        vec![c(), f("n", u(plain))],
+    );
+
+    // Flexible tails after anonymous members (C11 6.7.2.1p13): a struct, a
+    // union, and a struct holding only an anonymous union.
+    let anon_s = bld.st("h_anon_int", vec![f("n", b(B::Int))]);
+    let anon_u = bld.composite(
+        "h_anon_int_short",
+        true,
+        Packing::Default,
+        none,
+        vec![f("n", b(B::Int)), f("s", b(B::Short))],
+    );
+    let anon_n = bld.st("h_anon_nest", vec![f("", u(anon_u))]);
+    let data = || f("data", Ty::array(b(B::Char), 0));
+    bld.st("h_flex_anon_struct", vec![f("", u(anon_s)), data()]);
+    bld.st("h_flex_anon_union", vec![f("", u(anon_u)), data()]);
+    bld.st("h_flex_anon_nested", vec![f("", u(anon_n)), data()]);
 }
 
 fn c11_corpus() -> Corpus {
@@ -1531,6 +1578,47 @@ fn guard(c: &mut String, applies: Applies, open: bool) {
     }
 }
 
+/// A composite's fields. An unnamed non-bitfield member of a struct or
+/// union type is emitted inline as an anonymous struct or union, which C11
+/// allows only untagged; such members appear only in unpacked, unaligned
+/// containers, so the inline body cannot pick up a `#pragma pack`.
+fn emit_fields(c: &mut String, store: &TypeStore, comp: &Composite, indent: &str) {
+    for field in &comp.fields {
+        if field.name.is_empty() && field.bits.is_none() {
+            let Ty::Ref(TypeRef::User(id)) = field.ty else {
+                panic!("an unnamed member must name a struct or union");
+            };
+            let inner = store.get(id).expect("record");
+            let (keyword, body) = match &inner.kind {
+                Kind::Struct(body) => ("struct", body),
+                Kind::Union(body) => ("union", body),
+                _ => panic!("an unnamed member must name a struct or union"),
+            };
+            for unpacked in [comp, body] {
+                assert!(
+                    unpacked.packing == Packing::Default
+                        && unpacked.alignment == Alignment::Default
+                        && field.align.is_none(),
+                    "anonymous members are emitted only in unpacked containers"
+                );
+            }
+            assert!(
+                body.fields.iter().all(|f| f.align.is_none()),
+                "anonymous member bodies carry no alignment attributes"
+            );
+            writeln!(c, "{indent}{keyword} {{").unwrap();
+            emit_fields(c, store, body, &format!("{indent}    "));
+            writeln!(c, "{indent}}};").unwrap();
+            continue;
+        }
+        let decl = aligned_decl(declare(store, &field.ty, field.name.clone()), field.align);
+        match field.bits {
+            Some(bits) => writeln!(c, "{indent}{decl} : {};", bits.width).unwrap(),
+            None => writeln!(c, "{indent}{decl};").unwrap(),
+        }
+    }
+}
+
 fn c_source(corpus: &Corpus) -> String {
     let store = &corpus.store;
     let fixed_enums = corpus.suite == Suite::Enums;
@@ -1613,14 +1701,7 @@ fn c_source(corpus: &Corpus) -> String {
                     write!(attributes, "TL_ALIGN({n}) ").unwrap();
                 }
                 writeln!(c, "{keyword} {attributes}{} {{", record.name).unwrap();
-                for field in &comp.fields {
-                    let decl =
-                        aligned_decl(declare(store, &field.ty, field.name.clone()), field.align);
-                    match field.bits {
-                        Some(bits) => writeln!(c, "    {decl} : {};", bits.width).unwrap(),
-                        None => writeln!(c, "    {decl};").unwrap(),
-                    }
-                }
+                emit_fields(&mut c, store, comp, "    ");
                 c.push_str("};\n");
                 if let Packing::Value(_) = comp.packing {
                     c.push_str("#pragma pack(pop)\n");
@@ -2237,6 +2318,12 @@ type Divergences = BTreeMap<(String, String), BTreeMap<String, String>>;
 fn divergences() -> Divergences {
     let text =
         std::fs::read_to_string(fixtures().join("divergences.txt")).expect("divergences.txt");
+    parse_divergences(&text).unwrap_or_else(|e| panic!("divergences.txt: {e}"))
+}
+
+/// Parses the manifest. Every group must name a suite and a target whose
+/// authority is native `cl`, so a mistyped group cannot be silently unused.
+fn parse_divergences(text: &str) -> Result<Divergences, String> {
     let mut out = Divergences::new();
     for line in text
         .lines()
@@ -2247,15 +2334,28 @@ fn divergences() -> Divergences {
         let (Some(suite), Some(triple), Some(record), Some(reason)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            panic!("divergences.txt: malformed line {line:?}");
+            return Err(format!("malformed line {line:?}"));
         };
+        if !SUITES.iter().any(|s| s.name() == suite) {
+            return Err(format!("unknown suite {suite:?} in {line:?}"));
+        }
+        if !TARGETS
+            .iter()
+            .any(|t| t.triple == triple && matches!(t.authority, Authority::Cl(_)))
+        {
+            return Err(format!(
+                "{triple:?} is not a target with a native cl authority, in {line:?}"
+            ));
+        }
         let previous = out
             .entry((suite.into(), triple.into()))
             .or_default()
             .insert(record.into(), reason.into());
-        assert!(previous.is_none(), "divergences.txt lists {record} twice");
+        if previous.is_some() {
+            return Err(format!("{suite} {triple} lists {record} twice"));
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Checks that exactly the manifest's records differ between two layout
@@ -2287,6 +2387,32 @@ fn check_divergences(
     ))
 }
 
+/// Checks live `cl` output against the Clang companion and the manifest; a
+/// companion that fails to load is itself a failure.
+fn live_divergences(
+    corpus: &Corpus,
+    t: &Target,
+    manifest: &Divergences,
+    label: &str,
+    lines: &Lines,
+    companion_path: &Path,
+    text: &str,
+) -> Option<String> {
+    match load_fixture(companion_path, corpus, t, "clang", text) {
+        Err(e) => Some(format!("{label}: companion clang/{}: {e}", t.triple)),
+        Ok(companion) => check_divergences(
+            corpus,
+            t,
+            manifest,
+            label,
+            lines,
+            &format!("fixture clang/{}", t.triple),
+            &runtime_view(&companion),
+        )
+        .err(),
+    }
+}
+
 // ---------------------------------------------------------------- offline tests
 
 #[test]
@@ -2305,11 +2431,88 @@ fn corpus_sources_are_current() {
     assert!(c11_corpus().composites.len() > 270);
 }
 
+/// Compares the port with one target's authority below `root`, and for
+/// native `cl` authorities checks the manifest against the Clang companion.
+fn compare_target(
+    corpus: &Corpus,
+    source: &str,
+    t: &Target,
+    manifest: &Divergences,
+    root: &Path,
+) -> Vec<String> {
+    let suite = corpus.suite;
+    let mut failures = Vec::new();
+    let port = port_lines(corpus, t);
+    let port_label = format!("Rust {:?}", t.abi);
+    match t.authority {
+        Authority::Clang => {
+            let path = suite.authority_path_in(root, t);
+            match load_fixture(&path, corpus, t, "clang", source) {
+                Err(e) => failures.push(e),
+                Ok(file) => failures.extend(differences(
+                    &format!("fixture {}/{}", suite.name(), t.triple),
+                    &file,
+                    &port_label,
+                    &port,
+                    8,
+                )),
+            }
+        }
+        Authority::Cl(arch) => {
+            let path = suite.authority_path_in(root, t);
+            if !path.exists() {
+                failures.push(format!(
+                    "{}: the adopted native cl authority is missing; run scripts/regenerate-type-layouts-msvc.ps1 -Arch {arch}",
+                    path.display()
+                ));
+                return failures;
+            }
+            let companion = match load_fixture(
+                &suite.companion_path_in(root, t),
+                corpus,
+                t,
+                "clang",
+                source,
+            ) {
+                Ok(lines) => lines,
+                Err(e) => {
+                    failures.push(e);
+                    return failures;
+                }
+            };
+            match load_fixture(&path, corpus, t, "cl", source) {
+                Err(e) => failures.push(e),
+                Ok(cl) => {
+                    let cl_label = format!("fixture cl {arch} {}", t.triple);
+                    failures.extend(differences(
+                        &cl_label,
+                        &cl,
+                        &port_label,
+                        &runtime_view(&port),
+                        8,
+                    ));
+                    if let Err(e) = check_divergences(
+                        corpus,
+                        t,
+                        manifest,
+                        &cl_label,
+                        &cl,
+                        &format!("fixture clang/{}", t.triple),
+                        &runtime_view(&companion),
+                    ) {
+                        failures.push(e);
+                    }
+                }
+            }
+        }
+    }
+    failures
+}
+
 #[test]
 fn port_matches_compiler_expectations() {
     let manifest = divergences();
     let mut failures = Vec::new();
-    let mut pending = Vec::new();
     for suite in SUITES {
         let corpus = suite.corpus();
         let source = c_source(&corpus);
@@ -2318,89 +2521,8 @@ fn port_matches_compiler_expectations() {
             .validate(Abi::X64Gcc)
             .expect("the corpus validates");
         for t in &TARGETS {
-            let port = port_lines(&corpus, t);
-            let port_label = format!("Rust {:?}", t.abi);
-            match t.authority {
-                Authority::Clang => {
-                    match load_fixture(&suite.authority_path(t), &corpus, t, "clang", &source) {
-                        Err(e) => failures.push(e),
-                        Ok(file) => failures.extend(differences(
-                            &format!("fixture {}/{}", suite.name(), t.triple),
-                            &file,
-                            &port_label,
-                            &port,
-                            8,
-                        )),
-                    }
-                }
-                Authority::Cl(arch) => {
-                    let companion = match load_fixture(
-                        &suite.companion_path(t),
-                        &corpus,
-                        t,
-                        "clang",
-                        &source,
-                    ) {
-                        Ok(lines) => lines,
-                        Err(e) => {
-                            failures.push(e);
-                            continue;
-                        }
-                    };
-                    let clang_label = format!("fixture clang/{}", t.triple);
-                    let path = suite.authority_path(t);
-                    if path.exists() {
-                        match load_fixture(&path, &corpus, t, "cl", &source) {
-                            Err(e) => failures.push(e),
-                            Ok(cl) => {
-                                let cl_label = format!("fixture cl {arch} {}", t.triple);
-                                failures.extend(differences(
-                                    &cl_label,
-                                    &cl,
-                                    &port_label,
-                                    &runtime_view(&port),
-                                    8,
-                                ));
-                                if let Err(e) = check_divergences(
-                                    &corpus,
-                                    t,
-                                    &manifest,
-                                    &cl_label,
-                                    &cl,
-                                    &clang_label,
-                                    &runtime_view(&companion),
-                                ) {
-                                    failures.push(e);
-                                }
-                            }
-                        }
-                    } else {
-                        // No native measurement yet: the port must differ from
-                        // Clang's MS emulation exactly on the listed records.
-                        if let Err(e) = check_divergences(
-                            &corpus,
-                            t,
-                            &manifest,
-                            &clang_label,
-                            &companion,
-                            &port_label,
-                            &port,
-                        ) {
-                            failures.push(e);
-                        }
-                        pending.push(format!(
-                            "{}: no native cl authority; run scripts/regenerate-type-layouts-msvc.ps1 -Arch {arch}. Rust {:?} was compared with clang/{} only, outside divergences.txt",
-                            path.display(),
-                            t.abi,
-                            t.triple
-                        ));
-                    }
-                }
-            }
+            failures.extend(compare_target(&corpus, &source, t, &manifest, &fixtures()));
         }
-    }
-    for p in &pending {
-        eprintln!("PENDING {p}");
     }
     eprintln!(
         "aarch64-pc-windows-msvc layouts are Clang-only (provisional) until a native ARM64 cl dump is adopted"
@@ -2412,44 +2534,144 @@ fn port_matches_compiler_expectations() {
     );
 }
 
-/// Explicit-offset mirrors of aligned records, built from the compiler
-/// output, must lay out in arrays and containers exactly like the
-/// computed originals do in the compiler.
+#[test]
+fn missing_native_authority_is_a_failure() {
+    let corpus = c11_corpus();
+    let source = c_source(&corpus);
+    let t = target_of(Abi::X64Windows);
+    let root = tempfile::tempdir().expect("temporary directory");
+    let companion = Suite::C11.companion_path_in(root.path(), t);
+    std::fs::create_dir_all(companion.parent().expect("clang dir")).expect("clang dir");
+    std::fs::copy(Suite::C11.companion_path(t), &companion).expect("copy companion");
+    let failures = compare_target(&corpus, &source, t, &divergences(), root.path());
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("regenerate-type-layouts-msvc.ps1")),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn divergence_manifest_rejects_unknown_groups() {
+    for bad in [
+        "enum x86_64-pc-windows-msvc en_zero r",
+        "c11 x86_64-linux-gnu r001 r",
+        "c11 aarch64-pc-windows-msvc r001 r",
+        "c11 x86_64-pc-windows-msvc",
+        "c11 x86_64-pc-windows-msvc r001 one\nc11 x86_64-pc-windows-msvc r001 two",
+    ] {
+        assert!(parse_divergences(bad).is_err(), "{bad}");
+    }
+    let real = std::fs::read_to_string(fixtures().join("divergences.txt")).expect("manifest");
+    parse_divergences(&real).expect("the real manifest");
+}
+
+#[test]
+fn divergence_check_reports_new_and_obsolete() {
+    // Synthetic rows exercise the checker only; they are not expectations.
+    let corpus = c11_corpus();
+    let t = target_of(Abi::X64Windows);
+    let text = std::fs::read_to_string(Suite::C11.companion_path(t)).expect("companion");
+    let (_, b) = parse_fixture(&text).expect("companion rows");
+    let mut names = b.keys();
+    let (altered, other) = (
+        names.next().expect("record").clone(),
+        names.next().expect("record").clone(),
+    );
+    let mut a = b.clone();
+    a.get_mut(&altered).expect("rows")[0] = format!("{altered} size=99999 align=1");
+    let manifest = |records: &[&String]| -> Divergences {
+        let mut m = Divergences::new();
+        m.insert(
+            ("c11".into(), t.triple.into()),
+            records
+                .iter()
+                .map(|r| ((*r).clone(), "reason".into()))
+                .collect(),
+        );
+        m
+    };
+    let check = |m: &Divergences| check_divergences(&corpus, t, m, "a", &a, "b", &b);
+    let err = check(&Divergences::new()).expect_err("a new divergence");
+    assert!(err.contains(&format!("New: [{altered:?}]")), "{err}");
+    let err = check(&manifest(&[&other])).expect_err("an obsolete entry");
+    assert!(err.contains(&format!("Obsolete: [{other:?}]")), "{err}");
+    check(&manifest(&[&altered])).expect("exactly the listed record");
+}
+
+#[test]
+fn live_companion_load_errors_are_reported() {
+    let corpus = c11_corpus();
+    let source = c_source(&corpus);
+    let t = target_of(Abi::X64Windows);
+    let missing = tempfile::tempdir()
+        .expect("temporary directory")
+        .path()
+        .join("clang/none.txt");
+    let err = live_divergences(
+        &corpus,
+        t,
+        &divergences(),
+        "cl x64 measured",
+        &Lines::new(),
+        &missing,
+        &source,
+    )
+    .expect("a load error is reported");
+    assert!(err.contains("companion"), "{err}");
+}
+
+/// Explicit-offset mirrors of aligned and plain records, built from the
+/// compiler output, must lay out in arrays and containers exactly like the
+/// computed originals do in the compiler. Each mirror's pack floor is the
+/// importer's evidence (the declaration's own request, read from the
+/// computed original), not an expected layout.
 #[test]
 fn explicit_mirrors_lay_out_like_compilers() {
     let corpus = c11_corpus();
     let source = c_source(&corpus);
-    let manifest = divergences();
-    let mirrored = ["h_aligned16", "h_union_align32"];
+    let mirrored = ["h_aligned16", "h_union_align32", "p_req2", "m_plain"];
     let containers = [
         "h_aligned16_array",
         "h_holds_aligned",
         "h_pack2_holds_aligned",
         "h_union_align32_array",
+        "p_req2_pack1",
+        "p_req2_pack2",
+        "p_req2_union_pack1",
+        "p_req2_wrap_pack1",
+        "p_req2_array_pack1",
+        "p_req2_typedef_pack1",
+        "m_plain_pack1",
+        "m_plain_union_pack1",
     ];
     let mut checked = 0;
+    let mut failures = Vec::new();
     for t in &TARGETS {
-        let (compiler, path) = match t.authority {
-            Authority::Clang => ("clang", Suite::C11.authority_path(t)),
-            Authority::Cl(_) if Suite::C11.authority_path(t).exists() => {
-                ("cl", Suite::C11.authority_path(t))
-            }
-            Authority::Cl(_) => {
-                let listed = manifest.get(&("c11".into(), t.triple.into()));
-                assert!(
-                    mirrored
-                        .iter()
-                        .chain(&containers)
-                        .all(|r| listed.is_none_or(|m| !m.contains_key(*r))),
-                    "mirror records must not diverge between cl and clang"
-                );
-                ("clang", Suite::C11.companion_path(t))
+        let compiler = match t.authority {
+            Authority::Clang => "clang",
+            Authority::Cl(_) => "cl",
+        };
+        let path = Suite::C11.authority_path(t);
+        let file = match load_fixture(&path, &corpus, t, compiler, &source) {
+            Ok(file) => file,
+            Err(e) => {
+                failures.push(e);
+                continue;
             }
         };
-        let file = load_fixture(&path, &corpus, t, compiler, &source).expect("fixture");
         let mut store = corpus.store.clone();
+        let mut computed = corpus.store.layouts(t.abi);
         for name in mirrored {
             let id = corpus.by_name(name);
+            let floor = computed
+                .record(TypeRef::User(id))
+                .expect("computed original")
+                .align_floor;
+            if name == "m_plain" {
+                assert_eq!(floor, 1, "{} m_plain has no floor", t.triple);
+            }
             let rows = &file[name];
             let number = |row: &str, key: &str| -> u32 {
                 row.split(' ')
@@ -2464,6 +2686,7 @@ fn explicit_mirrors_lay_out_like_compilers() {
             c.packing = Packing::Disabled;
             c.size = number(&rows[0], "size=");
             c.alignment = Alignment::Explicit(number(&rows[0], "align="));
+            c.align_floor = floor;
             for field in &mut c.fields {
                 let row = rows
                     .iter()
@@ -2482,10 +2705,16 @@ fn explicit_mirrors_lay_out_like_compilers() {
             } else {
                 got.clone()
             };
-            assert_eq!(&got, want, "{} {name} with explicit mirrors", t.triple);
+            if &got != want {
+                failures.push(format!(
+                    "{} {name} with explicit mirrors: port {got:?}, {compiler} {want:?}",
+                    t.triple
+                ));
+            }
             checked += 1;
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(checked, TARGETS.len() * containers.len());
 }
 
@@ -3031,16 +3260,14 @@ fn compilers_agree_with_port() {
                 8,
             ));
             if let Authority::Cl(_) = t.authority
-                && let Ok(companion) =
-                    load_fixture(&corpus.suite.companion_path(t), corpus, t, "clang", text)
-                && let Err(e) = check_divergences(
+                && let Some(e) = live_divergences(
                     corpus,
                     t,
                     &manifest,
                     &label,
                     &lines,
-                    &format!("fixture clang/{}", t.triple),
-                    &runtime_view(&companion),
+                    &corpus.suite.companion_path(t),
+                    text,
                 )
             {
                 failures.push(e);

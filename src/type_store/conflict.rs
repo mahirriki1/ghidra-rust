@@ -78,12 +78,20 @@ pub struct Assigned {
 }
 
 /// Hands out conflict names for one destination namespace (a category in
-/// one store, or one engine namespace), whose occupancy `taken` reports.
-/// The namespace is fixed when the allocator is made; it remembers the next
-/// suffix per original name so many same-named imports stay linear.
+/// one store, or one engine namespace), whose existing names `taken`
+/// reports. The namespace is fixed when the allocator is made.
+///
+/// The allocator reserves every name it issues, so callers need not insert
+/// one before the next call; `taken` must still reflect the namespace's
+/// existing names. It remembers the next suffix per original name, and that
+/// cursor only moves forward: the result is the first free
+/// `name_conflictN` at or above it, and suffixes freed below it are not
+/// reused by this allocator. That keeps aliases stable and many same-named
+/// imports linear.
 pub struct ConflictNames<F: Fn(&str) -> bool> {
     taken: F,
     next: HashMap<String, u32>,
+    issued: HashSet<String>,
 }
 
 impl<F: Fn(&str) -> bool> ConflictNames<F> {
@@ -91,33 +99,50 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
         ConflictNames {
             taken,
             next: HashMap::new(),
+            issued: HashSet::new(),
+        }
+    }
+
+    fn occupied(&self, name: &str) -> bool {
+        self.issued.contains(name) || (self.taken)(name)
+    }
+
+    fn issue(&mut self, display: String, conflict_base: Option<String>) -> Assigned {
+        self.issued.insert(display.clone());
+        Assigned {
+            display,
+            conflict_base,
         }
     }
 
     /// `name` if free, otherwise the first free `name_conflictN`, N ≥ 2,
-    /// keyed by the full original name.
+    /// keyed by the full original name. At most [`super::MAX_TYPE_RECORDS`]
+    /// names are issued per allocator.
     pub fn assign(&mut self, name: &str) -> Result<Assigned, String> {
         if !is_type_name(name) {
             return Err(format!("{name} is not a valid type name"));
         }
-        if !(self.taken)(name) {
-            return Ok(Assigned {
-                display: name.to_owned(),
-                conflict_base: None,
-            });
+        if self.issued.len() >= super::MAX_TYPE_RECORDS {
+            return Err(format!(
+                "A conflict allocator issues at most {} names",
+                super::MAX_TYPE_RECORDS
+            ));
         }
-        let next = self.next.entry(name.to_owned()).or_insert(2);
-        // Every type can collide at most once, so the record limit bounds probing.
-        for _ in 0..=super::MAX_TYPE_RECORDS {
-            let candidate = conflict_name(name, *next);
-            *next = next.checked_add(1).ok_or("Conflict suffixes exhausted")?;
-            if !(self.taken)(&candidate) {
-                return Ok(Assigned {
-                    display: candidate,
-                    conflict_base: Some(name.to_owned()),
-                });
+        if !self.occupied(name) {
+            return Ok(self.issue(name.to_owned(), None));
+        }
+        let mut next = self.next.get(name).copied().unwrap_or(2);
+        // Every existing type and every issued name can collide at most
+        // once, so the record limit bounds probing.
+        for _ in 0..=2 * super::MAX_TYPE_RECORDS {
+            let candidate = conflict_name(name, next);
+            next = next.checked_add(1).ok_or("Conflict suffixes exhausted")?;
+            if !self.occupied(&candidate) {
+                self.next.insert(name.to_owned(), next);
+                return Ok(self.issue(candidate, Some(name.to_owned())));
             }
         }
+        self.next.insert(name.to_owned(), next);
         Err(format!("No free conflict name for {name}"))
     }
 }
@@ -257,6 +282,7 @@ fn composites_match(a: &Composite, b: &Composite, pairs: &mut Vec<(TypeRef, Type
     let explicit = a.packing == super::Packing::Disabled;
     a.packing == b.packing
         && a.alignment == b.alignment
+        && a.align_floor == b.align_floor
         && (!explicit || a.size == b.size)
         && a.fields.len() == b.fields.len()
         && a.fields.iter().zip(&b.fields).all(|(x, y)| {

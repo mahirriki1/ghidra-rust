@@ -401,6 +401,15 @@ struct g_packed_align8;
 #if !TL_MS
 union g_packed_union;
 #endif
+struct m_plain;
+struct m_plain_pack1;
+union m_plain_union_pack1;
+struct h_anon_int;
+union h_anon_int_short;
+struct h_anon_nest;
+struct h_flex_anon_struct;
+struct h_flex_anon_union;
+struct h_flex_anon_nested;
 
 enum tl_enum { TL_A = 0, TL_B = 1000 };
 typedef unsigned int tl_uint;
@@ -3009,6 +3018,57 @@ union TL_PACKED g_packed_union {
     int b : 3;
 };
 #endif
+struct m_plain {
+    long long x;
+};
+#pragma pack(push, 1)
+struct m_plain_pack1 {
+    char c;
+    struct m_plain n;
+    char tail;
+};
+#pragma pack(pop)
+#pragma pack(push, 1)
+union m_plain_union_pack1 {
+    char c;
+    struct m_plain n;
+};
+#pragma pack(pop)
+struct h_anon_int {
+    int n;
+};
+union h_anon_int_short {
+    int n;
+    short s;
+};
+struct h_anon_nest {
+    union {
+        int n;
+        short s;
+    };
+};
+struct h_flex_anon_struct {
+    struct {
+        int n;
+    };
+    char data[];
+};
+struct h_flex_anon_union {
+    union {
+        int n;
+        short s;
+    };
+    char data[];
+};
+struct h_flex_anon_nested {
+    struct {
+        union {
+            int n;
+            short s;
+        };
+    };
+    char data[];
+};
 
 #ifdef TL_DUMP
 #include <stdio.h>
@@ -4850,6 +4910,27 @@ int main(void) {
     printf("g_packed_union.x byte=%u\n", (unsigned)offsetof(union g_packed_union, x));
     { union { union g_packed_union v; unsigned char b[sizeof(union g_packed_union)]; } u; memset(&u, 0, sizeof u); u.v.b = 0; u.v.b = ~u.v.b; tl_bits("g_packed_union.b", u.b, sizeof u.b); }
 #endif
+    printf("m_plain size=%u align=%u\n", (unsigned)sizeof(struct m_plain), (unsigned)TL_ALIGNOF(struct m_plain)); tl_records++;
+    printf("m_plain.x byte=%u\n", (unsigned)offsetof(struct m_plain, x));
+    printf("m_plain_pack1 size=%u align=%u\n", (unsigned)sizeof(struct m_plain_pack1), (unsigned)TL_ALIGNOF(struct m_plain_pack1)); tl_records++;
+    printf("m_plain_pack1.c byte=%u\n", (unsigned)offsetof(struct m_plain_pack1, c));
+    printf("m_plain_pack1.n byte=%u\n", (unsigned)offsetof(struct m_plain_pack1, n));
+    printf("m_plain_pack1.tail byte=%u\n", (unsigned)offsetof(struct m_plain_pack1, tail));
+    printf("m_plain_union_pack1 size=%u align=%u\n", (unsigned)sizeof(union m_plain_union_pack1), (unsigned)TL_ALIGNOF(union m_plain_union_pack1)); tl_records++;
+    printf("m_plain_union_pack1.c byte=%u\n", (unsigned)offsetof(union m_plain_union_pack1, c));
+    printf("m_plain_union_pack1.n byte=%u\n", (unsigned)offsetof(union m_plain_union_pack1, n));
+    printf("h_anon_int size=%u align=%u\n", (unsigned)sizeof(struct h_anon_int), (unsigned)TL_ALIGNOF(struct h_anon_int)); tl_records++;
+    printf("h_anon_int.n byte=%u\n", (unsigned)offsetof(struct h_anon_int, n));
+    printf("h_anon_int_short size=%u align=%u\n", (unsigned)sizeof(union h_anon_int_short), (unsigned)TL_ALIGNOF(union h_anon_int_short)); tl_records++;
+    printf("h_anon_int_short.n byte=%u\n", (unsigned)offsetof(union h_anon_int_short, n));
+    printf("h_anon_int_short.s byte=%u\n", (unsigned)offsetof(union h_anon_int_short, s));
+    printf("h_anon_nest size=%u align=%u\n", (unsigned)sizeof(struct h_anon_nest), (unsigned)TL_ALIGNOF(struct h_anon_nest)); tl_records++;
+    printf("h_flex_anon_struct size=%u align=%u\n", (unsigned)sizeof(struct h_flex_anon_struct), (unsigned)TL_ALIGNOF(struct h_flex_anon_struct)); tl_records++;
+    printf("h_flex_anon_struct.data byte=%u\n", (unsigned)offsetof(struct h_flex_anon_struct, data));
+    printf("h_flex_anon_union size=%u align=%u\n", (unsigned)sizeof(struct h_flex_anon_union), (unsigned)TL_ALIGNOF(struct h_flex_anon_union)); tl_records++;
+    printf("h_flex_anon_union.data byte=%u\n", (unsigned)offsetof(struct h_flex_anon_union, data));
+    printf("h_flex_anon_nested size=%u align=%u\n", (unsigned)sizeof(struct h_flex_anon_nested), (unsigned)TL_ALIGNOF(struct h_flex_anon_nested)); tl_records++;
+    printf("h_flex_anon_nested.data byte=%u\n", (unsigned)offsetof(struct h_flex_anon_nested, data));
     printf("tl_summary records=%u\n", tl_records);
     return 0;
 }

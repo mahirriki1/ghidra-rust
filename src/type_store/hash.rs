@@ -15,7 +15,9 @@
 //! a procedure that only looks at content and structure, and each record
 //! hashes the component plus its class number. Isomorphic graphs therefore
 //! hash equally across insertion order, deleted-ID gaps, category moves and
-//! independent imports; indistinguishable members share a hash.
+//! independent imports; indistinguishable members share a hash. Refinement
+//! work and memory are O(E log n) in a component's internal edges,
+//! independent of how wide any one record is.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,7 +25,20 @@ use sha2::{Digest, Sha256};
 
 use super::{Alignment, FunctionShape, Kind, Packing, Ty, TypeId, TypeRecord, TypeRef, TypeStore};
 
-pub(super) fn content_hashes(store: &TypeStore) -> Result<BTreeMap<TypeId, [u8; 32]>, String> {
+/// Content hash per record.
+pub(super) type Hashes = BTreeMap<TypeId, [u8; 32]>;
+
+pub(super) fn content_hashes(store: &TypeStore) -> Result<Hashes, String> {
+    content_hashes_with_work(store).map(|(hashes, _, _)| hashes)
+}
+
+/// [`content_hashes`] plus the refinement work done over all components
+/// and the number of internal (same-component) edges, for bound checks.
+pub(super) fn content_hashes_with_work(
+    store: &TypeStore,
+) -> Result<(Hashes, usize, usize), String> {
+    let mut work = 0usize;
+    let mut internal_edges = 0usize;
     let ids: Vec<TypeId> = store.records.keys().copied().collect();
     let index: HashMap<TypeId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mut edges = Vec::with_capacity(ids.len());
@@ -72,7 +87,9 @@ pub(super) fn content_hashes(store: &TypeStore) -> Result<BTreeMap<TypeId, [u8; 
             signatures.push(enc.0);
             targets.push(internal);
         }
-        let class = refine(&signatures, &targets);
+        internal_edges += targets.iter().map(Vec::len).sum::<usize>();
+        let (class, done) = refine(&signatures, &targets);
+        work += done;
         let classes = class.iter().max().map_or(0, |c| c + 1);
         // One representative and the multiplicity of every class.
         let mut representative = vec![usize::MAX; classes];
@@ -84,7 +101,7 @@ pub(super) fn content_hashes(store: &TypeStore) -> Result<BTreeMap<TypeId, [u8; 
             multiplicity[c] += 1;
         }
         let mut scc = Sha256::new();
-        scc.update(b"ghidra-rust/type-store/scc/v2\0");
+        scc.update(b"ghidra-rust/type-store/scc/v3\0");
         scc.update((classes as u32).to_le_bytes());
         for c in 0..classes {
             let k = representative[c];
@@ -99,29 +116,37 @@ pub(super) fn content_hashes(store: &TypeStore) -> Result<BTreeMap<TypeId, [u8; 
         let scc: [u8; 32] = scc.finalize().into();
         for (k, &i) in members.iter().enumerate() {
             let mut h = Sha256::new();
-            h.update(b"ghidra-rust/type-store/record/v2\0");
+            h.update(b"ghidra-rust/type-store/record/v3\0");
             h.update(scc);
             h.update((class[k] as u32).to_le_bytes());
             hashes[i] = Some(h.finalize().into());
         }
     }
-    Ok(ids
+    let hashes = ids
         .into_iter()
         .zip(hashes)
         .map(|(id, h)| (id, h.expect("every record is in a component")))
-        .collect())
+        .collect();
+    Ok((hashes, work, internal_edges))
 }
 
 /// The coarsest partition of the nodes that respects their signatures and
 /// is stable under ordered internal edges (`targets[n][j]` is the `j`th
-/// internal edge of `n`), by Hopcroft-style refinement over labelled
-/// transitions. Class numbers depend only on signatures and structure:
+/// internal edge of `n`), by Hopcroft-style refinement with whole blocks as
+/// splitters. Popping a splitter gathers the labelled edges into all of its
+/// members and splits by each label in ascending order, so no per-label
+/// work item exists. Class numbers depend only on signatures and structure:
 /// initial classes are numbered in signature order, splitters are taken in
-/// (class, label) order, touched classes are split in class order, the part
-/// reaching the splitter becomes the next class number, and an equal-size
-/// choice keeps the lower number. Nodes sharing a signature share an edge
-/// count, because the signature encodes a placeholder per internal edge.
-fn refine(signatures: &[Vec<u8>], targets: &[Vec<usize>]) -> Vec<usize> {
+/// class order, touched classes are split in class order, the part reaching
+/// the splitter becomes the next class number, and an equal-size choice
+/// keeps the lower number. Nodes sharing a signature share an edge count,
+/// because the signature encodes a placeholder per internal edge.
+///
+/// Also returns the work done (splitters popped plus labelled edges
+/// gathered), which is at most `2n + E(⌊log₂ n⌋ + 1)` for `E` edges: a node's
+/// edges are gathered only when a block holding it is popped, and every
+/// later such block is at most half the size of the previous one.
+pub(super) fn refine(signatures: &[Vec<u8>], targets: &[Vec<usize>]) -> (Vec<usize>, usize) {
     let n = signatures.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|a, b| signatures[*a].cmp(&signatures[*b]));
@@ -137,73 +162,75 @@ fn refine(signatures: &[Vec<u8>], targets: &[Vec<usize>]) -> Vec<usize> {
         slot[node] = blocks[b].len();
         blocks[b].push(node);
     }
-    let labels = targets.iter().map(Vec::len).max().unwrap_or(0);
-    if blocks.len() == n || labels == 0 {
-        return block_of;
+    if blocks.len() == n || targets.iter().all(Vec::is_empty) {
+        return (block_of, 0);
     }
-    // Reverse edges by target, sorted by label.
+    // Reverse edges by target.
     let mut reverse: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (source, out) in targets.iter().enumerate() {
         for (label, &target) in out.iter().enumerate() {
             reverse[target].push((label, source));
         }
     }
-    for edges in &mut reverse {
-        edges.sort_unstable();
-    }
-    let mut work: BTreeSet<(usize, usize)> = (0..blocks.len())
-        .flat_map(|b| (0..labels).map(move |label| (b, label)))
-        .collect();
+    let mut work: BTreeSet<usize> = (0..blocks.len()).collect();
+    let mut done = 0usize;
     let mut marked = vec![false; n];
-    while let Some((splitter, label)) = work.pop_first() {
-        let mut reaching = Vec::new();
+    let mut incoming: Vec<(usize, usize)> = Vec::new();
+    let mut reaching = Vec::new();
+    while let Some(splitter) = work.pop_first() {
+        done += 1;
+        // A snapshot: the splitter may itself split below, and the
+        // partition must end stable against the whole popped set.
+        incoming.clear();
         for &target in &blocks[splitter] {
-            let edges = &reverse[target];
-            let start = edges.partition_point(|e| e.0 < label);
-            for &(l, source) in &edges[start..] {
-                if l != label {
-                    break;
-                }
+            incoming.extend_from_slice(&reverse[target]);
+        }
+        done += incoming.len();
+        incoming.sort_unstable();
+        for run in incoming.chunk_by(|a, b| a.0 == b.0) {
+            reaching.clear();
+            for &(_, source) in run {
                 if !marked[source] {
                     marked[source] = true;
                     reaching.push(source);
                 }
             }
-        }
-        reaching.sort_unstable_by_key(|s| block_of[*s]);
-        let groups: Vec<(usize, Vec<usize>)> = reaching
-            .chunk_by(|a, b| block_of[*a] == block_of[*b])
-            .map(|group| (block_of[group[0]], group.to_vec()))
-            .collect();
-        for (y, group) in groups {
-            if group.len() < blocks[y].len() {
-                let z = blocks.len();
-                let mut moved = Vec::with_capacity(group.len());
-                for &node in &group {
-                    let at = slot[node];
-                    blocks[y].swap_remove(at);
-                    if let Some(&other) = blocks[y].get(at) {
-                        slot[other] = at;
-                    }
-                    block_of[node] = z;
-                    slot[node] = moved.len();
-                    moved.push(node);
+            reaching.sort_unstable_by_key(|s| block_of[*s]);
+            let mut start = 0;
+            while start < reaching.len() {
+                let y = block_of[reaching[start]];
+                let mut end = start + 1;
+                while end < reaching.len() && block_of[reaching[end]] == y {
+                    end += 1;
                 }
-                blocks.push(moved);
-                for l in 0..labels {
-                    if work.contains(&(y, l)) || blocks[z].len() < blocks[y].len() {
-                        work.insert((z, l));
+                if end - start < blocks[y].len() {
+                    let z = blocks.len();
+                    let mut moved = Vec::with_capacity(end - start);
+                    for &node in &reaching[start..end] {
+                        let at = slot[node];
+                        blocks[y].swap_remove(at);
+                        if let Some(&other) = blocks[y].get(at) {
+                            slot[other] = at;
+                        }
+                        block_of[node] = z;
+                        slot[node] = moved.len();
+                        moved.push(node);
+                    }
+                    blocks.push(moved);
+                    if work.contains(&y) || blocks[z].len() < blocks[y].len() {
+                        work.insert(z);
                     } else {
-                        work.insert((y, l));
+                        work.insert(y);
                     }
                 }
+                start = end;
+            }
+            for &node in &reaching {
+                marked[node] = false;
             }
         }
-        for node in reaching {
-            marked[node] = false;
-        }
     }
-    block_of
+    (block_of, done)
 }
 
 enum RefCode {
@@ -324,6 +351,7 @@ impl Encoder {
                         self.u32(n);
                     }
                 }
+                self.u32(c.align_floor);
                 self.u32(if explicit { c.size } else { 0 });
                 self.u32(c.fields.len() as u32);
                 for f in &c.fields {

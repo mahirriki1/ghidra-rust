@@ -20,6 +20,9 @@ use super::*;
 
 /// Read-only archive records (DWARF now, PDB later), keyed by archive
 /// reference. Records it returns are untrusted and validated before use.
+/// Importers that build them must bound type-expression depth while they
+/// build (see [`Ty`]): validation rejects deep values but cannot make
+/// dropping them iterative.
 pub trait ArchiveSource {
     fn archive(&self, r: ArchiveRef) -> Option<&TypeRecord>;
 }
@@ -84,7 +87,8 @@ pub struct RecordLayout {
     pub members: Vec<Option<Placement>>,
     /// The alignment `#pragma pack` in an enclosing MSVC record cannot
     /// lower, conveyed by this type and anything it holds by value. 1 if
-    /// none, and always 1 for GNU ABIs.
+    /// none, and always 1 for GNU ABIs. Computed for computed records;
+    /// stored ([`Composite::align_floor`]) for explicit layouts.
     pub align_floor: u32,
     /// A struct with a flexible array member, or a union holding one
     /// (possibly through other unions or aliases). Such a type may not be
@@ -121,6 +125,10 @@ struct Info {
     bit_base: Option<BitBase>,
     /// By-value nesting height of named records (1 = no records inside).
     height: usize,
+    /// A composite (or an alias of one) with a named member, counting names
+    /// promoted from unnamed non-bitfield members whose type has one: what
+    /// an anonymous struct or union member contributes to its container.
+    named: bool,
 }
 
 /// A complete object type's layout properties.
@@ -164,7 +172,15 @@ struct Frame<'a> {
 
 /// Validation and layout for one ABI and one resolution snapshot. Results
 /// are cached for the life of the value; every cached result is a property
-/// of its record alone, so a failed request leaves later ones unaffected.
+/// of its record alone.
+///
+/// The two archive budgets, [`MAX_TYPE_RECORDS`] distinct archive records
+/// and [`MAX_EXTERNAL_WORK`] examined archive nodes, are shared by every
+/// request on one value and never reset. A record is admitted only after
+/// the budget is checked, so a refused admission leaves no trace. Once a
+/// budget is exhausted, every request that needs a new archive record
+/// fails; requests whose closure is already admitted, or that reach no new
+/// archive record, still succeed.
 pub struct Layouts<'a> {
     view: Resolver<'a>,
     org: &'static DataOrganization,
@@ -173,8 +189,7 @@ pub struct Layouts<'a> {
     context: HashMap<TypeRef, Res<()>>,
     /// Records whose whole reachable closure has been validated.
     closed: HashSet<TypeRef>,
-    /// Archive records brought in, against [`MAX_TYPE_RECORDS`].
-    external: usize,
+    /// Archive records admitted, against [`MAX_TYPE_RECORDS`].
     counted: HashSet<TypeRef>,
     /// Archive type nodes examined, against [`MAX_EXTERNAL_WORK`].
     work: usize,
@@ -186,6 +201,22 @@ fn request_floor(policy: AlignFloor, request: Option<u32>) -> u32 {
         (AlignFloor::WholeType | AlignFloor::Request, Some(n)) => n,
         _ => 1,
     }
+}
+
+/// Admits an archive record against the evaluator's [`MAX_TYPE_RECORDS`]
+/// budget, checking before recording. Other references and records already
+/// admitted pass.
+fn admit(counted: &mut HashSet<TypeRef>, r: TypeRef) -> Res<()> {
+    if !matches!(r, TypeRef::Archive(_)) || counted.contains(&r) {
+        return Ok(());
+    }
+    if counted.len() >= MAX_TYPE_RECORDS {
+        return Err(fault(format!(
+            "reaches more than {MAX_TYPE_RECORDS} archive types"
+        )));
+    }
+    counted.insert(r);
+    Ok(())
 }
 
 /// Records an inline type holds by value: through arrays, not pointers.
@@ -207,7 +238,6 @@ impl<'a> Layouts<'a> {
             infos: HashMap::new(),
             context: HashMap::new(),
             closed: HashSet::new(),
-            external: 0,
             counted: HashSet::new(),
             work: 0,
         }
@@ -260,11 +290,7 @@ impl<'a> Layouts<'a> {
         if self.closed.contains(&root) {
             return Ok(());
         }
-        if matches!(root, TypeRef::Archive(_)) && !self.seen_external(root) {
-            return Err(format!(
-                "reaches more than {MAX_TYPE_RECORDS} archive types"
-            ));
-        }
+        admit(&mut self.counted, root).map_err(|f| f.message.to_string())?;
         let mut queue = VecDeque::from([root]);
         let mut seen = HashSet::from([root]);
         let mut order = Vec::new();
@@ -278,7 +304,6 @@ impl<'a> Layouts<'a> {
             order.push(r);
             let mut failure = None;
             let view = self.view;
-            let external = &mut self.external;
             let counted = &mut self.counted;
             for_each_ref(&record.kind, &mut |e| {
                 if failure.is_some() || matches!(e, TypeRef::Builtin(_)) {
@@ -287,16 +312,12 @@ impl<'a> Layouts<'a> {
                 match view.resolve(e) {
                     None => failure = Some(fault(missing(e))),
                     Some((e, _)) => {
-                        if seen.insert(e) {
-                            if matches!(e, TypeRef::Archive(_)) && counted.insert(e) {
-                                *external += 1;
-                                if *external > MAX_TYPE_RECORDS {
-                                    failure = Some(fault(format!(
-                                        "reaches more than {MAX_TYPE_RECORDS} archive types"
-                                    )));
-                                    return;
-                                }
+                        if !seen.contains(&e) {
+                            if let Err(f) = admit(counted, e) {
+                                failure = Some(f);
+                                return;
                             }
+                            seen.insert(e);
                             queue.push_back(e);
                         }
                     }
@@ -313,15 +334,6 @@ impl<'a> Layouts<'a> {
         }
         self.closed.extend(order);
         Ok(())
-    }
-
-    /// Counts an archive record against the per-operation cap; `false`
-    /// once the cap is exceeded.
-    fn seen_external(&mut self, r: TypeRef) -> bool {
-        if self.counted.insert(r) {
-            self.external += 1;
-        }
-        self.external <= MAX_TYPE_RECORDS
     }
 
     fn render_in(&self, root: TypeRef, r: TypeRef, mut f: Fault) -> String {
@@ -411,14 +423,21 @@ impl<'a> Layouts<'a> {
         result
     }
 
-    /// Arrays anywhere in `ty` need complete elements with a legal stride;
-    /// function shapes anywhere in it follow the signature rules.
+    /// Arrays anywhere in `ty`, behind pointers and in signatures too, need
+    /// complete elements, a legal stride and a total size within
+    /// [`MAX_TYPE_SIZE`]; function shapes anywhere in it follow the
+    /// signature rules. A zero count (a flexible tail, which `check_ty`
+    /// admits only as a direct struct field) checks the element only.
     fn ty_context(&mut self, ty: &Ty) -> Res<()> {
         match ty {
             Ty::Ref(_) => Ok(()),
             Ty::Pointer { to, .. } => self.ty_context(to),
-            Ty::Array { element, .. } => {
-                self.element(element)?;
+            Ty::Array { element, count } => {
+                if *count == 0 {
+                    self.element(element)?;
+                } else {
+                    self.object(ty)?;
+                }
                 self.ty_context(element)
             }
             Ty::Function(shape) => {
@@ -703,15 +722,22 @@ impl<'a> Layouts<'a> {
             f.at.get_or_insert(frame.r);
             f
         };
-        let object = |record: RecordLayout| Info {
+        let object = |record: RecordLayout, named: bool| Info {
             class: Class::Object { array: false },
             record: Some(Rc::new(record)),
             bit_base: None,
             height,
+            named,
         };
         let info = match &frame.record.kind {
-            Kind::Struct(c) => object(self.composite(c, false, name).map_err(at_here)?),
-            Kind::Union(c) => object(self.composite(c, true, name).map_err(at_here)?),
+            Kind::Struct(c) => {
+                let (layout, named) = self.composite(c, false, name).map_err(at_here)?;
+                object(layout, named)
+            }
+            Kind::Union(c) => {
+                let (layout, named) = self.composite(c, true, name).map_err(at_here)?;
+                object(layout, named)
+            }
             Kind::Enum { size, .. } => {
                 let layout = Layout {
                     size: u32::from(*size),
@@ -723,12 +749,15 @@ impl<'a> Layouts<'a> {
                         is_bool: false,
                         aligned: false,
                     }),
-                    ..object(RecordLayout {
-                        layout,
-                        members: Vec::new(),
-                        align_floor: 1,
-                        flexible: false,
-                    })
+                    ..object(
+                        RecordLayout {
+                            layout,
+                            members: Vec::new(),
+                            align_floor: 1,
+                            flexible: false,
+                        },
+                        false,
+                    )
                 }
             }
             Kind::Typedef(td) => self.typedef(td, height).map_err(at_here)?,
@@ -737,12 +766,14 @@ impl<'a> Layouts<'a> {
                 record: None,
                 bit_base: None,
                 height,
+                named: false,
             },
             Kind::Opaque(_) => Info {
                 class: Class::Incomplete,
                 record: None,
                 bit_base: None,
                 height,
+                named: false,
             },
         };
         Ok(Rc::new(info))
@@ -755,6 +786,7 @@ impl<'a> Layouts<'a> {
             align_floor: floor,
             flexible,
         };
+        let mut named = false;
         let (class, mut record, mut bit_base) = match &td.ty {
             Ty::Ref(TypeRef::Builtin(BuiltinId::Void)) => (Class::Void, None, None),
             Ty::Ref(TypeRef::Builtin(b)) => {
@@ -773,6 +805,7 @@ impl<'a> Layouts<'a> {
             Ty::Ref(r) => {
                 let (r, _) = self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
                 let info = self.info(r)?;
+                named = info.named;
                 let record = info
                     .record
                     .as_deref()
@@ -817,10 +850,27 @@ impl<'a> Layouts<'a> {
             record: record.map(Rc::new),
             bit_base,
             height,
+            named,
         })
     }
 
-    fn composite(&mut self, c: &Composite, union: bool, name: &str) -> Res<RecordLayout> {
+    /// Whether an unnamed non-bitfield member of type `ty` promotes a name
+    /// into its container. The store cannot tell a tagged member from an
+    /// anonymous one, so any such member of a struct or union type, also
+    /// through a typedef, is treated as anonymous.
+    fn promotes_names(&mut self, ty: &Ty) -> Res<bool> {
+        match ty {
+            Ty::Ref(r @ (TypeRef::User(_) | TypeRef::Archive(_))) => {
+                let (r, _) = self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
+                Ok(self.info(r)?.named)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The record's layout and whether it has a named member, directly or
+    /// promoted from anonymous members.
+    fn composite(&mut self, c: &Composite, union: bool, name: &str) -> Res<(RecordLayout, bool)> {
         let org = self.org;
         let policy = org.align_floor;
         if c.packing == Packing::GnuPacked && org.is_ms() {
@@ -829,8 +879,10 @@ impl<'a> Layouts<'a> {
             ));
         }
         let mut members = Vec::with_capacity(c.fields.len());
-        let mut floor = 1;
+        // The floor members convey on MS ABIs (computed layouts only).
+        let mut held_floor = 1;
         let mut flexible = false;
+        let mut named_before = false;
         for field in &c.fields {
             let ctx = |f: Fault| Fault {
                 message: format!("field {}: {}", field.name, f.message).into(),
@@ -864,6 +916,11 @@ impl<'a> Layouts<'a> {
                 None => {
                     let (obj, tail) = match &field.ty {
                         Ty::Array { element, count: 0 } => {
+                            if !named_before {
+                                return Err(err(
+                                    "a flexible array member must follow a named member (directly or through an anonymous struct or union)",
+                                ));
+                            }
                             let e = self.element(element).map_err(ctx)?;
                             let layout = Layout {
                                 size: 0,
@@ -890,7 +947,7 @@ impl<'a> Layouts<'a> {
                         ),
                     };
                     if org.is_ms() {
-                        floor = u32::max(floor, member_floor);
+                        held_floor = u32::max(held_floor, member_floor);
                     }
                     Member::Plain {
                         size: obj.layout.size,
@@ -899,6 +956,8 @@ impl<'a> Layouts<'a> {
                     }
                 }
             });
+            named_before |= !field.name.is_empty()
+                || (field.bits.is_none() && self.promotes_names(&field.ty).map_err(ctx)?);
         }
         let result = match c.packing {
             Packing::Disabled => explicit_layout(c, &members, union, org),
@@ -921,21 +980,41 @@ impl<'a> Layouts<'a> {
                 c.size
             )));
         }
-        if org.is_ms() {
-            floor = floor.max(match c.alignment {
+        let floor = match (c.packing, c.alignment) {
+            // An explicit layout is an authoritative snapshot: the importer
+            // states the whole floor, and member floors are not added.
+            (Packing::Disabled, _) => {
+                if !org.is_ms() && c.align_floor != 1 {
+                    return Err(fault(format!(
+                        "{name}: pack floors exist only on MSVC ABIs"
+                    )));
+                }
+                if c.align_floor > align {
+                    return Err(fault(format!(
+                        "{name}: pack floor {} exceeds its {align}-byte alignment",
+                        c.align_floor
+                    )));
+                }
+                c.align_floor
+            }
+            _ if !org.is_ms() => 1,
+            (_, alignment) => held_floor.max(match alignment {
                 Alignment::Default => 1,
                 Alignment::Machine if policy == AlignFloor::WholeType => align,
                 Alignment::Machine => org.machine_alignment(),
                 Alignment::Explicit(_) if policy == AlignFloor::WholeType => align,
                 Alignment::Explicit(n) => request_floor(policy, Some(n)),
-            });
-        }
-        Ok(RecordLayout {
-            layout: result.layout,
-            members: result.members,
-            align_floor: floor,
-            flexible,
-        })
+            }),
+        };
+        Ok((
+            RecordLayout {
+                layout: result.layout,
+                members: result.members,
+                align_floor: floor,
+                flexible,
+            },
+            named_before,
+        ))
     }
 }
 

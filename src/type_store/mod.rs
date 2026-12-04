@@ -27,8 +27,8 @@ pub use builtin::BuiltinId;
 pub use eval::{ArchiveSource, Layouts, NoArchives, RecordLayout, Resolver};
 pub use layout::{Abi, Alignment, BitFieldPacking, DataOrganization, Layout, Packing, Placement};
 
-/// User type records per store, and archive records one operation may
-/// bring in.
+/// User type records per store, and archive records one [`Layouts`]
+/// evaluator may admit over its lifetime.
 pub const MAX_TYPE_RECORDS: usize = 16_384;
 /// Fields per struct or union.
 pub const MAX_FIELDS: usize = 4_096;
@@ -52,7 +52,8 @@ pub const MAX_NESTING: usize = 64;
 pub const MAX_BITFIELD_WIDTH: u8 = 64;
 /// Largest explicit alignment on a record, member or typedef.
 pub const MAX_ALIGNMENT: u32 = 4096;
-/// Type-expression nodes one operation may examine in archive records.
+/// Type-expression nodes one [`Layouts`] evaluator may examine in archive
+/// records over its lifetime.
 pub const MAX_EXTERNAL_WORK: usize = 1 << 24;
 
 /// A project-local record identity; monotonic and never reused.
@@ -82,6 +83,12 @@ pub enum TypeRef {
 }
 
 /// An inline type expression.
+///
+/// Dropping, cloning, comparing, hashing or formatting a `Ty` recurses over
+/// its depth. The store accepts at most [`MAX_TY_DEPTH`] levels and disposes
+/// of rejected values iteratively, but a value must exist before it can be
+/// rejected: decoders of untrusted input must bound depth while they build
+/// values, as `serde_json`'s default recursion limit does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Ref(TypeRef),
@@ -91,7 +98,10 @@ pub enum Ty {
         size: Option<u8>,
     },
     /// `count` 0 is a flexible array and is valid only as the last named
-    /// field of a struct.
+    /// field of a struct, after a named member: a direct one, or one promoted
+    /// from an unnamed non-bitfield struct or union member (C11 6.7.2.1p13).
+    /// The store cannot tell a tagged member from an anonymous one, so any
+    /// such member, also through a typedef, is treated as anonymous.
     Array {
         element: Box<Ty>,
         count: u32,
@@ -227,6 +237,18 @@ pub struct Composite {
     /// size, which validation then checks.
     pub size: u32,
     pub fields: Vec<Field>,
+    /// MSVC ABIs with `Packing::Disabled` only: the alignment an enclosing
+    /// `#pragma pack` cannot lower, as [`RecordLayout::align_floor`] reports
+    /// it for the original declaration (`cl`: its `__declspec(align(N))`
+    /// request, where N may be below `alignment`; Clang's MS emulation: its
+    /// whole alignment). 1 means none or unknown. Imports that know only the
+    /// effective alignment store 1: a type declared with
+    /// `__declspec(align(N))` and imported without that evidence is then
+    /// under-aligned (relative to `cl`) only when placed by value inside a
+    /// computed `#pragma pack` record; containers imported with explicit
+    /// offsets are unaffected. Must be 1 for computed packing and on GNU
+    /// ABIs. For `Disabled`, `alignment` is the effective alignment only.
+    pub align_floor: u32,
 }
 
 impl Composite {
@@ -236,6 +258,7 @@ impl Composite {
             alignment: Alignment::Default,
             size: 0,
             fields,
+            align_floor: 1,
         }
     }
 }
@@ -488,41 +511,57 @@ impl TypeStore {
     }
 
     /// Adds a record with a fresh identity. References are checked by
-    /// [`TypeStore::validate`], so records may refer to later ones.
+    /// [`TypeStore::validate`], so records may refer to later ones. A
+    /// rejected record is disposed of without recursion (see [`Ty`]).
     pub fn insert(&mut self, mut record: TypeRecord) -> Result<TypeId, String> {
-        if self.records.len() >= MAX_TYPE_RECORDS {
-            return Err(format!(
-                "A program can have at most {MAX_TYPE_RECORDS} types"
-            ));
+        if let Err(e) = self.admit_new(&mut record) {
+            dispose(record);
+            return Err(e);
         }
-        record.id = TypeId(self.next_id);
-        self.check_placement(&record)?;
-        check_record(&record)?;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("Type identities exhausted")?;
         let id = record.id;
         self.index(&record);
         self.records.insert(id, record);
         Ok(id)
     }
 
-    /// Replaces a record's content, keeping its identity and bumping its
-    /// revision.
-    pub fn replace(&mut self, mut record: TypeRecord) -> Result<(), String> {
-        let old = self.records.get(&record.id).ok_or("Unknown type")?;
-        record.revision = old
-            .revision
+    fn admit_new(&mut self, record: &mut TypeRecord) -> Result<(), String> {
+        if self.records.len() >= MAX_TYPE_RECORDS {
+            return Err(format!(
+                "A program can have at most {MAX_TYPE_RECORDS} types"
+            ));
+        }
+        record.id = TypeId(self.next_id);
+        self.check_placement(record)?;
+        check_record(record)?;
+        self.next_id = self
+            .next_id
             .checked_add(1)
-            .ok_or("Type revision exhausted")?;
-        self.check_placement(&record)?;
-        check_record(&record)?;
+            .ok_or("Type identities exhausted")?;
+        Ok(())
+    }
+
+    /// Replaces a record's content, keeping its identity and bumping its
+    /// revision. A rejected record is disposed of without recursion.
+    pub fn replace(&mut self, mut record: TypeRecord) -> Result<(), String> {
+        if let Err(e) = self.admit_replacement(&mut record) {
+            dispose(record);
+            return Err(e);
+        }
         let old = self.records.remove(&record.id).expect("checked above");
         self.unindex(&old);
         self.index(&record);
         self.records.insert(record.id, record);
         Ok(())
+    }
+
+    fn admit_replacement(&self, record: &mut TypeRecord) -> Result<(), String> {
+        let old = self.records.get(&record.id).ok_or("Unknown type")?;
+        record.revision = old
+            .revision
+            .checked_add(1)
+            .ok_or("Type revision exhausted")?;
+        self.check_placement(record)?;
+        check_record(record)
     }
 
     /// An explicit rename. It clears generated conflict-name provenance:
@@ -710,12 +749,20 @@ pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
             if let Alignment::Explicit(n) = c.alignment {
                 check_alignment(n, name)?;
             }
+            check_alignment(c.align_floor, name)?;
+            if c.packing != Packing::Disabled && c.align_floor != 1 {
+                return Err(format!(
+                    "{name}: a pack floor is stored only for explicit layouts"
+                ));
+            }
             if c.size > MAX_TYPE_SIZE {
                 return Err(format!("{name} exceeds the type size limit"));
             }
             let explicit = c.packing == Packing::Disabled;
             let mut seen = BTreeSet::new();
-            let mut named_before = false;
+            // A named member, or an unnamed non-bitfield member that may be
+            // an anonymous struct or union (checked in context).
+            let mut member_before = false;
             for (i, field) in c.fields.iter().enumerate() {
                 let what = format!("{name}.{}", field.name);
                 if !field.name.is_empty()
@@ -748,19 +795,22 @@ pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
                 }
                 if matches!(field.ty, Ty::Array { count: 0, .. }) {
                     // C11 6.7.2.1p18: the last member of a struct with more
-                    // than one named member.
+                    // than one named member, counting members promoted from
+                    // anonymous structs and unions (p13). Whether an unnamed
+                    // member promotes a name needs its type: `Layouts`
+                    // checks that.
                     if i + 1 != c.fields.len() {
                         return Err(format!(
                             "{what}: a flexible array member must be the last field"
                         ));
                     }
-                    if field.name.is_empty() || !named_before {
+                    if field.name.is_empty() || !member_before {
                         return Err(format!(
                             "{what}: a flexible array member must be named and follow a named member"
                         ));
                     }
                 }
-                named_before |= !field.name.is_empty();
+                member_before |= !field.name.is_empty() || field.bits.is_none();
             }
         }
         Kind::Enum {
@@ -812,6 +862,31 @@ pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
 /// Shape rules for an inline type: depth and node budget, pointer sizes,
 /// zero-count arrays only as a direct field (`flexible_ok`), function types
 /// only behind pointers, adjusted signatures.
+/// Drops a record without recursing over the depth of its type
+/// expressions: children are moved out of their boxes onto a heap stack
+/// before each box is freed.
+fn dispose(record: TypeRecord) {
+    let mut stack: Vec<Ty> = Vec::new();
+    let push_shape = |shape: FunctionShape, stack: &mut Vec<Ty>| {
+        stack.push(shape.ret);
+        stack.extend(shape.params.into_iter().map(|p| p.ty));
+    };
+    match record.kind {
+        Kind::Struct(c) | Kind::Union(c) => stack.extend(c.fields.into_iter().map(|f| f.ty)),
+        Kind::Typedef(td) => stack.push(td.ty),
+        Kind::FunctionDef(shape) => push_shape(shape, &mut stack),
+        Kind::Enum { .. } | Kind::Opaque(_) => {}
+    }
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Ty::Ref(_) => {}
+            Ty::Pointer { to, .. } => stack.push(*to),
+            Ty::Array { element, .. } => stack.push(*element),
+            Ty::Function(shape) => push_shape(*shape, &mut stack),
+        }
+    }
+}
+
 pub(crate) fn check_ty(ty: &Ty, flexible_ok: bool) -> Result<(), String> {
     let mut budget = MAX_TY_NODES;
     if let Ty::Array { count: 0, element } = ty

@@ -127,8 +127,10 @@ impl BitFieldPacking {
     }
 }
 
-/// How explicit alignment survives `#pragma pack` in an enclosing record.
-/// Ghidra 12.2 has no equivalent: it lets packing lower every alignment.
+/// How explicit alignment survives `#pragma pack` in an enclosing record,
+/// for computed records; explicit layouts store their floor
+/// ([`super::Composite::align_floor`]). Ghidra 12.2 has no equivalent: it
+/// lets packing lower every alignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AlignFloor {
     /// GCC and clang outside MS mode: `#pragma pack` caps every member,

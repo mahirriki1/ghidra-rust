@@ -2,8 +2,8 @@
 # suite and target: `<suite> <triple> <record> <reason>`. The offline test
 # requires exactly these records to differ between <triple>.txt (cl) and
 # clang/<triple>.txt, failing on a new divergence or an obsolete entry.
-# Until a native cl file exists, the port must differ from the Clang file
-# on exactly these records. Every entry is measured: cl 19.44 (c11 x86/x64)
+# Groups must name a suite (c11, enums) and a target whose authority is
+# native cl. Every entry is measured: cl 19.44 (c11 x86/x64)
 # keeps a __declspec(align(N)) only as an N-byte floor under #pragma pack,
 # even below the natural alignment, while Clang keeps the whole alignment
 # of a type that carries the attribute.

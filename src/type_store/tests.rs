@@ -383,6 +383,85 @@ fn hostile_type_expressions_are_bounded() {
 }
 
 #[test]
+fn arrays_behind_pointers_obey_the_size_limit() {
+    let empty = TypeStore::new();
+    let mut layouts = empty.layouts(ABI);
+    assert_eq!(
+        layouts.of(&int()).expect("int"),
+        Layout { size: 4, align: 4 }
+    );
+    let cap = MAX_TYPE_SIZE / 4;
+    let big = || Ty::pointer(Ty::array(int(), cap + 1));
+    let too_big = |r: Result<Layout, String>| {
+        let err = r.expect_err("over the size limit");
+        assert!(err.contains("type size limit"), "{err}");
+    };
+    assert_eq!(
+        layouts.of(&Ty::array(int(), cap)).expect("exactly the cap"),
+        Layout {
+            size: MAX_TYPE_SIZE,
+            align: 4
+        }
+    );
+    layouts
+        .of(&Ty::pointer(Ty::array(int(), cap)))
+        .expect("a pointer to the cap");
+    too_big(layouts.of(&Ty::array(int(), cap + 1)));
+    too_big(layouts.of(&big()));
+    too_big(layouts.of(&Ty::pointer(Ty::array(Ty::array(int(), 2048), 2049))));
+    too_big(layouts.of(&callback(b(BuiltinId::Void), vec![big()])));
+    for kind in [
+        st(vec![Field::new("p", big())]),
+        Kind::typedef(big()),
+        Kind::FunctionDef(shape(b(BuiltinId::Void), vec![big()])),
+    ] {
+        let err = last_rejected(vec![("t", kind)]);
+        assert!(err.contains("type size limit"), "{err}");
+    }
+    let archive = archive_of(vec![(1, "a", st(vec![Field::new("p", big())]))]);
+    let err = empty
+        .layouts_with(&archive, ABI)
+        .check(TypeRef::Archive(ArchiveRef { slot: 0, key: 1 }))
+        .expect_err("archive record over the size limit");
+    assert!(err.contains("type size limit"), "{err}");
+}
+
+#[test]
+fn rejected_deep_type_expressions_drop_without_recursion() {
+    // Recursive drop glue would overflow this stack many times over.
+    let errors = on_small_stack(|| {
+        let deep = || {
+            let mut ty = int();
+            for _ in 0..200_000 {
+                ty = Ty::pointer(ty);
+            }
+            ty
+        };
+        let mut store = TypeStore::new();
+        let ok = store
+            .insert(TypeRecord::new("ok", opaque()))
+            .expect("plain record");
+        let mut errors = vec![
+            store.insert(TypeRecord::new("t", Kind::typedef(deep()))),
+            store.insert(TypeRecord::new("s", st(vec![Field::new("f", deep())]))),
+            store.insert(TypeRecord::new(
+                "f",
+                Kind::FunctionDef(shape(b(BuiltinId::Void), vec![deep()])),
+            )),
+            store.insert(TypeRecord::new("ok", Kind::typedef(deep()))),
+        ];
+        let mut replacement = TypeRecord::new("ok", Kind::typedef(deep()));
+        replacement.id = ok;
+        errors.push(store.replace(replacement).map(|()| ok));
+        errors
+    });
+    assert_eq!(errors.len(), 5);
+    for e in errors {
+        e.expect_err("too deep or a duplicate name");
+    }
+}
+
+#[test]
 fn widest_struct_lays_out_quickly() {
     let fields = (0..MAX_FIELDS)
         .map(|i| {
@@ -533,6 +612,7 @@ fn explicit_layouts_are_checked() {
                 .into_iter()
                 .map(|(offset, field)| Field { offset, ..field })
                 .collect(),
+            align_floor: 1,
         })
     };
     let field = |n| Field::new(n, int());
@@ -571,6 +651,7 @@ fn explicit_layouts_are_checked() {
                 offset,
                 ..Field::new("c", b(BuiltinId::Char))
             }],
+            align_floor: 1,
         })
     };
     assert!(invalid(union(8, Alignment::Default, 4)).contains("offset 0"));
@@ -605,6 +686,49 @@ fn explicit_layouts_are_checked() {
         ),
     ]);
     store.validate(ABI).expect("legal stride");
+
+    // A stored pack floor: a power of two, only on explicit layouts, only
+    // on MSVC ABIs and never above the alignment.
+    let floored = |floor| {
+        let mut c = Composite::packed(vec![Field::new("x", b(BuiltinId::LongLong))]);
+        (c.packing, c.alignment, c.size, c.align_floor) =
+            (Packing::Disabled, Alignment::Explicit(8), 8, floor);
+        Kind::Struct(c)
+    };
+    let rejected = |kind| {
+        TypeStore::new()
+            .insert(TypeRecord::new("t", kind))
+            .expect_err("rejected at insert")
+    };
+    for bad in [3, 8192] {
+        assert!(rejected(floored(bad)).contains("power of two"));
+    }
+    let mut computed = Composite::packed(vec![field("a")]);
+    computed.align_floor = 2;
+    assert!(rejected(Kind::Struct(computed)).contains("pack floor"));
+    let windows = Abi::X64Windows;
+    let (store, ids) = store_with(vec![("n", floored(16))]);
+    let err = store.validate(windows).expect_err("floor above alignment");
+    assert!(err.contains("exceeds"), "{err}");
+    assert!(
+        store
+            .layouts(windows)
+            .record(TypeRef::User(ids[0]))
+            .is_err()
+    );
+    let (store, ids) = store_with(vec![("n", floored(2))]);
+    let err = store.validate(ABI).expect_err("GNU has no pack floor");
+    assert!(err.contains("MSVC"), "{err}");
+    assert!(store.layouts(ABI).record(TypeRef::User(ids[0])).is_err());
+    for floor in [1, 2] {
+        let (store, ids) = store_with(vec![("n", floored(floor))]);
+        let layout = store
+            .layouts(windows)
+            .record(TypeRef::User(ids[0]))
+            .expect("explicit layout");
+        assert_eq!(layout.layout, Layout { size: 8, align: 8 });
+        assert_eq!(layout.align_floor, floor, "the stored floor, exactly");
+    }
 }
 
 #[test]
@@ -691,6 +815,7 @@ fn flexible_array_members_follow_c11() {
             alignment: Alignment::Default,
             size: 8,
             fields,
+            align_floor: 1,
         })
     };
     let at = |offset, field: Field| Field { offset, ..field };
@@ -729,6 +854,95 @@ fn flexible_array_members_follow_c11() {
     store
         .validate(ABI)
         .expect("explicit flexible tail with padding");
+
+    // C11 6.7.2.1p13: names promoted from anonymous structs and unions
+    // count as preceding named members, through nesting and typedefs.
+    let anon = |ty| Field::new("", ty);
+    let short_n = || un(vec![n(), Field::new("s", b(BuiltinId::Short))]);
+    for (what, records) in [
+        (
+            "anonymous struct",
+            vec![
+                ("inner", st(vec![n()])),
+                ("f", flex(vec![anon(Ty::user(TypeId(1))), data()])),
+            ],
+        ),
+        (
+            "anonymous union",
+            vec![
+                ("inner", short_n()),
+                ("f", flex(vec![anon(Ty::user(TypeId(1))), data()])),
+            ],
+        ),
+        (
+            "nested",
+            vec![
+                ("inner", short_n()),
+                ("nest", st(vec![anon(Ty::user(TypeId(1)))])),
+                ("f", flex(vec![anon(Ty::user(TypeId(2))), data()])),
+            ],
+        ),
+        (
+            "typedef of the inner record",
+            vec![
+                ("inner", st(vec![n()])),
+                ("t", Kind::typedef(Ty::user(TypeId(1)))),
+                ("f", flex(vec![anon(Ty::user(TypeId(2))), data()])),
+            ],
+        ),
+    ] {
+        let (store, ids) = store_with(records);
+        for abi in Abi::ALL {
+            store.validate(abi).expect(what);
+            let layout = store
+                .layouts(abi)
+                .record(TypeRef::User(*ids.last().expect("f")))
+                .expect(what);
+            assert!(layout.flexible, "{what}");
+        }
+    }
+    // Unnamed members that promote no name do not count.
+    for (what, records) in [
+        ("unnamed int", vec![("f", flex(vec![anon(int()), data()]))]),
+        (
+            "only an unnamed bitfield inside",
+            vec![
+                ("inner", st(vec![Field::bitfield("", int(), 3)])),
+                ("f", flex(vec![anon(Ty::user(TypeId(1))), data()])),
+            ],
+        ),
+        (
+            "opaque",
+            vec![
+                ("o", opaque()),
+                ("f", flex(vec![anon(Ty::user(TypeId(1))), data()])),
+            ],
+        ),
+        (
+            "enum",
+            vec![
+                (
+                    "e",
+                    Kind::Enum {
+                        size: 4,
+                        signed: true,
+                        values: vec![],
+                    },
+                ),
+                ("f", flex(vec![anon(Ty::user(TypeId(1))), data()])),
+            ],
+        ),
+        (
+            "explicit container",
+            vec![("f", explicit(vec![at(0, anon(int())), at(4, data())]))],
+        ),
+    ] {
+        let err = last_rejected(records);
+        assert!(
+            err.contains("flexible") || err.contains("opaque"),
+            "{what}: {err}"
+        );
+    }
 
     // Containment: never an array element or a by-value struct member,
     // through unions and aliases too; an incomplete element is invalid.
@@ -1085,6 +1299,63 @@ fn archive_records_get_the_same_checks() {
         .expect("independent record");
 }
 
+/// A pointer chain one record longer than the archive closure cap, keys 0
+/// to [`MAX_TYPE_RECORDS`], plus an unrelated `lonely` record at `1 << 40`.
+fn archive_chain() -> Archive {
+    let mut chain: Map<ArchiveRef, TypeRecord> = (0..=MAX_TYPE_RECORDS as u64)
+        .map(|k| {
+            let kind = if k == MAX_TYPE_RECORDS as u64 {
+                st(vec![Field::new("v", int())])
+            } else {
+                st(vec![
+                    Field::new("p", Ty::pointer(aref(k + 1))),
+                    Field::new("v", int()),
+                ])
+            };
+            (
+                ArchiveRef { slot: 0, key: k },
+                TypeRecord::new(&format!("n{k}"), kind),
+            )
+        })
+        .collect();
+    chain.insert(
+        ArchiveRef {
+            slot: 0,
+            key: 1 << 40,
+        },
+        TypeRecord::new("lonely", st(vec![Field::new("v", int())])),
+    );
+    Archive(chain)
+}
+
+#[test]
+fn archive_budget_is_checked_before_admission() {
+    let chain = archive_chain();
+    let at = |key| TypeRef::Archive(ArchiveRef { slot: 0, key });
+    let (store, ids) = store_with(vec![
+        ("U", st(vec![Field::new("p", Ty::pointer(aref(0)))])),
+        ("G", st(vec![Field::new("v", int())])),
+    ]);
+    let (u, g) = (TypeRef::User(ids[0]), TypeRef::User(ids[1]));
+    let mut layouts = store.layouts_with(&chain, ABI);
+    let first = layouts.check(u).expect_err("closure cap");
+    assert!(first.contains("more than"), "{first}");
+    assert_eq!(layouts.check(u), Err(first), "a retry is refused alike");
+    assert!(layouts.record(u).is_err());
+    layouts.check(g).expect("no archive record needed");
+    let err = layouts.check(at(1 << 40)).expect_err("budget exhausted");
+    assert!(err.contains("more than"), "{err}");
+
+    let empty = TypeStore::new();
+    empty
+        .layouts_with(&chain, ABI)
+        .check(at(1 << 40))
+        .expect("a fresh evaluator");
+    let mut fresh = empty.layouts_with(&chain, ABI);
+    fresh.check(at(1)).expect("exactly at the cap");
+    fresh.check(at(1)).expect("again");
+}
+
 #[test]
 fn overrides_replace_archive_types_and_closures_are_bounded() {
     let archive = archive_of(vec![(
@@ -1104,26 +1375,7 @@ fn overrides_replace_archive_types_and_closures_are_bounded() {
         Layout { size: 8, align: 8 }
     );
 
-    // A pointer chain one record longer than the closure cap.
-    let chain = Archive(
-        (0..=MAX_TYPE_RECORDS as u64)
-            .map(|k| {
-                let kind = st(vec![
-                    Field::new("p", Ty::pointer(aref(k + 1))),
-                    Field::new("v", int()),
-                ]);
-                let kind = if k == MAX_TYPE_RECORDS as u64 {
-                    st(vec![Field::new("v", int())])
-                } else {
-                    kind
-                };
-                (
-                    ArchiveRef { slot: 0, key: k },
-                    TypeRecord::new(&format!("n{k}"), kind),
-                )
-            })
-            .collect(),
-    );
+    let chain = archive_chain();
     let empty = TypeStore::new();
     let err = empty
         .layouts_with(&chain, ABI)
@@ -1377,8 +1629,91 @@ fn content_hashes_of_a_broad_repeated_name_cycle_are_fast() {
     assert!(start.elapsed() < std::time::Duration::from_secs(30));
 }
 
+/// `2n + E(⌊log₂ n⌋ + 2)`: the refinement's documented work bound plus slack.
+fn refinement_bound(n: usize, edges: usize) -> usize {
+    2 * n + edges * (n.ilog2() as usize + 2)
+}
+
+#[test]
+fn hash_refinement_work_is_bounded_by_edges() {
+    // A ring with one wide node and one repeated signature: the old
+    // per-label splitters queued every (class, label) pair.
+    let n = 4_096;
+    let mut targets: Vec<Vec<usize>> = (0..n).map(|i| vec![(i + 1) % n]).collect();
+    targets[0].extend((0..1_023).map(|j| (j * 7 + 3) % n));
+    let signatures: Vec<Vec<u8>> = (0..n)
+        .map(|i| match i {
+            0 => b"wide".to_vec(),
+            _ if i == 1 || i == n / 2 + 1 => b"twin".to_vec(),
+            _ => format!("n{i}").into_bytes(),
+        })
+        .collect();
+    let edges: usize = targets.iter().map(Vec::len).sum();
+    assert_eq!(edges, 5_119);
+    let (class, work) = super::hash::refine(&signatures, &targets);
+    assert_eq!(
+        class.iter().collect::<BTreeSet<_>>().len(),
+        n,
+        "twins split"
+    );
+    assert!(work <= refinement_bound(n, edges), "work {work}");
+}
+
+#[test]
+fn content_hashes_of_a_wide_sparse_cycle_are_bounded() {
+    let n = MAX_TYPE_RECORDS;
+    let mut store = TypeStore::new();
+    let a = store.add_category(CategoryId::ROOT, "a").expect("category");
+    let b_cat = store.add_category(CategoryId::ROOT, "b").expect("category");
+    let twins = [1, n / 2 + 1];
+    for i in 0..n {
+        let next = Field::new(
+            "next",
+            Ty::pointer(Ty::user(TypeId(((i + 1) % n + 1) as u32))),
+        );
+        let mut fields = vec![next];
+        let name = if i == 0 {
+            fields.extend((0..MAX_FIELDS - 1).map(|j| {
+                Field::new(
+                    &format!("p{j}"),
+                    Ty::pointer(Ty::user(TypeId(((j * 7 + 3) % n + 1) as u32))),
+                )
+            }));
+            "wide".to_owned()
+        } else if twins.contains(&i) {
+            "twin".to_owned()
+        } else {
+            format!("r{i}")
+        };
+        let mut record = TypeRecord::new(&name, st(fields));
+        if i == twins[0] {
+            record.category = a;
+        } else if i == twins[1] {
+            record.category = b_cat;
+        }
+        assert_eq!(store.insert(record).expect("insert"), TypeId(i as u32 + 1));
+    }
+    let start = std::time::Instant::now();
+    let (h, work, edges) = super::hash::content_hashes_with_work(&store).expect("hashes");
+    let elapsed = start.elapsed();
+    assert_eq!(edges, n + MAX_FIELDS - 1);
+    assert!(work <= refinement_bound(n, edges), "work {work}");
+    assert_eq!(h.values().collect::<BTreeSet<_>>().len(), n);
+    eprintln!("hashed a {n}-record wide sparse cycle in {elapsed:?} ({work} work)");
+    assert!(elapsed < std::time::Duration::from_secs(30));
+}
+
 #[test]
 fn attributes_are_content() {
+    let explicit_floor = |floor| {
+        Kind::Struct(Composite {
+            packing: Packing::Disabled,
+            alignment: Alignment::Explicit(8),
+            size: 8,
+            align_floor: floor,
+            ..Composite::packed(vec![Field::new("x", b(BuiltinId::LongLong))])
+        })
+    };
     let base = || {
         Composite::packed(vec![
             Field::new("a", b(BuiltinId::Char)),
@@ -1410,6 +1745,8 @@ fn attributes_are_content() {
         Kind::Opaque(OpaqueTag::Struct),
         Kind::Opaque(OpaqueTag::Union),
         Kind::Opaque(OpaqueTag::Unknown),
+        explicit_floor(1),
+        explicit_floor(2),
     ];
     let mut seen = BTreeSet::new();
     let stores: Vec<TypeStore> = variants
@@ -1611,6 +1948,17 @@ fn conflict_names_keep_their_full_original_name() {
             "shape_conflict2"
         );
     }
+    // The allocator reserves what it issues, without caller insertion,
+    // literal `_conflictN` names included.
+    let mut names = ConflictNames::new(|_: &str| false);
+    assert_eq!(names.assign("a").expect("free").display, "a");
+    let second = names.assign("a").expect("alias");
+    assert_eq!(second.display, "a_conflict2");
+    assert_eq!(second.conflict_base.as_deref(), Some("a"));
+    let literal = names.assign("a_conflict2").expect("alias of the literal");
+    assert_eq!(literal.display, "a_conflict2_conflict2");
+    assert_eq!(literal.conflict_base.as_deref(), Some("a_conflict2"));
+    assert_eq!(names.assign("a").expect("alias").display, "a_conflict3");
     // Provenance must reproduce the displayed name; renames clear it.
     for (name, base) in [
         ("shape_conflict2", "other"),

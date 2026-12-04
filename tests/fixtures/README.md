@@ -109,7 +109,10 @@ See the input ABI limits before interpreting results.
 enums: C23 for GCC/Clang, C++17 for `cl`) are generated from the corpora in
 `tests/type_layouts.rs`; never edit them or the expectation files by hand.
 Records using a compiler-specific spelling (GNU `packed`, under-aligned
-typedefs) are declared only for the targets that have it. Each `<target>.txt` (and `enums/<target>.txt`) is the authority for one
+typedefs) are declared only for the targets that have it. Unnamed aggregate
+members are emitted inline as anonymous structs or unions, and only in
+unpacked, unaligned containers so the inline body cannot pick up a
+`#pragma pack`. Each `<target>.txt` (and `enums/<target>.txt`) is the authority for one
 ABI: sizes, alignments, named member offsets and bitfield bit positions, plus
 Clang-only rows (`name.#i`) for unnamed nonzero bitfields. Every file records
 its compiler, version, target, flags, suite and the SHA-256 of its source; a
@@ -120,7 +123,10 @@ stale file fails `cargo test --test type_layouts`.
   `scripts/regenerate-type-layouts-msvc.ps1 -Arch x64` or `-Arch x86`.
   Clang's MS emulation for these targets is kept as `clang/<target>.txt`;
   `divergences.txt` lists, with reasons, the records where the two compilers
-  disagree, and the test fails on any other difference.
+  disagree, and the test fails on any other difference. Both native files
+  are required: a missing one fails the offline test. Every manifest group
+  must name a suite (`c11`, `enums`) and a target whose authority is native
+  `cl`; anything else, a malformed line or a duplicate entry fails.
 - Every other authority, including the provisional ARM64 Windows file until
   a native ARM64 `cl` dump exists, and the `clang/` companions, come from
   Clang record-layout dumps. Regenerate them, and the C sources, with

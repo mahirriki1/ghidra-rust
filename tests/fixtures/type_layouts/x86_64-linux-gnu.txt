@@ -4,8 +4,8 @@
 # target: x86_64-linux-gnu
 # flags: -x c -std=c11 -ffreestanding -fsyntax-only -Wno-everything -Werror=ignored-attributes -Werror=unknown-attributes -Xclang -fdump-record-layouts-complete
 # suite: c11
-# source-sha256: 667e1852e0a6eae336c709a3ac1d0312c2efa4c85dd6e6ab8ea404239aeaf03d
-# records: 359
+# source-sha256: 7bd82cd8a03ad840c849259e8bbfdd7277c812385968697ae0b414fe30df4615
+# records: 368
 d_field16_pack1 size=6 align=1
 d_field16_pack1.c byte=0
 d_field16_pack1.x byte=1
@@ -77,6 +77,12 @@ h_aligned16_array size=64 align=16
 h_aligned16_array.c byte=0
 h_aligned16_array.a byte=16
 h_aligned16_array.d byte=48
+h_anon_int size=4 align=4
+h_anon_int.n byte=0
+h_anon_int_short size=4 align=4
+h_anon_int_short.n byte=0
+h_anon_int_short.s byte=0
+h_anon_nest size=4 align=4
 h_arrays size=144 align=16
 h_arrays.grid byte=0
 h_arrays.c byte=12
@@ -149,6 +155,12 @@ h_enum_bits.a bit=0 width=3
 h_enum_bits.b bit=3 width=3
 h_enum_bits.c byte=4
 h_enum_bits.d bit=64 width=9
+h_flex_anon_nested size=4 align=4
+h_flex_anon_nested.data byte=4
+h_flex_anon_struct size=4 align=4
+h_flex_anon_struct.data byte=4
+h_flex_anon_union size=4 align=4
+h_flex_anon_union.data byte=4
 h_flex_bits size=4 align=4
 h_flex_bits.a bit=0 width=3
 h_flex_bits.data byte=4
@@ -301,6 +313,15 @@ h_zero_then_wide.b byte=1
 h_zero_then_wide.c bit=16 width=26
 h_zero_zero size=8 align=1
 h_zero_zero.a byte=0
+m_plain size=8 align=8
+m_plain.x byte=0
+m_plain_pack1 size=10 align=1
+m_plain_pack1.c byte=0
+m_plain_pack1.n byte=1
+m_plain_pack1.tail byte=9
+m_plain_union_pack1 size=8 align=1
+m_plain_union_pack1.c byte=0
+m_plain_union_pack1.n byte=0
 p_pair size=16 align=8
 p_pair.a byte=0
 p_pair.b byte=8
