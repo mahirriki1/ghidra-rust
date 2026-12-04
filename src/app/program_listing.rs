@@ -1913,6 +1913,9 @@ pub(super) struct InstructionHover<'a> {
 /// Attaches an instruction row's hover. Each frame decides presence from
 /// flags and emptiness only; names, bytes and comment text are formatted
 /// inside the callback, which egui runs only while the tooltip is open.
+/// Bytes of each comment kept in a row's accessible description.
+const ACCESSIBLE_PREVIEW: usize = 400;
+
 pub(super) fn instruction_hover(
     response: egui::Response,
     hover: InstructionHover<'_>,
@@ -1923,6 +1926,48 @@ pub(super) fn instruction_hover(
     let raw = hover.callee.and_then(|(_, raw)| raw);
     if raw.is_none() && !hover.elided && note.is_none() && hover.no_return.is_none() {
         return response;
+    }
+    // A screen reader still hears what the tooltip holds: bounded previews,
+    // built only while this row has an accessibility node.
+    if response.ctx.has_accesskit_node(response.id) {
+        let preview = crate::annotation_display::preview;
+        let mut parts = Vec::new();
+        if let Some(raw) = raw {
+            parts.push(crop(raw, MAX_HOVER_NAME));
+        }
+        if hover.elided {
+            let instruction = hover.instruction;
+            parts.push(format!(
+                "{:0digits$x} {} {}",
+                instruction.address,
+                instruction.mnemonic,
+                instruction.operands,
+                digits = hover.digits,
+            ));
+        }
+        if let Some(note) = note {
+            for (text, mark) in [
+                (&note.label, ""),
+                (&note.comment, "; "),
+                (&note.pre_comment, "↑ "),
+            ] {
+                if !text.is_empty() {
+                    parts.push(format!("{mark}{}", preview(text, ACCESSIBLE_PREVIEW)));
+                }
+            }
+        }
+        if let Some(evidence) = hover.no_return {
+            parts.push(evidence.description());
+        }
+        let text = parts.join(" · ");
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            if node.description().is_none() {
+                node.set_description(text.clone());
+            }
+            if node.labelled_by().is_empty() && node.label().is_none_or(str::is_empty) {
+                node.set_label(text);
+            }
+        });
     }
     let id = response.id.with("instruction-hover");
     response.on_hover_ui(|ui| {
@@ -2228,6 +2273,63 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn instruction_rows_describe_both_comments_to_screen_readers_without_a_tooltip() {
+        use crate::annotation_display::HOVER_TEXT_CALLS;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        for scope in [ListingScope::Function, ListingScope::Program] {
+            let mut app = program_app();
+            app.set_listing_scope(scope);
+            app.edit_annotation(
+                0x1004,
+                crate::session::Annotation {
+                    comment: format!("eol note {}", "x".repeat(5000)),
+                    pre_comment: "pre note".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let context = egui::Context::default();
+            theme::install(&context);
+            context.enable_accesskit();
+            HOVER_TEXT_CALLS.with(|calls| calls.borrow_mut().clear());
+            let mut output = None;
+            for time in 1..=3 {
+                let mut frame = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(time)),
+                        events: vec![egui::Event::PointerGone],
+                        ..Default::default()
+                    },
+                    |ui| app.main_panel(ui),
+                );
+                frame.textures_delta.clear();
+                output = Some(frame);
+            }
+            let update = output
+                .unwrap()
+                .platform_output
+                .accesskit_update
+                .expect("an accessibility tree");
+            let row = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.description())
+                .find(|text| text.contains("; eol note"))
+                .unwrap_or_else(|| panic!("{scope:?}: the commented row is described"));
+            assert!(row.contains("↑ pre note"), "{scope:?} {row}");
+            assert!(
+                row.len() <= 2 * ACCESSIBLE_PREVIEW + 64,
+                "{scope:?} bounded"
+            );
+            assert!(
+                HOVER_TEXT_CALLS.with(|calls| calls.borrow().is_empty()),
+                "{scope:?}: no tooltip text is formatted without a hover"
+            );
+        }
     }
 
     #[test]
