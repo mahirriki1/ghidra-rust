@@ -52,7 +52,7 @@ Startup and transport failures return a failing process exit status.
 | Command kind | Fields | Result |
 | --- | --- | --- |
 | `info` | — | Verified image metadata, debug setting and status, known functions, unapplied saved signatures |
-| `annotations` | — | Session annotations, local overrides, and signatures |
+| `annotations` | — | Session annotations, local overrides, and signatures. An annotation may carry a `pre_comment` beside its end-of-line `comment`; such sessions are version 4, and stay version 4 after their last pre comment is removed. Sessions that never had one keep their version |
 | `function` | `address`, optional `refresh` (false) | Listing/CFG, pseudocode, mappings, semantic data, origins, cache status |
 | `discover` | — | One bounded discovery step, committed snapshot, and `complete` |
 | `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16LE results, with truncation status |
@@ -177,6 +177,11 @@ the value shown only illustrates the form.
   raw, display order. A first page runs the search; its continuations need
   the same query and unchanged sources. A new first page, a `strings` scan
   or a discovery step that changes the inventory invalidates them.
+  Comment hits name `comment_kind`: `end_of_line` or `pre`, including
+  hits from projects saved before pre comments existed. A comment
+  `snippet` is display-only: invisible format and bidi characters appear
+  as spaces, while `range` indexes the original comment, which
+  `annotations` returns exactly.
 - **Listing** returns rows that start in `[address, address + length)`,
   with `length` up to 64 KiB: `section` and `function` headers,
   `instruction`, `undefined`, `zero_fill`, `pending`, and `data` rows. Rows
@@ -269,6 +274,10 @@ the commands listed before `hello` in the table above. Version 1 stays
 read-only. A later version will add annotation edits; servers will keep
 accepting version 1 requests unchanged. Within a version, replies may gain
 fields and new commands may be added, so clients must ignore unknown fields.
+For example, comment hits gained `comment_kind`. Clients that strictly
+validate replies against a pinned copy of an earlier schema, whose hit objects
+allow no extra fields, must refresh it, even for projects with no pre
+comments; the current schema accepts hits with or without the field.
 
 [`headless-v1.schema.json`](headless-v1.schema.json) is a JSON Schema
 (2020-12) for request and reply lines. Validate a request against

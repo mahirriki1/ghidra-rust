@@ -14,7 +14,7 @@ use crate::search_text::{
     TextCorpusBuilder, TextHit, TextJob, TextProvenance, TextSearchResult, TextSearchSpec,
     TextSourceKey, TextSources,
 };
-use crate::session::Annotation;
+use crate::session::{Annotation, CommentKind};
 
 /// Explicit revisions of the GUI's mutable text sources. Selection is not a
 /// source: moving it never makes a text search stale.
@@ -306,6 +306,7 @@ enum Cursor {
     Names(usize),
     Labels(Option<u64>),
     Comments(Option<u64>),
+    PreComments(Option<u64>),
     Strings(usize),
     Done,
 }
@@ -344,7 +345,7 @@ impl Capture {
             let source = match self.cursor {
                 Cursor::Names(_) => TextSources::NAMES,
                 Cursor::Labels(_) => TextSources::LABELS,
-                Cursor::Comments(_) => TextSources::COMMENTS,
+                Cursor::Comments(_) | Cursor::PreComments(_) => TextSources::COMMENTS,
                 Cursor::Strings(_) => TextSources::STRINGS,
                 Cursor::Done => return,
             };
@@ -359,7 +360,8 @@ impl Capture {
         self.cursor = match self.cursor {
             Cursor::Names(_) => Cursor::Labels(None),
             Cursor::Labels(_) => Cursor::Comments(None),
-            Cursor::Comments(_) => Cursor::Strings(0),
+            Cursor::Comments(_) => Cursor::PreComments(None),
+            Cursor::PreComments(_) => Cursor::Strings(0),
             Cursor::Strings(_) | Cursor::Done => Cursor::Done,
         };
         self.skip_disabled();
@@ -420,7 +422,8 @@ impl Capture {
         &self,
         input: &CaptureInput<'a>,
     ) -> Option<(TextSourceKey, u64, &'a str, TextProvenance)> {
-        let annotation = |after: Option<u64>, comment: bool| {
+        // `None` reads the label; otherwise the given comment kind.
+        let annotation = |after: Option<u64>, kind: Option<CommentKind>| {
             let range = (
                 after.map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
@@ -429,8 +432,8 @@ impl Capture {
                 .annotations?
                 .range(range)
                 .map(|(&address, note)| {
-                    let text = if comment { &note.comment } else { &note.label };
-                    (address, text.as_str())
+                    let text = kind.map_or(note.label.as_str(), |kind| kind.field(note));
+                    (address, text)
                 })
                 .find(|(_, text)| !text.is_empty())
         };
@@ -443,7 +446,7 @@ impl Capture {
                     (input.names)(function),
                 )
             }),
-            Cursor::Labels(after) => annotation(after, false).map(|(address, text)| {
+            Cursor::Labels(after) => annotation(after, None).map(|(address, text)| {
                 (
                     TextSourceKey::Label(address),
                     address,
@@ -451,14 +454,26 @@ impl Capture {
                     TextProvenance::Live,
                 )
             }),
-            Cursor::Comments(after) => annotation(after, true).map(|(address, text)| {
-                (
-                    TextSourceKey::Comment(address),
-                    address,
-                    text,
-                    TextProvenance::Live,
-                )
-            }),
+            Cursor::Comments(after) => {
+                annotation(after, Some(CommentKind::EndOfLine)).map(|(address, text)| {
+                    (
+                        TextSourceKey::Comment(address),
+                        address,
+                        text,
+                        TextProvenance::Live,
+                    )
+                })
+            }
+            Cursor::PreComments(after) => {
+                annotation(after, Some(CommentKind::Pre)).map(|(address, text)| {
+                    (
+                        TextSourceKey::PreComment(address),
+                        address,
+                        text,
+                        TextProvenance::Live,
+                    )
+                })
+            }
             Cursor::Strings(index) => input.strings.get(index).map(|string| {
                 (
                     TextSourceKey::String(index),
@@ -477,6 +492,9 @@ impl Capture {
             (Cursor::Labels(_), TextSourceKey::Label(address)) => Cursor::Labels(Some(address)),
             (Cursor::Comments(_), TextSourceKey::Comment(address)) => {
                 Cursor::Comments(Some(address))
+            }
+            (Cursor::PreComments(_), TextSourceKey::PreComment(address)) => {
+                Cursor::PreComments(Some(address))
             }
             (Cursor::Strings(index), _) => Cursor::Strings(index + 1),
             (cursor, _) => cursor,
@@ -626,6 +644,7 @@ mod tests {
             Annotation {
                 label: "lbl".into(),
                 comment: String::new(),
+                pre_comment: String::new(),
                 decoded: Vec::new(),
             },
         );
@@ -634,6 +653,7 @@ mod tests {
             Annotation {
                 label: String::new(),
                 comment: "note".into(),
+                pre_comment: String::new(),
                 decoded: Vec::new(),
             },
         );
@@ -759,6 +779,101 @@ mod tests {
     }
 
     #[test]
+    fn text_search_finds_both_comment_kinds_in_address_and_kind_order() {
+        let mut store = FunctionResults::default();
+        // Every annotation has both kinds: twice MAX_SEARCH_CAPTURE_RECORDS
+        // and more, so capture resumes across frames and the kind boundary.
+        let max = crate::session::MAX_ANNOTATIONS as u64;
+        let annotations: BTreeMap<u64, Annotation> = (0..max)
+            .map(|address| {
+                let needle = address == 0x10 || address == max - 1;
+                let annotation = Annotation {
+                    comment: if needle {
+                        "é needle".into()
+                    } else {
+                        format!("c{address}")
+                    },
+                    pre_comment: if needle {
+                        "日 Needle".into()
+                    } else {
+                        format!("p{address}")
+                    },
+                    ..Default::default()
+                };
+                (address, annotation)
+            })
+            .collect();
+        let input = CaptureInput {
+            functions: &[],
+            names: &|_| TextProvenance::Live,
+            annotations: Some(&annotations),
+            strings: &[],
+            strings_provenance: TextProvenance::Live,
+        };
+        let lease = reservation(&mut store, crate::search_text::TEXT_CORPUS_BASE_BYTES);
+        let mut capture = Capture::new(lease, TextSources::COMMENTS).unwrap();
+        let mut admit = |token: &TransientReservation, n| store.grow_transient(token, n, &[]);
+        let mut frames = 0;
+        while !capture.step(&input, Duration::from_secs(60), &mut admit) {
+            frames += 1;
+        }
+        assert!(frames >= 2);
+        // Every record of both kinds was accepted, none omitted as out of
+        // order or over the source cap.
+        assert_eq!(capture.builder.records(), 2 * max as usize);
+        let corpus = capture.into_builder().finish(
+            None,
+            None,
+            [crate::search_text::SourceStatus::Available; 6],
+        );
+        let spec = crate::search_text::TextSearchSpec {
+            query: "needle".into(),
+            match_case: false,
+            sources: TextSources::COMMENTS,
+        };
+        let binding = crate::search_text::TextBinding {
+            binary_sha256: "a".repeat(64),
+            generation: 1,
+            search_id: 1,
+            annotation_revision: 1,
+            inventory_revision: 1,
+            symbol_revision: 1,
+            linkage_revision: 1,
+            strings_revision: 1,
+            symbol_digest: None,
+            linkage_digest: None,
+        };
+        let mut job = crate::search_text::TextJob::start(
+            corpus,
+            spec,
+            binding,
+            reservation(&mut store, crate::search_text::TEXT_JOB_RESERVATION_BYTES),
+        )
+        .unwrap();
+        let result = loop {
+            if let Some(result) = job.try_finish().unwrap() {
+                break result;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        use crate::search_text::TextSourceKey::{Comment, PreComment};
+        let hits: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| (hit.key, hit.address, hit.text_range.clone()))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                (Comment(0x10), Some(0x10), 3..9),
+                (PreComment(0x10), Some(0x10), 4..10),
+                (Comment(max - 1), Some(max - 1), 3..9),
+                (PreComment(max - 1), Some(max - 1), 4..10),
+            ]
+        );
+    }
+
+    #[test]
     fn oversized_fields_wait_for_a_fresh_slice_and_refused_admission_stops() {
         let mut store = FunctionResults::default();
         let big = "c".repeat(60 * 1024);
@@ -769,6 +884,7 @@ mod tests {
                     Annotation {
                         label: String::new(),
                         comment: big.clone(),
+                        pre_comment: String::new(),
                         decoded: Vec::new(),
                     },
                 )

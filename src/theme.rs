@@ -985,6 +985,26 @@ fn warning_list(ui: &mut Ui, warnings: &[String]) {
         });
 }
 
+/// A tooltip body that wraps within the viewport and scrolls once it would
+/// exceed half the usable height (at most 360 points), so text at its end
+/// stays reachable. Short text shrinks to its content.
+pub fn scrolling_tooltip(ui: &mut egui::Ui, id: egui::Id, text: String) {
+    let screen = ui.ctx().content_rect();
+    let width = ui
+        .spacing()
+        .tooltip_width
+        .min(screen.width() - 2.0 * ui.spacing().window_margin.sum().x)
+        .max(ROW_HEIGHT * 4.0);
+    let height = (screen.height() * 0.5).clamp(ROW_HEIGHT * 3.0, 360.0);
+    ui.set_max_width(width);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(text).wrap());
+        });
+}
+
 /// A compact overflow button with an accessible name and matching tooltip.
 fn icon_button(
     ui: &mut Ui,

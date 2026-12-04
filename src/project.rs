@@ -526,6 +526,10 @@ impl ProjectData {
         let session: Session = serde_json::from_slice(&annotations)
             .map_err(|e| format!("Invalid project annotations: {e}"))?;
         session.validate()?;
+        // Projects written before comment kinds cannot hold pre comments.
+        if version < 6 && session.needed_version() >= 4 {
+            return Err("Project pre comments require version 6".into());
+        }
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
         }
@@ -1458,6 +1462,7 @@ mod tests {
             Annotation {
                 label: "entry".into(),
                 comment: "saved note".into(),
+                pre_comment: String::new(),
                 decoded: vec![],
             },
         );
@@ -1678,6 +1683,70 @@ mod tests {
         assert_eq!(
             loaded.data.session.annotations[&0x1000].comment,
             "saved note"
+        );
+    }
+
+    #[test]
+    fn project_round_trips_both_comment_kinds() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        let path = directory.path().join("comments.grproj");
+        let embedded = |path: &Path| {
+            let db = Connection::open(path).unwrap();
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "SELECT value FROM project_data WHERE key='annotations'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        data.session.annotations.insert(
+            0x1008,
+            Annotation {
+                comment: "legacy".into(),
+                ..Default::default()
+            },
+        );
+        data.session.upgrade_version();
+        data.save(&path, &protection, true).unwrap();
+        let json = embedded(&path);
+        assert!(json["version"].as_u64().unwrap() <= 3);
+        assert!(json["annotations"]["4104"].get("pre_comment").is_none());
+
+        let both = data.session.annotations.get_mut(&0x1000).unwrap();
+        both.comment = "end of line".into();
+        both.pre_comment = "above\nsecond".into();
+        data.session.upgrade_version();
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(embedded(&path)["version"], 4);
+        let loaded = ProjectData::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.data.session).unwrap(),
+            serde_json::to_value(&data.session).unwrap()
+        );
+        let both = &loaded.data.session.annotations[&0x1000];
+        assert_eq!(
+            (both.label.as_str(), both.comment.as_str()),
+            ("entry", "end of line")
+        );
+        assert_eq!(both.pre_comment, "above\nsecond");
+        assert_eq!(loaded.data.session.annotations[&0x1008].pre_comment, "");
+
+        // A project version that predates comment kinds cannot carry them.
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |v| {
+            for key in ["debug_state", "use_debug_info", "debug_source"] {
+                v.as_object_mut().unwrap().remove(key);
+            }
+        });
+        db.pragma_update(None, "user_version", 5).unwrap();
+        drop(db);
+        assert!(
+            ProjectData::load(&path)
+                .unwrap_err()
+                .contains("pre comments require version 6")
         );
     }
 

@@ -547,7 +547,11 @@
                 "properties": { "start": { "$ref": "#/$defs/u64" }, "end": { "$ref": "#/$defs/u64" } }
               },
               "snippet": { "type": "string" },
-              "origin": { "$ref": "#/$defs/origin" }
+              "origin": { "$ref": "#/$defs/origin" },
+              "comment_kind": {
+                "description": "For comment hits: which comment of the address matched. end_of_line is the session's comment; pre is its pre_comment.",
+                "enum": ["end_of_line", "pre"]
+              }
             }
           }
         }

@@ -311,6 +311,7 @@ fn kind_label(key: TextSourceKey) -> &'static str {
         TextSourceKey::Export(_) => "Export",
         TextSourceKey::Label(_) => "Label",
         TextSourceKey::Comment(_) => "Comment",
+        TextSourceKey::PreComment(_) => "Pre comment",
         TextSourceKey::String(_) => "String",
     }
 }

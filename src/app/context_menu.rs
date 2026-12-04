@@ -1305,6 +1305,7 @@ mod tests {
                         ..Default::default()
                     },
                 )
+                .unwrap()
             }),
             ("undo", |app| app.undo(&egui::Context::default())),
             ("navigation away and back", |app| {
@@ -1326,7 +1327,8 @@ mod tests {
                         comment: "before".into(),
                         ..Default::default()
                     },
-                );
+                )
+                .unwrap();
             }
             let mut desk = Desk::new(app);
             desk.open(Pane::Listing, "00001001", 3);
@@ -1536,13 +1538,15 @@ mod tests {
         let menu = desk.open(Pane::Listing, "00001001", 3);
         desk.choose(Pane::Listing, &menu, "Rename…");
         desk.app.browser_dialog.as_mut().unwrap().text = "renamed".into();
-        desk.app.edit_annotation(
-            0x1007,
-            Annotation {
-                comment: "elsewhere".into(),
-                ..Default::default()
-            },
-        );
+        desk.app
+            .edit_annotation(
+                0x1007,
+                Annotation {
+                    comment: "elsewhere".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let app = &mut desk.app;
         let mut output = desk.context.run_ui(
             egui::RawInput {
