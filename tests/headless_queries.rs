@@ -1233,6 +1233,9 @@ fn integer_spellings_follow_the_v1_wire_rule() {
     console.finish();
 }
 
+/// An end-of-line comment with a zero-width space, a bidi override and a tab.
+const LEGACY_COMMENT: &str = "legacy review_kind é\u{200b}needle\u{202e}\t🦀";
+
 #[test]
 fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
     let Some(f) = fixture() else {
@@ -1263,7 +1266,7 @@ fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
     data.session.annotations.insert(
         f.message,
         ghidra_rust::session::Annotation {
-            comment: "legacy review_kind".into(),
+            comment: LEGACY_COMMENT.into(),
             ..Default::default()
         },
     );
@@ -1310,8 +1313,33 @@ fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
     assert_eq!(note["comment"], "end of line review_kind");
     assert_eq!(note["pre_comment"], "é above review_kind\nsecond line");
     let legacy = &session["annotations"][f.message.to_string()];
-    assert_eq!(legacy["comment"], "legacy review_kind");
+    // The stored field keeps its original scalars.
+    assert_eq!(legacy["comment"], LEGACY_COMMENT);
     assert!(legacy.get("pre_comment").is_none());
+
+    // A comment snippet is a display excerpt: format scalars show as spaces,
+    // while the range indexes the original field.
+    let reply = console.frame(
+        json!({"kind":"search_text","query":"needle","sources":["comments"]}),
+        "\n",
+        true,
+    );
+    let hits = reply["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{reply}");
+    let hit = &hits[0];
+    assert_eq!(hit["address"], f.message);
+    assert_eq!(hit["comment_kind"], "end_of_line");
+    assert_eq!(hit["snippet"], "legacy review_kind é needle \\t🦀");
+    let range = |key: &str| hit["range"][key].as_u64().unwrap() as usize;
+    assert_eq!(&LEGACY_COMMENT[range("start")..range("end")], "needle");
+    // The current schema accepts this hit, and the same reply as an older
+    // server sent it, without `comment_kind`.
+    let mut older = reply.clone();
+    older["result"]["hits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("comment_kind");
+    console.schema.check("reply", &older).unwrap();
     console.finish();
 }
 

@@ -1,5 +1,5 @@
 //! Presentation-only annotation rows. Source bytes and semantic ranges stay intact.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::model::{CodeMapping, Instruction};
 use crate::session::Annotation;
@@ -18,7 +18,6 @@ pub(crate) struct CommentRows {
     /// one-shot counterpart scrolling.
     pub source_rows: Vec<usize>,
     pub comment_rows: BTreeMap<u64, usize>,
-    pub addresses: BTreeSet<u64>,
     /// Every mapped PC -> raw line of its first print mark (`lines.len()` when
     /// beyond the displayed source). Display-only; a comment for the PC renders
     /// above that line.
@@ -64,7 +63,6 @@ impl CommentRows {
         let mut by_line = BTreeMap::<usize, Vec<u64>>::new();
         let mut result = Self::default();
         for (address, line) in anchors {
-            result.addresses.insert(address);
             by_line.entry(line).or_default().push(address);
         }
         for line in 0..lines.len() {
@@ -91,6 +89,11 @@ impl CommentRows {
         }
         result.first_lines = first_lines;
         result
+    }
+
+    /// Whether `pc` appears in a genuine mapping of the current pseudocode.
+    pub fn contains_mapped_pc(&self, pc: u64) -> bool {
+        self.first_lines.contains_key(&pc)
     }
 
     /// The machine address whose comment renders above raw source line
@@ -134,7 +137,7 @@ impl CommentRows {
 /// Maps characters that would hide text, reorder it or break a row to a
 /// space: controls, line/paragraph separators and invisible format characters
 /// (soft hyphen, zero-width and bidi controls, BOM, annotation anchors).
-fn display_char(ch: char) -> char {
+pub(crate) fn display_char(ch: char) -> char {
     if ch.is_control()
         || matches!(
             ch,
@@ -169,8 +172,17 @@ pub(crate) fn preview(text: &str, limit: usize) -> String {
 const HOVER_COMMENT_CHARS: usize = 4000;
 const HOVER_COMMENT_LINES: usize = 40;
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: the first six characters of each text `hover_text` formats.
+    pub(crate) static HOVER_TEXT_CALLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A bounded multi-line hover: keeps line breaks, sanitizes everything else.
 pub(crate) fn hover_text(text: &str) -> String {
+    #[cfg(test)]
+    HOVER_TEXT_CALLS.with(|calls| calls.borrow_mut().push(text.chars().take(6).collect()));
     let mut result = String::new();
     let (mut chars, mut lines) = (0, 1);
     let mut rest = text.chars().peekable();

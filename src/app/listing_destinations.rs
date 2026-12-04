@@ -965,7 +965,7 @@ mod tests {
                 label: "g_inside".into(),
                 ..Default::default()
             };
-            h.app.edit_annotation(0x1030, note);
+            h.app.edit_annotation(0x1030, note).unwrap();
             let context = h.context.clone();
             h.app.navigate_annotation(0x1030, true, &context);
             h.frame();

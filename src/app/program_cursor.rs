@@ -710,7 +710,8 @@ mod tests {
                     comment: "next note".into(),
                     ..Default::default()
                 },
-            );
+            )
+            .unwrap();
             // Activate the Program Listing on A's last row, then key into B.
             let output = frames.run(&mut app, vec![]);
             let row = output
@@ -1871,26 +1872,31 @@ mod tests {
         let mut h = Harness::new(evidence_app());
         let builds = h.app.program.evidence.builds;
         assert_eq!(at(&h, 0x2030), None, "inside the gap");
-        h.app.edit_annotation(
-            0x2030,
-            crate::session::Annotation {
-                label: "g_table".into(),
-                ..Default::default()
-            },
-        );
-        h.frame(vec![]);
-        assert_eq!(at(&h, 0x2030), Some(undefined(0x2030, 0x2040)));
-        h.app.edit_annotation(
-            0x2030,
-            crate::session::Annotation {
-                comment: "kept".into(),
-                ..Default::default()
-            },
-        );
+        h.app
+            .edit_annotation(
+                0x2030,
+                crate::session::Annotation {
+                    label: "g_table".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         h.frame(vec![]);
         assert_eq!(at(&h, 0x2030), Some(undefined(0x2030, 0x2040)));
         h.app
-            .edit_annotation(0x2030, crate::session::Annotation::default());
+            .edit_annotation(
+                0x2030,
+                crate::session::Annotation {
+                    comment: "kept".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.frame(vec![]);
+        assert_eq!(at(&h, 0x2030), Some(undefined(0x2030, 0x2040)));
+        h.app
+            .edit_annotation(0x2030, crate::session::Annotation::default())
+            .unwrap();
         h.frame(vec![]);
         assert_eq!(at(&h, 0x2030), None, "both empty: unmarked");
         h.app.undo(&context);
@@ -1903,7 +1909,8 @@ mod tests {
         assert_eq!(h.app.program.evidence.builds, builds, "no rebuild");
         // Clearing a zero-filled global's label joins its tail again.
         h.app
-            .edit_annotation(0x3100, crate::session::Annotation::default());
+            .edit_annotation(0x3100, crate::session::Annotation::default())
+            .unwrap();
         h.frame(vec![]);
         assert_eq!(at(&h, 0x3100), None);
         assert_eq!(

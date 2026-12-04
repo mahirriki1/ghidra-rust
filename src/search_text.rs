@@ -485,7 +485,11 @@ impl Matching<'_> {
             self.partial = true;
             return;
         }
-        let snippet = snippet(text, range.clone());
+        let comment = matches!(
+            key,
+            TextSourceKey::Comment(_) | TextSourceKey::PreComment(_)
+        );
+        let snippet = snippet(text, range.clone(), comment);
         let extra = snippet.capacity();
         if self
             .result_bytes
@@ -676,7 +680,23 @@ fn declared(
 
 /// Escape a bounded window beginning at the match (with a little leading
 /// context). Each scalar is appended whole, including its escaped spelling.
-fn snippet(text: &str, range: Range<usize>) -> String {
+/// A `comment` snippet also shows invisible format and bidi scalars as a
+/// space, like every other comment display; the matched field is unchanged.
+fn snippet(text: &str, range: Range<usize>, comment: bool) -> String {
+    let shown = |ch: char| {
+        if comment && !ch.is_control() {
+            crate::annotation_display::display_char(ch)
+        } else {
+            ch
+        }
+    };
+    let escaped_len = |ch: char| {
+        if ch.is_control() {
+            ch.escape_default().count()
+        } else {
+            shown(ch).len_utf8()
+        }
+    };
     let mut start = range.start.saturating_sub(24);
     while !text.is_char_boundary(start) {
         start += 1;
@@ -705,21 +725,15 @@ fn snippet(text: &str, range: Range<usize>) -> String {
                 snippet.push(c);
             }
         } else {
-            snippet.push(ch);
+            snippet.push(shown(ch));
         }
+        // The cursor advances over the original scalar.
         end += ch.len_utf8();
     }
     if end < text.len() {
         snippet.push('…');
     }
     snippet
-}
-fn escaped_len(ch: char) -> usize {
-    if ch.is_control() {
-        ch.escape_default().count()
-    } else {
-        ch.len_utf8()
-    }
 }
 
 #[cfg(test)]
@@ -1043,6 +1057,66 @@ mod tests {
     }
 
     #[test]
+    fn comment_snippets_show_format_scalars_as_spaces_over_original_ranges() {
+        let text = "é\u{200b}needle\u{202e}\t🦀";
+        let corpus = |store: &mut FunctionResults| {
+            let mut capture = builder(store);
+            for key in [
+                TextSourceKey::Label(5),
+                TextSourceKey::Comment(5),
+                TextSourceKey::PreComment(5),
+            ] {
+                push(&mut capture, store, key, 5, text, TextProvenance::Live);
+            }
+            capture.finish(None, None, [SourceStatus::Available; 6])
+        };
+        let mut store = FunctionResults::default();
+        let sources = TextSources(TextSources::COMMENTS.0 | TextSources::LABELS.0);
+        let captured = corpus(&mut store);
+        let result = search(&mut store, captured, "needle", sources);
+        let mut kinds = Vec::new();
+        for hit in &result.hits {
+            assert_eq!(hit.text_range, 5..11);
+            assert_eq!(&text[hit.text_range.clone()], "needle");
+            let expected = match hit.key {
+                TextSourceKey::Comment(_) | TextSourceKey::PreComment(_) => "é needle \\t🦀",
+                // Other sources keep their established snippet.
+                _ => "é\u{200b}needle\u{202e}\\t🦀",
+            };
+            assert_eq!(hit.snippet, expected, "{:?}", hit.key);
+            kinds.push(hit.key);
+        }
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        // The invisible scalar itself stays searchable in the original field.
+        let captured = corpus(&mut store);
+        let result = search(&mut store, captured, "\u{200b}", TextSources::COMMENTS);
+        assert_eq!(result.hits.len(), 2);
+        for hit in &result.hits {
+            assert_eq!(hit.text_range, 2..5);
+            assert_eq!(hit.snippet, "é needle \\t🦀");
+        }
+        // Near the byte cap, multibyte context and replaced scalars are
+        // measured as shown, and every emitted scalar stays whole.
+        let long = format!(
+            "{}\u{200b}MATCH{}",
+            "é".repeat(30),
+            "\u{202e}🦀\u{feff}".repeat(200)
+        );
+        let start = long.find("MATCH").unwrap();
+        let shown = snippet(&long, start..start + 5, true);
+        assert!(shown.len() <= MAX_SEARCH_SNIPPET_BYTES, "{}", shown.len());
+        assert!(shown.starts_with('…') && shown.ends_with('…'));
+        assert!(shown.contains("é MATCH 🦀  🦀"), "{shown}");
+        assert!(
+            shown
+                .chars()
+                .all(|ch| crate::annotation_display::display_char(ch) == ch)
+        );
+        let raw = snippet(&long, start..start + 5, false);
+        assert!(raw.contains("\u{200b}MATCH\u{202e}🦀\u{feff}"));
+    }
+
+    #[test]
     fn source_toggles_saved_previews_and_utf8_ranges_never_shift_addresses() {
         let mut store = FunctionResults::default();
         let mut capture = builder(&mut store);
@@ -1076,7 +1150,7 @@ mod tests {
         assert_eq!(result.state, SearchState::Complete);
         let text = format!("{}\nMATCH\t{}", "🦀".repeat(100), "\0".repeat(200));
         let range = 401..406;
-        let snippet = snippet(&text, range);
+        let snippet = snippet(&text, range, false);
         assert!(snippet.len() <= MAX_SEARCH_SNIPPET_BYTES && snippet.contains("MATCH\\t"));
         assert!(!snippet.chars().any(char::is_control));
         for sources in [TextSources(0), TextSources(64), TextSources(255)] {

@@ -523,7 +523,8 @@ mod tests {
                 comment: text.into(),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
     }
 
     #[test]
