@@ -11,9 +11,9 @@
 //! Validation has two layers. [`check_record`] checks one record's own
 //! content (names, counts, shapes, attribute values) and runs on every
 //! insert. Contextual rules (layouts, alias classification, signatures,
-//! flexible-array containment) need the records a type reaches and run in
-//! [`Layouts`], which validates every reachable record, local or archive,
-//! before it uses it.
+//! flexible-array containment, uniqueness of names promoted from anonymous
+//! members) need the records a type reaches and run in [`Layouts`], which
+//! validates every reachable record, local or archive, before it uses it.
 
 pub mod builtin;
 pub mod conflict;
@@ -55,6 +55,10 @@ pub const MAX_ALIGNMENT: u32 = 4096;
 /// Type-expression nodes one [`Layouts`] evaluator may examine in archive
 /// records over its lifetime.
 pub const MAX_EXTERNAL_WORK: usize = 1 << 24;
+/// Members one [`Layouts`] evaluator may visit over its lifetime while
+/// checking that the names anonymous struct and union members promote are
+/// unique in their container.
+pub const MAX_PROMOTION_WORK: usize = 1 << 24;
 
 /// A project-local record identity; monotonic and never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -712,9 +716,66 @@ fn check_category_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Type-expression nodes a content check may still examine, shared across
+/// records (the archive work budget of one [`Layouts`]). Every node the
+/// shape walk visits is debited before it is examined, including in a
+/// record that later fails; once nothing is left, the walk stops.
+pub(crate) struct Meter {
+    left: usize,
+    used: usize,
+    spent: bool,
+    user_refs: bool,
+}
+
+impl Meter {
+    pub(crate) fn new(left: usize) -> Meter {
+        Meter {
+            left,
+            used: 0,
+            spent: false,
+            user_refs: false,
+        }
+    }
+
+    fn unlimited() -> Meter {
+        Meter::new(usize::MAX)
+    }
+
+    fn debit(&mut self, ty: &Ty) -> Result<(), String> {
+        if self.left == 0 {
+            self.spent = true;
+            return Err("the type-expression work budget is spent".into());
+        }
+        self.left -= 1;
+        self.used += 1;
+        self.user_refs |= matches!(ty, Ty::Ref(TypeRef::User(_)));
+        Ok(())
+    }
+
+    /// Nodes debited.
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Whether a walk stopped because nothing was left.
+    pub(crate) fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// Whether a debited node referred to a user record.
+    pub(crate) fn saw_user_refs(&self) -> bool {
+        self.user_refs
+    }
+}
+
 /// The record's own content: names, counts, comments, attribute values and
 /// inline type shapes. Contextual rules live in [`Layouts`].
 pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
+    check_record_metered(record, &mut Meter::unlimited())
+}
+
+/// [`check_record`], debiting every type-expression node from `meter`.
+pub(crate) fn check_record_metered(record: &TypeRecord, meter: &mut Meter) -> Result<(), String> {
     let name = &record.name;
     if !is_type_name(name) {
         return Err(format!(
@@ -774,7 +835,7 @@ pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
                     ));
                 }
                 check_comment(&field.comment, &field.name)?;
-                check_ty(&field.ty, !union && field.bits.is_none())
+                check_ty_metered(&field.ty, !union && field.bits.is_none(), meter)
                     .map_err(|e| format!("{what}: {e}"))?;
                 if let Some(a) = field.align {
                     check_alignment(a, &what)?;
@@ -845,23 +906,20 @@ pub(crate) fn check_record(record: &TypeRecord) -> Result<(), String> {
             }
         }
         Kind::Typedef(td) => {
-            check_ty(&td.ty, false).map_err(|e| format!("{name}: {e}"))?;
+            check_ty_metered(&td.ty, false, meter).map_err(|e| format!("{name}: {e}"))?;
             if let Some(a) = td.align {
                 check_alignment(a, name)?;
             }
         }
         Kind::FunctionDef(shape) => {
             let mut budget = MAX_TY_NODES;
-            check_shape(shape, 0, &mut budget).map_err(|e| format!("{name}: {e}"))?;
+            check_shape(shape, 0, &mut budget, meter).map_err(|e| format!("{name}: {e}"))?;
         }
         Kind::Opaque(_) => {}
     }
     Ok(())
 }
 
-/// Shape rules for an inline type: depth and node budget, pointer sizes,
-/// zero-count arrays only as a direct field (`flexible_ok`), function types
-/// only behind pointers, adjusted signatures.
 /// Drops a record without recursing over the depth of its type
 /// expressions: children are moved out of their boxes onto a heap stack
 /// before each box is freed.
@@ -887,14 +945,22 @@ fn dispose(record: TypeRecord) {
     }
 }
 
+/// Shape rules for an inline type: depth and node budget, pointer sizes,
+/// zero-count arrays only as a direct field (`flexible_ok`), function types
+/// only behind pointers, adjusted signatures.
 pub(crate) fn check_ty(ty: &Ty, flexible_ok: bool) -> Result<(), String> {
+    check_ty_metered(ty, flexible_ok, &mut Meter::unlimited())
+}
+
+fn check_ty_metered(ty: &Ty, flexible_ok: bool, meter: &mut Meter) -> Result<(), String> {
     let mut budget = MAX_TY_NODES;
     if let Ty::Array { count: 0, element } = ty
         && flexible_ok
     {
-        return check_ty_at(element, 1, &mut budget, false);
+        meter.debit(ty)?;
+        return check_ty_at(element, 1, &mut budget, false, meter);
     }
-    check_ty_at(ty, 0, &mut budget, false)
+    check_ty_at(ty, 0, &mut budget, false, meter)
 }
 
 fn check_ty_at(
@@ -902,6 +968,7 @@ fn check_ty_at(
     depth: usize,
     budget: &mut usize,
     behind_pointer: bool,
+    meter: &mut Meter,
 ) -> Result<(), String> {
     if depth >= MAX_TY_DEPTH || *budget == 0 {
         return Err(format!(
@@ -909,13 +976,14 @@ fn check_ty_at(
         ));
     }
     *budget -= 1;
+    meter.debit(ty)?;
     match ty {
         Ty::Ref(_) => Ok(()),
         Ty::Pointer { to, size } => {
             if size.is_some_and(|s| !(1..=8).contains(&s)) {
                 return Err("pointer sizes are 1 to 8 bytes".into());
             }
-            check_ty_at(to, depth + 1, budget, true)
+            check_ty_at(to, depth + 1, budget, true, meter)
         }
         Ty::Array { element, count } => {
             if *count == 0 {
@@ -924,14 +992,19 @@ fn check_ty_at(
             if matches!(**element, Ty::Function(_)) {
                 return Err("arrays of functions are invalid; use function pointers".into());
             }
-            check_ty_at(element, depth + 1, budget, false)
+            check_ty_at(element, depth + 1, budget, false, meter)
         }
-        Ty::Function(shape) if behind_pointer => check_shape(shape, depth + 1, budget),
+        Ty::Function(shape) if behind_pointer => check_shape(shape, depth + 1, budget, meter),
         Ty::Function(_) => Err("a function type is valid only behind a pointer".into()),
     }
 }
 
-fn check_shape(shape: &FunctionShape, depth: usize, budget: &mut usize) -> Result<(), String> {
+fn check_shape(
+    shape: &FunctionShape,
+    depth: usize,
+    budget: &mut usize,
+    meter: &mut Meter,
+) -> Result<(), String> {
     if shape.params.len() > MAX_FUNCTION_PARAMETERS {
         return Err(format!(
             "functions have at most {MAX_FUNCTION_PARAMETERS} parameters"
@@ -940,7 +1013,7 @@ fn check_shape(shape: &FunctionShape, depth: usize, budget: &mut usize) -> Resul
     if matches!(shape.ret, Ty::Array { .. } | Ty::Function(_)) {
         return Err("functions cannot return arrays or functions; use a pointer".into());
     }
-    check_ty_at(&shape.ret, depth, budget, false)?;
+    check_ty_at(&shape.ret, depth, budget, false, meter)?;
     let mut seen = BTreeSet::new();
     for p in &shape.params {
         match p.ty {
@@ -958,7 +1031,7 @@ fn check_shape(shape: &FunctionShape, depth: usize, budget: &mut usize) -> Resul
             }
             _ => {}
         }
-        check_ty_at(&p.ty, depth, budget, false)?;
+        check_ty_at(&p.ty, depth, budget, false, meter)?;
         if !p.name.is_empty()
             && (!is_identifier(&p.name, MAX_FIELD_NAME) || !seen.insert(p.name.as_str()))
         {

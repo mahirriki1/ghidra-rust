@@ -1031,6 +1031,62 @@ fn flexible_array_members_follow_c11() {
 }
 
 #[test]
+fn promoted_member_names_must_be_unique() {
+    let u = |n| Ty::user(TypeId(n));
+    let anon = |n| Field::new("", u(n));
+    let n = || Field::new("n", int());
+    let data = || Field::new("data", Ty::array(b(BuiltinId::Char), 0));
+    // 1: struct { int n; }, 2: union { short n; int s; }, 3: union { int m; },
+    // 4: typedef of 1, 5: struct { <1>; } (promotes n through two levels).
+    let base = || {
+        vec![
+            ("a", st(vec![n()])),
+            (
+                "b",
+                un(vec![
+                    Field::new("n", b(BuiltinId::Short)),
+                    Field::new("s", int()),
+                ]),
+            ),
+            ("c", un(vec![Field::new("m", int())])),
+            ("t", Kind::typedef(u(1))),
+            ("nest", st(vec![anon(1)])),
+        ]
+    };
+    for (what, last) in [
+        ("promoted twice", st(vec![anon(1), anon(2), data()])),
+        ("direct and promoted", st(vec![n(), anon(1)])),
+        ("promoted then direct", un(vec![anon(2), n()])),
+        ("through a typedef", st(vec![anon(4), n()])),
+        (
+            "two levels down",
+            st(vec![anon(5), Field::new("x", int()), n()]),
+        ),
+        ("the same member twice", st(vec![anon(3), anon(3)])),
+    ] {
+        let mut records = base();
+        records.push(("f", last));
+        let err = last_rejected(records);
+        assert!(err.contains("more than once"), "{what}: {err}");
+    }
+    let mut records = base();
+    records.extend([
+        ("ok", st(vec![anon(1), anon(3), data()])),
+        // Unnamed bitfields and unnamed arrays promote nothing.
+        (
+            "ok_bits",
+            st(vec![
+                n(),
+                Field::bitfield("", int(), 3),
+                Field::new("", Ty::array(u(1), 2)),
+            ]),
+        ),
+    ]);
+    let (store, _) = store_with(records);
+    store.validate(ABI).expect("distinct promoted names");
+}
+
+#[test]
 fn function_shapes_are_checked_by_resolved_kind() {
     let fdef = |ret, params| Kind::FunctionDef(shape(ret, params));
     let a4 = || Kind::typedef(Ty::array(int(), 4));
@@ -1329,7 +1385,7 @@ fn archive_chain() -> Archive {
 }
 
 #[test]
-fn archive_budget_is_checked_before_admission() {
+fn archive_record_count_is_checked_before_admission() {
     let chain = archive_chain();
     let at = |key| TypeRef::Archive(ArchiveRef { slot: 0, key });
     let (store, ids) = store_with(vec![
@@ -1354,6 +1410,117 @@ fn archive_budget_is_checked_before_admission() {
     let mut fresh = empty.layouts_with(&chain, ABI);
     fresh.check(at(1)).expect("exactly at the cap");
     fresh.check(at(1)).expect("again");
+}
+
+/// `n` plain `int` fields, the last with `last_align`: `n` nodes.
+fn ints(n: usize, last_align: Option<u32>) -> Kind {
+    st((0..n)
+        .map(|i| {
+            let field = Field::new(&format!("f{i}"), int());
+            match last_align {
+                Some(a) if i + 1 == n => field.aligned(a),
+                _ => field,
+            }
+        })
+        .collect())
+}
+
+#[test]
+fn archive_work_budget_is_sticky_and_debited_as_records_are_walked() {
+    const BUDGET: usize = 10;
+    let bad_enum = Kind::Enum {
+        size: 0,
+        signed: false,
+        values: vec![],
+    };
+    let archive = archive_of(vec![
+        (1, "three", ints(3, None)),
+        // Three nodes of its own and four through the pointer: with
+        // `three`, exactly the budget.
+        (
+            2,
+            "hop",
+            st(vec![
+                Field::new("p", Ty::pointer(aref(3))),
+                Field::new("v", int()),
+            ]),
+        ),
+        (3, "four", ints(4, None)),
+        (4, "empty", opaque()),
+        (5, "eleven", ints(11, None)),
+        (6, "wide_bad", ints(40, Some(3))),
+        (7, "small_bad", ints(3, Some(3))),
+        (
+            8,
+            "root",
+            st(vec![
+                Field::new("bad", Ty::pointer(aref(9))),
+                Field::new("later", Ty::pointer(aref(10))),
+            ]),
+        ),
+        (9, "bad_enum", bad_enum),
+        (10, "pending", opaque()),
+        (11, "six", ints(6, None)),
+    ]);
+    let at = |key| TypeRef::Archive(ArchiveRef { slot: 0, key });
+    let spent = |r: Result<(), String>| {
+        let err = r.expect_err("work budget spent");
+        assert!(err.contains("work budget"), "{err}");
+    };
+    let (store, ids) = store_with(vec![
+        ("U", st(vec![Field::new("p", Ty::pointer(aref(1)))])),
+        ("G", st(vec![Field::new("v", int())])),
+    ]);
+    let (u, g) = (TypeRef::User(ids[0]), TypeRef::User(ids[1]));
+    let fresh = || store.layouts_with(&archive, ABI).with_work_budget(BUDGET);
+
+    // Exactly the budget, then nothing new is admitted, not even a record
+    // with no nodes; validated closures and user-only requests still work.
+    let mut layouts = fresh();
+    layouts.check(at(1)).expect("three nodes");
+    layouts.check(at(2)).expect("exactly at the budget");
+    spent(layouts.check(at(4)));
+    spent(layouts.check(at(4)));
+    spent(layouts.check(at(5)));
+    layouts.check(at(1)).expect("cached");
+    layouts.check(at(3)).expect("cached through the pointer");
+    assert_eq!(
+        layouts.record(at(2)).expect("cached layout").layout,
+        Layout { size: 16, align: 8 }
+    );
+    layouts.check(u).expect("closure already validated");
+    layouts.check(g).expect("no archive record needed");
+    spent(layouts.of(&aref(4)).map(|_| ()));
+
+    // One node past the budget fails while it is walked.
+    spent(fresh().check(at(5)));
+
+    // A malformed record wider than the budget stops at the budget, and
+    // the spent state sticks.
+    let mut layouts = fresh();
+    spent(layouts.check(at(6)));
+    spent(layouts.check(at(1)));
+    layouts.check(g).expect("no archive record needed");
+    // A malformed record within the budget fails on its own error but
+    // keeps its nodes debited: 3 + 4 + 3 = 10 leaves nothing for `hop`.
+    let mut layouts = fresh();
+    let err = layouts.check(at(7)).expect_err("bad alignment");
+    assert!(!err.contains("work budget"), "{err}");
+    layouts.check(at(3)).expect("four nodes");
+    layouts.check(at(1)).expect("exactly at the budget");
+    spent(layouts.check(at(2)));
+
+    // A key discovered by a failed request but never walked validates while
+    // work remains, and fails like a new key once it is spent.
+    let mut layouts = fresh();
+    assert!(layouts.check(at(8)).is_err());
+    layouts.check(at(10)).expect("pending key, budget left");
+    let mut layouts = fresh();
+    assert!(layouts.check(at(8)).is_err());
+    layouts
+        .check(at(11))
+        .expect("4 + 6 nodes: exactly the budget");
+    spent(layouts.check(at(10)));
 }
 
 #[test]
@@ -1975,4 +2142,46 @@ fn conflict_names_keep_their_full_original_name() {
     let id = store.insert(record).expect("alias");
     store.rename(id, "renamed").expect("rename");
     assert_eq!(store.get(id).expect("record").logical_name(), "renamed");
+}
+
+#[test]
+fn conflict_probing_is_shared_across_truncated_stems() {
+    // Long names sharing their first 118 bytes share every candidate, so
+    // the second of each pair continues where the last one stopped.
+    let prefix = format!("p{}", "x".repeat(117));
+    let long = |i: usize| format!("{prefix}{i:010}");
+    let mut names = ConflictNames::new(|_: &str| false);
+    let a = names.assign(&long(0)).expect("free");
+    assert_eq!(a.display, long(0));
+    let a2 = names.assign(&long(0)).expect("alias");
+    assert_eq!(a2.display, format!("{prefix}_conflict2"));
+    let b2 = (
+        names.assign(&long(1)).expect("free"),
+        names.assign(&long(1)).expect("alias"),
+    )
+        .1;
+    assert_eq!(b2.display, format!("{prefix}_conflict3"));
+    assert_eq!(b2.conflict_base.as_deref(), Some(long(1).as_str()));
+
+    // Mixed long and short names, twice each, up to the issuance limit.
+    let mut names = ConflictNames::new(|_: &str| false);
+    let mut assigns = 0;
+    for i in 0..MAX_TYPE_RECORDS / 2 {
+        let name = if i % 8 == 0 { format!("s{i}") } else { long(i) };
+        for _ in 0..2 {
+            let assigned = names.assign(&name).expect("free name");
+            assert!(assigned.display.len() <= MAX_TYPE_NAME);
+            assigns += 1;
+        }
+    }
+    let (_, probes) = names.cost();
+    assert!(probes <= 2 * assigns, "{probes} probes for {assigns} names");
+    assert!(names.assign("one_more").is_err(), "issuance limit");
+
+    // Failed calls retain no cursor.
+    let mut names = ConflictNames::new(|_: &str| true);
+    for i in 0..4 {
+        assert!(names.assign(&long(i)).is_err());
+    }
+    assert_eq!(names.cost().0, 0);
 }

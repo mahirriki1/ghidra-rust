@@ -2,12 +2,17 @@
   follow each supported ABI's GCC/Clang or MSVC rules, including
   `#pragma pack`, the GNU `packed` attribute, record, member and typedef
   alignment, zero-width bitfields, flexible array members and fixed-width
-  enums. Alignment attributes on bitfields, and bitfields declared through an
-  aligned typedef, are rejected rather than laid out: compilers accept them,
-  but GCC and Clang disagree and MSVC is unmeasured.
+  enums. Alignment attributes on bitfields are rejected rather than laid out.
+  Bitfields declared through an aligned typedef are rejected too: compilers
+  accept them, but GCC and Clang lay them out differently and MSVC is
+  unmeasured.
 - Flexible array members may follow anonymous structures and unions whose
-  members are named, as C11 allows, including nested anonymous members and
-  members spelled through a typedef.
+  members are named, as C11 allows, including nested anonymous members.
+  Anonymous members spelled through a typedef, a Microsoft extension that
+  GCC and Clang also accept with that extension enabled, count as well.
+- Member names promoted from anonymous structures and unions must be unique
+  in their containing type, as C11 requires; a type that repeats one is
+  rejected.
 - Structures imported with explicit offsets keep a separate MSVC
   `#pragma pack` floor, so a by-value member of such a type is placed inside
   a packed structure as MSVC places it. Imports without that evidence assume

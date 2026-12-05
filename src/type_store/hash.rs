@@ -15,9 +15,19 @@
 //! a procedure that only looks at content and structure, and each record
 //! hashes the component plus its class number. Isomorphic graphs therefore
 //! hash equally across insertion order, deleted-ID gaps, category moves and
-//! independent imports; indistinguishable members share a hash. Refinement
-//! work and memory are O(E log n) in a component's internal edges,
-//! independent of how wide any one record is.
+//! independent imports; indistinguishable members share a hash.
+//!
+//! Cost of refining one component of `n` records and `E` internal edges:
+//! the counted events (splitter pops plus gathered incoming edges, see
+//! [`refine`]) are at most `2n + E(⌊log₂ n⌋ + 1)`, and memory is O(n + E)
+//! plus the signatures, independent of how wide any one record is. On top
+//! of the counted events come comparison sorts: the initial signatures are
+//! sorted once (O(n log n) comparisons, each up to a signature's length),
+//! each pop sorts the `k` edges it gathered and the sources of each label
+//! run (O(k log k)), and each block entering or leaving the work set costs
+//! O(log n). Time is therefore O(E log n · log E + n log n) comparisons
+//! plus signature comparison bytes; only the event count is checked by
+//! the tests.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -142,10 +152,12 @@ pub(super) fn content_hashes_with_work(
 /// keeps the lower number. Nodes sharing a signature share an edge count,
 /// because the signature encodes a placeholder per internal edge.
 ///
-/// Also returns the work done (splitters popped plus labelled edges
-/// gathered), which is at most `2n + E(⌊log₂ n⌋ + 1)` for `E` edges: a node's
-/// edges are gathered only when a block holding it is popped, and every
-/// later such block is at most half the size of the previous one.
+/// Also returns the counted events (splitters popped plus labelled edges
+/// gathered), at most `2n + E(⌊log₂ n⌋ + 1)` for `E` edges: a node's edges
+/// are gathered only when a block holding it is popped, and every later
+/// such block is at most half the size of the previous one. The sorts and
+/// ordered-set updates each event entails are not counted; the module
+/// documentation gives their cost.
 pub(super) fn refine(signatures: &[Vec<u8>], targets: &[Vec<usize>]) -> (Vec<usize>, usize) {
     let n = signatures.len();
     let mut order: Vec<usize> = (0..n).collect();

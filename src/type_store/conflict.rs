@@ -39,14 +39,25 @@ pub enum ConflictResult {
 
 /// `base_conflictN`, shortening `base` so the result fits the name limit.
 pub fn conflict_name(base: &str, n: u32) -> String {
-    let suffix = format!("{SUFFIX}{n}");
-    let keep = base.len().min(MAX_TYPE_NAME.saturating_sub(suffix.len()));
+    format!("{}{SUFFIX}{n}", stem(base, digits(n)))
+}
+
+/// Decimal digits of `n`.
+fn digits(n: u32) -> u32 {
+    n.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// The part of `base` kept before a suffix with `digits` digits: every
+/// original sharing it gets the same candidates for those suffixes.
+fn stem(base: &str, digits: u32) -> &str {
+    let suffix = SUFFIX.len() + digits as usize;
+    let keep = base.len().min(MAX_TYPE_NAME.saturating_sub(suffix));
     // Type names are ASCII; stay on a character boundary regardless.
     let keep = (0..=keep)
         .rev()
         .find(|&k| base.is_char_boundary(k))
         .unwrap_or(0);
-    format!("{}{suffix}", &base[..keep])
+    &base[..keep]
 }
 
 /// Whether `name` is what the allocator generates for `base` with some
@@ -83,15 +94,24 @@ pub struct Assigned {
 ///
 /// The allocator reserves every name it issues, so callers need not insert
 /// one before the next call; `taken` must still reflect the namespace's
-/// existing names. It remembers the next suffix per original name, and that
-/// cursor only moves forward: the result is the first free
-/// `name_conflictN` at or above it, and suffixes freed below it are not
-/// reused by this allocator. That keeps aliases stable and many same-named
-/// imports linear.
+/// existing names.
+///
+/// Candidates depend only on the truncated stem and the suffix's digit
+/// count, so originals that share a stem (long names with a common prefix)
+/// share candidates. The allocator keeps one cursor per stem and digit
+/// count: every candidate below it was issued or found occupied. Cursors
+/// only move forward, and only when a call succeeds; a failed call retains
+/// nothing. The result is the first `name_conflictN`, N ≥ 2, that is free
+/// and at or above the cursors, so suffixes freed below a cursor are not
+/// reused by this allocator. That keeps aliases stable and makes probing
+/// linear in the names issued and occupied candidates found, however many
+/// originals share a stem.
 pub struct ConflictNames<F: Fn(&str) -> bool> {
     taken: F,
-    next: HashMap<String, u32>,
+    next: HashMap<(String, u32), u32>,
     issued: HashSet<String>,
+    /// Occupancy checks made, for bound checks.
+    probes: usize,
 }
 
 impl<F: Fn(&str) -> bool> ConflictNames<F> {
@@ -100,10 +120,12 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
             taken,
             next: HashMap::new(),
             issued: HashSet::new(),
+            probes: 0,
         }
     }
 
-    fn occupied(&self, name: &str) -> bool {
+    fn occupied(&mut self, name: &str) -> bool {
+        self.probes += 1;
         self.issued.contains(name) || (self.taken)(name)
     }
 
@@ -115,9 +137,16 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
         }
     }
 
+    /// Stem cursors retained and occupancy checks made, for bound checks.
+    #[cfg(test)]
+    pub(crate) fn cost(&self) -> (usize, usize) {
+        (self.next.len(), self.probes)
+    }
+
     /// `name` if free, otherwise the first free `name_conflictN`, N ≥ 2,
-    /// keyed by the full original name. At most [`super::MAX_TYPE_RECORDS`]
-    /// names are issued per allocator.
+    /// above the cursors of its stems; the alias records the full original
+    /// name. At most [`super::MAX_TYPE_RECORDS`] names are issued per
+    /// allocator, and one call probes at most `2 *` that many candidates.
     pub fn assign(&mut self, name: &str) -> Result<Assigned, String> {
         if !is_type_name(name) {
             return Err(format!("{name} is not a valid type name"));
@@ -131,19 +160,35 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
         if !self.occupied(name) {
             return Ok(self.issue(name.to_owned(), None));
         }
-        let mut next = self.next.get(name).copied().unwrap_or(2);
         // Every existing type and every issued name can collide at most
-        // once, so the record limit bounds probing.
-        for _ in 0..=2 * super::MAX_TYPE_RECORDS {
-            let candidate = conflict_name(name, next);
-            next = next.checked_add(1).ok_or("Conflict suffixes exhausted")?;
-            if !self.occupied(&candidate) {
-                self.next.insert(name.to_owned(), next);
-                return Ok(self.issue(candidate, Some(name.to_owned())));
+        // once per stem, so the record limit bounds probing.
+        let mut probes = 0usize;
+        // Digit ranges found full, committed only on success.
+        let mut full = Vec::new();
+        let mut n = 2u32;
+        loop {
+            let d = digits(n);
+            let end = 10u32.checked_pow(d);
+            let stem = stem(name, d);
+            let key = (stem.to_owned(), d);
+            n = n.max(self.next.get(&key).copied().unwrap_or(n));
+            while end.is_none_or(|end| n < end) {
+                if probes > 2 * super::MAX_TYPE_RECORDS {
+                    return Err(format!("No free conflict name for {name}"));
+                }
+                probes += 1;
+                let candidate = format!("{stem}{SUFFIX}{n}");
+                if !self.occupied(&candidate) {
+                    let after = n.checked_add(1).ok_or("Conflict suffixes exhausted")?;
+                    self.next.extend(full);
+                    self.next.insert(key, after);
+                    return Ok(self.issue(candidate, Some(name.to_owned())));
+                }
+                n = n.checked_add(1).ok_or("Conflict suffixes exhausted")?;
             }
+            // `end` is `Some`: the unbounded last range never leaves the loop.
+            full.push((key, n));
         }
-        self.next.insert(name.to_owned(), next);
-        Err(format!("No free conflict name for {name}"))
     }
 }
 

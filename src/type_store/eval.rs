@@ -175,12 +175,23 @@ struct Frame<'a> {
 /// of its record alone.
 ///
 /// The two archive budgets, [`MAX_TYPE_RECORDS`] distinct archive records
-/// and [`MAX_EXTERNAL_WORK`] examined archive nodes, are shared by every
-/// request on one value and never reset. A record is admitted only after
-/// the budget is checked, so a refused admission leaves no trace. Once a
-/// budget is exhausted, every request that needs a new archive record
-/// fails; requests whose closure is already admitted, or that reach no new
-/// archive record, still succeed.
+/// and [`MAX_EXTERNAL_WORK`] examined archive type-expression nodes, are
+/// shared by every request on one value and never reset.
+///
+/// - A new archive key is admitted (counted) only while neither budget is
+///   spent, and only after both are checked, so a refused admission leaves
+///   no trace. The work budget is spent once the debited nodes reach it.
+/// - Nodes are debited as the content check walks them, before each is
+///   examined, also for a record that then fails; a walk that runs out
+///   stops there and fails its record.
+/// - Admitted keys whose content check has not run yet (keys a failed
+///   request discovered but did not reach) hold a count slot only. Once the
+///   work budget is spent, no further archive record is content-checked,
+///   so such a key, however small, fails like a new one.
+///
+/// Requests whose archive records have all passed their content checks,
+/// and requests that reach no archive record, still succeed after either
+/// budget is spent.
 pub struct Layouts<'a> {
     view: Resolver<'a>,
     org: &'static DataOrganization,
@@ -191,8 +202,13 @@ pub struct Layouts<'a> {
     closed: HashSet<TypeRef>,
     /// Archive records admitted, against [`MAX_TYPE_RECORDS`].
     counted: HashSet<TypeRef>,
-    /// Archive type nodes examined, against [`MAX_EXTERNAL_WORK`].
+    /// Archive type nodes examined, against `work_budget`.
     work: usize,
+    /// [`MAX_EXTERNAL_WORK`], reduced only by tests.
+    work_budget: usize,
+    /// Members visited for promoted-name uniqueness, against
+    /// [`MAX_PROMOTION_WORK`].
+    promotion_work: usize,
 }
 
 /// The floor an explicit request leaves under `#pragma pack` on MS ABIs.
@@ -204,9 +220,9 @@ fn request_floor(policy: AlignFloor, request: Option<u32>) -> u32 {
 }
 
 /// Admits an archive record against the evaluator's [`MAX_TYPE_RECORDS`]
-/// budget, checking before recording. Other references and records already
-/// admitted pass.
-fn admit(counted: &mut HashSet<TypeRef>, r: TypeRef) -> Res<()> {
+/// budget and its sticky work state, checking both before recording.
+/// Other references and records already admitted pass.
+fn admit(counted: &mut HashSet<TypeRef>, work_spent: Option<usize>, r: TypeRef) -> Res<()> {
     if !matches!(r, TypeRef::Archive(_)) || counted.contains(&r) {
         return Ok(());
     }
@@ -215,8 +231,15 @@ fn admit(counted: &mut HashSet<TypeRef>, r: TypeRef) -> Res<()> {
             "reaches more than {MAX_TYPE_RECORDS} archive types"
         )));
     }
+    if let Some(budget) = work_spent {
+        return Err(fault(work_exhausted(budget)));
+    }
     counted.insert(r);
     Ok(())
+}
+
+fn work_exhausted(budget: usize) -> String {
+    format!("archive types exceed the {budget}-node work budget")
 }
 
 /// Records an inline type holds by value: through arrays, not pointers.
@@ -240,7 +263,22 @@ impl<'a> Layouts<'a> {
             closed: HashSet::new(),
             counted: HashSet::new(),
             work: 0,
+            work_budget: MAX_EXTERNAL_WORK,
+            promotion_work: 0,
         }
+    }
+
+    /// The same evaluator with a smaller archive work budget, so tests can
+    /// reach its edges cheaply.
+    #[cfg(test)]
+    pub(crate) fn with_work_budget(mut self, budget: usize) -> Layouts<'a> {
+        self.work_budget = budget.min(MAX_EXTERNAL_WORK);
+        self
+    }
+
+    /// `Some(budget)` once the archive work budget is spent.
+    fn work_spent(&self) -> Option<usize> {
+        (self.work >= self.work_budget).then_some(self.work_budget)
     }
 
     pub fn abi(&self) -> Abi {
@@ -290,7 +328,8 @@ impl<'a> Layouts<'a> {
         if self.closed.contains(&root) {
             return Ok(());
         }
-        admit(&mut self.counted, root).map_err(|f| f.message.to_string())?;
+        let spent = self.work_spent();
+        admit(&mut self.counted, spent, root).map_err(|f| f.message.to_string())?;
         let mut queue = VecDeque::from([root]);
         let mut seen = HashSet::from([root]);
         let mut order = Vec::new();
@@ -304,6 +343,7 @@ impl<'a> Layouts<'a> {
             order.push(r);
             let mut failure = None;
             let view = self.view;
+            let spent = self.work_spent();
             let counted = &mut self.counted;
             for_each_ref(&record.kind, &mut |e| {
                 if failure.is_some() || matches!(e, TypeRef::Builtin(_)) {
@@ -313,7 +353,7 @@ impl<'a> Layouts<'a> {
                     None => failure = Some(fault(missing(e))),
                     Some((e, _)) => {
                         if !seen.contains(&e) {
-                            if let Err(f) = admit(counted, e) {
+                            if let Err(f) = admit(counted, spent, e) {
                                 failure = Some(f);
                                 return;
                             }
@@ -356,27 +396,26 @@ impl<'a> Layouts<'a> {
         }
     }
 
-    /// A record's own content, plus archive-only rules and the work budget.
+    /// A record's own content, plus archive-only rules and the work budget:
+    /// an archive record's nodes are debited as they are examined, and none
+    /// is examined once the budget is spent.
     fn local(&mut self, r: TypeRef, record: &TypeRecord) -> Res<()> {
         if let Some(result) = self.local.get(&r) {
             return result.clone();
         }
-        let mut result = check_record(record);
-        if result.is_ok() && matches!(r, TypeRef::Archive(_)) {
-            let mut nodes = 0usize;
-            let mut user = false;
-            for_each_ty(&record.kind, &mut |ty| {
-                walk_ty(ty, &mut |t| {
-                    nodes += 1;
-                    user |= matches!(t, Ty::Ref(TypeRef::User(_)));
-                })
-            });
-            self.work = self.work.saturating_add(nodes);
-            result = if self.work > MAX_EXTERNAL_WORK {
-                Err(format!(
-                    "archive types exceed the {MAX_EXTERNAL_WORK}-node work budget"
-                ))
-            } else if user {
+        let result = if !matches!(r, TypeRef::Archive(_)) {
+            check_record(record)
+        } else if let Some(budget) = self.work_spent() {
+            Err(work_exhausted(budget))
+        } else {
+            let mut meter = Meter::new(self.work_budget - self.work);
+            let result = check_record_metered(record, &mut meter);
+            self.work += meter.used();
+            if meter.spent() {
+                Err(work_exhausted(self.work_budget))
+            } else if result.is_err() {
+                result
+            } else if meter.saw_user_refs() {
                 Err(format!(
                     "archive type {} refers to a project type",
                     record.name
@@ -388,8 +427,8 @@ impl<'a> Layouts<'a> {
                 ))
             } else {
                 Ok(())
-            };
-        }
+            }
+        };
         let result = result.map_err(fault);
         self.local.insert(r, result.clone());
         result
@@ -868,9 +907,75 @@ impl<'a> Layouts<'a> {
         }
     }
 
+    /// C11 6.7.2.1p13 with 6.2.3: a struct or union's own member names and
+    /// the names its anonymous members promote, at any depth, share one
+    /// namespace. Only composites with an unnamed member that may promote
+    /// names are walked. Every member and typedef step visited is debited
+    /// from [`MAX_PROMOTION_WORK`], which is shared by every request on this
+    /// evaluator and never reset. The members' types were evaluated first
+    /// (they are by-value dependencies), so the walk meets no cycle.
+    fn promoted_names(&mut self, c: &'a Composite) -> Res<()> {
+        let anonymous = |f: &Field| {
+            f.name.is_empty()
+                && f.bits.is_none()
+                && matches!(f.ty, Ty::Ref(TypeRef::User(_) | TypeRef::Archive(_)))
+        };
+        if !c.fields.iter().any(anonymous) {
+            return Ok(());
+        }
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        let mut stack = vec![c];
+        while let Some(c) = stack.pop() {
+            for field in &c.fields {
+                self.debit_promotion()?;
+                if !field.name.is_empty() {
+                    if !seen.insert(field.name.as_str()) {
+                        return Err(fault(format!(
+                            "member name {} is used more than once, counting names promoted from anonymous members",
+                            field.name
+                        )));
+                    }
+                } else if anonymous(field) {
+                    let mut ty = &field.ty;
+                    while let Ty::Ref(r @ (TypeRef::User(_) | TypeRef::Archive(_))) = ty {
+                        let (_, record) =
+                            self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
+                        match &record.kind {
+                            Kind::Struct(inner) | Kind::Union(inner) => {
+                                stack.push(inner);
+                                break;
+                            }
+                            Kind::Typedef(td) => {
+                                self.debit_promotion()?;
+                                ty = &td.ty;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn debit_promotion(&mut self) -> Res<()> {
+        if self.promotion_work >= MAX_PROMOTION_WORK {
+            return Err(fault(format!(
+                "anonymous members promote more than the {MAX_PROMOTION_WORK}-member work budget allows"
+            )));
+        }
+        self.promotion_work += 1;
+        Ok(())
+    }
+
     /// The record's layout and whether it has a named member, directly or
     /// promoted from anonymous members.
-    fn composite(&mut self, c: &Composite, union: bool, name: &str) -> Res<(RecordLayout, bool)> {
+    fn composite(
+        &mut self,
+        c: &'a Composite,
+        union: bool,
+        name: &str,
+    ) -> Res<(RecordLayout, bool)> {
         let org = self.org;
         let policy = org.align_floor;
         if c.packing == Packing::GnuPacked && org.is_ms() {
@@ -959,6 +1064,7 @@ impl<'a> Layouts<'a> {
             named_before |= !field.name.is_empty()
                 || (field.bits.is_none() && self.promotes_names(&field.ty).map_err(ctx)?);
         }
+        self.promoted_names(c)?;
         let result = match c.packing {
             Packing::Disabled => explicit_layout(c, &members, union, org),
             _ if union => layout::pack_union(&members, c.packing, c.alignment, org),

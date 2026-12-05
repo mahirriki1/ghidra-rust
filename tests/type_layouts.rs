@@ -2665,13 +2665,6 @@ fn explicit_mirrors_lay_out_like_compilers() {
         let mut computed = corpus.store.layouts(t.abi);
         for name in mirrored {
             let id = corpus.by_name(name);
-            let floor = computed
-                .record(TypeRef::User(id))
-                .expect("computed original")
-                .align_floor;
-            if name == "m_plain" {
-                assert_eq!(floor, 1, "{} m_plain has no floor", t.triple);
-            }
             let rows = &file[name];
             let number = |row: &str, key: &str| -> u32 {
                 row.split(' ')
@@ -2683,9 +2676,25 @@ fn explicit_mirrors_lay_out_like_compilers() {
             let (Kind::Struct(c) | Kind::Union(c)) = &mut record.kind else {
                 unreachable!()
             };
+            // The floor follows from the declared request and the measured
+            // alignment alone (the mirrored records hold no floor-carrying
+            // members): none outside MS ABIs or without a request, the
+            // requested value for `cl`, and the whole alignment for Clang's
+            // MS mode. The port's computed floor must agree.
+            let align = number(&rows[0], "align=");
+            let floor = match (t.ms, c.alignment, t.authority) {
+                (false, ..) | (true, Alignment::Default | Alignment::Machine, _) => 1,
+                (true, Alignment::Explicit(n), Authority::Cl(_)) => n,
+                (true, Alignment::Explicit(_), Authority::Clang) => align,
+            };
+            let computed_floor = computed
+                .record(TypeRef::User(id))
+                .expect("computed original")
+                .align_floor;
+            assert_eq!(computed_floor, floor, "{} {name} floor", t.triple);
             c.packing = Packing::Disabled;
             c.size = number(&rows[0], "size=");
-            c.alignment = Alignment::Explicit(number(&rows[0], "align="));
+            c.alignment = Alignment::Explicit(align);
             c.align_floor = floor;
             for field in &mut c.fields {
                 let row = rows
