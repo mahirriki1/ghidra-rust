@@ -1,0 +1,57 @@
+# Records where native cl and Clang's MS emulation lay out differently, per
+# suite and target: `<suite> <triple> <record> <reason>`. The offline test
+# requires exactly these records to differ between <triple>.txt (cl) and
+# clang/<triple>.txt, failing on a new divergence or an obsolete entry.
+# Groups must name a suite (c11, enums) and a target whose authority is
+# native cl. Every entry is measured: cl 19.44 (c11 x86/x64)
+# keeps a __declspec(align(N)) only as an N-byte floor under #pragma pack,
+# even below the natural alignment, while Clang keeps the whole alignment
+# of a type that carries the attribute.
+c11 x86_64-pc-windows-msvc h_pack2_holds_align1 h_align1_wide carries align(1) over a long long, so cl lets pack(2) lower it to 2; Clang keeps 8
+c11 x86_64-pc-windows-msvc h_union_pack2_align1 the same align(1) h_align1_wide member, in a union under pack(2)
+c11 x86_64-pc-windows-msvc r019 f4 is r004, whose align(1) leaves only a 1-byte floor, so pack(2) gives it 2 in cl; Clang keeps 8
+c11 x86_64-pc-windows-msvc r104 r100 f5[2] holds r077, whose align(2) (natural 8) leaves only a 2-byte floor under pack(2) in cl; Clang keeps 8
+c11 x86_64-pc-windows-msvc r114 union under pack(1) holding r004, whose align(1) leaves only a 1-byte floor in cl; Clang keeps 8
+c11 x86_64-pc-windows-msvc r152 r114 f7[2] is only 1-aligned in cl, which moves f7, f8 and f9
+c11 x86_64-pc-windows-msvc p_req1_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, a member under pack(1), so it is 1-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req1_pack2 align(1) on a long long struct leaves a 1-byte floor in cl, a member under pack(2), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req1_union_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, a union member under pack(1), so it is 1-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req1_wrap_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, through an unannotated wrapper under pack(1), so it is 1-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req1_array_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, array elements under pack(1), so it is 1-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req1_typedef_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, through a plain typedef under pack(1), so it is 1-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, a member under pack(1), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_pack2 align(2) on a long long struct leaves a 2-byte floor in cl, a member under pack(2), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_union_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, a union member under pack(1), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_wrap_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, through an unannotated wrapper under pack(1), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_array_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, array elements under pack(1), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req2_typedef_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, through a plain typedef under pack(1), so it is 2-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, a member under pack(1), so it is 4-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_pack2 align(4) on a long long struct leaves a 4-byte floor in cl, a member under pack(2), so it is 4-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_union_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, a union member under pack(1), so it is 4-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_wrap_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, through an unannotated wrapper under pack(1), so it is 4-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_array_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, array elements under pack(1), so it is 4-aligned; Clang keeps 8
+c11 x86_64-pc-windows-msvc p_req4_typedef_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, through a plain typedef under pack(1), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc h_pack2_holds_align1 h_align1_wide carries align(1) over a long long, so cl lets pack(2) lower it to 2; Clang keeps 8
+c11 i686-pc-windows-msvc h_union_pack2_align1 the same align(1) h_align1_wide member, in a union under pack(2)
+c11 i686-pc-windows-msvc r019 f4 is r004, whose align(1) leaves only a 1-byte floor, so pack(2) gives it 2 in cl; Clang keeps 8
+c11 i686-pc-windows-msvc r104 r100 f5[2] holds r077, whose align(2) (natural 8) leaves only a 2-byte floor under pack(2) in cl; Clang keeps 8
+c11 i686-pc-windows-msvc r114 union under pack(1) holding r004, whose align(1) leaves only a 1-byte floor in cl; Clang keeps 8
+c11 i686-pc-windows-msvc r152 r114 f7[2] is only 1-aligned in cl, which moves f7, f8 and f9
+c11 i686-pc-windows-msvc p_req1_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, a member under pack(1), so it is 1-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req1_pack2 align(1) on a long long struct leaves a 1-byte floor in cl, a member under pack(2), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req1_union_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, a union member under pack(1), so it is 1-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req1_wrap_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, through an unannotated wrapper under pack(1), so it is 1-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req1_array_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, array elements under pack(1), so it is 1-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req1_typedef_pack1 align(1) on a long long struct leaves a 1-byte floor in cl, through a plain typedef under pack(1), so it is 1-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, a member under pack(1), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_pack2 align(2) on a long long struct leaves a 2-byte floor in cl, a member under pack(2), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_union_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, a union member under pack(1), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_wrap_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, through an unannotated wrapper under pack(1), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_array_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, array elements under pack(1), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req2_typedef_pack1 align(2) on a long long struct leaves a 2-byte floor in cl, through a plain typedef under pack(1), so it is 2-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, a member under pack(1), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_pack2 align(4) on a long long struct leaves a 4-byte floor in cl, a member under pack(2), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_union_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, a union member under pack(1), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_wrap_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, through an unannotated wrapper under pack(1), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_array_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, array elements under pack(1), so it is 4-aligned; Clang keeps 8
+c11 i686-pc-windows-msvc p_req4_typedef_pack1 align(4) on a long long struct leaves a 4-byte floor in cl, through a plain typedef under pack(1), so it is 4-aligned; Clang keeps 8

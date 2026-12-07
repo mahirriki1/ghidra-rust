@@ -23,6 +23,34 @@ Rust adaptations use the desktop's immutable image model and public engine APIs,
 with explicit work budgets, session-only call references, and worker progress.
 This is separate from the pinned decompiler port and its Ghidra source revision.
 
+Ghidra-derived data type layout
+
+src/type_store/layout.rs adapts the composite packing of Ghidra 12.2,
+revision 8ca9077040cc43cd790babcfccf19475622a3e9a, inspected in
+Ghidra/Framework/SoftwareModeling/lib/SoftwareModeling-src.zip of the
+ghidra_12.2_PUBLIC distribution:
+ghidra/program/model/data/AlignedStructurePacker.java (pack)
+ghidra/program/model/data/AlignedComponentPacker.java (component, bitfield and
+zero-length bitfield placement)
+ghidra/program/model/data/CompositeAlignmentHelper.java (packed alignment)
+ghidra/program/model/data/BitFieldPackingImpl.java (MS convention, type
+alignment, zero-length boundary)
+ghidra/program/model/data/DataOrganizationImpl.java (size/alignment map,
+aligned offsets, least common multiple)
+ghidra/program/model/data/UnionDataType.java (repack, bitfield allocation)
+src/type_store/conflict.rs adapts the conflict policies of
+DataTypeConflictHandler.java and the conflict-suffix-insensitive equivalence
+of DataType.isEquivalent; conflicting names use a `_conflictN` suffix.
+The per-ABI organisation values mirror the pinned engine's `.cspec` files.
+
+License: Apache License, Version 2.0 (see LICENSE).
+The Rust adaptation is little-endian only and uses its own type model. Where
+GCC, Clang or MSVC lay out differently from Ghidra 12.2 (for example unnamed
+and zero-length bitfields, GCC bitfields under #pragma pack, union bitfield
+sizes, MSVC __declspec(align) under #pragma pack, and x86-64/AArch64 long
+double), it follows the compilers and documents each deviation in the source.
+No Ghidra source or Java runtime is included.
+
 Ghidra function-start patterns
 
 data/function-starts/x86-64gcc_patterns.xml and x86-64win_patterns.xml are

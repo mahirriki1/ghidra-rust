@@ -9,6 +9,7 @@ pub(crate) struct Target {
     pub language: &'static str,
     pub pointer_bytes: i32,
     pub instruction_alignment: u64,
+    pub format: BinaryFormat,
 }
 
 impl Target {
@@ -60,7 +61,16 @@ impl Target {
             language,
             pointer_bytes: pointer_bytes as i32,
             instruction_alignment,
+            format: image.format(),
         })
+    }
+
+    /// The type-layout ABI for this binary's architecture and container.
+    /// Containers share engine languages (i386 ELF and Mach-O), so the
+    /// layout is chosen from the container, never from the language.
+    #[allow(dead_code)] // Used once types are installed (data types T1).
+    pub fn type_abi(&self) -> Result<crate::type_store::Abi, String> {
+        crate::type_store::Abi::for_container(self.name, self.format)
     }
 }
 
@@ -108,6 +118,50 @@ mod tests {
             assert_eq!(target.pointer_bytes, 8);
             assert_eq!(target.instruction_alignment, 4);
         }
+    }
+
+    /// A minimal i386 ELF or Mach-O header; enough for target selection.
+    fn i386(macho: bool) -> Vec<u8> {
+        if macho {
+            let mut bytes = vec![0; 28];
+            bytes[0..4].copy_from_slice(&0xfeed_faceu32.to_le_bytes());
+            bytes[4..8].copy_from_slice(&7u32.to_le_bytes()); // CPU_TYPE_X86
+            bytes[8..12].copy_from_slice(&3u32.to_le_bytes()); // CPU_SUBTYPE_I386_ALL
+            bytes[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+            bytes
+        } else {
+            let mut bytes = vec![0; 52];
+            bytes[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1]);
+            bytes[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            bytes[18..20].copy_from_slice(&3u16.to_le_bytes()); // EM_386
+            bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+            bytes[40..42].copy_from_slice(&52u16.to_le_bytes());
+            bytes
+        }
+    }
+
+    #[test]
+    fn type_layouts_follow_the_container_not_the_language() {
+        use crate::type_store::Abi;
+        let elf = target(&i386(false)).unwrap();
+        let macho = target(&i386(true)).unwrap();
+        assert_eq!(elf.language, macho.language, "one engine language");
+        assert_eq!(elf.type_abi(), Ok(Abi::X86Gcc));
+        assert_eq!(macho.type_abi(), Ok(Abi::X86Darwin));
+        for ((bytes, _), abi) in [
+            (fixtures::elf(true), Abi::Aarch64Default),
+            (fixtures::pe(), Abi::Aarch64Windows),
+            (fixtures::macho(), Abi::Aarch64Apple),
+        ] {
+            let target = target(&bytes).unwrap();
+            assert_eq!(target.type_abi(), Ok(abi));
+            assert_eq!(target.language, abi.language());
+        }
+        for abi in [Abi::X86Gcc, Abi::X86Darwin] {
+            assert_eq!(abi.language(), elf.language);
+        }
+        assert!(Abi::for_container("x86-64", BinaryFormat::MachO).is_err());
+        assert!(Abi::for_container("x86", BinaryFormat::Coff).is_err());
     }
 
     #[test]

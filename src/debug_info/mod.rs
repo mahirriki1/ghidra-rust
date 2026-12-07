@@ -25,8 +25,8 @@ const MAX_DIES: usize = 8_000_000;
 /// Flat-array safety bound for one subprogram's children. Scanning stops at
 /// the first body entry, so this is reached only by malformed input.
 const MAX_SUBTREE: usize = 262_144;
-const MAX_TYPE_NODES: usize = 256;
-const MAX_TYPE_DEPTH: usize = 16;
+pub(crate) const MAX_TYPE_NODES: usize = 256;
+pub(crate) const MAX_TYPE_DEPTH: usize = 16;
 /// Parameter, typedef and structure names. Function names use the shared
 /// symbol-name limit so long mangled linkage names still match.
 const MAX_TYPE_NAME_BYTES: usize = 64;
