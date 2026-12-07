@@ -1087,6 +1087,73 @@ fn promoted_member_names_must_be_unique() {
 }
 
 #[test]
+fn anonymous_member_names_are_reused_across_layout_requests() {
+    let mut store = TypeStore::new();
+    let wide = store
+        .insert(TypeRecord::new("wide", ints(MAX_FIELDS, None)))
+        .expect("wide struct");
+    let alias = store
+        .insert(TypeRecord::new("wide_alias", Kind::typedef(Ty::user(wide))))
+        .expect("typedef of wide struct");
+    let wrappers: Vec<_> = (0..MAX_FIELDS)
+        .map(|i| {
+            let child = if i % 2 == 0 { wide } else { alias };
+            let wrapper = st(vec![Field::new("", Ty::user(child))]);
+            let id = store
+                .insert(TypeRecord::new(&format!("wrapper{i}"), wrapper))
+                .expect("wrapper");
+            TypeRef::User(id)
+        })
+        .collect();
+    let last = *wrappers.last().expect("wrapper");
+    let expected = store.layouts(ABI).record(last).expect("last wrapper first");
+    let mut layouts = store.layouts(ABI);
+    for root in wrappers {
+        assert_eq!(layouts.record(root).expect("wrapper layout"), expected);
+    }
+    store.validate(ABI).expect("all wrappers validate together");
+}
+
+#[test]
+fn direct_and_promoted_names_have_a_per_composite_limit() {
+    let (mut store, ids) = store_with(vec![
+        ("left", ints(MAX_FIELDS, None)),
+        (
+            "right",
+            st((0..MAX_MEMBER_NAMES - MAX_FIELDS)
+                .map(|i| Field::new(&format!("r{i}"), int()))
+                .collect()),
+        ),
+    ]);
+    let anon = |id| Field::new("", Ty::user(id));
+    let exact = store
+        .insert(TypeRecord::new(
+            "exact",
+            un(vec![anon(ids[0]), anon(ids[1])]),
+        ))
+        .expect("union at the limit");
+    let wrapper = store
+        .insert(TypeRecord::new("wrapper", st(vec![anon(exact)])))
+        .expect("single contributor at the limit");
+    store.validate(ABI).expect("all names fit");
+    let wide = store
+        .insert(TypeRecord::new(
+            "wide",
+            st(vec![anon(exact), Field::new("extra", int())]),
+        ))
+        .expect("limit needs contextual validation");
+    let mut layouts = store.layouts(ABI);
+    let error = layouts
+        .check(TypeRef::User(wide))
+        .expect_err("one name over the limit");
+    assert!(error.contains("member namespace limit"), "{error}");
+    layouts
+        .check(TypeRef::User(wrapper))
+        .expect("the exact limit still works after a rejected request");
+    assert!(store.validate(ABI).is_err());
+}
+
+#[test]
 fn function_shapes_are_checked_by_resolved_kind() {
     let fdef = |ret, params| Kind::FunctionDef(shape(ret, params));
     let a4 = || Kind::typedef(Ty::array(int(), 4));
@@ -1521,6 +1588,94 @@ fn archive_work_budget_is_sticky_and_debited_as_records_are_walked() {
         .check(at(11))
         .expect("4 + 6 nodes: exactly the budget");
     spent(layouts.check(at(10)));
+}
+
+#[test]
+fn failed_archive_closures_do_not_resolve_wide_prefixes_again_at_the_work_cap() {
+    use std::cell::Cell;
+
+    struct CountedArchive {
+        source: Archive,
+        prefix_lookups: Cell<usize>,
+        missing_lookups: Cell<usize>,
+    }
+
+    impl ArchiveSource for CountedArchive {
+        fn archive(&self, r: ArchiveRef) -> Option<&TypeRecord> {
+            let count = match r.key {
+                1 => &self.prefix_lookups,
+                99 => &self.missing_lookups,
+                _ => return self.source.archive(r),
+            };
+            count.set(count.get() + 1);
+            self.source.archive(r)
+        }
+    }
+
+    const BUDGET: usize = 2 * MAX_FIELDS;
+    let wide = |last| {
+        st((0..MAX_FIELDS)
+            .map(|i| {
+                let key = if i + 1 == MAX_FIELDS { last } else { 1 };
+                Field::new(&format!("p{i}"), Ty::pointer(aref(key)))
+            })
+            .collect())
+    };
+    let archive = CountedArchive {
+        source: archive_of(vec![
+            (1, "base", opaque()),
+            (2, "wide_bad", wide(99)),
+            (3, "wide_good", wide(1)),
+            (4, "bad", st(vec![Field::new("p", Ty::pointer(aref(99)))])),
+            (5, "pending", opaque()),
+        ]),
+        prefix_lookups: Cell::new(0),
+        missing_lookups: Cell::new(0),
+    };
+    let (store, ids) = store_with(vec![
+        (
+            "through_bad",
+            st(vec![Field::new("p", Ty::pointer(aref(2)))]),
+        ),
+        (
+            "two_paths",
+            st(vec![
+                Field::new("wide", Ty::pointer(aref(3))),
+                Field::new("bad", Ty::pointer(aref(4))),
+            ]),
+        ),
+    ]);
+    let at = |key| TypeRef::Archive(ArchiveRef { slot: 0, key });
+    let mut layouts = store.layouts_with(&archive, ABI).with_work_budget(BUDGET);
+    layouts.check(at(1)).expect("already validated");
+    let first = layouts
+        .check(at(2))
+        .expect_err("missing reference at the cap");
+    assert!(first.contains("unavailable archive type"), "{first}");
+    let prefix = archive.prefix_lookups.get();
+    let missing = archive.missing_lookups.get();
+    for _ in 0..3 {
+        assert_eq!(layouts.check(at(2)), Err(first.clone()));
+    }
+    assert!(layouts.check(TypeRef::User(ids[0])).is_err());
+    assert_eq!(archive.prefix_lookups.get(), prefix);
+    assert_eq!(archive.missing_lookups.get(), missing);
+    let err = layouts.check(at(5)).expect_err("work budget spent");
+    assert!(err.contains("work budget"), "{err}");
+
+    // A wide record on a different branch of a failed closure can still
+    // close independently, without replaying reference resolution.
+    let mut layouts = store
+        .layouts_with(&archive, ABI)
+        .with_work_budget(BUDGET + 2);
+    layouts.check(at(1)).expect("already validated");
+    let err = layouts
+        .check(TypeRef::User(ids[1]))
+        .expect_err("the second branch fails after the wide record");
+    assert!(err.contains("unavailable archive type"), "{err}");
+    let prefix = archive.prefix_lookups.get();
+    layouts.check(at(3)).expect("independent good branch");
+    assert_eq!(archive.prefix_lookups.get(), prefix);
 }
 
 #[test]
@@ -2181,7 +2336,8 @@ fn conflict_probing_is_shared_across_truncated_stems() {
     // Failed calls retain no cursor.
     let mut names = ConflictNames::new(|_: &str| true);
     for i in 0..4 {
+        let before = names.cost().1;
         assert!(names.assign(&long(i)).is_err());
+        assert_eq!(names.cost(), (0, before + 1 + 32_769));
     }
-    assert_eq!(names.cost().0, 0);
 }

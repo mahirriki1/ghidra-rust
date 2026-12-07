@@ -5,6 +5,8 @@
 //! its full original name in [`TypeRecord::conflict_base`], so equivalence
 //! never depends on parsing (or on truncation of) the displayed name.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{
@@ -13,6 +15,7 @@ use super::{
 };
 
 const SUFFIX: &str = "_conflict";
+const MAX_SUFFIX_ATTEMPTS: usize = 2 * super::MAX_TYPE_RECORDS + 1;
 /// Most record pairs one equivalence check may compare.
 pub const MAX_EQUIVALENCE_PAIRS: usize = 65_536;
 
@@ -111,7 +114,8 @@ pub struct ConflictNames<F: Fn(&str) -> bool> {
     next: HashMap<(String, u32), u32>,
     issued: HashSet<String>,
     /// Occupancy checks made, for bound checks.
-    probes: usize,
+    #[cfg(test)]
+    probes: Cell<usize>,
 }
 
 impl<F: Fn(&str) -> bool> ConflictNames<F> {
@@ -120,12 +124,14 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
             taken,
             next: HashMap::new(),
             issued: HashSet::new(),
-            probes: 0,
+            #[cfg(test)]
+            probes: Cell::new(0),
         }
     }
 
-    fn occupied(&mut self, name: &str) -> bool {
-        self.probes += 1;
+    fn occupied(&self, name: &str) -> bool {
+        #[cfg(test)]
+        self.probes.set(self.probes.get() + 1);
         self.issued.contains(name) || (self.taken)(name)
     }
 
@@ -140,13 +146,14 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
     /// Stem cursors retained and occupancy checks made, for bound checks.
     #[cfg(test)]
     pub(crate) fn cost(&self) -> (usize, usize) {
-        (self.next.len(), self.probes)
+        (self.next.len(), self.probes.get())
     }
 
     /// `name` if free, otherwise the first free `name_conflictN`, N ≥ 2,
     /// above the cursors of its stems; the alias records the full original
     /// name. At most [`super::MAX_TYPE_RECORDS`] names are issued per
-    /// allocator, and one call probes at most `2 *` that many candidates.
+    /// allocator. One call checks the initial name once and probes at most
+    /// `2 * MAX_TYPE_RECORDS + 1` suffix candidates (32,769).
     pub fn assign(&mut self, name: &str) -> Result<Assigned, String> {
         if !is_type_name(name) {
             return Err(format!("{name} is not a valid type name"));
@@ -173,7 +180,7 @@ impl<F: Fn(&str) -> bool> ConflictNames<F> {
             let key = (stem.to_owned(), d);
             n = n.max(self.next.get(&key).copied().unwrap_or(n));
             while end.is_none_or(|end| n < end) {
-                if probes > 2 * super::MAX_TYPE_RECORDS {
+                if probes >= MAX_SUFFIX_ATTEMPTS {
                     return Err(format!("No free conflict name for {name}"));
                 }
                 probes += 1;

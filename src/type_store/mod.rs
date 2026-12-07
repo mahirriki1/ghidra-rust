@@ -55,10 +55,18 @@ pub const MAX_ALIGNMENT: u32 = 4096;
 /// Type-expression nodes one [`Layouts`] evaluator may examine in archive
 /// records over its lifetime.
 pub const MAX_EXTERNAL_WORK: usize = 1 << 24;
-/// Members one [`Layouts`] evaluator may visit over its lifetime while
-/// checking that the names anonymous struct and union members promote are
-/// unique in their container.
-pub const MAX_PROMOTION_WORK: usize = 1 << 24;
+/// Direct and promoted member names one composite may contribute to its
+/// namespace, counted before duplicate checking. Each composite checks its
+/// own limit, independent of earlier layout requests. A sole anonymous
+/// contributor or a typedef shares its existing namespace.
+///
+/// Each merge checks at most this many names in one temporary array. A
+/// merge of `k` names takes O(k log k) comparisons, each bounded by
+/// [`MAX_FIELD_NAME`]. Across the evaluator, at most `2 * MAX_TYPE_RECORDS`
+/// user and admitted archive records each retain at most [`MAX_FIELDS`]
+/// direct field references and shared child namespace links combined.
+/// Promoted names are not copied into the retained namespace.
+pub const MAX_MEMBER_NAMES: usize = 2 * MAX_FIELDS;
 
 /// A project-local record identity; monotonic and never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

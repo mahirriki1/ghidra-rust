@@ -11,8 +11,9 @@
   Anonymous members spelled through a typedef, a Microsoft extension that
   GCC and Clang also accept with that extension enabled, count as well.
 - Member names promoted from anonymous structures and unions must be unique
-  in their containing type, as C11 requires; a type that repeats one is
-  rejected.
+  in their containing type, as C11 requires. Each composite supports up to
+  8,192 direct and promoted names, regardless of which types were laid out
+  earlier.
 - Structures imported with explicit offsets keep a separate MSVC
   `#pragma pack` floor, so a by-value member of such a type is placed inside
   a packed structure as MSVC places it. Imports without that evidence assume

@@ -12,7 +12,7 @@
 //! classification, arrays, signatures). Layouts are computed with an
 //! explicit heap worklist, so nesting depth costs heap, not stack.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::rc::Rc;
 
 use super::layout::{self, AlignFloor, CompositeLayout, Member};
@@ -119,16 +119,14 @@ struct BitBase {
 }
 
 #[derive(Debug)]
-struct Info {
+struct Info<'a> {
     class: Class,
     record: Option<Rc<RecordLayout>>,
     bit_base: Option<BitBase>,
     /// By-value nesting height of named records (1 = no records inside).
     height: usize,
-    /// A composite (or an alias of one) with a named member, counting names
-    /// promoted from unnamed non-bitfield members whose type has one: what
-    /// an anonymous struct or union member contributes to its container.
-    named: bool,
+    /// Validated member names of a composite or an alias of one.
+    names: Option<MemberNames<'a>>,
 }
 
 /// A complete object type's layout properties.
@@ -155,9 +153,29 @@ fn fault(message: impl Into<String>) -> Fault {
 
 type Res<T> = Result<T, Fault>;
 
-enum Slot {
+type MemberNames<'a> = Rc<MemberNamespace<'a>>;
+
+#[derive(Debug)]
+struct MemberNamespace<'a> {
+    direct: Vec<&'a Field>,
+    promoted: Vec<MemberNames<'a>>,
+    count: usize,
+}
+
+impl<'a> MemberNamespace<'a> {
+    fn append_fields(&self, fields: &mut Vec<&'a Field>) {
+        fields.extend_from_slice(&self.direct);
+        // Each child is a by-value dependency, so depth is bounded by
+        // MAX_NESTING. Single-child wrappers share the child's namespace.
+        for child in &self.promoted {
+            child.append_fields(fields);
+        }
+    }
+}
+
+enum Slot<'a> {
     Visiting,
-    Done(Res<Rc<Info>>),
+    Done(Res<Rc<Info<'a>>>),
 }
 
 struct Frame<'a> {
@@ -190,25 +208,26 @@ struct Frame<'a> {
 ///   so such a key, however small, fails like a new one.
 ///
 /// Requests whose archive records have all passed their content checks,
-/// and requests that reach no archive record, still succeed after either
-/// budget is spent.
+/// and requests that reach no archive record, can still succeed after
+/// either budget is spent. Both limits are sticky, so an edge refused
+/// admission or a record refused content checks can never be retried
+/// successfully in the same evaluator.
 pub struct Layouts<'a> {
     view: Resolver<'a>,
     org: &'static DataOrganization,
     local: HashMap<TypeRef, Res<()>>,
-    infos: HashMap<TypeRef, Slot>,
+    infos: HashMap<TypeRef, Slot<'a>>,
     context: HashMap<TypeRef, Res<()>>,
-    /// Records whose whole reachable closure has been validated.
-    closed: HashSet<TypeRef>,
+    /// Resolved, admitted edges of records whose closure is still unknown.
+    edges: HashMap<TypeRef, Rc<[TypeRef]>>,
+    /// Definitive results of validating whole closures.
+    closures: HashMap<TypeRef, Res<()>>,
     /// Archive records admitted, against [`MAX_TYPE_RECORDS`].
     counted: HashSet<TypeRef>,
     /// Archive type nodes examined, against `work_budget`.
     work: usize,
     /// [`MAX_EXTERNAL_WORK`], reduced only by tests.
     work_budget: usize,
-    /// Members visited for promoted-name uniqueness, against
-    /// [`MAX_PROMOTION_WORK`].
-    promotion_work: usize,
 }
 
 /// The floor an explicit request leaves under `#pragma pack` on MS ABIs.
@@ -260,11 +279,11 @@ impl<'a> Layouts<'a> {
             local: HashMap::new(),
             infos: HashMap::new(),
             context: HashMap::new(),
-            closed: HashSet::new(),
+            edges: HashMap::new(),
+            closures: HashMap::new(),
             counted: HashSet::new(),
             work: 0,
             work_budget: MAX_EXTERNAL_WORK,
-            promotion_work: 0,
         }
     }
 
@@ -325,62 +344,95 @@ impl<'a> Layouts<'a> {
             return Ok(());
         }
         let (root, _) = self.view.resolve(root).ok_or_else(|| missing(root))?;
-        if self.closed.contains(&root) {
-            return Ok(());
+        if let Some(result) = self.closures.get(&root) {
+            return result
+                .as_ref()
+                .copied()
+                .map_err(|f| self.render(Some(root), f));
         }
         let spent = self.work_spent();
         admit(&mut self.counted, spent, root).map_err(|f| f.message.to_string())?;
+        let mut parents = HashMap::from([(root, None)]);
+        self.check_closure(root, &mut parents)
+            .map_err(|(mut r, mut f)| {
+                f.at.get_or_insert(r);
+                // Each ancestor on this path reaches the failing record. Other
+                // visited records may still have valid closures of their own.
+                loop {
+                    self.edges.remove(&r);
+                    self.closures.insert(r, Err(f.clone()));
+                    let Some(parent) = parents[&r] else { break };
+                    r = parent;
+                }
+                self.render(Some(root), &f)
+            })
+    }
+
+    fn check_closure(
+        &mut self,
+        root: TypeRef,
+        parents: &mut HashMap<TypeRef, Option<TypeRef>>,
+    ) -> Result<(), (TypeRef, Fault)> {
         let mut queue = VecDeque::from([root]);
-        let mut seen = HashSet::from([root]);
         let mut order = Vec::new();
         while let Some(r) = queue.pop_front() {
-            if self.closed.contains(&r) {
-                continue;
+            match self.closures.get(&r) {
+                Some(Ok(())) => continue,
+                Some(Err(f)) => return Err((r, f.clone())),
+                None => {}
             }
             let (_, record) = self.view.resolve(r).expect("queued references resolve");
-            self.local(r, record)
-                .map_err(|f| self.render_in(root, r, f))?;
-            order.push(r);
-            let mut failure = None;
-            let view = self.view;
-            let spent = self.work_spent();
-            let counted = &mut self.counted;
-            for_each_ref(&record.kind, &mut |e| {
-                if failure.is_some() || matches!(e, TypeRef::Builtin(_)) {
-                    return;
+            let edges = self.references(r, record).map_err(|f| (r, f))?;
+            order.push((r, record));
+            for &edge in edges.iter() {
+                if let Entry::Vacant(entry) = parents.entry(edge) {
+                    entry.insert(Some(r));
+                    queue.push_back(edge);
                 }
-                match view.resolve(e) {
-                    None => failure = Some(fault(missing(e))),
-                    Some((e, _)) => {
-                        if !seen.contains(&e) {
-                            if let Err(f) = admit(counted, spent, e) {
-                                failure = Some(f);
-                                return;
-                            }
-                            seen.insert(e);
-                            queue.push_back(e);
-                        }
-                    }
-                }
-            });
-            if let Some(f) = failure {
-                return Err(self.render_in(root, r, f));
             }
         }
-        for &r in &order {
-            let (_, record) = self.view.resolve(r).expect("collected references resolve");
-            self.contextual(r, record)
-                .map_err(|f| self.render_in(root, r, f))?;
+        for &(r, record) in &order {
+            self.contextual(r, record).map_err(|f| (r, f))?;
         }
-        self.closed.extend(order);
+        for (r, _) in order {
+            self.edges.remove(&r);
+            self.closures.insert(r, Ok(()));
+        }
         Ok(())
     }
 
-    fn render_in(&self, root: TypeRef, r: TypeRef, mut f: Fault) -> String {
-        if f.at.is_none() {
-            f.at = Some(r);
+    /// Check content before walking references, and resolve each edge once
+    /// per record even if a later record prevents the closure from closing.
+    fn references(&mut self, r: TypeRef, record: &TypeRecord) -> Res<Rc<[TypeRef]>> {
+        if let Some(edges) = self.edges.get(&r) {
+            return Ok(edges.clone());
         }
-        self.render(Some(root), &f)
+        self.local(r, record)?;
+        let mut edges = Vec::new();
+        let mut unique = HashSet::new();
+        let mut failure = None;
+        let spent = self.work_spent();
+        for_each_ref(&record.kind, &mut |edge| {
+            if failure.is_some() || matches!(edge, TypeRef::Builtin(_)) {
+                return;
+            }
+            match self.view.resolve(edge) {
+                None => failure = Some(fault(missing(edge))),
+                Some((edge, _)) => {
+                    if let Err(f) = admit(&mut self.counted, spent, edge) {
+                        failure = Some(f);
+                    } else if unique.insert(edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+        });
+        if let Some(f) = failure {
+            return Err(f);
+        }
+        let edges: Rc<[TypeRef]> = edges.into();
+        self.edges.insert(r, edges.clone());
+        Ok(edges)
     }
 
     fn render(&self, root: Option<TypeRef>, f: &Fault) -> String {
@@ -645,7 +697,7 @@ impl<'a> Layouts<'a> {
 
     /// The record's evaluated properties, computed with an explicit stack:
     /// each record's by-value dependencies are finished before it is.
-    fn info(&mut self, root: TypeRef) -> Res<Rc<Info>> {
+    fn info(&mut self, root: TypeRef) -> Res<Rc<Info<'a>>> {
         match self.infos.get(&root) {
             Some(Slot::Done(result)) => return result.clone(),
             Some(Slot::Visiting) => {
@@ -731,7 +783,7 @@ impl<'a> Layouts<'a> {
         });
     }
 
-    fn finish_frame(&mut self, frame: &Frame<'a>) -> Res<Rc<Info>> {
+    fn finish_frame(&mut self, frame: &Frame<'a>) -> Res<Rc<Info<'a>>> {
         let here = |message: String| Fault {
             at: Some(frame.r),
             message: message.into(),
@@ -761,21 +813,21 @@ impl<'a> Layouts<'a> {
             f.at.get_or_insert(frame.r);
             f
         };
-        let object = |record: RecordLayout, named: bool| Info {
+        let object = |record: RecordLayout, names| Info {
             class: Class::Object { array: false },
             record: Some(Rc::new(record)),
             bit_base: None,
             height,
-            named,
+            names,
         };
         let info = match &frame.record.kind {
             Kind::Struct(c) => {
-                let (layout, named) = self.composite(c, false, name).map_err(at_here)?;
-                object(layout, named)
+                let (layout, names) = self.composite(c, false, name).map_err(at_here)?;
+                object(layout, names)
             }
             Kind::Union(c) => {
-                let (layout, named) = self.composite(c, true, name).map_err(at_here)?;
-                object(layout, named)
+                let (layout, names) = self.composite(c, true, name).map_err(at_here)?;
+                object(layout, names)
             }
             Kind::Enum { size, .. } => {
                 let layout = Layout {
@@ -795,7 +847,7 @@ impl<'a> Layouts<'a> {
                             align_floor: 1,
                             flexible: false,
                         },
-                        false,
+                        None,
                     )
                 }
             }
@@ -805,27 +857,27 @@ impl<'a> Layouts<'a> {
                 record: None,
                 bit_base: None,
                 height,
-                named: false,
+                names: None,
             },
             Kind::Opaque(_) => Info {
                 class: Class::Incomplete,
                 record: None,
                 bit_base: None,
                 height,
-                named: false,
+                names: None,
             },
         };
         Ok(Rc::new(info))
     }
 
-    fn typedef(&mut self, td: &Typedef, height: usize) -> Res<Info> {
+    fn typedef(&mut self, td: &Typedef, height: usize) -> Res<Info<'a>> {
         let plain = |layout: Layout, floor: u32, flexible: bool| RecordLayout {
             layout,
             members: Vec::new(),
             align_floor: floor,
             flexible,
         };
-        let mut named = false;
+        let mut names = None;
         let (class, mut record, mut bit_base) = match &td.ty {
             Ty::Ref(TypeRef::Builtin(BuiltinId::Void)) => (Class::Void, None, None),
             Ty::Ref(TypeRef::Builtin(b)) => {
@@ -844,7 +896,7 @@ impl<'a> Layouts<'a> {
             Ty::Ref(r) => {
                 let (r, _) = self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
                 let info = self.info(r)?;
-                named = info.named;
+                names = info.names.clone();
                 let record = info
                     .record
                     .as_deref()
@@ -889,93 +941,29 @@ impl<'a> Layouts<'a> {
             record: record.map(Rc::new),
             bit_base,
             height,
-            named,
+            names,
         })
     }
 
-    /// Whether an unnamed non-bitfield member of type `ty` promotes a name
-    /// into its container. The store cannot tell a tagged member from an
-    /// anonymous one, so any such member of a struct or union type, also
-    /// through a typedef, is treated as anonymous.
-    fn promotes_names(&mut self, ty: &Ty) -> Res<bool> {
+    /// Any unnamed non-bitfield struct or union member is treated as
+    /// anonymous, including through a typedef. Tags are unavailable here.
+    fn anonymous_names(&mut self, ty: &Ty) -> Res<Option<MemberNames<'a>>> {
         match ty {
             Ty::Ref(r @ (TypeRef::User(_) | TypeRef::Archive(_))) => {
                 let (r, _) = self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
-                Ok(self.info(r)?.named)
+                Ok(self.info(r)?.names.clone())
             }
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 
-    /// C11 6.7.2.1p13 with 6.2.3: a struct or union's own member names and
-    /// the names its anonymous members promote, at any depth, share one
-    /// namespace. Only composites with an unnamed member that may promote
-    /// names are walked. Every member and typedef step visited is debited
-    /// from [`MAX_PROMOTION_WORK`], which is shared by every request on this
-    /// evaluator and never reset. The members' types were evaluated first
-    /// (they are by-value dependencies), so the walk meets no cycle.
-    fn promoted_names(&mut self, c: &'a Composite) -> Res<()> {
-        let anonymous = |f: &Field| {
-            f.name.is_empty()
-                && f.bits.is_none()
-                && matches!(f.ty, Ty::Ref(TypeRef::User(_) | TypeRef::Archive(_)))
-        };
-        if !c.fields.iter().any(anonymous) {
-            return Ok(());
-        }
-        let mut seen: HashSet<&'a str> = HashSet::new();
-        let mut stack = vec![c];
-        while let Some(c) = stack.pop() {
-            for field in &c.fields {
-                self.debit_promotion()?;
-                if !field.name.is_empty() {
-                    if !seen.insert(field.name.as_str()) {
-                        return Err(fault(format!(
-                            "member name {} is used more than once, counting names promoted from anonymous members",
-                            field.name
-                        )));
-                    }
-                } else if anonymous(field) {
-                    let mut ty = &field.ty;
-                    while let Ty::Ref(r @ (TypeRef::User(_) | TypeRef::Archive(_))) = ty {
-                        let (_, record) =
-                            self.view.resolve(*r).ok_or_else(|| fault(missing(*r)))?;
-                        match &record.kind {
-                            Kind::Struct(inner) | Kind::Union(inner) => {
-                                stack.push(inner);
-                                break;
-                            }
-                            Kind::Typedef(td) => {
-                                self.debit_promotion()?;
-                                ty = &td.ty;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn debit_promotion(&mut self) -> Res<()> {
-        if self.promotion_work >= MAX_PROMOTION_WORK {
-            return Err(fault(format!(
-                "anonymous members promote more than the {MAX_PROMOTION_WORK}-member work budget allows"
-            )));
-        }
-        self.promotion_work += 1;
-        Ok(())
-    }
-
-    /// The record's layout and whether it has a named member, directly or
-    /// promoted from anonymous members.
+    /// The record's layout and validated member namespace.
     fn composite(
         &mut self,
         c: &'a Composite,
         union: bool,
         name: &str,
-    ) -> Res<(RecordLayout, bool)> {
+    ) -> Res<(RecordLayout, Option<MemberNames<'a>>)> {
         let org = self.org;
         let policy = org.align_floor;
         if c.packing == Packing::GnuPacked && org.is_ms() {
@@ -987,7 +975,8 @@ impl<'a> Layouts<'a> {
         // The floor members convey on MS ABIs (computed layouts only).
         let mut held_floor = 1;
         let mut flexible = false;
-        let mut named_before = false;
+        let mut direct = Vec::new();
+        let mut promoted = Vec::new();
         for field in &c.fields {
             let ctx = |f: Fault| Fault {
                 message: format!("field {}: {}", field.name, f.message).into(),
@@ -1021,7 +1010,7 @@ impl<'a> Layouts<'a> {
                 None => {
                     let (obj, tail) = match &field.ty {
                         Ty::Array { element, count: 0 } => {
-                            if !named_before {
+                            if direct.is_empty() && promoted.is_empty() {
                                 return Err(err(
                                     "a flexible array member must follow a named member (directly or through an anonymous struct or union)",
                                 ));
@@ -1061,10 +1050,15 @@ impl<'a> Layouts<'a> {
                     }
                 }
             });
-            named_before |= !field.name.is_empty()
-                || (field.bits.is_none() && self.promotes_names(&field.ty).map_err(ctx)?);
+            if !field.name.is_empty() {
+                direct.push(field);
+            } else if field.bits.is_none()
+                && let Some(names) = self.anonymous_names(&field.ty).map_err(ctx)?
+            {
+                promoted.push(names);
+            }
         }
-        self.promoted_names(c)?;
+        let names = member_names(direct, promoted)?;
         let result = match c.packing {
             Packing::Disabled => explicit_layout(c, &members, union, org),
             _ if union => layout::pack_union(&members, c.packing, c.alignment, org),
@@ -1119,9 +1113,46 @@ impl<'a> Layouts<'a> {
                 align_floor: floor,
                 flexible,
             },
-            named_before,
+            names,
         ))
     }
+}
+
+/// C11 6.7.2.1p13 and 6.2.3 put direct and promoted member names in one
+/// namespace. Reuse a sole contributor's validated names without visiting
+/// them, including when it was itself a merge or reached through typedefs.
+fn member_names<'a>(
+    direct: Vec<&'a Field>,
+    mut promoted: Vec<MemberNames<'a>>,
+) -> Res<Option<MemberNames<'a>>> {
+    if direct.is_empty() && promoted.len() <= 1 {
+        return Ok(promoted.pop());
+    }
+    let count = direct.len() + promoted.iter().map(|names| names.count).sum::<usize>();
+    if count > MAX_MEMBER_NAMES {
+        return Err(fault(format!(
+            "direct and promoted names exceed the {MAX_MEMBER_NAMES}-member namespace limit"
+        )));
+    }
+    let names = MemberNamespace {
+        direct,
+        promoted,
+        count,
+    };
+    if !names.promoted.is_empty() {
+        // Local content validation already checked direct names. Flatten
+        // only for a merge, and cache the shared children, not their fields.
+        let mut fields = Vec::with_capacity(count);
+        names.append_fields(&mut fields);
+        fields.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if let Some(pair) = fields.windows(2).find(|pair| pair[0].name == pair[1].name) {
+            return Err(fault(format!(
+                "member name {} is used more than once, counting names promoted from anonymous members",
+                pair[0].name
+            )));
+        }
+    }
+    Ok(Some(Rc::new(names)))
 }
 
 /// Checks a `Packing::Disabled` composite: members stay within the size,

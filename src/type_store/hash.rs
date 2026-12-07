@@ -19,11 +19,13 @@
 //!
 //! Cost of refining one component of `n` records and `E` internal edges:
 //! the counted events (splitter pops plus gathered incoming edges, see
-//! [`refine`]) are at most `2n + E(⌊log₂ n⌋ + 1)`, and memory is O(n + E)
-//! plus the signatures, independent of how wide any one record is. On top
-//! of the counted events come comparison sorts: the initial signatures are
-//! sorted once (O(n log n) comparisons, each up to a signature's length),
-//! each pop sorts the `k` edges it gathered and the sources of each label
+//! [`refine`]) are at most `2n + E(⌊log₂ n⌋ + 1)`. Memory is
+//! O(n + E log(n+1)) plus the signatures. A split retains the old block's
+//! capacity and allocates slots for the moved members, each charged to a
+//! gathered edge. On top of the counted events come comparison sorts: the
+//! initial signatures are sorted once (O(n log n) comparisons, each up to
+//! a signature's length), and each pop sorts the `k` edges it gathered and
+//! the sources of each label
 //! run (O(k log k)), and each block entering or leaving the work set costs
 //! O(log n). Time is therefore O(E log n · log E + n log n) comparisons
 //! plus signature comparison bytes; only the event count is checked by
