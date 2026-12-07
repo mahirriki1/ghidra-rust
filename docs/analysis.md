@@ -206,6 +206,15 @@ temporary preparation, and uncached results also contribute to memory use.
 - **;** edits a comment. Comments appear in the Listing and Graph and beside
   mapped pseudocode where possible. **View → Annotations** browses edits.
   Ctrl+Z undoes annotations outside text fields.
+  After a click on a pseudocode line, including its indentation or empty
+  width, **;** and **Edit → Edit comment…** edit the comment shown above that
+  line: an instruction printed there for the first time. An instruction
+  printed on several lines belongs to its first; a line without such an
+  instruction reports this in the status bar instead of editing the previous
+  selection. Selecting an instruction in the Listing or Graph edits that
+  address again. A function-entry comment appears above the first statement
+  mapped to the entry instruction, or above the declaration when the entry
+  has no mapping.
 - **Signature…** edits a function's prototype under the binary's ABI. Choose
   `void` for a scalar return, signed or unsigned 8-, 16-, 32-, or 64-bit
   integers, or pointers up to four levels deep. Up to 32 named parameters

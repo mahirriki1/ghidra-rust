@@ -19,6 +19,10 @@ pub(crate) struct CommentRows {
     pub source_rows: Vec<usize>,
     pub comment_rows: BTreeMap<u64, usize>,
     pub addresses: BTreeSet<u64>,
+    /// Every mapped PC -> raw line of its first print mark (`lines.len()` when
+    /// beyond the displayed source). Display-only; a comment for the PC renders
+    /// above that line.
+    first_lines: BTreeMap<u64, usize>,
 }
 
 impl CommentRows {
@@ -29,7 +33,6 @@ impl CommentRows {
         listing: impl IntoIterator<Item = &'a Instruction>,
         annotations: &BTreeMap<u64, Annotation>,
     ) -> Self {
-        let mut anchors = BTreeMap::new();
         let has_comment = |address: &u64| {
             annotations
                 .get(address)
@@ -37,16 +40,21 @@ impl CommentRows {
         };
         // Each mapping reference is visited once. A repeated PC uses its first
         // genuine print mark; several PCs sharing a statement retain every note.
+        let mut first_lines = BTreeMap::new();
         for mapping in mappings {
             let line = lines.partition_point(|(_, end)| *end <= mapping.start);
             for address in &mapping.addresses {
-                if has_comment(address) {
-                    anchors.entry(*address).or_insert(line);
-                }
+                first_lines.entry(*address).or_insert(line);
             }
         }
+        let mut anchors: BTreeMap<u64, usize> = first_lines
+            .iter()
+            .filter(|(address, _)| has_comment(address))
+            .map(|(&address, &line)| (address, line))
+            .collect();
         if let Some(entry) = entry.filter(has_comment) {
-            anchors.insert(entry, 0); // A function-entry note belongs at its header.
+            // An unmapped function entry's note belongs at its header.
+            anchors.entry(entry).or_insert(0);
         }
         for instruction in listing {
             if has_comment(&instruction.address) {
@@ -81,7 +89,45 @@ impl CommentRows {
                 result.comment_rows.insert(*address, row);
             }
         }
+        result.first_lines = first_lines;
         result
+    }
+
+    /// The machine address whose comment renders above raw source line
+    /// `raw_line`: a PC printed on that line whose first print mark is there.
+    /// The mapping containing `byte` is preferred, its `primary` first; then
+    /// every mapping on the line in source order. The header and listing
+    /// fallbacks never make a line a target.
+    pub fn target_on_line(
+        &self,
+        lines: &[(usize, usize)],
+        mappings: &[CodeMapping],
+        raw_line: usize,
+        byte: Option<usize>,
+        primary: Option<u64>,
+    ) -> Option<u64> {
+        let &(start, end) = lines.get(raw_line)?;
+        let eligible = |address: &u64| self.first_lines.get(address) == Some(&raw_line);
+        let first = mappings.partition_point(|mapping| mapping.end <= start);
+        let on_line = mappings[first..]
+            .iter()
+            .take_while(|mapping| mapping.start < end);
+        if let Some(byte) = byte.filter(|byte| (start..end).contains(byte))
+            && let Some(hit) = on_line
+                .clone()
+                .find(|mapping| mapping.start <= byte && byte < mapping.end)
+        {
+            let found = primary
+                .filter(|address| hit.addresses.contains(address) && eligible(address))
+                .or_else(|| hit.addresses.iter().copied().find(eligible));
+            if found.is_some() {
+                return found;
+            }
+        }
+        on_line
+            .flat_map(|mapping| mapping.addresses.iter())
+            .copied()
+            .find(eligible)
     }
 }
 
@@ -224,6 +270,89 @@ mod tests {
             ]
         );
         assert_eq!(rows.source_rows, [0, 1, 4]);
+
+        // Multi-line, multi-PC evidence: 0x1000 is the mapped function entry,
+        // 0x1030 crosses from line 2 into line 3 and lines 3-4 repeat PCs.
+        let lines = [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50), (50, 51)];
+        let map = |start, end, addresses: &[u64]| CodeMapping {
+            start,
+            end,
+            addresses: addresses.to_vec(),
+        };
+        let mappings = vec![
+            map(12, 14, &[0x1010]),
+            map(15, 18, &[0x1000, 0x1014]),
+            map(21, 23, &[0x1020]),
+            map(24, 27, &[0x1010, 0x1024, 0x1028]),
+            map(28, 33, &[0x1030]),
+            map(34, 36, &[0x1014, 0x1020]),
+            map(37, 39, &[0x1038]),
+            map(41, 43, &[0x1020]),
+        ];
+        let rows_with = |entry, notes: &[u64]| {
+            let notes = notes
+                .iter()
+                .map(|&address| {
+                    let note = Annotation {
+                        comment: "note".into(),
+                        ..Default::default()
+                    };
+                    (address, note)
+                })
+                .collect();
+            CommentRows::new(Some(entry), &lines, &mappings, std::iter::empty(), &notes)
+        };
+        let rows = rows_with(0x1000, &[]);
+        let target =
+            |line, byte, primary| rows.target_on_line(&lines, &mappings, line, byte, primary);
+        // The clicked span's winning primary, when its note can appear here.
+        assert_eq!(target(2, Some(25), Some(0x1028)), Some(0x1028));
+        // A repeated primary yields to a sibling of the clicked span, not the
+        // earlier token on the same line.
+        assert_eq!(target(2, Some(25), Some(0x1010)), Some(0x1024));
+        // Indentation and unknown bytes use the first eligible PC on the line.
+        assert_eq!(target(2, Some(20), None), Some(0x1020));
+        assert_eq!(target(1, None, None), Some(0x1010));
+        assert_eq!(target(1, Some(16), Some(0x1000)), Some(0x1000));
+        // Every PC in the clicked token repeats; the crossing span anchors at
+        // line 2, so the line's later fresh PC is chosen.
+        assert_eq!(target(3, Some(35), Some(0x1014)), Some(0x1038));
+        assert_eq!(target(3, Some(30), None), Some(0x1038));
+        // The header, an all-repeated line, a blank line and lines out of
+        // range have no address.
+        for line in [0, 4, 5, 6, usize::MAX] {
+            assert_eq!(target(line, None, None), None, "line {line}");
+            assert_eq!(target(line, Some(41), Some(0x1020)), None, "line {line}");
+        }
+        // Each chosen PC renders immediately above its requested line.
+        for (address, line) in [(0x1024, 2), (0x1038, 3), (0x1010, 1)] {
+            let rows = rows_with(0x1000, &[address]);
+            let source = rows.source_rows[line];
+            assert_eq!(rows.rows[source], CodeRow::Comment(address));
+            assert_eq!(rows.rows[source + 1], CodeRow::Source(line));
+        }
+        // A mapped entry's note sits above its statement, not the header.
+        let rows = rows_with(0x1000, &[0x1000, 0x1014]);
+        assert_eq!(
+            &rows.rows[..5],
+            [
+                CodeRow::Source(0),
+                CodeRow::Comment(0x1000),
+                CodeRow::Comment(0x1014),
+                CodeRow::Source(1),
+                CodeRow::Source(2),
+            ]
+        );
+        // An unmapped entry's note uses the header, which never targets it.
+        let rows = rows_with(0x2000, &[0x2000]);
+        assert_eq!(
+            rows.rows[..2],
+            [CodeRow::Comment(0x2000), CodeRow::Source(0)]
+        );
+        assert_eq!(
+            rows.target_on_line(&lines, &mappings, 0, Some(1), None),
+            None
+        );
     }
 
     #[test]
