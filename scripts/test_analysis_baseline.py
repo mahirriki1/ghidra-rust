@@ -32,7 +32,7 @@ def report():
                 "known_functions": 42, "confirmed_calls": 33, "analysis_partial": False,
                 "graph_blocks": 5, "pseudocode_bytes": 100, "semantic_ranges": 7,
                 "discovery_sha256": "4" * 64, "A_result_sha256": "5" * 64, "B_result_sha256": "6" * 64,
-                "memory_samples": 12, "max_processes": 3,
+                "memory_samples": 12, "sampling_ms": 24, "max_processes": 3,
                 "spawn_ms": 1, "open_ms": 5, "discover_ms": 50, "graph_ms": 2,
                 "decompile_ms": 10, "through_decompile_ms": 100, "shutdown_ms": 2,
                 "B_graph_miss_ms": 2, "B_decompile_miss_ms": 5,
@@ -94,6 +94,21 @@ class AnalysisBaselineTests(unittest.TestCase):
         metrics = self.check(0)["results"][0]["metrics"]
         self.assertEqual(metrics["through_decompile_ms"]["limit"], 160)
         self.assertIsNone(metrics["discover_ms"]["change_percent"])
+
+    def test_sampling_cost_and_stable_partial_results_are_visible(self):
+        for doc in (self.before, self.after):
+            for row in doc["runs"][1::2]:
+                row["analysis_partial"] = True
+        for row in self.after["runs"]:
+            row.update(memory_samples=15, sampling_ms=120)
+        self.after["runs"][0]["sampling_ms"] = 900
+        result = self.check(0)
+        self.assertEqual(result["baseline"]["median_sample_cost_ms"], 2)
+        self.assertEqual(result["candidate"]["median_sample_cost_ms"], 8)
+        self.assertEqual([r["baseline_analysis_partial"] for r in result["results"]], [False, True])
+        table = self.check(0, "table")
+        self.assertIn("2.000 -> 8.000", table)
+        self.assertIn("partial results for other\n", table)
 
     def test_overlapping_samples_produce_a_visible_warning(self):
         for row, elapsed in zip(self.after["runs"][::2], (150, 155, 85)):
@@ -196,7 +211,7 @@ class AnalysisBaselineTests(unittest.TestCase):
             ("graph_ms", True), ("repeat", True), ("graph_ms", -0.1), ("graph_ms", 1e-320),
             ("analysis_partial", 0), ("A_result_sha256", "bad"),
             ("max_processes", 1), ("observed_peak_sum_pss_kib", 0),
-            ("memory_samples", 0), ("cached_visits", None),
+            ("memory_samples", 0), ("sampling_ms", -1), ("cached_visits", None),
             ("cache_retained_memory", {"pss_kib": 8000, "processes": 1}),
         ]:
             with self.subTest(key=key):

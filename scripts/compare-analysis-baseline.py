@@ -122,6 +122,7 @@ def read_report(path):
     require(isinstance(runs, list) and len(runs) == len(fixtures) * repeats,
             "incomplete fixture or repetition set")
     groups = {fixture: [] for fixture in fixtures}
+    sample_costs = []
     # The allocator persists across runs, so require the original execution order too.
     for index, row in enumerate(runs):
         fixture = fixtures[index % len(fixtures)]
@@ -140,9 +141,13 @@ def read_report(path):
                     and values["client_after_close.pss_kib"] > 0, "incomplete memory samples")
             require(field(row, "cached_visits.worker_requests_on_hits") == 0,
                     "cache hit sent worker requests")
+            sample_costs.append(field(row, "sampling_ms") / row["memory_samples"])
             groups[fixture].append(values)
         except ValueError as error:
             raise ValueError(f"{fixture} repetition {repeat}: {error}") from None
+    # The cost of walking /proc can change with machine load and visible PIDs.
+    # This includes snapshots outside the timed interval. Never subtract it.
+    build["median_sample_cost_ms"] = statistics.median(sample_costs)
     return context, build, groups
 
 
@@ -203,6 +208,7 @@ def compare(reference, candidate):
         failed = bool(differences) or any(m["regression"] for m in metrics.values())
         failures += failed
         results.append({"fixture": fixture, "input_sha256": rows[0]["input_sha256"],
+                        "baseline_analysis_partial": rows[0]["analysis_partial"],
                         "output_changes": differences, "metrics": metrics})
     return {"schema_version": 1, "status": "failed" if failures else "passed",
             "baseline": before, "candidate": after, "context": context,
@@ -215,6 +221,11 @@ def table(report):
 
     print(f"{revision(report['baseline'])} -> {revision(report['candidate'])}"
           f" | {report['context']['measurement_mode']} | {report['context']['repeats']} runs per fixture | medians")
+    print(f"Memory sampling cost (ms per snapshot)  {report['baseline']['median_sample_cost_ms']:.3f}"
+          f" -> {report['candidate']['median_sample_cost_ms']:.3f}")
+    partial = [row["fixture"] for row in report["results"] if row["baseline_analysis_partial"]]
+    if partial:
+        print("Reference discovery reported partial results for " + ", ".join(partial))
     print(f"{'Fixture':<24}  {'Through decompile (ms)':>23}  {'Peak PSS (KiB)':>19}  Result")
     for row in report["results"]:
         metrics = row["metrics"]
