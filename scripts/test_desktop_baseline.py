@@ -212,9 +212,14 @@ class DesktopResourceTests(unittest.TestCase):
         samples = [snap("active", 2200, opened), snap("active", 2400, opened),
                    snap("start", 4010, opened), snap("end", 9020, {(17, 10): 231, (21, 12): 122}),
                    snap("closing", 10680, {(17, 10): 239})]
+        samples[0] = samples[0]._replace(ticks={**opened, (30, 13): 1}, rss=18000, pss=3500)
         data = resources.summarize(samples, events, 17)
         self.assertEqual((data["idle_ticks"], data["idle_ns"]), (3, 5_010_000_000))
         self.assertEqual((data["loaded_pss_kib"], data["closed_pss_kib"]), (4000, 2000))
+        self.assertEqual((data["processes_at_peak_rss"], data["peak_rss_kib"], data["pss_at_peak_rss_kib"]),
+                         (3, 18000, 3500))
+        self.assertEqual((data["processes_at_peak_pss"], data["peak_pss_kib"], data["rss_at_peak_pss_kib"]),
+                         (2, 4000, 13000))
         self.assertAlmostEqual(desktop.resource_metrics(data, {"ticks_per_second": 100})["idle_cpu_percent"],
                                3 / 5.01)
         for index, change in [
@@ -301,6 +306,29 @@ class DesktopComparisonTests(unittest.TestCase):
         self.assertIn("incompatible sampler", self.compare(2))
         self.new["runs"][0].pop("resources")
         self.assertIn("mode mismatch", self.compare(2))
+
+    def test_memory_peak_groups_are_diagnostic_and_keep_contemporaneous_values(self):
+        self.add_resources(self.base)
+        self.base["sampler"]["peak_details"] = True
+        for row in self.base["runs"]:
+            row["resources"].update(processes_at_peak_rss=3, pss_at_peak_rss_kib=73000,
+                                    processes_at_peak_pss=3, rss_at_peak_pss_kib=97000)
+        self.new = copy.deepcopy(self.base)
+        self.new["runs"][0]["resources"].update(
+            processes_at_peak_rss=4, peak_rss_kib=148000, pss_at_peak_rss_kib=76000)
+        result = self.compare(0)["fixtures"]["sample"]
+        self.assertEqual(result["baseline_rss_groups"],
+                         [{"processes": 3, "runs": 3, "rss_kib": 99000, "pss_kib": 73000}])
+        self.assertEqual(result["candidate_rss_groups"], [
+            {"processes": 3, "runs": 2, "rss_kib": 99000, "pss_kib": 73000},
+            {"processes": 4, "runs": 1, "rss_kib": 148000, "pss_kib": 76000}])
+        self.assertIn("processes at peak RSS 4", self.compare(0, "table"))
+        for key, bad in (("processes_at_peak_rss", 0), ("pss_at_peak_rss_kib", 91000),
+                         ("rss_at_peak_pss_kib", 10000), ("processes_at_peak_pss", 99)):
+            self.new = copy.deepcopy(self.base)
+            self.new["runs"][0]["resources"][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
 
     def test_sustained_startup_search_project_and_frame_regressions(self):
         for row in self.new["runs"][1::2]:

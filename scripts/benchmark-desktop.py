@@ -254,6 +254,12 @@ def resource_metrics(data, sampler):
     memory = {key: field(data, key) for key in resources.LIMITS if key.endswith("_kib")}
     require(0 < memory["loaded_pss_kib"] <= memory["peak_pss_kib"] <= memory["peak_rss_kib"]
             and 0 < memory["closed_pss_kib"] <= memory["peak_pss_kib"], "invalid desktop memory samples")
+    if sampler.get("peak_details"):
+        require(1 <= field(data, "processes_at_peak_rss") <= 64
+                and 1 <= field(data, "processes_at_peak_pss") <= 64
+                and 0 < field(data, "pss_at_peak_rss_kib") <= memory["peak_pss_kib"]
+                <= field(data, "rss_at_peak_pss_kib") <= memory["peak_rss_kib"],
+                "inconsistent memory peaks")
     require(2 <= field(data, "idle_processes") <= 64
             and 2 <= field(data, "active_samples") <= field(data, "samples") - 3
             and 0 < field(data, "collection_ns") < TIMEOUT * 10**9, "incomplete resource samples")
@@ -283,6 +289,8 @@ def validate(doc, *, comparison):
         sampler = doc["sampler"]
         require(field(sampler, "ticks_per_second") > 0 and field(sampler, "period_ms") == resources.PERIOD_MS,
                 "invalid resource sampler")
+        # The initial reports recorded independent maxima only.
+        require("peak_details" not in sampler or sampler["peak_details"] is True, "invalid peak sampling mode")
     require((3 if comparison else 1) <= repeats <= 20,
             "need 3–20 rounds for comparisons or 1–20 to record")
     inputs = doc.get("inputs")
@@ -366,7 +374,8 @@ def record(repeats, sample_resources):
         "repeats": repeats, "runs": [],
     }
     if sample_resources:
-        report["sampler"] = {"period_ms": resources.PERIOD_MS, "ticks_per_second": os.sysconf("SC_CLK_TCK")}
+        report["sampler"] = {"period_ms": resources.PERIOD_MS, "ticks_per_second": os.sysconf("SC_CLK_TCK"),
+                             "peak_details": True}
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
         fixtures = {name: fixture(folder, name) for name in CASES}
@@ -448,6 +457,10 @@ def summary(doc, baseline=None):
         if "sampler" in doc:
             case["median_sample_ms"] = statistics.median(
                 r["resources"]["collection_ns"] / r["resources"]["samples"] / 1e6 for r in current)
+            if doc["sampler"].get("peak_details"):
+                if baseline is not None:
+                    case["baseline_rss_groups"] = resources.rss_groups(reference)
+                case["candidate_rss_groups"] = resources.rss_groups(current)
             continue
         # The amount of analysis overlapping the fixed 60 frames varies. Report
         # its pooled p95 separately, without using it as a fixed-work gate.
@@ -469,6 +482,11 @@ def table(result):
     for name, case in result["fixtures"].items():
         if "median_sample_ms" in case:
             print(f"{name}  |  {case['median_sample_ms']:.2f} ms per process-tree sample")
+            for source in ("baseline", "candidate"):
+                for group in case.get(source + "_rss_groups", []):
+                    print(f"  {source}  |  runs {group['runs']}  |  processes at peak RSS {group['processes']}"
+                          f"  |  median RSS / PSS at that snapshot"
+                          f"  {group['rss_kib'] / 1024:.2f} / {group['pss_kib'] / 1024:.2f} MiB")
         else:
             print(f"{name}  |  {case['analysis_frames']}/{case['frames']} frames started during analysis"
                   f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  {case['over_budget']} over 16.67 ms overall")

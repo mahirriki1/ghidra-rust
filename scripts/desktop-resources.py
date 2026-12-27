@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import statistics
 import subprocess
 import time
 from typing import NamedTuple
@@ -129,10 +130,27 @@ def summarize(samples, events, pid):
     active = [s for s in samples if s.phase == "active" and len(s.ticks) >= 2]
     if len(active) < 2:
         raise ValueError("no active desktop and worker samples")
+    # The largest RSS and PSS may occur in different snapshots. Retain
+    # contemporaneous pairs so shared-page duplication can be investigated.
+    rss = max(samples, key=lambda s: s.rss)
+    pss = max(samples, key=lambda s: s.pss)
     return {
-        "peak_rss_kib": max(s.rss for s in samples), "peak_pss_kib": max(s.pss for s in samples),
+        "peak_rss_kib": rss.rss, "peak_pss_kib": pss.pss,
+        "processes_at_peak_rss": len(rss.ticks), "pss_at_peak_rss_kib": rss.pss,
+        "processes_at_peak_pss": len(pss.ticks), "rss_at_peak_pss_kib": pss.rss,
         "loaded_pss_kib": start.pss, "closed_pss_kib": released[0].pss,
         "idle_processes": len(start.ticks), "idle_ticks": sum(end.ticks.values()) - sum(start.ticks.values()),
         "idle_ns": end.end - start.end, "samples": len(samples), "active_samples": len(active),
         "collection_ns": sum(s.end - s.start for s in samples),
     }
+
+
+def rss_groups(rows):
+    groups = {}
+    for row in rows:
+        data = row["resources"]
+        groups.setdefault(data["processes_at_peak_rss"], []).append(data)
+    return [{"processes": count, "runs": len(group),
+             "rss_kib": statistics.median(r["peak_rss_kib"] for r in group),
+             "pss_kib": statistics.median(r["pss_at_peak_rss_kib"] for r in group)}
+            for count, group in sorted(groups.items())]

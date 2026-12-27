@@ -141,6 +141,13 @@ RSS counts shared pages in each process. PSS divides them among the processes
 sharing them. Snapshots are sequential and may miss brief peaks. Check the
 reported collection time and keep the PID namespace and load consistent.
 
+Peak RSS and peak PSS can occur at different times. The JSON retains the
+process count and both memory readings at each peak. The comparison groups
+RSS peaks by process count and reports median RSS and PSS from the same
+snapshots. Check those groups when a short-lived process could have shared
+pages with its parent. The regression test uses all runs regardless of
+process count.
+
 After the verified reopen, the desktop stays open for seven seconds without
 scripted interaction. The sampler allows one second to settle and takes two
 readings five seconds apart, suspending sampling in between. It requires the
@@ -193,6 +200,6 @@ toolchain, recorded build flags, CPU, kernel and measurement code. It cannot
 detect every host difference. Repeat a flagged pair in reverse order.
 
 The table separately flags the proposed targets of 500 ms startup, 250 ms
-to listing, 16 ms cached navigation, 100 ms per search, 1 s project reopen, 1/60 s active frame
-interval p95 and 1% idle CPU. These targets are advisory. A stable workload
-can miss them.
+to listing, 16 ms cached navigation, 100 ms per search, 1 s project reopen,
+1/60 s active frame interval p95 and 1% idle CPU. These targets are advisory.
+A stable workload can miss them.
