@@ -569,6 +569,56 @@ fn debug_disabled_is_persisted_and_preserved_on_verified_restart() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn debug_state_change_retires_typed_pseudocode_before_checkpoint() {
+    use crate::semantic::PrototypeSource;
+    use crate::type_store::{BuiltinId, Kind, Ty, TypeRecord};
+
+    let f = fixture().unwrap();
+    let checkpoint = f.directory.path().join("typed-debug-restart.grproj");
+    let mut api = open(&f, Some(checkpoint.clone()));
+    api.set_optional_windows(Some(Duration::from_secs(10)), None);
+    let original = analyze(&mut api, f.a, false);
+    let parameter = original
+        .semantics
+        .locals
+        .iter()
+        .find(|local| local.name == "count" && local.identity.size == 4)
+        .expect("verified branch_loop parameter")
+        .identity
+        .clone();
+    api.stop();
+    api.data
+        .edit_types(|edit| {
+            let alias = edit.insert(TypeRecord::new(
+                "LoopCount",
+                Kind::typedef(Ty::builtin(BuiltinId::UInt32)),
+            ))?;
+            edit.set_local_type(parameter.clone(), Some(Ty::user(alias)))
+        })
+        .unwrap();
+    api.restart().unwrap();
+    let typed = analyze(&mut api, f.a, true);
+    assert_eq!(typed.semantics.prototype_source, PrototypeSource::DebugInfo);
+    assert!(typed.text.contains("LoopCount count"), "{}", typed.text);
+
+    // Simulate an Open fallback on the replacement worker. The session
+    // can be checkpointed without asking for another function first.
+    api.stop();
+    api.data.use_debug_info = false;
+    api.restart().unwrap();
+    api.execute(Command::SaveProject { embed_binary: true })
+        .unwrap();
+    let saved = ProjectData::load(&checkpoint).unwrap().data;
+    assert!(!saved.use_debug_info && saved.debug_state.is_empty());
+    assert!(saved.types.store().local_types().contains_key(&parameter));
+    assert_eq!(saved.view.as_ref().unwrap().address, f.a);
+    assert!(saved.decompiled.is_none());
+    assert!(saved.mappings.is_empty());
+    assert_eq!(saved.semantics, Default::default());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn worker_exit_during_debug_open_retries_without_debug() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture().unwrap();

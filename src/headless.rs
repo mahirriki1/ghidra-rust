@@ -1717,6 +1717,9 @@ impl Analyzer {
         if self.data.debug_state != opened.debug_state {
             self.data.debug_state = opened.debug_state;
             self.data.debug_source = opened.debug_source;
+            // SaveProject also reads the last displayed render directly.
+            // Its locals and mappings belong to the previous debug state.
+            self.code = None;
             self.data.decompiled = None;
             self.data.mappings.clear();
             self.data.semantics = Default::default();

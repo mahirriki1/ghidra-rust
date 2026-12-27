@@ -586,6 +586,29 @@ fn global_selection_requires_the_verified_name_and_expires_with_the_render() {
 }
 
 #[test]
+fn refreshing_a_global_does_not_retarget_shortcuts_to_an_old_hex_selection() {
+    let ctx = context();
+    let mut app = global_app();
+    let start = app.selected_global.unwrap().start;
+    app.tab = crate::app::Tab::Hex;
+    app.hex
+        .go_to_span(0x2004, 4, &app.info.as_ref().unwrap().sections);
+    app.select_decompiled_byte(start);
+    let replacement = global_app().code.unwrap();
+    app.clear_decompilation();
+    app.apply_selected_type();
+    assert!(app.type_manager.is_none());
+    app.adopt_decompilation(replacement, crate::result_store::ResultOrigin::Computed);
+    frame(&ctx, &mut app, vec![key_event(Key::T, Modifiers::NONE)]);
+    assert!(app.type_manager.is_none());
+    assert!(app.status.contains("verified variable or global"));
+    app.focus_hex();
+    app.apply_selected_type();
+    let editor = app.type_manager.as_ref().unwrap().editor.as_ref().unwrap();
+    assert_eq!(editor.location, Some(0x2004));
+}
+
+#[test]
 fn applied_stack_offsets_are_signed_at_the_programs_address_width() {
     use super::assignment::Target;
     let (_, mut id) = variable_app();

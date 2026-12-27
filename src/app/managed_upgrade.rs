@@ -719,12 +719,9 @@ impl DesktopApp {
             self.xref_choices = None;
         }
         self.selected_local = local;
-        // Names and offsets are render-specific. Keep the selected machine
-        // addresses, but require another click to target a global symbol.
+        // Names and offsets are render-specific. Keep focus in the same
+        // pane, so an expired token cannot target an older Hex selection.
         self.selected_global = None;
-        if local.is_none() {
-            self.decompiler_rename_context = false;
-        }
         self.selected_call_byte = call;
         if call.is_none() {
             self.selected_call = None;
@@ -1237,6 +1234,11 @@ mod tests {
             let context = egui::Context::default();
             theme::install(&context);
             let mut app = app_with_data();
+            // A different selection remains visible in the adjacent Hex pane.
+            app.tab = Tab::Hex;
+            app.hex
+                .go_to_span(0x2008, 1, &app.info.as_ref().unwrap().sections);
+            assert_eq!(app.hex.focused_span(), Some((0x2008, 1)));
             let mut baseline = prepared(10);
             let Response::PreparedDecompile {
                 semantics,
@@ -1284,6 +1286,10 @@ mod tests {
             if !editing {
                 app.apply_selected_type();
                 assert!(app.type_manager.is_none());
+                assert!(app.status.contains("verified variable or global"));
+                app.focus_hex();
+                app.apply_selected_type();
+                assert!(!app.type_manager.as_ref().unwrap().editing_displayed_code());
             }
         }
     }

@@ -384,6 +384,22 @@ fn code_lines(code: &Option<Shared<PreparedDecompilation>>) -> &[(usize, usize)]
     code.as_deref().map_or(&[], |code| code.lines())
 }
 
+/// Hit-test one unwrapped line by glyph, since the nearest insertion caret
+/// advances to the next character halfway through a glyph. The synthetic
+/// truncation ellipsis has no corresponding byte in the visible source.
+fn decompiler_byte_at(galley: &egui::Galley, visible: &str, x: f32) -> Option<usize> {
+    let row = galley.rows.first()?;
+    let x = x - row.pos.x;
+    if x >= row.glyphs.last()?.max_x() {
+        return None;
+    }
+    let column = row
+        .glyphs
+        .partition_point(|glyph| glyph.pos.x <= x)
+        .checked_sub(1)?;
+    visible.char_indices().nth(column).map(|(byte, _)| byte)
+}
+
 fn semantics_of(code: &Option<Shared<PreparedDecompilation>>) -> &SemanticInfo {
     code.as_deref()
         .map_or(&NO_SEMANTICS, |code| code.semantics())
@@ -2435,6 +2451,7 @@ impl DesktopApp {
         self.selected = Some(address);
         self.address = format!("{address:x}");
         self.editor_address = None;
+        self.decompiler_rename_context = false;
         self.clear_decompilation();
         self.pending_listing_scroll = None;
         self.saved_analysis = false;
@@ -2558,6 +2575,8 @@ impl DesktopApp {
     }
 
     /// Drops the displayed decompilation and every selection derived from it.
+    /// Only navigation or an explicit choice in another pane moves input
+    /// focus. A refresh must not retarget T or L to an old address.
     fn clear_decompilation(&mut self) {
         self.cancel_upgrade();
         self.pending_type_refresh = None;
@@ -2569,7 +2588,6 @@ impl DesktopApp {
         self.selected_global = None;
         self.selected_call = None;
         self.selected_call_byte = None;
-        self.decompiler_rename_context = false;
         self.pending_code_scroll = None;
         self.pending_comment_scroll = None;
     }
@@ -2630,7 +2648,6 @@ impl DesktopApp {
         self.selected_global = None;
         self.selected_call = None;
         self.selected_call_byte = None;
-        self.decompiler_rename_context = false;
         self.semantic.mappings = code.mappings().clone();
         self.comment_rows_key = None;
         if let Some(address) = self.selected {
@@ -3170,7 +3187,13 @@ impl DesktopApp {
             .is_some_and(|plan| plan.current == Some(step))
     }
 
-    fn record_debug_open_outcome(&mut self, info: &mut BinaryInfo, enabled: bool, preserve: bool) {
+    fn record_debug_open_outcome(
+        &mut self,
+        info: &mut BinaryInfo,
+        enabled: bool,
+        preserve: bool,
+        debug: Option<crate::debug_info::DebugSummary>,
+    ) {
         if !enabled {
             if self.debug_fallback_pending {
                 crate::debug_info::record_open_fallback(info);
@@ -3184,6 +3207,17 @@ impl DesktopApp {
                 .retain(|w| !crate::debug_info::is_fallback_warning(w));
         }
         self.debug_fallback_pending = false;
+        self.debug_open_restore = None;
+        let (state, source) = debug.map(|d| (d.state, d.source)).unwrap_or_default();
+        // Save Project captures the displayed code separately from the
+        // result store. A replacement can lose its debug source even on a
+        // byte read. If a type edit already cleared the render, leave its
+        // pending manual refresh intact.
+        if preserve && self.debug_state != state && self.code.is_some() {
+            self.clear_decompilation();
+        }
+        self.debug_state = state;
+        self.debug_source = source;
     }
 
     /// After the worker stopped (`stopped`: it exited or missed the
@@ -3713,10 +3747,32 @@ impl DesktopApp {
                     self.status = "Binary changed on disk. Existing notes were retained; save them, then reopen explicitly.".into();
                     return;
                 }
-                self.record_debug_open_outcome(&mut info, open_debug.enabled, opening.preserve);
-                self.debug_open_restore = None;
-                self.debug_source = debug.as_ref().and_then(|d| d.source.clone());
-                self.debug_state = debug.as_ref().map_or_else(String::new, |d| d.state.clone());
+                if let Some(project) = &mut self.opening_project
+                    && let Err(error) = project.project.accept_opened(&info, macho_legacy.as_ref())
+                {
+                    self.debug_retry_failed();
+                    self.stop_worker();
+                    self.status = error;
+                    return;
+                }
+                if opening.preserve
+                    && let Some(previous) = &self.binary_protection
+                {
+                    if let Err(error) = previous.inherit_debug_sources(&protection) {
+                        self.debug_retry_failed();
+                        self.stop_worker();
+                        self.status = error;
+                        return;
+                    }
+                } else {
+                    self.binary_protection = Some(protection);
+                }
+                self.record_debug_open_outcome(
+                    &mut info,
+                    open_debug.enabled,
+                    opening.preserve,
+                    debug,
+                );
                 let mut project = self.opening_project.take();
                 if let Some(p) = &mut project {
                     if p.project.data.debug_state != self.debug_state {
@@ -3727,13 +3783,6 @@ impl DesktopApp {
                     p.project.accept_debug(&self.debug_state);
                 }
 
-                if let Some(project) = &mut project
-                    && let Err(error) = project.project.accept_opened(&info, macho_legacy.as_ref())
-                {
-                    self.stop_worker();
-                    self.status = error;
-                    return;
-                }
                 if let Some(project) = &mut project
                     && !project.project.cache_compatible
                 {
@@ -3811,17 +3860,6 @@ impl DesktopApp {
                     replay.then(|| replay_addresses(&worker_functions, &info.functions));
                 let first = start_address(&info);
                 self.binary_path = Some(opening.path);
-                if opening.preserve
-                    && let Some(previous) = &self.binary_protection
-                {
-                    if let Err(error) = previous.inherit_debug_sources(&protection) {
-                        self.stop_worker();
-                        self.status = error;
-                        return;
-                    }
-                } else {
-                    self.binary_protection = Some(protection);
-                }
                 self.cached_functions = (opening.preserve && self.cached_functions)
                     || project.as_ref().is_some_and(|p| p.project.cache_compatible);
                 // Replayed names and display labels differ from the raw Opened
@@ -5589,7 +5627,13 @@ impl DesktopApp {
                         self.program.evidence.replace_annotations();
                         self.session_path = Some(path);
                         self.undo.clear();
-                        self.revision = self.revision.wrapping_add(1);
+                        if signature_changed || names_changed {
+                            // A different worker inventory or prototype set
+                            // requires a fresh replay below.
+                            self.revision = self.revision.wrapping_add(1);
+                        } else {
+                            self.annotation_edited();
+                        }
                         if self.project_path.is_none() && self.types.pristine() {
                             self.saved_revision = self.revision;
                         }
@@ -8132,17 +8176,14 @@ impl DesktopApp {
                     if response.hovered()
                         && let Some(pointer) = context.pointer_hover_pos()
                     {
-                        let cursor = galley.cursor_from_pos(pointer - response.rect.min);
-                        let byte = line[..visible]
-                            .char_indices()
-                            .nth(cursor.index.0)
-                            .map_or(visible, |(at, _)| at);
-                        pointer_byte = (byte < visible).then_some(start + byte);
-                        if byte < visible && response.clicked() {
-                            select_code = Some(start + byte);
-                        }
-                        if byte < visible
-                            && let Some(target) = self.decompiler_call_target(start + byte)
+                        pointer_byte = decompiler_byte_at(
+                            &galley,
+                            &line[..visible],
+                            pointer.x - response.rect.left(),
+                        )
+                        .map(|at| start + at);
+                        if let Some(target) =
+                            pointer_byte.and_then(|byte| self.decompiler_call_target(byte))
                         {
                             let clicked = response.double_clicked();
                             let go = format!("Double-click to go to {target:#x}");
@@ -8162,6 +8203,16 @@ impl DesktopApp {
                         } else if let Some(byte) = pointer_byte {
                             self.decompiler_type_hover(&response, byte);
                         }
+                    }
+                    // Clear any previous token when clicking past the text or on
+                    // the ellipsis. Only EOF is guaranteed outside all mappings.
+                    let tail = rect.with_min_x(response.rect.right());
+                    let tail_clicked = tail.is_positive()
+                        && ui
+                            .interact(tail, response.id.with("line-end"), egui::Sense::CLICK)
+                            .clicked();
+                    if response.clicked() || tail_clicked {
+                        select_code = Some(pointer_byte.unwrap_or(code.text().len()));
                     }
                     // Egui retains context menus after the pointer leaves the row,
                     // so the clicked line and byte are captured once.
@@ -11980,6 +12031,26 @@ mod tests {
                     .contains_key(&0x1000)
             );
             assert_ne!(app.revision, pending.revision);
+            // Importing a comment-only sidecar should keep that same
+            // in-flight transfer, without reviving one that was stale.
+            let mut imported = app.session.as_ref().unwrap().clone();
+            imported.annotations.insert(
+                0x1004,
+                Annotation {
+                    comment: "Check the typed field".into(),
+                    ..Default::default()
+                },
+            );
+            app.apply_file_event(
+                FileEvent::Loaded {
+                    generation: app.generation,
+                    revision: app.revision,
+                    hash: imported.binary_sha256.clone(),
+                    result: Ok(Some((imported, "notes.json".into()))),
+                },
+                &context,
+            );
+            assert_eq!(app.status, "Annotations loaded");
             app.receive(pending, reply, &context);
             assert!(app.signature_replay.is_none());
             if stale {
@@ -15457,6 +15528,83 @@ mod tests {
                 }
             })
             .expect("rendered target text")
+    }
+
+    #[test]
+    fn decompiler_glyph_clicks_target_only_visible_global_names() {
+        use crate::semantic::GlobalToken;
+
+        let context = egui::Context::default();
+        theme::install(&context);
+        let mut app = semantic_app();
+        let first = "/* café */ g.member;";
+        let start = first.find("g.").unwrap();
+        let global = GlobalToken {
+            start,
+            end: start + 1,
+            address: 0x2028,
+        };
+        // The first hidden byte on the second line is also a global.
+        let long = format!("/*{}*/", ".".repeat(1996));
+        let text = format!("{first}\n{long}h;");
+        let hidden = text.find("h;").unwrap();
+        show_code(
+            &mut app,
+            &text,
+            vec![CodeMapping {
+                start,
+                end: first.len(),
+                addresses: vec![0x1004],
+            }],
+            SemanticInfo {
+                globals: vec![
+                    global,
+                    GlobalToken {
+                        start: hidden,
+                        end: hidden + 1,
+                        address: 0x2030,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut time = 0.0;
+        let mut frame = |app: &mut DesktopApp, events| {
+            time += 1.0;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    // Include the 2,000-character truncation marker in the viewport.
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(24000.0, 500.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.side_panel(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let output = frame(&mut app, vec![]);
+        let pos = |byte| text_position(&output, "g.member", byte);
+        let name = pos(start).lerp(pos(start + 1), 0.75);
+        let space = pos(start - 1).lerp(pos(start), 0.75);
+        let blank = pos(first.len()) + egui::vec2(24.0, 0.0);
+        let ellipsis = text_position(&output, "*/…", long.len()) + egui::vec2(2.0, 0.0);
+        for miss in [space, blank, ellipsis] {
+            frame(&mut app, pointer_events(name));
+            assert_eq!(app.selected_global, Some(global));
+            assert_eq!(app.selected, Some(0x1004));
+            frame(&mut app, pointer_events(miss));
+            assert_eq!(
+                app.selected_global, None,
+                "stale or hidden target at {miss}"
+            );
+            assert!(app.decompiler_rename_context);
+            assert!(app.semantic.addresses.is_empty());
+        }
     }
 
     #[test]
@@ -22176,6 +22324,37 @@ mod tests {
     }
 
     #[test]
+    fn replacement_debug_state_retires_only_stale_displayed_code() {
+        use crate::debug_info::{DebugFormat, DebugStatus, DebugSummary};
+
+        let mut app = semantic_app();
+        let mut fresh = app.info.clone().unwrap();
+        let debug = DebugSummary {
+            state: "debug-v1".into(),
+            functions: 1,
+            format: DebugFormat::Dwarf,
+            status: DebugStatus::Applied,
+            source: None,
+        };
+        app.debug_state = debug.state.clone();
+        let code = app.code.clone().unwrap();
+        app.record_debug_open_outcome(&mut fresh, true, true, Some(debug.clone()));
+        assert!(Arc::ptr_eq(&code, app.code.as_ref().unwrap()));
+        assert!(!app.semantic.mappings.is_empty());
+
+        app.record_debug_open_outcome(&mut fresh, false, true, None);
+        assert!(app.debug_state.is_empty());
+        assert!(app.code.is_none() && app.semantic.mappings.is_empty());
+        assert_eq!(app.view().unwrap().address, 0x1000);
+
+        app.auto_decompile = false;
+        app.pending_type_refresh = Some(0x1000);
+        app.record_debug_open_outcome(&mut fresh, true, true, Some(debug));
+        assert_eq!(app.debug_state, "debug-v1");
+        assert_eq!(app.pending_type_refresh, Some(0x1000));
+    }
+
+    #[test]
     fn debug_toggle_discards_late_pseudocode_and_chooser_results() {
         let mut app = keyboard_app();
         let context = egui::Context::default();
@@ -22777,7 +22956,7 @@ mod tests {
         app.client.take().unwrap().stop_and_wait().unwrap();
         let mut fresh = app.info.as_ref().unwrap().clone();
         fresh.warnings.clear();
-        app.record_debug_open_outcome(&mut fresh, false, true);
+        app.record_debug_open_outcome(&mut fresh, false, true, None);
         assert!(crate::debug_info::has_open_fallback(&fresh));
         app.info = Some(fresh.clone());
         app.status = "Decompiled".into();
@@ -22786,9 +22965,9 @@ mod tests {
                 .any(|note| note == crate::debug_info::OPEN_FALLBACK_WARNING)
         );
         fresh.warnings.clear();
-        app.record_debug_open_outcome(&mut fresh, false, true);
+        app.record_debug_open_outcome(&mut fresh, false, true, None);
         assert!(crate::debug_info::has_open_fallback(&fresh));
-        app.record_debug_open_outcome(&mut fresh, true, true);
+        app.record_debug_open_outcome(&mut fresh, true, true, None);
         assert!(!crate::debug_info::has_open_fallback(&fresh));
         // A fallback Open that fails too restores the previous setting.
         app.debug_open_restore = Some(true);

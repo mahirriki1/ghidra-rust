@@ -299,9 +299,9 @@ must match the binary's LC_UUID and baseline arm64 slice and be at most
 A single-threaded Linux worker runs optional work in a disposable fork.
 Windows and threaded workers use a fresh, single-use sibling worker started by
 the desktop or headless controller. The sibling verifies the image and debug
-state, replays names and signatures, and checks that its own ordinary render
-and caller evidence match the primary's before applying any prototype. If they
-differ, the primary's render stays.
+state, then replays names, applied project types and signatures. Before
+applying any prototype, it checks that its ordinary render and caller
+evidence match the primary's. If they differ, the primary's render stays.
 
 | Budget | Limit |
 | --- | --- |
@@ -544,8 +544,8 @@ significant bit. Only an unnamed computed bitfield may have width zero.
    Use **+ Pointer** or **+ Array** to wrap the type.
    Check the resulting size and destination, then choose **Apply** or
    press **Ctrl+Enter**.
-3. Save with **Ctrl+S**. To change or remove an assignment, press **T** at
-   the same location and choose a different type or **Clear type**. The
+3. Save with **Ctrl+S**. To change or remove an assignment, select the name
+   or address again, press **T** and choose another type or **Clear type**. The
    definition stays in the manager. **Undo** and **Redo** cover assignments
    and definition edits together.
 
@@ -569,6 +569,8 @@ press **T** to edit the memory object at its base. The decompiler must
 provide an unambiguous mapping to that data symbol. If the name has no
 verified mapping, use the address in the Program Listing or Hex instead.
 Refresh a saved result from an older release to recover these links.
+If background analysis replaces the displayed code, click the global name
+again before pressing **T**. A previous Hex selection stays in that pane.
 
 **Memory.** The selected address, or the first selected byte in Hex, is the
 base. The type determines the size. The entire object must fit inside one

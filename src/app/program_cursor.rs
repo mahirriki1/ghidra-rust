@@ -262,7 +262,10 @@ impl DesktopApp {
             })
             .map(|owner| (owner, address));
         if owner.is_some() && owner == self.view().map(|view| view.address) {
-            if self.selected != Some(address) || !self.semantic.addresses.contains(&address) {
+            if self.selected != Some(address)
+                || !self.semantic.addresses.contains(&address)
+                || self.decompiler_rename_context
+            {
                 self.select_instruction(address);
             }
             if let Some(canvas) = &mut self.canvas {
@@ -1525,6 +1528,17 @@ mod tests {
 
     fn at(h: &Harness, address: u64) -> Option<Row> {
         h.app.program_layout()?.cursor(address, None)
+    }
+
+    #[test]
+    fn moving_to_the_same_address_header_leaves_decompiler_focus() {
+        let mut h = Harness::new(program_app());
+        h.click(0x1000);
+        h.app.decompiler_rename_context = true;
+        h.app.semantic.addresses.insert(0x1000);
+        h.tap(egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(h.cursor(), Some(Row::Function { entry: 0x1000 }));
+        assert!(!h.app.decompiler_rename_context);
     }
 
     #[test]
