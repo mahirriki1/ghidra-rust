@@ -5627,6 +5627,22 @@ impl DesktopApp {
                     .clicked();
             });
         });
+        // The first Open queued a graph while the function inventory was
+        // being digested. Give that job a nonblocking poll after layout so
+        // the worker can build the graph while the prompt is painted.
+        if first_open
+            && !self.updater.installing()
+            && self.client.is_some()
+            && self.pending.is_none()
+            && self.view().is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
+            && self.results.poll_inputs()
+        {
+            self.dispatch_queued(context);
+        }
         if analyze {
             self.analyze_prompt = None;
             self.start_auto_analysis();
@@ -22045,6 +22061,20 @@ mod tests {
             "{}",
             app.status
         );
+
+        // The first-open prompt can send the initial graph without waiting
+        // for the next poll_worker, but only with a completed cache binding.
+        let deadline = Instant::now() + DEADLINE;
+        while app.pending.is_none() {
+            context
+                .run_ui(egui::RawInput::default(), |_| app.analyze_window(&context))
+                .textures_delta
+                .clear();
+            assert!(Instant::now() < deadline, "initial graph was never sent");
+        }
+        let graph = app.pending.as_ref().unwrap();
+        assert!(matches!(graph.request, Request::Graph { .. }));
+        assert!(app.results.current(graph.result.as_ref()));
     }
 
     fn receive_worker_start(app: &mut DesktopApp, context: &egui::Context) {
