@@ -158,7 +158,7 @@ impl Gdb {
             .name("gdb-mi-reader".into())
             .spawn(move || {
                 while let Ok(line) = read_record(&mut reader) {
-                    if matches!(line.as_bytes().first(), Some(b'~' | b'&' | b'@' | b'(')) {
+                    if matches!(line.as_bytes().first(), Some(b'~' | b'&' | b'@')) {
                         continue;
                     }
                     if tx.send(line).is_err() {
@@ -224,12 +224,23 @@ impl Gdb {
             self.token
         )?;
         let deadline = Instant::now() + TIMEOUT;
+        let mut running = None;
         while Instant::now() < deadline {
-            if let Some(line) = self.receive()?
-                && let Some(reply) = line.strip_prefix(&prefix)
+            let Some(line) = self.receive()? else {
+                continue;
+            };
+            // GDB can emit ^running and then a same-token ^error before
+            // the MI prompt when it fails to insert a breakpoint. Publishing
+            // Running early leaves a stopped process waiting indefinitely.
+            if line.trim_end() == "(gdb)"
+                && let Some(reply) = running.take()
             {
+                return Ok(reply);
+            }
+            if let Some(reply) = line.strip_prefix(&prefix) {
                 match reply.split(',').next() {
-                    Some("done" | "running" | "exit") => return Ok(line),
+                    Some("running") => running = Some(line),
+                    Some("done" | "exit") => return Ok(line),
                     _ => {
                         return Err(io::Error::other(
                             field(&line, "msg")

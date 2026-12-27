@@ -55,6 +55,34 @@ pub(super) struct Module {
     end: u64,
     name: String,
 }
+fn registers(c: &CONTEXT) -> [(&'static str, u64); 18] {
+    [
+        ("rip", c.Rip),
+        ("rsp", c.Rsp),
+        ("rbp", c.Rbp),
+        ("rax", c.Rax),
+        ("rbx", c.Rbx),
+        ("rcx", c.Rcx),
+        ("rdx", c.Rdx),
+        ("rsi", c.Rsi),
+        ("rdi", c.Rdi),
+        ("r8", c.R8),
+        ("r9", c.R9),
+        ("r10", c.R10),
+        ("r11", c.R11),
+        ("r12", c.R12),
+        ("r13", c.R13),
+        ("r14", c.R14),
+        ("r15", c.R15),
+        ("eflags", c.EFlags as u64),
+    ]
+}
+pub(super) fn register(c: &CONTEXT, name: &str) -> Result<u64> {
+    registers(c)
+        .into_iter()
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .ok_or_else(bad)
+}
 impl Debugger {
     fn read(&self, pc: u64, out: &mut [u8]) -> usize {
         if pc.checked_add(out.len() as u64).is_none() {
@@ -161,11 +189,13 @@ impl Debugger {
                     .0
                     .iter()
                     .map(|w| u16::from_le_bytes([w[0], w[1]]))
+                    .take_while(|unit| *unit != 0)
                     .collect::<Vec<_>>(),
             );
-            shared.output(text.trim_end_matches('\0').as_bytes())
+            shared.output(text.as_bytes())
         } else {
-            shared.output(buf.strip_suffix(&[0]).unwrap_or(&buf))
+            let end = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+            shared.output(&buf[..end])
         }
     }
     fn original(&self, pc: u64) -> Result<u8> {
@@ -227,17 +257,27 @@ impl Debugger {
         }
         Ok(())
     }
-    pub(super) fn add(&mut self, pc: u64, location: String, enabled: bool) -> Result<()> {
+    pub(super) fn check_location(&self, pc: u64) -> Result<()> {
         if self.points.len() >= MAX_BREAKPOINTS || self.points.iter().any(|b| b.address == Some(pc))
         {
             return Err(io::Error::other("Duplicate breakpoint or limit reached"));
         }
-        self.original(pc)?;
+        self.original(pc).map(|_| ())
+    }
+    pub(super) fn add(
+        &mut self,
+        pc: u64,
+        location: String,
+        enabled: bool,
+        rule: Option<BreakRule>,
+    ) -> Result<()> {
+        self.check_location(pc)?;
         let id = (1..=MAX_BREAKPOINTS as u32)
             .find(|id| self.points.iter().all(|b| b.id != *id))
             .unwrap();
         self.points.push(Breakpoint {
             id,
+            rule,
             location,
             address: Some(pc),
             enabled,
@@ -370,9 +410,6 @@ impl Debugger {
             | Inspect::Unwatch(_) => {
                 let v = self.last.clone().ok_or_else(bad)?;
                 let mut tools = std::mem::take(&mut self.tools);
-                if action == Inspect::Apply {
-                    tools.regions = self.regions();
-                }
                 let result = tools.action(&v, action, self);
                 self.tools = tools;
                 result?;
@@ -400,7 +437,35 @@ impl Debugger {
                 }
             }
             Inspect::Remove(id) => self.points.retain(|p| p.id != id),
-            Inspect::BreakAt(pc) => self.add(pc, format!("{pc:#x}"), true)?,
+            Inspect::BreakAt(pc) => self.add(pc, format!("{pc:#x}"), true, None)?,
+            Inspect::Advanced {
+                address,
+                kind,
+                condition,
+                ignore,
+                once,
+                log,
+            } => {
+                if kind != BreakKind::Software {
+                    return Err(io::Error::other(
+                        "Windows supports only software breakpoints",
+                    ));
+                }
+                if condition
+                    .as_ref()
+                    .is_some_and(|(name, _)| !tools::REGS.contains(&name.as_str()))
+                {
+                    return Err(io::Error::other("Unsupported condition register"));
+                }
+                let rule = BreakRule {
+                    kind,
+                    condition,
+                    ignore,
+                    once,
+                    log,
+                };
+                self.add(address, format!("{address:#x}"), true, Some(rule))?;
+            }
             Inspect::BreakSymbol(s) => {
                 if !self.symbols || !valid_symbol(&s) {
                     return Err(io::Error::other(
@@ -413,12 +478,12 @@ impl Debugger {
                 pkg.si.MaxNameLen = 256;
                 // SAFETY: bounded NUL-terminated name and a full symbol package.
                 ok(unsafe { SymFromName(self.handle(), name.as_ptr().cast(), &mut pkg.si) })?;
-                self.add(pkg.si.Address, s, true)?;
+                self.add(pkg.si.Address, s, true, None)?;
             }
         }
         Ok(())
     }
-    fn plan(&self) -> Option<Plan> {
+    pub(super) fn plan(&self) -> Option<Plan> {
         let main = self.modules.get(&self.main)?;
         let mut points = vec![];
         for p in &self.points {
@@ -426,12 +491,25 @@ impl Debugger {
             if pc >= main.end {
                 return None;
             }
-            points.push((pc.checked_sub(self.main)?, p.enabled))
+            points.push((pc.checked_sub(self.main)?, p.enabled, p.rule.clone()))
         }
         Some(Plan {
             stamp: main.stamp?,
             points,
         })
+    }
+    fn runtime_pc(&self, i: &Instruction) -> Option<Arc<RuntimePc>> {
+        let (_, m) = self.module(i.address)?;
+        if i.address.checked_add(i.bytes.len() as u64)? > m.end {
+            return None;
+        }
+        Some(Arc::new(RuntimePc {
+            address: i.address,
+            identity: m.stamp?.identity,
+            runtime_entry: m.entry?,
+            bytes: i.bytes.clone(),
+            function_delta: self.symbol(i.address).1,
+        }))
     }
     pub(super) fn publish(
         &mut self,
@@ -453,6 +531,11 @@ impl Debugger {
                 .modules
                 .iter()
                 .map(|(&base, m)| (base, m.name.clone()))
+                .collect(),
+            module_entries: self
+                .modules
+                .iter()
+                .filter_map(|(&base, m)| Some((base, m.entry?)))
                 .collect(),
             ..Default::default()
         };
@@ -478,26 +561,7 @@ impl Debugger {
             })
         }
         let previous = self.last.as_ref().filter(|v| v.thread == tid);
-        for (name, n) in [
-            ("rip", c.Rip),
-            ("rsp", c.Rsp),
-            ("rbp", c.Rbp),
-            ("rax", c.Rax),
-            ("rbx", c.Rbx),
-            ("rcx", c.Rcx),
-            ("rdx", c.Rdx),
-            ("rsi", c.Rsi),
-            ("rdi", c.Rdi),
-            ("r8", c.R8),
-            ("r9", c.R9),
-            ("r10", c.R10),
-            ("r11", c.R11),
-            ("r12", c.R12),
-            ("r13", c.R13),
-            ("r14", c.R14),
-            ("r15", c.R15),
-            ("eflags", c.EFlags as u64),
-        ] {
+        for (name, n) in registers(c) {
             let value = format!("0x{n:016x}");
             let changed = previous
                 .and_then(|v| v.registers.get(view.registers.len()))
@@ -522,20 +586,12 @@ impl Debugger {
             changed,
             follow_stack: self.memory.is_none(),
         });
-        view.runtime = (|| {
-            let (_, m) = self.module(c.Rip)?;
-            let i = self.listing(c.Rip).into_iter().next()?;
-            if c.Rip.checked_add(i.bytes.len() as u64)? > m.end {
-                return None;
-            }
-            Some(Arc::new(RuntimePc {
-                address: c.Rip,
-                identity: m.stamp?.identity,
-                runtime_entry: m.entry?,
-                bytes: i.bytes,
-                function_delta: self.symbol(c.Rip).1,
-            }))
-        })();
+        view.listing_runtime = view.listing.first().and_then(|i| self.runtime_pc(i));
+        view.runtime = if self.listing.unwrap_or(c.Rip) == c.Rip {
+            view.listing_runtime.clone()
+        } else {
+            self.listing(c.Rip).first().and_then(|i| self.runtime_pc(i))
+        };
         if matches!(self.process, Process::Launched(_)) {
             *shared.restart.lock().unwrap() = self.plan()
         }
@@ -559,14 +615,19 @@ impl Debugger {
 }
 
 impl Debugger {
-    pub(super) fn regions(&self) -> Vec<Region> {
+    pub(super) fn regions(&self) -> (Vec<Region>, bool) {
         let mut base = 0u64;
         let mut rows = vec![];
         for _ in 0..32768 {
             let mut m = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: kernel queries the session process and fills one writable descriptor.
             if unsafe { VirtualQueryEx(self.handle(), base as _, &mut m, size_of_val(&m)) } == 0 {
-                break;
+                // The address immediately past application space is a normal end.
+                let err = io::Error::last_os_error();
+                return (
+                    rows,
+                    err.raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32),
+                );
             }
             let Some(end) = (m.BaseAddress as u64)
                 .checked_add(m.RegionSize as u64)
@@ -601,10 +662,29 @@ impl Debugger {
             }
             base = end;
         }
-        rows
+        (rows, true)
     }
 }
 impl Access for Debugger {
+    fn read_register(&mut self, name: &str) -> Result<u64> {
+        register(&self.context(self.selected)?.0, name)
+    }
+    fn writable(&mut self, address: u64, end: u64) -> Result<bool> {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: address is remote and m is a writable descriptor of the declared size.
+        if unsafe { VirtualQueryEx(self.handle(), address as _, &mut m, size_of_val(&m)) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let base = m.BaseAddress as u64;
+        Ok(m.State == MEM_COMMIT
+            && m.Type == MEM_PRIVATE
+            && m.Protect == PAGE_READWRITE
+            && base <= address
+            && address < end
+            && base
+                .checked_add(m.RegionSize as u64)
+                .is_some_and(|limit| end <= limit))
+    }
     fn read_bytes(&mut self, addr: u64, n: usize) -> io::Result<Vec<u8>> {
         let mut b = vec![0; n];
         if self.read(addr, &mut b) != n {
@@ -618,7 +698,7 @@ impl Access for Debugger {
                 let mut count = 0;
                 // SAFETY: Tools validates a private writable range and compares
                 // the preview while the process is paused. The slice stays live.
-                ok(unsafe {
+                let result = ok(unsafe {
                     WriteProcessMemory(
                         self.handle(),
                         *addr as _,
@@ -626,9 +706,13 @@ impl Access for Debugger {
                         b.len(),
                         &mut count,
                     )
-                })?;
-                if count != b.len() {
-                    return Err(bad());
+                });
+                if count != b.len() || result.is_err() {
+                    let reason = result.err().map(|e| format!(" ({e})")).unwrap_or_default();
+                    return Err(io::Error::other(format!(
+                        "Memory write incomplete: {count} of {} bytes reported written{reason}",
+                        b.len()
+                    )));
                 }
             }
             Edit::Register(name, value) => {

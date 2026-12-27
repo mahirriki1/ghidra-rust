@@ -37,11 +37,14 @@ debugger uses the Windows debug API and DbgHelp and needs no GDB installation.
   function name available to DbgHelp. Up to 64 software breakpoints can
   be enabled, disabled or removed. They temporarily replace a byte with
   INT3 while running. Use instruction boundaries. Avoid self-modifying code.
+  **Run to cursor** uses one slot for a different instruction with no
+  existing point. An intervening visible stop cancels that destination.
 - The lower panel shows general registers and flags, a 256-byte memory
   page, threads, the call stack and loaded modules. Selecting a caller
   changes the listing. Registers and stack memory still refer to the live
-  thread. **Output** shows the last 32 KiB of debug strings sent through
-  `OutputDebugString`. Console I/O is unavailable.
+  thread. **Output** shows the last 32 KiB of logpoint messages and debug
+  strings sent through `OutputDebugString`, including after exit until the
+  session is closed or replaced. Console I/O is unavailable.
 - First- and second-chance exceptions show the exception code. Continuing
   passes an unowned exception to Windows for normal handling. An unhandled
   second-chance exception can end the process.
@@ -51,6 +54,44 @@ debugger uses the Windows debug API and DbgHelp and needs no GDB installation.
   require an engine mapping. **Relaunch with breakpoints** uses offsets
   within the main executable and resets hit counts. DLL breakpoints and
   attached sessions cannot be relaunched.
+
+### Breakpoint options and live inspection
+
+Select **Breakpoint options** in the live listing or enter a `0x` runtime
+address in **Breakpoints**. Compare a general register or `eflags` with a
+hex value such as `rcx==0x29`. **Skip** ignores the first N matching hits.
+**Once** removes the point on its first qualifying hit. **Log only** records
+the point ID and RIP and continues. Relaunch restores eligible unconsumed
+rules and starts the skip count again. Symbol names support ordinary points
+only. Windows has no hardware breakpoints or data watchpoints.
+
+**Map** shows committed regions, with limits of 8,192 rows and 32,768
+queries. A partial map is marked. Click a base for memory or **Code** for
+an executable region. In **Modules**, **Entry** opens the live entry point
+when available. **Static** checks an entry, executable region base or
+selected live instruction against the open PE. It disables Follow RIP
+and requires an exact verified instruction. Browsing leaves sampled
+execution counts unchanged.
+
+**Watches** evaluates up to 16 distinct expressions of at most 96 ASCII
+characters each. Use a register or number with one optional checked offset
+such as `RSP + 0x20`. Numbers default to decimal. Brackets such as
+`[RSP + 8]` read one little-endian eight-byte value. Unreadable results
+show as unavailable. Watches do not stop the program.
+
+**Edits** requires frame 0. Choose **Edit** beside a register or memory row
+or enter the destination directly. Enter a hex value for a general register
+or `eflags` (only CF, PF, AF, ZF, SF and OF may change). For memory, use a
+`0x` address and 1–32 hex byte pairs in one committed private
+`PAGE_READWRITE` region. Executable, image and shared pages are excluded.
+
+Choose **Preview** to compare values, then **Cancel** or **Apply to process**.
+The debugger rechecks the stop, thread, frame, access and original value
+and reads the result back. Resuming or changing inspection context clears
+the preview. The session lists the last 64 verified edits. **Live edits can
+crash the target or change its future behavior.** There is no undo. A partial
+or unverified write may already have changed the process. Check its state
+before continuing. These edits never update the executable or project.
 
 ### Exercise the Windows debugger fixture
 

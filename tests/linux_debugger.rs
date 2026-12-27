@@ -410,3 +410,191 @@ fn advanced_breakpoint_policies() {
     s.request(Command::Terminate).unwrap();
     wait(&s);
 }
+
+#[test]
+#[ignore = "requires local GDB and x64 hardware watchpoints"]
+fn watchpoints_stop_on_real_reads_and_writes() {
+    use ghidra_rust::debugger::live::{BreakKind, Inspect};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    for (kind, reason) in [
+        (BreakKind::Write, "watchpoint-trigger"),
+        (BreakKind::Read, "read-watchpoint-trigger"),
+        (BreakKind::Access, "access-watchpoint-trigger"),
+    ] {
+        let s = LiveSession::start(launch(path.to_str().unwrap(), &["policies"])).unwrap();
+        let run = |cmd| {
+            s.request(cmd).unwrap();
+            wait(&s)
+        };
+        wait(&s);
+        let bp = run(Command::Inspect(Inspect::BreakSymbol("watch_here".into())))
+            .view
+            .unwrap();
+        let hit = run(Command::Resume).view.unwrap();
+        assert_eq!(hit.frames[0].function, "watch_here");
+        let arg = &hit
+            .registers
+            .iter()
+            .find(|r| r.name == "rdi")
+            .unwrap()
+            .value;
+        let address = u64::from_str_radix(arg.trim_start_matches("0x"), 16).unwrap();
+        run(Command::Inspect(Inspect::Remove(bp.breakpoints[0].id)));
+        let point = run(Command::Inspect(Inspect::Advanced {
+            kind,
+            address,
+            condition: None,
+            ignore: 0,
+            once: false,
+            log: false,
+        }))
+        .view
+        .unwrap();
+        assert!(point.warnings.is_empty(), "{:?}", point.warnings);
+        let watched = &point.breakpoints[0];
+        assert_eq!(watched.address, Some(address));
+        assert_eq!(watched.rule.as_ref().unwrap().kind, kind);
+        let stopped = run(Command::Resume);
+        assert_eq!(stopped.message, reason, "{kind:?}");
+        let stopped = stopped.view.unwrap();
+        assert_eq!(stopped.breakpoints[0].hits, 1);
+        let bytes = run(Command::Inspect(Inspect::Memory(Some(address))))
+            .view
+            .unwrap();
+        assert_eq!(bytes.memory.as_ref().unwrap().bytes[0], Some(7));
+        run(Command::Inspect(Inspect::Remove(watched.id)));
+        assert_eq!(run(Command::Resume).message, "Exited with status 51");
+    }
+}
+
+#[test]
+#[ignore = "requires local GDB and permission to trace the child"]
+fn skip_once_log_and_interrupted_cursor_are_session_scoped() {
+    use ghidra_rust::debugger::live::{BreakKind, Inspect};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let s = LiveSession::start(launch(path.to_str().unwrap(), &["policies"])).unwrap();
+    let run = |cmd| {
+        s.request(cmd).unwrap();
+        wait(&s)
+    };
+    let inspect = |action| run(Command::Inspect(action)).view.unwrap();
+    let entry = wait(&s).view.unwrap();
+    // GDB cannot plant the cursor breakpoint on the unmapped null page.
+    // A subsequent real breakpoint must still be usable.
+    let failed = run(Command::RunTo(0));
+    assert!(matches!(failed.status, Status::Paused(r) if r.rip == entry.listing[0].address));
+    let symbol = inspect(Inspect::BreakSymbol("inspect_here".into()));
+    let bp = &symbol.breakpoints[0];
+    let pc = bp.address.unwrap();
+    assert!(!inspect(Inspect::BreakAt(pc)).warnings.is_empty());
+    assert!(run(Command::RunTo(pc)).message.contains("already exists"));
+    assert!(
+        run(Command::RunTo(entry.listing[0].address))
+            .message
+            .contains("Already at")
+    );
+    let cursor = inspect(Inspect::Listing(pc)).listing[1].address;
+    let stop = run(Command::RunTo(cursor)).view.unwrap();
+    assert_eq!(stop.listing[0].address, pc);
+    assert_eq!(stop.breakpoints.len(), 1);
+    inspect(Inspect::Remove(bp.id));
+    let point = inspect(Inspect::Advanced {
+        kind: BreakKind::Software,
+        address: pc,
+        condition: None,
+        ignore: 1,
+        once: true,
+        log: false,
+    });
+    assert_eq!(point.breakpoints[0].rule.as_ref().unwrap().ignore, 1);
+    let skipped = run(Command::Resume).view.unwrap();
+    assert_eq!(skipped.listing[0].address, pc);
+    assert!(skipped.breakpoints.is_empty());
+    let arg = &skipped
+        .registers
+        .iter()
+        .find(|r| r.name == "rdi")
+        .unwrap()
+        .value;
+    assert_eq!(
+        u64::from_str_radix(arg.trim_start_matches("0x"), 16).unwrap(),
+        43
+    );
+    assert_eq!(run(Command::Resume).message, "Exited with status 51");
+    assert!(s.can_relaunch());
+
+    let second = s.relaunch().unwrap();
+    let inspect = |action| {
+        second.request(Command::Inspect(action)).unwrap();
+        wait(&second).view.unwrap()
+    };
+    wait(&second);
+    let point = inspect(Inspect::BreakSymbol("inspect_here".into()));
+    let pc = point.breakpoints[0].address.unwrap();
+    inspect(Inspect::Remove(point.breakpoints[0].id));
+    let logs = inspect(Inspect::Advanced {
+        kind: BreakKind::Software,
+        address: pc,
+        condition: None,
+        ignore: 0,
+        once: true,
+        log: true,
+    });
+    let id = logs.breakpoints[0].id;
+    assert!(logs.breakpoints[0].rule.as_ref().unwrap().log);
+    inspect(Inspect::BreakSymbol("watch_here".into()));
+    second.request(Command::Resume).unwrap();
+    let stopped = wait(&second).view.unwrap();
+    assert_eq!(stopped.frames[0].function, "watch_here");
+    assert_eq!(stopped.breakpoints.len(), 1);
+    assert_eq!(
+        second.output().matches(&format!("Logpoint #{id} ")).count(),
+        1
+    );
+    second.request(Command::Resume).unwrap();
+    assert_eq!(wait(&second).message, "Exited with status 51");
+    assert!(second.can_relaunch());
+}
+
+#[test]
+#[ignore = "requires local GDB and permission to trace the child"]
+fn cursor_obeys_capacity_and_advanced_points_never_relaunch_as_plain() {
+    use ghidra_rust::debugger::live::{BreakKind, Inspect};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let s = LiveSession::start(launch(path.to_str().unwrap(), &["policies"])).unwrap();
+    let entry = wait(&s).view.unwrap();
+    let inspect = |action| {
+        s.request(Command::Inspect(action)).unwrap();
+        wait(&s).view.unwrap()
+    };
+    let first = inspect(Inspect::Advanced {
+        kind: BreakKind::Software,
+        address: entry.listing[1].address,
+        condition: None,
+        ignore: 1,
+        once: false,
+        log: false,
+    });
+    let id = first.breakpoints[0].id;
+    inspect(Inspect::Enable(id, false));
+    for i in 1..64 {
+        let added = inspect(Inspect::BreakSymbol(format!("pending_{i}")));
+        assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+    }
+    let pc = entry.listing[2].address;
+    s.request(Command::RunTo(pc)).unwrap();
+    let full = wait(&s);
+    assert!(full.message.contains("64 breakpoint limit"));
+    assert_eq!(full.view.unwrap().breakpoints.len(), 64);
+    let denied = inspect(Inspect::BreakAt(pc));
+    assert!(!denied.warnings.is_empty());
+    let points = inspect(Inspect::Remove(denied.breakpoints[1].id));
+    assert_eq!(points.breakpoints.len(), 63);
+    assert_eq!(points.breakpoints[0].rule.as_ref().unwrap().ignore, 1);
+    s.request(Command::Terminate).unwrap();
+    assert_eq!(wait(&s).message, "Terminated");
+    assert!(!s.can_relaunch());
+}

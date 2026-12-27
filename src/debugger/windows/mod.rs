@@ -32,7 +32,7 @@ static SESSION: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub(super) struct Plan {
     stamp: ImageStamp,
-    points: Vec<(u64, bool)>,
+    points: Vec<(u64, bool, Option<BreakRule>)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ImageStamp {
@@ -257,12 +257,70 @@ impl Debugger {
         self.finished = true;
         Ok(())
     }
+    // A skipped, unmatched or log-only hit resumes internally. An explicit
+    // step destination at the same address still takes precedence.
+    fn breakpoint_message(
+        &mut self,
+        pc: u64,
+        c: &CONTEXT,
+        shared: &Shared,
+    ) -> Result<Option<String>> {
+        let temporary = self.temporary == Some(pc);
+        let Some(index) = self
+            .points
+            .iter()
+            .position(|p| p.enabled && p.address == Some(pc))
+        else {
+            return Ok(Some("Step complete".into()));
+        };
+        let point = &mut self.points[index];
+        // Like GDB, only a matching condition consumes a skipped hit.
+        if let Some((name, value)) = point.rule.as_ref().and_then(|r| r.condition.as_ref())
+            && inspect::register(c, name)? != *value
+        {
+            return Ok(temporary.then(|| "Step complete".into()));
+        }
+        point.hits = point.hits.saturating_add(1);
+        let id = point.id;
+        if let Some(rule) = &point.rule {
+            if point.hits <= u64::from(rule.ignore) {
+                return Ok(temporary.then(|| "Step complete".into()));
+            }
+            let log = rule.log;
+            if rule.once {
+                self.points.remove(index);
+                // A log-only point may never publish another stop before exit.
+                if matches!(self.process, Process::Launched(_)) {
+                    *shared.restart.lock().unwrap() = self.plan();
+                }
+            }
+            if log {
+                shared.output(format!("Logpoint #{id} · RIP {pc:#x}\n").as_bytes());
+                return Ok(temporary.then(|| "Step complete".into()));
+            }
+        }
+        Ok(Some(format!("Breakpoint #{id}")))
+    }
+    fn try_run(&mut self, cmd: Command) -> Result<Option<io::Error>> {
+        self.tools.preview = None;
+        if let Err(e) = self.run_command(cmd) {
+            self.finish_step()?;
+            self.restore()?;
+            self.temporary = None;
+            return Ok(Some(e));
+        }
+        Ok(None)
+    }
     fn run_command(&mut self, cmd: Command) -> Result<()> {
         let tid = self.selected;
         let mut c = self.context(tid)?;
         let pc = c.0.Rip;
         let single = match cmd {
             Command::RunTo(address) => {
+                if address == pc {
+                    return Err(io::Error::other("Already at the selected instruction"));
+                }
+                self.check_location(address)?;
                 self.temporary = Some(address);
                 false
             }
@@ -378,10 +436,7 @@ pub(super) fn run(
                     d.publish(&shared, message, error)?;
                 }
                 _ => {
-                    if let Err(e) = d.run_command(cmd) {
-                        d.finish_step()?;
-                        d.restore()?;
-                        d.temporary = None;
+                    if let Some(e) = d.try_run(cmd)? {
                         d.publish(&shared, "Paused".into(), Some(e))?;
                         continue;
                     }
@@ -443,12 +498,12 @@ pub(super) fn run(
                         if d.modules[&d.main].stamp != Some(plan.stamp) {
                             return Err(io::Error::other("Executable changed since launch"));
                         }
-                        for &(rva, enabled) in &plan.points {
+                        for (rva, enabled, rule) in &plan.points {
                             let pc = d
                                 .main
-                                .checked_add(rva)
+                                .checked_add(*rva)
                                 .ok_or_else(|| io::Error::other("Invalid breakpoint RVA"))?;
-                            d.add(pc, format!("{pc:#x}"), enabled)?;
+                            d.add(pc, format!("{pc:#x}"), *enabled, rule.clone())?;
                         }
                     }
                 }
@@ -502,21 +557,27 @@ pub(super) fn run(
                         d.resume_event()?;
                         continue;
                     }
+                    let mut error = None;
                     let message = if ours {
                         let mut c = d.context(tid)?;
                         c.0.Rip = pc;
-                        d.set_control(tid, c)?;
-                        if let Some(bp) = d
-                            .points
-                            .iter_mut()
-                            .find(|b| b.enabled && b.address == Some(pc))
-                        {
-                            bp.hits = bp.hits.saturating_add(1);
-                            format!("Breakpoint #{}", bp.id)
-                        } else if entry == Some(pc) {
-                            "Program entry".into()
+                        let reason = if entry == Some(pc) {
+                            Some("Program entry".into())
                         } else {
-                            "Step complete".into()
+                            d.breakpoint_message(pc, &c.0, &shared)?
+                        };
+                        d.set_control(tid, c)?;
+                        if let Some(message) = reason {
+                            message
+                        } else {
+                            d.selected = tid;
+                            if !detach {
+                                error = d.try_run(Command::Resume)?;
+                                if error.is_none() {
+                                    continue;
+                                }
+                            }
+                            "Paused".into()
                         }
                     } else if first {
                         "Attached".into()
@@ -546,9 +607,11 @@ pub(super) fn run(
                     d.frame = 0;
                     d.listing = None;
                     d.tools.preview = None;
-                    d.tools.regions = d.regions();
+                    let (regions, truncated) = d.regions();
+                    d.tools.regions = regions.into();
+                    d.tools.regions_truncated = truncated;
                     d.stop += 1;
-                    d.publish(&shared, message, None)?;
+                    d.publish(&shared, message, error)?;
                     continue;
                 }
                 _ => {}

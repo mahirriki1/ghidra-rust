@@ -10362,8 +10362,13 @@ impl DesktopApp {
                 .frame(theme::view_frame())
                 .show(ui, |ui| self.side_panel(ui));
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-            self.live_debugger
-                .dock(ui, !self.navigation_commands_blocked());
+            {
+                self.live_debugger
+                    .dock(ui, !self.navigation_commands_blocked());
+                if let Some((address, revision)) = self.live_debugger.static_request.take() {
+                    self.browse_live_address(address, revision);
+                }
+            }
         }
         egui::Panel::left("navigation-dock-v2")
             .default_size(260.0)

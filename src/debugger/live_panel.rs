@@ -11,6 +11,7 @@ pub(crate) struct LivePanel {
     output: bool,
     pub(crate) session_epoch: u64,
     pub(crate) manual: bool,
+    pub(crate) static_request: Option<(u64, u64)>,
     pub(crate) mapping: String,
     pub(crate) recent: std::collections::VecDeque<(u64, u64, u64)>,
     views: views::Views,
@@ -86,6 +87,10 @@ impl LivePanel {
         if !self.open {
             return;
         }
+        // A preview reply can arrive after the inspector was hidden.
+        if self.collapsed || self.output {
+            self.cancel_preview(&s);
+        }
         egui::Panel::top("debug-controls")
             .frame(theme::toolbar_frame(ui.style()))
             .show(ui, |ui| {
@@ -114,10 +119,12 @@ impl LivePanel {
                             }
                             if ui.button("New session").clicked() {
                                 self.session = None;
+                                self.static_request = None;
                                 self.error = None;
                             }
                             if ui.button("Close").clicked() {
                                 self.session = None;
+                                self.static_request = None;
                                 self.error = None;
                                 self.open = false;
                             }
@@ -140,7 +147,7 @@ impl LivePanel {
                                 },
                             ] {
                                 if control(ui, &cmd, label, key, s.allows(&cmd)) {
-                                    self.request(cmd);
+                                    self.request(&s, cmd);
                                 }
                             }
                             ui.separator();
@@ -161,6 +168,9 @@ impl LivePanel {
                             .clicked()
                         {
                             self.collapsed = !self.collapsed;
+                            if self.collapsed {
+                                self.cancel_preview(&s);
+                            }
                         }
                         if let Some(e) = &self.error {
                             ui.colored_label(theme::ERROR, e);
@@ -174,6 +184,7 @@ impl LivePanel {
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.views = views::Views::default();
         self.mapping.clear();
+        self.static_request = None;
         self.collapsed = false;
         self.output = false;
         self.session = Some(session);
@@ -212,6 +223,7 @@ impl LivePanel {
                             }
                             if ui.selectable_label(self.output, "Output").clicked() {
                                 self.output = !self.output;
+                                self.cancel_preview(&s);
                             }
                         });
                         ui.separator();
@@ -220,19 +232,31 @@ impl LivePanel {
                                 .add_enabled_ui(!s.pending, |ui| self.views.show(ui, v, r.rip))
                                 .inner
                             {
-                                self.request(Command::Inspect(action));
+                                self.request(&s, Command::Inspect(action));
                             }
                             if let Some(pc) = self.views.run_to.take() {
-                                self.request(Command::RunTo(pc));
+                                self.request(&s, Command::RunTo(pc));
+                            }
+                            if let Some(pc) = self.views.open_static.take() {
+                                self.request(
+                                    &s,
+                                    Command::Inspect(super::live::Inspect::Listing(pc)),
+                                );
+                                if self.error.is_none() {
+                                    self.manual = true;
+                                    self.static_request = Some((pc, s.revision + 1));
+                                }
                             }
                             return;
                         }
                     }
-                    if !s.attached || cfg!(windows) || self.output {
+                    if !s.attached || cfg!(windows) || self.output || s.status == Status::Ended {
                         ui.weak(if cfg!(windows) {
-                            "OutputDebugString · last 32 KiB"
+                            "Debug strings and logpoints · last 32 KiB"
+                        } else if s.attached {
+                            "Logpoints · last 32 KiB"
                         } else {
-                            "Program output · last 32 KiB"
+                            "Program output and logpoints · last 32 KiB"
                         });
                         if !matches!(s.status, Status::Paused(_)) {
                             ui.label(&s.message);
@@ -329,9 +353,18 @@ impl LivePanel {
             }
         }
     }
-    fn request(&mut self, cmd: Command) {
+    fn cancel_preview(&mut self, s: &Snapshot) {
+        if !s.pending && s.view.as_ref().is_some_and(|v| v.tools.preview.is_some()) {
+            self.request(s, Command::Inspect(super::live::Inspect::Cancel));
+        }
+    }
+    fn request(&mut self, s: &Snapshot, cmd: Command) {
+        self.static_request = None;
         if let Some(session) = &self.session {
-            self.error = session.request(cmd).err().map(|e| e.to_string());
+            self.error = session
+                .request_at(s.revision, cmd)
+                .err()
+                .map(|e| e.to_string());
         }
     }
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -376,7 +409,7 @@ impl LivePanel {
         if let Some(cmd) = action
             && state.allows(&cmd)
         {
-            self.request(cmd);
+            self.request(&state, cmd);
         }
     }
 }

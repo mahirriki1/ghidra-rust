@@ -2,6 +2,7 @@
 use super::X64Registers;
 #[path = "tools.rs"]
 mod tools;
+pub(crate) use tools::REGS;
 use tools::{Access, bad};
 pub use tools::{Change, Edit, Region, Tools};
 #[cfg(target_os = "linux")]
@@ -22,7 +23,6 @@ pub enum Inspect {
     Preview(Edit),
     Apply,
     Cancel,
-    #[cfg(target_os = "linux")]
     Advanced {
         address: u64,
         kind: BreakKind,
@@ -67,8 +67,18 @@ pub struct Instruction {
     pub address: u64,
     pub text: String,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakRule {
+    pub kind: BreakKind,
+    pub condition: Option<(String, u64)>,
+    pub ignore: u32,
+    pub once: bool,
+    pub log: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Breakpoint {
+    pub rule: Option<BreakRule>,
     pub id: u32,
     pub location: String,
     pub address: Option<u64>,
@@ -87,6 +97,7 @@ pub struct Memory {
 pub struct StopView {
     pub tools: Tools,
     pub runtime: Option<Arc<RuntimePc>>,
+    pub listing_runtime: Option<Arc<RuntimePc>>,
     pub stop_number: u64,
     pub thread: u32,
     pub frame: u32,
@@ -94,6 +105,8 @@ pub struct StopView {
     pub threads: Vec<Thread>,
     #[cfg(windows)]
     pub modules: Vec<(u64, String)>,
+    #[cfg(windows)]
+    pub module_entries: std::collections::BTreeMap<u64, u64>,
     pub frames: Vec<Frame>,
     pub listing: Vec<Instruction>,
     pub breakpoints: Vec<Breakpoint>,
@@ -205,7 +218,7 @@ pub struct Snapshot {
     pub message: String,
     pub pending: bool,
     pub view: Option<Arc<StopView>>,
-    revision: u64,
+    pub(crate) revision: u64,
 }
 impl Snapshot {
     pub fn allows(&self, cmd: &Command) -> bool {
@@ -259,6 +272,7 @@ impl Shared {
     }
     fn output(&self, bytes: &[u8]) {
         let mut console = self.console.lock().unwrap();
+        let bytes = &bytes[bytes.len().saturating_sub(32768)..];
         let discard = (console.len() + bytes.len()).saturating_sub(32768);
         console.drain(..discard);
         console.extend(bytes);
@@ -344,8 +358,12 @@ impl LiveSession {
         String::from_utf8_lossy(self.shared.console.lock().unwrap().make_contiguous()).into_owned()
     }
     pub fn request(&self, cmd: Command) -> io::Result<()> {
+        self.request_at(self.snapshot().revision, cmd)
+    }
+
+    pub(crate) fn request_at(&self, revision: u64, cmd: Command) -> io::Result<()> {
         let mut state = self.shared.state.lock().unwrap();
-        if !state.allows(&cmd) {
+        if revision != state.revision || !state.allows(&cmd) {
             return Err(io::Error::other("Debugger command unavailable"));
         }
         self.tx
@@ -356,7 +374,6 @@ impl LiveSession {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BreakKind {
     #[default]

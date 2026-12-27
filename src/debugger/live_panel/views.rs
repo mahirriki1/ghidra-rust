@@ -1,5 +1,5 @@
 use crate::{
-    debugger::live::{Edit, Inspect, PAGE, StopView},
+    debugger::live::{BreakKind, BreakRule, Edit, Inspect, PAGE, REGS, StopView},
     theme,
 };
 use eframe::egui::{self, RichText, Ui};
@@ -31,15 +31,11 @@ pub(super) struct Views {
     destination: String,
     value: String,
     pub(super) run_to: Option<u64>,
-    #[cfg(target_os = "linux")]
-    kind: crate::debugger::live::BreakKind,
-    #[cfg(target_os = "linux")]
+    pub(super) open_static: Option<u64>,
+    kind: BreakKind,
     condition: String,
-    #[cfg(target_os = "linux")]
     ignore: u32,
-    #[cfg(target_os = "linux")]
     once: bool,
-    #[cfg(target_os = "linux")]
     log: bool,
     error: Option<String>,
 }
@@ -82,10 +78,46 @@ fn scroll_rows(
         });
 }
 
+fn watchpoint(rule: &BreakRule) -> bool {
+    matches!(
+        rule.kind,
+        BreakKind::Write | BreakKind::Read | BreakKind::Access
+    )
+}
+
+fn rule_label(rule: &BreakRule) -> String {
+    let mut labels = vec![if watchpoint(rule) {
+        format!("{:?} watch · 1 byte", rule.kind)
+    } else {
+        format!("{:?}", rule.kind)
+    }];
+    if let Some((reg, value)) = &rule.condition {
+        labels.push(format!("{reg} == {value:#x}"));
+    }
+    if rule.ignore > 0 {
+        labels.push(format!("skip {}", rule.ignore));
+    }
+    if rule.once {
+        labels.push("once".into());
+    }
+    if rule.log {
+        labels.push("log only".into());
+    }
+    labels.join(" · ")
+}
+
+fn static_link(ui: &mut Ui) -> bool {
+    ui.small_button("Static")
+        .on_hover_text(
+            "Check against the open image and go to the exact instruction. Turns off Follow RIP.",
+        )
+        .clicked()
+}
+
 fn toggle(view: &StopView, pc: u64) -> Inspect {
     view.breakpoints
         .iter()
-        .find(|bp| bp.address == Some(pc))
+        .find(|bp| bp.address == Some(pc) && !bp.rule.as_ref().is_some_and(watchpoint))
         .map_or(Inspect::BreakAt(pc), |bp| Inspect::Remove(bp.id))
 }
 
@@ -100,6 +132,7 @@ impl Views {
             .map(|a| toggle(view, a))
     }
     pub fn show(&mut self, ui: &mut Ui, view: &StopView, rip: u64) -> Option<Inspect> {
+        let previous = self.tab;
         ui.horizontal_wrapped(|ui| {
             for (tab, title) in [
                 (Tab::Listing, "Live listing"),
@@ -119,35 +152,63 @@ impl Views {
                 }
             }
         });
-        for warning in &view.warnings {
-            ui.colored_label(theme::WARNING, warning);
+        if !view.warnings.is_empty() || self.error.is_some() {
+            egui::ScrollArea::vertical()
+                .id_salt("debug-warnings")
+                .max_height(42.)
+                .show(ui, |ui| {
+                    if let Some(e) = &self.error {
+                        ui.colored_label(theme::ERROR, e);
+                    }
+                    for warning in &view.warnings {
+                        ui.colored_label(theme::WARNING, warning);
+                    }
+                });
+        }
+        if previous == Tab::Edits && self.tab != previous && view.tools.preview.is_some() {
+            return Some(Inspect::Cancel);
         }
         let mut action = None;
         match self.tab {
             Tab::Listing => {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Go to RIP").clicked() {
-                        action = Some(Inspect::Listing(rip));
-                    }
-                    if ui.small_button("Run to cursor").clicked() {
-                        self.run_to = self
-                            .selected
-                            .filter(|pc| view.listing.iter().any(|i| i.address == *pc));
-                    }
-                    ui.weak("Click the gutter or press F9 to toggle a breakpoint");
-                });
                 let origin = view.listing.first().map(|r| r.address);
                 let reset = self.origin != origin || self.selected.is_none();
                 if reset {
                     self.origin = origin;
                     self.selected = origin;
                 }
-                scroll_rows(ui, self.tab, view.listing.len(), reset, |ui, i| {
+                let cursor = self
+                    .selected
+                    .filter(|pc| view.listing.iter().any(|i| i.address == *pc));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Go to RIP").clicked() {
+                        action = Some(Inspect::Listing(rip));
+                    }
+                    if ui
+                        .add_enabled(
+                            cursor.is_some_and(|a| a != rip),
+                            egui::Button::new("Run to cursor").small(),
+                        )
+                        .clicked()
+                    {
+                        self.run_to = cursor;
+                    }
+                    if cursor.is_some() && static_link(ui) {
+                        self.open_static = cursor;
+                    }
+                    if let Some(pc) = cursor
+                        && ui.small_button("Breakpoint options").clicked()
+                    {
+                        self.location = format!("{pc:#x}");
+                        self.tab = Tab::Breakpoints;
+                    }
+                    ui.weak("Click the gutter or press F9 to toggle a breakpoint");
+                });
+                scroll_rows(ui, Tab::Listing, view.listing.len(), reset, |ui, i| {
                     let r = &view.listing[i];
-                    let point = view
-                        .breakpoints
-                        .iter()
-                        .find(|b| b.address == Some(r.address));
+                    let point = view.breakpoints.iter().find(|b| {
+                        b.address == Some(r.address) && !b.rule.as_ref().is_some_and(watchpoint)
+                    });
                     let (marker, color) = match point {
                         Some(b) if b.enabled => ("●", theme::ERROR),
                         Some(_) => ("○", theme::WARNING),
@@ -181,9 +242,23 @@ impl Views {
             #[cfg(windows)]
             Tab::Modules => rows(ui, self.tab, view.modules.len(), |ui, i| {
                 let (base, name) = &view.modules[i];
-                ui.monospace(format!("{base:016X}  {name}"));
+                if ui.link(format!("{base:016X}")).clicked() {
+                    action = Some(Inspect::Memory(Some(*base)));
+                }
+                if let Some(&entry) = view.module_entries.get(base) {
+                    if ui.small_button("Entry").clicked() {
+                        action = Some(Inspect::Listing(entry));
+                    }
+                    if static_link(ui) {
+                        self.open_static = Some(entry);
+                    }
+                }
+                ui.label(name);
             }),
             Tab::Map => {
+                if view.tools.regions_truncated {
+                    ui.colored_label(theme::WARNING, "Partial memory map · region limit reached");
+                }
                 ui.weak("Base · size (hex) · permissions · module");
                 let regions = &view.tools.regions;
                 rows(ui, self.tab, regions.len(), |ui, i| {
@@ -191,15 +266,22 @@ impl Views {
                     if ui.link(format!("{:016X}", r.base)).clicked() {
                         action = Some(Inspect::Memory(Some(r.base)))
                     }
-                    ui.monospace(format!("{:10X} {}", r.end - r.base, r.permissions));
+                    ui.monospace(format!(
+                        "{:10X} {}",
+                        r.end.saturating_sub(r.base),
+                        r.permissions
+                    ));
                     if r.permissions.contains('x') && ui.small_button("Code").clicked() {
                         action = Some(Inspect::Listing(r.base))
+                    }
+                    if r.permissions.contains('x') && static_link(ui) {
+                        self.open_static = Some(r.base);
                     }
                     ui.label(&r.name);
                 });
             }
             Tab::Watches => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.watch)
                             .char_limit(96)
@@ -226,17 +308,22 @@ impl Views {
                 });
             }
             Tab::Edits => {
-                ui.weak("Live process only · register or 0x address · hexadecimal value or up to 32 bytes");
+                ui.colored_label(
+                    theme::WARNING,
+                    "Live process only · changes can crash the target · no undo",
+                );
                 if let Some(c) = &view.tools.preview {
-                    ui.monospace(format!("{} → {}", display(&c.before), display(&c.after)));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Apply to process").clicked() {
                             action = Some(Inspect::Apply)
                         }
                         if ui.button("Cancel").clicked() {
                             action = Some(Inspect::Cancel)
                         }
+                        ui.weak(format!("Stop #{} · Thread {} · Frame 0", c.stop, c.thread));
                     });
+                    ui.monospace(format!("Before  {}", display(&c.before)));
+                    ui.monospace(format!("After   {}", display(&c.after)));
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
@@ -247,10 +334,13 @@ impl Views {
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.value)
-                                .hint_text("Hex value")
+                                .hint_text("Hex value or up to 32 bytes")
                                 .char_limit(96),
                         );
-                        if ui.button("Preview").clicked() {
+                        if ui
+                            .add_enabled(view.frame == 0, egui::Button::new("Preview"))
+                            .clicked()
+                        {
                             action =
                                 parse_edit(&self.destination, &self.value).map(Inspect::Preview);
                             if action.is_none() {
@@ -259,6 +349,9 @@ impl Views {
                             }
                         }
                     });
+                    if view.frame != 0 {
+                        ui.weak("Select frame 0 to edit.");
+                    }
                 }
                 rows(ui, self.tab, view.tools.history.len(), |ui, i| {
                     let c = &view.tools.history[view.tools.history.len() - 1 - i];
@@ -272,7 +365,6 @@ impl Views {
                 });
             }
             Tab::Breakpoints => {
-                #[cfg(target_os = "linux")]
                 self.options(ui);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
@@ -282,27 +374,10 @@ impl Views {
                     );
                     if ui.button("Add breakpoint").clicked() {
                         let value = self.location.trim();
-                        action = Some(if value.starts_with("0x") || value.starts_with("0X") {
-                            if let Some(a) = address(value) {
-                                #[cfg(target_os = "linux")]
-                                {
-                                    let Some(cmd) = self.advanced(a) else {
-                                        self.error = Some(
-                                            "Use a register comparison such as rax==0x10".into(),
-                                        );
-                                        return;
-                                    };
-                                    cmd
-                                }
-                                #[cfg(windows)]
-                                Inspect::BreakAt(a)
-                            } else {
-                                self.error = Some("Invalid runtime address".into());
-                                return;
-                            }
-                        } else {
-                            Inspect::BreakSymbol(value.into())
-                        });
+                        match self.breakpoint(value) {
+                            Ok(cmd) => action = Some(cmd),
+                            Err(e) => self.error = Some(e.into()),
+                        }
                     }
                 });
                 if view.breakpoints.is_empty() {
@@ -318,9 +393,16 @@ impl Views {
                         action = Some(Inspect::Remove(b.id));
                     }
                     ui.monospace(format!("{:4} hits", b.hits));
+                    if let Some(rule) = &b.rule {
+                        ui.colored_label(theme::ACCENT, rule_label(rule));
+                    }
                     if let Some(a) = b.address {
                         if ui.link(format!("0x{a:016X}")).clicked() {
-                            action = Some(Inspect::Listing(a));
+                            action = Some(if b.rule.as_ref().is_some_and(watchpoint) {
+                                Inspect::Memory(Some(a))
+                            } else {
+                                Inspect::Listing(a)
+                            });
                         }
                     } else {
                         ui.weak(if b.pending {
@@ -363,7 +445,11 @@ impl Views {
                 rows(ui, self.tab, view.registers.len(), |ui, i| {
                     let r = &view.registers[i];
                     ui.monospace(format!("{:8}", r.name.to_ascii_uppercase()));
-                    if ui.small_button("Edit").clicked() {
+                    if view.frame == 0
+                        && REGS.contains(&r.name.as_str())
+                        && address(&r.value).is_some()
+                        && ui.small_button("Edit").clicked()
+                    {
                         self.destination = r.name.clone();
                         self.value = r.value.clone();
                         self.tab = Tab::Edits;
@@ -455,6 +541,22 @@ impl Views {
                             ui.label(RichText::new(text).monospace().color(color));
                         }
                         ui.monospace(ascii);
+                        if view.frame == 0
+                            && view
+                                .tools
+                                .regions
+                                .iter()
+                                .any(|r| r.base <= addr && addr < r.end && r.permissions == "rw-p")
+                            && let Some(byte) = page.bytes[i * 16]
+                            && ui
+                                .small_button("Edit")
+                                .on_hover_text("Edit bytes starting at this row address")
+                                .clicked()
+                        {
+                            self.destination = format!("{addr:#x}");
+                            self.value = format!("{byte:02X}");
+                            self.tab = Tab::Edits;
+                        }
                     });
                 } else {
                     ui.weak("No stack address available for this frame.");
@@ -509,9 +611,6 @@ impl Views {
                 _ => {}
             }
         }
-        if let Some(e) = &self.error {
-            ui.colored_label(theme::ERROR, e);
-        }
         action
     }
 }
@@ -525,7 +624,11 @@ fn parse_edit(dest: &str, value: &str) -> Option<Edit> {
     let name = dest.trim().to_ascii_lowercase();
     if name.starts_with("0x") {
         let b = value.split_ascii_whitespace().collect::<String>();
-        if !b.is_ascii() || b.is_empty() || b.len() > 64 || b.len() % 2 != 0 {
+        if !b.bytes().all(|b| b.is_ascii_hexdigit())
+            || b.is_empty()
+            || b.len() > 64
+            || b.len() % 2 != 0
+        {
             return None;
         }
         Some(Edit::Memory(
@@ -536,14 +639,18 @@ fn parse_edit(dest: &str, value: &str) -> Option<Edit> {
                 .collect::<Option<_>>()?,
         ))
     } else {
-        Some(Edit::Register(name, address(value)?))
+        REGS.contains(&name.as_str())
+            .then_some(Edit::Register(name, address(value)?))
     }
 }
-#[cfg(target_os = "linux")]
 impl Views {
     fn options(&mut self, ui: &mut Ui) {
         use crate::debugger::live::BreakKind::*;
         ui.horizontal_wrapped(|ui| {
+            #[cfg(windows)]
+            ui.weak("Software")
+                .on_hover_text("Hardware breakpoints and watchpoints require the Linux backend.");
+            #[cfg(target_os = "linux")]
             egui::ComboBox::from_id_salt("point-mode")
                 .selected_text(format!("{:?}", self.kind))
                 .show_ui(ui, |ui| {
@@ -566,24 +673,36 @@ impl Views {
             }
         });
     }
-    fn advanced(&self, a: u64) -> Option<Inspect> {
+    fn breakpoint(&self, value: &str) -> Result<Inspect, &'static str> {
         use crate::debugger::live::BreakKind::*;
+        let plain = self.kind == Software
+            && self.condition.trim().is_empty()
+            && !self.once
+            && !self.log
+            && self.ignore == 0;
+        if !value.starts_with("0x") && !value.starts_with("0X") {
+            if !plain {
+                return Err("Breakpoint options require a runtime address starting with 0x.");
+            }
+            return Ok(Inspect::BreakSymbol(value.into()));
+        }
+        let a = address(value).ok_or("Invalid runtime address")?;
+        if plain {
+            return Ok(Inspect::BreakAt(a));
+        }
         let exec = matches!(self.kind, Software | Hardware);
-        let condition = if exec && !self.condition.is_empty() {
-            let (reg, val) = self.condition.split_once("==")?;
-            Some((reg.trim().to_ascii_lowercase(), address(val)?))
+        let condition = if exec && !self.condition.trim().is_empty() {
+            let hint = "Use a register comparison such as rax==0x10 (hex)";
+            let (reg, val) = self.condition.split_once("==").ok_or(hint)?;
+            let reg = reg.trim().to_ascii_lowercase();
+            if !REGS.contains(&reg.as_str()) {
+                return Err(hint);
+            }
+            Some((reg, address(val).ok_or(hint)?))
         } else {
             None
         };
-        if self.kind == Software
-            && condition.is_none()
-            && !self.once
-            && !self.log
-            && self.ignore == 0
-        {
-            return Some(Inspect::BreakAt(a));
-        }
-        Some(Inspect::Advanced {
+        Ok(Inspect::Advanced {
             address: a,
             kind: self.kind,
             condition,
@@ -591,5 +710,55 @@ impl Views {
             once: exec && self.once,
             log: exec && self.log,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_require_addresses_and_preserve_the_entire_rule() {
+        let mut views = Views::default();
+        assert_eq!(
+            views.breakpoint("main"),
+            Ok(Inspect::BreakSymbol("main".into()))
+        );
+        views.once = true;
+        assert!(views.breakpoint("main").is_err());
+        views.condition = "RAX == 0x12".into();
+        views.ignore = 2;
+        views.log = true;
+        assert_eq!(
+            views.breakpoint("0x4000"),
+            Ok(Inspect::Advanced {
+                address: 0x4000,
+                kind: BreakKind::Software,
+                condition: Some(("rax".into(), 0x12)),
+                ignore: 2,
+                log: true,
+                once: true,
+            })
+        );
+        views.condition = "rax = 0x12".into();
+        assert!(views.breakpoint("0x4000").is_err());
+        views.kind = BreakKind::Read;
+        assert!(views.breakpoint("main").is_err());
+    }
+
+    #[test]
+    fn edit_input_accepts_whole_bytes_and_editable_registers() {
+        assert_eq!(
+            parse_edit("0xFF", "00 aB"),
+            Some(Edit::Memory(255, vec![0, 171]))
+        );
+        assert_eq!(
+            parse_edit("RAX", "0x10"),
+            Some(Edit::Register("rax".into(), 16))
+        );
+        for input in ["f", "+1", "é", "00 fg", &"ff".repeat(33)] {
+            assert!(parse_edit("0x123", input).is_none());
+        }
+        assert!(parse_edit("RIP", "0").is_none());
     }
 }

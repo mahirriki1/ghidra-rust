@@ -104,45 +104,52 @@ pub(super) fn run(
         )?;
         entry_address = Some(address);
         if pc != address {
-            gdb.send(&format!("-break-insert -t *0x{address:x}"))?;
+            let id = inspect::temporary(&mut gdb, address)?;
             gdb.send("-exec-continue")?;
             stop = gdb.wait_stop()?;
+            if !field(&stop, "reason").is_some_and(|s| s.starts_with("exited")) {
+                gdb.send(&format!("-break-delete {id}"))?;
+            }
         }
     }
     if let Some(plan) = plan {
         plan.restore(&mut gdb)?;
     }
-    let mut initial = true;
+    let mut cursor = None;
     let mut inspector = inspect::Inspector::default();
     gdb.stop = Some(stop);
     loop {
         if let Some(stop) = gdb.stop.take() {
-            let message = describe(&stop);
+            let mut message = describe(&stop);
             if field(&stop, "reason").is_some_and(|s| s.starts_with("exited")) {
                 gdb.drain()?;
                 return Ok(message);
             }
-            if let Some(id) = field(&stop, "bkptno").and_then(|v| v.parse::<u32>().ok())
-                && inspector.logs.contains(&id)
+            let regs = registers(&mut gdb)?;
+            if field(&stop, "reason") == Some("breakpoint-hit")
+                && let Some(id) = field(&stop, "bkptno").and_then(|v| v.parse::<u32>().ok())
+                && inspector.log_hit(id, regs.rip)
             {
-                let pc = registers(&mut gdb)?.rip;
+                let pc = regs.rip;
                 shared.output(format!("Logpoint #{id} · RIP {pc:#x}\n").as_bytes());
-                if gdb.send("-exec-continue").is_ok() {
-                    continue;
+                if !shared.state.lock().unwrap().pending {
+                    match gdb.send("-exec-continue") {
+                        Ok(_) => continue,
+                        Err(e) => message = format!("Logpoint #{id} could not continue: {e}"),
+                    }
                 }
             }
-            let regs = registers(&mut gdb)?;
+            if let Some(id) = cursor.take() {
+                gdb.send(&format!("-break-delete {id}"))?;
+            }
             let message = if entry_address.take() == Some(regs.rip) {
                 "Program entry".into()
             } else {
                 message
             };
             inspector.stopped(&mut gdb, regs);
-            if initial && matches!(target, Target::Launch { .. }) {
-                initial = false;
-                let restart = gdb
-                    .pid
-                    .and_then(|pid| mapping::Plan::save(pid, &inspector.view().breakpoints));
+            if matches!(target, Target::Launch { .. }) && shared.restart.lock().unwrap().is_none() {
+                let restart = gdb.pid.and_then(|pid| inspector.plan(pid));
                 *shared.restart.lock().unwrap() = restart;
             }
             shared.publish(
@@ -163,6 +170,9 @@ pub(super) fn run(
         if rev != shared.state.lock().unwrap().revision {
             continue;
         }
+        if !matches!(cmd, Command::Inspect(_)) {
+            inspector.cancel_preview();
+        }
         let command = match cmd {
             Command::Inspect(action) => {
                 let snapshot = shared.state.lock().unwrap().clone();
@@ -173,26 +183,16 @@ pub(super) fn run(
                     && matches!(
                         action,
                         Inspect::BreakAt(_)
+                            | Inspect::Advanced { .. }
                             | Inspect::BreakSymbol(_)
                             | Inspect::Remove(_)
                             | Inspect::Enable(..)
                     );
-                if matches!(action, Inspect::Advanced { .. }) {
-                    *shared.restart.lock().unwrap() = None;
-                }
-                let switching = matches!(action, Inspect::Thread(_));
+                let refresh_on_error = matches!(action, Inspect::Thread(_) | Inspect::Apply);
                 let active = match inspector.inspect(&mut gdb, regs, action) {
-                    Ok(active) => {
-                        if editing && inspector.logs.is_empty() {
-                            let restart = gdb.pid.and_then(|pid| {
-                                mapping::Plan::save(pid, &inspector.view().breakpoints)
-                            });
-                            *shared.restart.lock().unwrap() = restart;
-                        }
-                        active
-                    }
-                    Err(e) if switching => {
-                        // GDB may have changed threads before reporting a failed
+                    Ok(active) => active,
+                    Err(e) if refresh_on_error => {
+                        // GDB may have changed threads or written part of a value before a failed
                         // refresh. Re-read the active context or end the session.
                         let current = registers(&mut gdb)?;
                         inspector.capture(&mut gdb, current);
@@ -204,6 +204,10 @@ pub(super) fn run(
                         regs
                     }
                 };
+                if editing {
+                    let restart = gdb.pid.and_then(|pid| inspector.plan(pid));
+                    *shared.restart.lock().unwrap() = restart;
+                }
                 shared.publish(
                     Status::Paused(active),
                     gdb.pid,
@@ -213,14 +217,17 @@ pub(super) fn run(
                 continue;
             }
             Command::RunTo(pc) => {
-                if let Err(e) = gdb.send(&format!("-break-insert -t *0x{pc:x}")) {
-                    shared.publish(
-                        Status::Paused(registers(&mut gdb)?),
-                        gdb.pid,
-                        e.to_string(),
-                        Some(inspector.view()),
-                    );
-                    continue;
+                match inspector.run_to(&mut gdb, pc) {
+                    Ok(id) => cursor = Some(id),
+                    Err(e) => {
+                        shared.publish(
+                            Status::Paused(registers(&mut gdb)?),
+                            gdb.pid,
+                            e.to_string(),
+                            Some(inspector.view()),
+                        );
+                        continue;
+                    }
                 }
                 "-exec-continue"
             }
@@ -248,6 +255,9 @@ pub(super) fn run(
             }
             Ok(_) => shared.publish(Status::Running, gdb.pid, "Running".into(), None),
             Err(e) if gdb.stop.is_none() && cmd != Command::Pause => {
+                if let Some(id) = cursor.take() {
+                    gdb.send(&format!("-break-delete {id}"))?;
+                }
                 let regs = registers(&mut gdb)?;
                 shared.publish(
                     Status::Paused(regs),

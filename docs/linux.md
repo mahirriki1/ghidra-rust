@@ -48,9 +48,10 @@ not isolate a target. Use a disposable VM for unfamiliar programs.
 
 Session controls sit below the main toolbar. Drag the top edge of the lower
 panel to resize it. Toggle **Debug panel** to hide or show the inspector
-while keeping the controls and stepping shortcuts available. While paused
-in a launched program, toggle **Output** to switch between the inspector
-and program output. The decompiler stays visible on the right.
+while keeping the controls and stepping shortcuts available. While paused,
+toggle **Output** to see logpoints and any captured terminal output. The
+last 32 KiB remain available after exit until you close or replace the
+session. The decompiler stays visible on the right.
 
 End the session explicitly before quitting. On normal desktop shutdown GDB is asked to quit,
 which terminates a launched process or detaches from an attached one.
@@ -64,10 +65,14 @@ For a first run, launch an executable with symbols. Open **Breakpoints**, enter
 - **Live listing** shows instructions decoded by GDB at runtime addresses.
   Click the gutter or select an instruction and press `F9` to add or remove
   a software breakpoint. **Go to RIP** returns to the live instruction.
+  **Run to cursor** continues to a different selected instruction. The
+  temporary destination expires at the next visible stop, including an
+  interruption. Choose an address without an existing breakpoint.
 - **Breakpoints** accepts a runtime address prefixed with `0x` or a simple
   function name such as `main`. An unresolved name stays pending. Enable,
   disable or remove a breakpoint, inspect its hit count, or click a resolved
-  address to open the live listing. The session supports up to 64 breakpoints.
+  address to open the live listing or watched memory. The 64-point limit
+  includes disabled points, watchpoints and the run-to-cursor destination.
 - **Registers** shows general and segment registers, flags, x87, XMM0–15 and
   MXCSR when available. Hover over a flag for its meaning. Choose **Memory**
   or **Code** beside a value to inspect that address.
@@ -81,7 +86,7 @@ For a first run, launch an executable with symbols. Open **Breakpoints**, enter
   selected thread and frame. Execution controls act on that thread’s innermost
   frame. GDB may be unable to recover some caller registers.
 
-Views are read-only apart from breakpoint controls. The debugger displays
+The debugger displays
 up to 128 threads and 64 frames. A GDB result over 64 KiB can make a view
 unavailable. The debugger reports signals and exit status and retains the
 last 32 KiB of combined terminal output from launched
@@ -89,6 +94,56 @@ programs. There is no interactive stdin or output capture for attached
 processes.
 Launch settings and process state are independent of open projects and are
 never persisted in them.
+
+### Breakpoint options
+
+Select **Breakpoint options** in the live listing to copy an instruction
+address, or enter a runtime address beginning with `0x` in **Breakpoints**.
+Symbol names support ordinary software breakpoints only.
+
+- For **Software** or **Hardware** execution points, optionally compare one
+  general register or `eflags` with a hexadecimal value, such as `rax==0x10`.
+  **Skip** ignores the first N matching hits. **Once** removes the point
+  after the first qualifying hit. **Log only** writes the point ID and RIP
+  to Output and continues. Logging can slow down frequently executed code.
+- **Write**, **Read** and **Access** watch one byte at the supplied address.
+  Write watchpoints detect changes. A store of the same value may be missed.
+  Watchpoints and hardware execution points depend on GDB and CPU support.
+  Hardware slots are limited and an error may appear only when you continue.
+- **Relaunch with breakpoints** is unavailable while advanced rules remain,
+  even when disabled. Remove them or let one-shot rules expire and reach
+  another visible stop to restore eligibility.
+
+### Map, watches and live edits
+
+**Map** shows up to 8,192 regions from at most 2 MiB of the process memory
+map. A partial map is marked. Click a base to inspect memory or **Code** to
+disassemble an executable region. **Static** checks the map base or selected
+live instruction against the open image. It turns off Follow RIP and uses
+the same identity, byte and exact-instruction checks described below.
+Browsing does not add an observed stop or increment block counts.
+
+**Watches** accepts 16 distinct expressions of up to 96 ASCII characters
+each. Use a register or number with one optional checked offset. Numbers
+are decimal unless prefixed with `0x`. For example, `RSP + 0x20` gives an
+address and `[RSP + 0x20]` reads eight bytes there in little-endian order.
+Unavailable values stay explicit. Watches do not run arbitrary GDB commands
+or stop execution when values change.
+
+**Edits** changes the live process only. Select frame 0, then choose **Edit**
+beside a register or writable memory row, or enter a destination directly.
+Use a hexadecimal value for a general register or `eflags`. Only CF, PF, AF,
+ZF, SF and OF may change. For memory, enter a `0x` address and 1–32 hex byte
+pairs within one private, writable, non-executable region (`rw-p`).
+
+Choose **Preview** and check the stop, thread, destination and both values.
+**Cancel** discards the preview. **Apply to process** rechecks the stopped
+context and old value, then verifies the result. Execution and inspection
+changes invalidate the preview. The last 64 verified edits are shown in
+the session. **A write can crash the target or change its future behavior.**
+There is no undo. A failed verification or partial write can leave changes
+in the process. Inspect the live value again before continuing. The debugger
+does not write these edits to the executable or project.
 
 ### Follow execution in the static views
 

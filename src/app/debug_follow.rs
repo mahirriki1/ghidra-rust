@@ -2,7 +2,7 @@
 //! The debugger supervisor resolves runtime mappings. This side binds them to
 //! the retained static image and requires an exact engine instruction.
 use super::*;
-use crate::debugger::live::{RuntimePc, Status};
+use crate::debugger::live::{RuntimePc, Status, StopView};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
 
@@ -74,12 +74,23 @@ struct Key {
     session: u64,
     stop: u64,
     thread: u32,
+    listing_revision: Option<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Cursor {
     generation: u64,
     selected: Option<u64>,
     revision: u64,
+}
+
+// Browsing a listing is a request for one particular debugger reply. Another
+// inspection at the same stop can replace the listing without advancing RIP.
+#[derive(Clone, Copy)]
+struct Browse {
+    revision: u64,
+    address: u64,
+    cursor: Cursor,
+    departure: Option<crate::linkage_ui::Place>,
 }
 
 struct Check {
@@ -90,6 +101,7 @@ struct Check {
 #[derive(Default)]
 pub(super) struct Follow {
     binding: (u64, u64),
+    browse: Option<Browse>,
     stamp: Option<Stamp>,
     check: Option<Check>,
     handled: Option<Key>,
@@ -100,6 +112,17 @@ pub(super) struct Follow {
 }
 
 impl DesktopApp {
+    pub(super) fn browse_live_address(&mut self, address: u64, revision: u64) {
+        self.debug_follow.browse = Some(Browse {
+            revision,
+            address,
+            cursor: self.debug_cursor(),
+            departure: self.current_place(),
+        });
+        self.debug_follow.active = None;
+        self.live_debugger.mapping = format!("Checking live address {address:#x}…");
+    }
+
     fn debug_cursor(&self) -> Cursor {
         Cursor {
             generation: self.selection_generation,
@@ -123,6 +146,7 @@ impl DesktopApp {
             if self.debug_follow.handled.is_some()
                 || !self.debug_follow.blocks.is_empty()
                 || self.debug_follow.check.is_some()
+                || self.debug_follow.browse.is_some()
             {
                 self.debug_follow = Follow::default();
             }
@@ -136,23 +160,34 @@ impl DesktopApp {
             .view
             .filter(|_| matches!(snapshot.status, Status::Paused(_)))
         else {
+            self.debug_follow.browse = None;
             self.debug_follow.active = None;
             self.debug_follow.pending = None;
             self.debug_follow.handled = None;
             self.live_debugger.mapping.clear();
             return;
         };
+        self.follow_paused(ctx, &view, snapshot.revision);
+    }
+
+    fn follow_paused(&mut self, ctx: &egui::Context, view: &StopView, revision: u64) {
+        let browse = self
+            .debug_follow
+            .browse
+            .filter(|request| self.live_debugger.manual && request.revision == revision);
+        self.debug_follow.browse = browse;
         let key = Key {
             image: self.generation,
-            session: binding.1,
+            session: self.live_debugger.session_epoch,
             stop: view.stop_number,
             thread: view.thread,
+            listing_revision: browse.map(|request| request.revision),
         };
         if self.debug_follow.handled != Some(key) {
             self.debug_follow.active = None;
             self.debug_follow.pending = None;
         }
-        if self.live_debugger.manual || view.frame != 0 {
+        if browse.is_none() && (self.live_debugger.manual || view.frame != 0) {
             self.debug_follow.handled = None;
             self.debug_follow.pending = None;
             self.debug_follow.active = None;
@@ -167,9 +202,28 @@ impl DesktopApp {
         if self.navigation_shortcuts_blocked(ctx) {
             return;
         }
-        let Some(runtime) = view.runtime.as_ref() else {
-            self.live_debugger.mapping = "No executable file mapping for RIP".into();
-            return;
+        let runtime = if let Some(request) = browse {
+            if self.debug_follow.handled != Some(key) && request.cursor != self.debug_cursor() {
+                self.live_debugger.mapping = "Navigation cancelled by selection or edit".into();
+                self.debug_follow.handled = Some(key);
+                return;
+            }
+            let Some(runtime) = view.listing_runtime.as_ref().filter(|runtime| {
+                runtime.address == request.address
+                    && view.listing.first().is_some_and(|row| {
+                        row.address == request.address && row.bytes == runtime.bytes
+                    })
+            }) else {
+                self.live_debugger.mapping = "No executable file mapping for this address".into();
+                return;
+            };
+            runtime
+        } else {
+            let Some(runtime) = view.runtime.as_ref() else {
+                self.live_debugger.mapping = "No executable file mapping for RIP".into();
+                return;
+            };
+            runtime
         };
         if self.debug_follow.handled == Some(key) {
             if let Some((owner, pc, cursor)) = self.debug_follow.pending {
@@ -180,6 +234,9 @@ impl DesktopApp {
                     self.debug_follow.pending = None;
                     self.select_live_pc(owner, pc, runtime, key.stop);
                 }
+            } else if browse.is_some_and(|request| request.cursor != self.debug_cursor()) {
+                self.debug_follow.browse = None;
+                self.live_debugger.mapping = "Manual navigation".into();
             }
             return;
         }
@@ -189,7 +246,7 @@ impl DesktopApp {
         };
         if source.file_identity() != runtime.identity || source.ensure_bound(&info.sha256).is_err()
         {
-            self.live_debugger.mapping = "RIP is outside the open image".into();
+            self.live_debugger.mapping = "Address is outside the open image".into();
             self.debug_follow.handled = Some(key);
             return;
         }
@@ -293,6 +350,9 @@ impl DesktopApp {
             self.live_debugger.mapping = "Instruction bytes differ · live listing only".into();
             return;
         }
+        if let Some(request) = self.debug_follow.browse {
+            self.record_departure(request.departure, crate::linkage_ui::Place::Code(pc), owner);
+        }
         self.program.cursor = None;
         self.program.follow = None;
         self.program.reveal = Some(program_listing::Reveal::Address(pc));
@@ -302,10 +362,13 @@ impl DesktopApp {
         if !matches!(self.tab, Tab::Graph | Tab::Listing) {
             self.tab = Tab::Listing;
         }
-        self.debug_follow.active = Some((owner, pc));
+        // Only an observed stop can mark the graph or contribute a sample.
+        let observed = self.debug_follow.browse.is_none();
+        self.debug_follow.active = observed.then_some((owner, pc));
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.reveal_instruction(pc);
-            if self.debug_follow.counted != Some(stop)
+            if observed
+                && self.debug_follow.counted != Some(stop)
                 && let Some(block) = canvas.block_for_instruction(pc)
             {
                 let hits = Arc::make_mut(&mut self.debug_follow.blocks);
@@ -322,13 +385,16 @@ impl DesktopApp {
             }
         }
         self.live_debugger.mapping = format!("Live {:#x} → static {pc:#x}", runtime.address);
+        let cursor = self.debug_cursor();
+        if let Some(request) = &mut self.debug_follow.browse {
+            request.cursor = cursor;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use sha2::{Digest, Sha256};
     fn pc() -> RuntimePc {
         RuntimePc {
@@ -346,6 +412,79 @@ mod tests {
             function_delta: Some(4),
         }
     }
+
+    #[test]
+    fn explicit_listing_navigation_verifies_once_without_recording_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("image");
+        let bytes = [0x90; 256];
+        std::fs::write(&path, bytes).unwrap();
+        let mut app = super::super::tests::semantic_app();
+        let file = BinaryProtection::open(&path).unwrap();
+        let info = app.info.as_mut().unwrap();
+        let mut live = pc();
+        #[cfg(windows)]
+        {
+            info.format = "PE".into();
+            live.runtime_entry = live.address - 4;
+        }
+        live.identity = file.file_identity();
+        info.source_identity = Some(live.identity);
+        info.sha256 = format!("{:x}", Sha256::digest(bytes));
+        app.binary_protection = Some(file.bind_snapshot(info).unwrap());
+        let address = live.address;
+        let mut view = StopView {
+            stop_number: 1,
+            listing: vec![crate::debugger::live::Instruction {
+                address,
+                bytes: live.bytes.clone(),
+                function_delta: live.function_delta,
+                text: "nop".into(),
+            }],
+            listing_runtime: Some(Arc::new(live)),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        app.live_debugger.manual = true;
+        app.browse_live_address(address, 2);
+        app.follow_paused(&ctx, &view, 3);
+        assert!(app.debug_follow.check.is_none(), "superseded listing");
+        app.browse_live_address(address, 4);
+        view.listing[0].bytes[0] = 0xcc;
+        app.follow_paused(&ctx, &view, 4);
+        assert!(app.debug_follow.check.is_none(), "mismatched listing");
+        view.listing[0].bytes[0] = 0x90;
+        app.browse_live_address(address, 5);
+        app.select_instruction(0x1008);
+        app.follow_paused(&ctx, &view, 5);
+        assert!(app.debug_follow.check.is_none(), "selection changed");
+
+        app.browse_live_address(address, 6);
+        app.follow_paused(&ctx, &view, 6);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.debug_follow.check.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "image verification timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            app.follow_paused(&ctx, &view, 6);
+        }
+        assert_eq!(app.selected, Some(0x1004), "{}", app.live_debugger.mapping);
+        assert_eq!(app.semantic.ranges.len(), 1);
+        assert!(app.debug_follow.active.is_none());
+        assert!(app.debug_follow.blocks.is_empty());
+        assert!(app.live_debugger.recent.is_empty());
+        app.history_step(false, &ctx);
+        app.follow_paused(&ctx, &view, 6);
+        assert!(app.debug_follow.browse.is_none());
+        assert_eq!(
+            app.selected,
+            Some(0x1008),
+            "same reply must not steal focus"
+        );
+    }
+
     #[test]
     fn only_an_exact_unmodified_instruction_selects_pseudocode() {
         let mut app = super::super::tests::semantic_app();

@@ -138,42 +138,65 @@ fn listing(gdb: &mut Gdb, address: u64) -> io::Result<Vec<Instruction>> {
     Ok(rows)
 }
 
-fn breakpoints(gdb: &mut Gdb) -> io::Result<Vec<Breakpoint>> {
+// GDB omits exhausted ignore counts and doesn't know about log-only
+// actions. Keep the original rule for each active advanced point.
+type Rules = std::collections::BTreeMap<u32, (u64, BreakRule)>;
+
+fn breakpoints(gdb: &mut Gdb, rules: &mut Rules) -> io::Result<Vec<Breakpoint>> {
     let reply = gdb.send("-break-list")?;
     let table = fields(required(&fields(body(&reply)?)?, "BreakpointTable")?)?;
     let mut result = Vec::new();
     for (_, row) in fields(required(&table, "body")?)? {
         let f = fields(row)?;
-        let Some(id) = get(&f, "number").and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        let advanced = get(&f, "disp") != Some("keep")
-            || get(&f, "type") != Some("breakpoint")
-            || get(&f, "cond").is_some()
-            || get(&f, "ignore").is_some();
+        let id = number(required(&f, "number")?)?;
+        let rule = rules.get(&id);
         result.push(Breakpoint {
             id,
-            address: get(&f, "addr").and_then(hex),
+            rule: rule.map(|(_, rule)| rule.clone()),
+            address: rule
+                .map(|(a, _)| *a)
+                .or_else(|| get(&f, "addr").and_then(hex)),
             enabled: get(&f, "enabled") == Some("y"),
             hits: get(&f, "times").and_then(|s| s.parse().ok()).unwrap_or(0),
             pending: get(&f, "pending").is_some() || get(&f, "addr") == Some("<PENDING>"),
-            location: if advanced {
-                format!(
-                    "{} {} {}",
-                    get(&f, "type").unwrap_or(""),
-                    label(
-                        get(&f, "original-location")
-                            .or_else(|| get(&f, "what"))
-                            .unwrap_or("?")
-                    ),
-                    get(&f, "cond").unwrap_or("")
-                )
-            } else {
-                label(get(&f, "original-location").unwrap_or("?"))
-            },
+            location: label(get(&f, "original-location").unwrap_or("?")),
         });
     }
+    rules.retain(|id, _| result.iter().any(|bp| bp.id == *id));
     Ok(result)
+}
+
+fn insertion(reply: &str) -> io::Result<(u32, Option<u64>)> {
+    let rows = fields(body(reply)?)?;
+    let (_, row) = rows
+        .iter()
+        .find(|(name, _)| matches!(*name, "bkpt" | "wpt" | "hw-awpt" | "hw-rwpt"))
+        .ok_or_else(bad)?;
+    let f = fields(row)?;
+    Ok((
+        number(required(&f, "number")?)?,
+        get(&f, "addr").and_then(hex),
+    ))
+}
+
+// A GDB -t survives unrelated stops. The supervisor explicitly removes
+// this point on interruption or a failed resume, as well as on a hit.
+pub(super) fn temporary(gdb: &mut Gdb, pc: u64) -> io::Result<u32> {
+    Ok(insertion(&gdb.send(&format!("-break-insert *0x{pc:x}"))?)?.0)
+}
+
+fn duplicate() -> io::Error {
+    io::Error::other("A breakpoint or watchpoint already exists at this location")
+}
+
+fn check_insert(points: &[Breakpoint], address: Option<u64>) -> io::Result<()> {
+    if points.len() >= MAX_BREAKPOINTS {
+        return Err(io::Error::other("64 breakpoint limit reached"));
+    }
+    if address.is_some() && points.iter().any(|b| b.address == address) {
+        return Err(duplicate());
+    }
+    Ok(())
 }
 
 fn decode_memory(page: &mut Memory, reply: &str) -> io::Result<()> {
@@ -231,13 +254,46 @@ fn memory(gdb: &mut Gdb, address: u64, follow_stack: bool, previous: Option<&Sto
 #[derive(Default)]
 pub(super) struct Inspector {
     tools: Tools,
-    pub(super) logs: Vec<u32>,
+    rules: Rules,
+    points_available: bool,
     current: Arc<StopView>,
     previous: Option<Arc<StopView>>,
     pinned: Option<u64>,
     stop_number: u64,
 }
 impl Inspector {
+    pub(super) fn plan(&self, pid: u32) -> Option<Plan> {
+        if !self.points_available || !self.rules.is_empty() {
+            return None;
+        }
+        Plan::save(pid, &self.current.breakpoints)
+    }
+
+    pub(super) fn cancel_preview(&mut self) {
+        if self.tools.preview.take().is_some() {
+            Arc::make_mut(&mut self.current).tools.preview = None;
+        }
+    }
+
+    pub(super) fn log_hit(&mut self, id: u32, pc: u64) -> bool {
+        let Some((address, rule)) = self.rules.get(&id) else {
+            return false;
+        };
+        let log = *address == pc && rule.log;
+        if rule.once {
+            self.rules.remove(&id);
+        }
+        log
+    }
+
+    pub(super) fn run_to(&mut self, gdb: &mut Gdb, pc: u64) -> io::Result<u32> {
+        if super::registers(gdb)?.rip == pc {
+            return Err(io::Error::other("Already at the selected instruction"));
+        }
+        check_insert(&breakpoints(gdb, &mut self.rules)?, Some(pc))?;
+        temporary(gdb, pc)
+    }
+
     pub fn warn(&mut self, message: String) {
         Arc::make_mut(&mut self.current).warnings.push(message);
     }
@@ -255,10 +311,12 @@ impl Inspector {
 
     pub(super) fn capture(&mut self, gdb: &mut Gdb, regs: X64Registers) {
         let mut view = StopView::default();
-        self.tools.regions = gdb
+        let (regions, truncated) = gdb
             .pid
             .and_then(|pid| regions(pid).ok())
             .unwrap_or_default();
+        self.tools.regions = regions.into();
+        self.tools.regions_truncated = truncated;
         if self.tools.regions.is_empty() {
             view.warnings.push("Memory map unavailable".into())
         }
@@ -269,7 +327,9 @@ impl Inspector {
             view.warnings.push(format!("Call stack: {e}"));
             Vec::new()
         });
-        view.breakpoints = breakpoints(gdb).unwrap_or_else(|e| {
+        self.points_available = true;
+        view.breakpoints = breakpoints(gdb, &mut self.rules).unwrap_or_else(|e| {
+            self.points_available = false;
             view.warnings.push(format!("Breakpoints: {e}"));
             Vec::new()
         });
@@ -286,6 +346,7 @@ impl Inspector {
 
     fn select_frame(&mut self, gdb: &mut Gdb, regs: X64Registers, level: u32) {
         let view = Arc::make_mut(&mut self.current);
+        view.listing_runtime = None;
         view.frame = level;
         let previous = self
             .previous
@@ -346,11 +407,13 @@ impl Inspector {
             | Inspect::Watch(_)
             | Inspect::Unwatch(_) => {
                 let apply = action == Inspect::Apply;
-                if apply {
-                    view.registers = registers(gdb, view.thread, view.frame, None)?;
-                    self.tools.regions = regions(gdb.pid.ok_or_else(bad)?)?;
-                }
                 view.tools.preview = None;
+                if matches!(action, Inspect::Preview(_) | Inspect::Apply)
+                    && let Err(e) = check_edit_context(gdb, view)
+                {
+                    self.tools.preview = None;
+                    return Err(e);
+                }
                 self.tools.action(view, action, gdb)?;
                 if apply {
                     let active = super::registers(gdb)?;
@@ -367,9 +430,15 @@ impl Inspector {
                 once,
                 log,
             } => {
-                if view.breakpoints.len() >= MAX_BREAKPOINTS {
-                    return Err(bad());
-                }
+                let points = breakpoints(gdb, &mut self.rules)?;
+                check_insert(&points, Some(address))?;
+                let rule = BreakRule {
+                    kind,
+                    condition: condition.clone(),
+                    ignore,
+                    once,
+                    log,
+                };
                 let op = match kind {
                     BreakKind::Software => "-break-insert",
                     BreakKind::Hardware => "-break-insert -h",
@@ -392,15 +461,16 @@ impl Inspector {
                         String::new()
                     };
                     let temp = if once { " -t" } else { "" };
+                    let ignore = i32::try_from(ignore)
+                        .map_err(|_| io::Error::other("Skip count too large"))?;
                     format!("{op}{temp}{cond} -i {ignore} *0x{address:x}")
                 };
                 let reply = gdb.send(&cmd)?;
-                if log {
-                    let f = fields(body(&reply)?)?;
-                    let id = number(required(&fields(required(&f, "bkpt")?)?, "number")?)?;
-                    self.logs.push(id);
-                }
-                view.breakpoints = breakpoints(gdb)?;
+                self.points_available = false;
+                self.rules.insert(insertion(&reply)?.0, (address, rule));
+                view.breakpoints.clear();
+                view.breakpoints = breakpoints(gdb, &mut self.rules)?;
+                self.points_available = true;
             }
             Inspect::Thread(id) => {
                 if !view.threads.iter().any(|t| t.id == id) {
@@ -439,21 +509,35 @@ impl Inspector {
             }
             Inspect::Listing(address) => {
                 view.listing.clear();
+                view.listing_runtime = None;
                 view.listing = listing(gdb, address)?;
+                view.listing_runtime = gdb
+                    .pid
+                    .zip(view.listing.first())
+                    .and_then(|(pid, ins)| RuntimePc::capture(pid, address, ins))
+                    .map(Arc::new);
             }
             action => {
+                let points = breakpoints(gdb, &mut self.rules)?;
                 let cmd = match action {
-                    Inspect::BreakAt(address) => format!("-break-insert *0x{address:x}"),
+                    Inspect::BreakAt(address) => {
+                        check_insert(&points, Some(address))?;
+                        format!("-break-insert *0x{address:x}")
+                    }
                     Inspect::BreakSymbol(name) => {
                         if !valid_symbol(&name) {
                             return Err(io::Error::other(
                                 "Enter a hexadecimal address or a simple function name",
                             ));
                         }
+                        check_insert(&points, None)?;
+                        if points.iter().any(|b| b.location == name) {
+                            return Err(duplicate());
+                        }
                         format!("-break-insert -f {name}")
                     }
                     Inspect::Enable(id, _) | Inspect::Remove(id) => {
-                        if !view.breakpoints.iter().any(|b| b.id == id) {
+                        if !points.iter().any(|b| b.id == id) {
                             return Err(invalid());
                         }
                         let op = match action {
@@ -465,15 +549,135 @@ impl Inspector {
                     }
                     _ => unreachable!(),
                 };
-                if cmd.starts_with("-break-insert") && view.breakpoints.len() >= MAX_BREAKPOINTS {
-                    return Err(io::Error::other("64 breakpoint limit reached"));
+                let reply = gdb.send(&cmd)?;
+                if cmd.starts_with("-break-insert -f") {
+                    let (id, address) = insertion(&reply)?;
+                    if address.is_some() && points.iter().any(|b| b.address == address) {
+                        gdb.send(&format!("-break-delete {id}"))?;
+                        return Err(duplicate());
+                    }
                 }
-                gdb.send(&cmd)?;
+                self.points_available = false;
                 view.breakpoints.clear();
-                view.breakpoints = breakpoints(gdb)?;
+                view.breakpoints = breakpoints(gdb, &mut self.rules)?;
+                self.points_available = true;
             }
         }
         Ok(regs)
+    }
+}
+
+fn regions(pid: u32) -> io::Result<(Vec<Region>, bool)> {
+    let mut data = vec![];
+    File::open(format!("/proc/{pid}/maps"))?
+        .take(2_097_153)
+        .read_to_end(&mut data)?;
+    let truncated = data.len() > 2_097_152;
+    if truncated {
+        let last = data.iter().rposition(|b| *b == b'\n').ok_or_else(bad)?;
+        data.truncate(last);
+    }
+    let mut out = vec![];
+    for line in String::from_utf8_lossy(&data).lines() {
+        if out.len() == 8192 {
+            return Ok((out, true));
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields
+            .next()
+            .and_then(|s| s.split_once('-'))
+            .ok_or_else(bad)?;
+        let base = u64::from_str_radix(start, 16).map_err(|_| bad())?;
+        let end = u64::from_str_radix(end, 16).map_err(|_| bad())?;
+        let permissions = fields.next().ok_or_else(bad)?.into();
+        let name = fields
+            .skip(3)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(256)
+            .collect();
+        if base >= end {
+            return Err(bad());
+        }
+        out.push(Region {
+            base,
+            end,
+            permissions,
+            name,
+        });
+    }
+    Ok((out, truncated))
+}
+fn register_id(gdb: &mut Gdb, name: &str) -> io::Result<usize> {
+    let reply = gdb.send("-data-list-register-names")?;
+    let names = fields(required(&fields(body(&reply)?)?, "register-names")?)?;
+    names.iter().position(|(_, n)| *n == name).ok_or_else(bad)
+}
+
+fn check_edit_context(gdb: &mut Gdb, view: &StopView) -> io::Result<()> {
+    let reply = gdb.send("-thread-info")?;
+    let root = fields(body(&reply)?)?;
+    let thread = number(required(&root, "current-thread-id")?)?;
+    let reply = gdb.send("-stack-info-frame")?;
+    let frame = fields(required(&fields(body(&reply)?)?, "frame")?)?;
+    if thread == 0
+        || thread != view.thread
+        || required(&frame, "level")? != "0"
+        || gdb.stop.is_some()
+    {
+        return Err(io::Error::other("Debugger context changed. Preview again."));
+    }
+    Ok(())
+}
+
+impl Access for Gdb {
+    fn read_register(&mut self, name: &str) -> io::Result<u64> {
+        let id = register_id(self, name)?;
+        let reply = self.send(&format!("-data-list-register-values r {id}"))?;
+        let values = fields(required(&fields(body(&reply)?)?, "register-values")?)?;
+        let [(_, row)] = values.as_slice() else {
+            return Err(bad());
+        };
+        let value = fields(row)?;
+        if number(required(&value, "number")?)? as usize != id {
+            return Err(bad());
+        }
+        hex(required(&value, "value")?).ok_or_else(bad)
+    }
+    fn writable(&mut self, address: u64, end: u64) -> io::Result<bool> {
+        Ok(regions(self.pid.ok_or_else(bad)?)?
+            .0
+            .iter()
+            .any(|r| r.base <= address && end <= r.end && r.permissions == "rw-p"))
+    }
+    fn read_bytes(&mut self, address: u64, n: usize) -> io::Result<Vec<u8>> {
+        let reply = self.send(&format!("-data-read-memory-bytes 0x{address:x} {n}"))?;
+        let mut page = Memory {
+            address,
+            follow_stack: false,
+            bytes: [None; PAGE],
+            changed: [false; PAGE],
+        };
+        decode_memory(&mut page, &reply)?;
+        page.bytes[..n]
+            .iter()
+            .copied()
+            .collect::<Option<_>>()
+            .ok_or_else(bad)
+    }
+    fn write_value(&mut self, e: &Edit) -> io::Result<()> {
+        match e {
+            Edit::Register(name, value) => {
+                let id = register_id(self, name)?;
+                self.send(&format!("-data-write-register-values x {id} 0x{value:x}"))?;
+            }
+            Edit::Memory(address, bytes) => {
+                let data = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                self.send(&format!("-data-write-memory-bytes 0x{address:x} {data}"))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -501,75 +705,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-}
-
-fn regions(pid: u32) -> io::Result<Vec<Region>> {
-    let mut data = vec![];
-    File::open(format!("/proc/{pid}/maps"))?
-        .take(2_097_153)
-        .read_to_end(&mut data)?;
-    if data.len() > 2_097_152 {
-        return Err(bad());
-    }
-    let mut out = vec![];
-    for line in String::from_utf8_lossy(&data).lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let (start, end) = fields
-            .next()
-            .and_then(|s| s.split_once('-'))
-            .ok_or_else(bad)?;
-        let base = u64::from_str_radix(start, 16).map_err(|_| bad())?;
-        let end = u64::from_str_radix(end, 16).map_err(|_| bad())?;
-        let permissions = fields.next().ok_or_else(bad)?.into();
-        let name = fields
-            .skip(3)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(256)
-            .collect();
-        if base >= end || out.len() == 8192 {
-            return Err(bad());
-        }
-        out.push(Region {
-            base,
-            end,
-            permissions,
-            name,
-        });
-    }
-    Ok(out)
-}
-impl Access for Gdb {
-    fn read_bytes(&mut self, address: u64, n: usize) -> io::Result<Vec<u8>> {
-        let reply = self.send(&format!("-data-read-memory-bytes 0x{address:x} {n}"))?;
-        let mut page = Memory {
-            address,
-            follow_stack: false,
-            bytes: [None; PAGE],
-            changed: [false; PAGE],
-        };
-        decode_memory(&mut page, &reply)?;
-        page.bytes[..n]
-            .iter()
-            .copied()
-            .collect::<Option<_>>()
-            .ok_or_else(bad)
-    }
-    fn write_value(&mut self, e: &Edit) -> io::Result<()> {
-        match e {
-            Edit::Register(name, value) => {
-                let reply = self.send("-data-list-register-names")?;
-                let names = fields(required(&fields(body(&reply)?)?, "register-names")?)?;
-                let id = names.iter().position(|(_, n)| *n == name).ok_or_else(bad)?;
-                self.send(&format!("-data-write-register-values x {id} 0x{value:x}"))?;
-            }
-            Edit::Memory(address, bytes) => {
-                let data = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                self.send(&format!("-data-write-memory-bytes 0x{address:x} {data}"))?;
-            }
-        }
-        Ok(())
     }
 }

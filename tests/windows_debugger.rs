@@ -1,7 +1,7 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 use ghidra_rust::{
     analysis::LoadedProgram,
-    debugger::windows::{Command, Inspect, LiveSession, Snapshot, Status, Target},
+    debugger::windows::{BreakKind, Command, Edit, Inspect, LiveSession, Snapshot, Status, Target},
 };
 use std::{
     io::{BufRead, BufReader, Write},
@@ -60,6 +60,7 @@ fn native_windows_session() {
     assert!(view.memory.as_ref().unwrap().bytes[0].is_some());
     assert!(!view.listing.is_empty());
     let live = view.runtime.as_ref().expect("entry mapping");
+    assert!(view.module_entries.values().any(|pc| *pc == live.address));
     assert_eq!(
         live.static_address(&program.info),
         Some(program.info.entry),
@@ -70,6 +71,19 @@ fn native_windows_session() {
     assert_eq!(second.message, "Single step");
     let pc = second.view.unwrap().listing[0].address;
     assert_ne!(live.address, pc);
+    let browsed = request(&s, Command::Inspect(Inspect::Listing(live.address)))
+        .view
+        .unwrap();
+    assert_eq!(browsed.runtime.as_ref().unwrap().address, pc);
+    assert_eq!(
+        browsed.listing_runtime.as_ref().unwrap().address,
+        live.address
+    );
+    let unmapped = request(&s, Command::Inspect(Inspect::Listing(0)))
+        .view
+        .unwrap();
+    assert!(unmapped.listing_runtime.is_none());
+    assert_eq!(unmapped.runtime.as_ref().unwrap().address, pc);
     let named = request(
         &s,
         Command::Inspect(Inspect::BreakSymbol("inspect_here".into())),
@@ -87,7 +101,7 @@ fn native_windows_session() {
     );
     assert!(v.frames.len() >= 2, "{:?}", v.frames);
     assert_eq!(v.breakpoints[0].hits, 1);
-    assert!(s.output().contains("fixture output"));
+    assert_eq!(s.output(), "fixture output");
     let frame = request(&s, Command::Inspect(Inspect::Frame(1)))
         .view
         .unwrap();
@@ -201,4 +215,132 @@ mod live_tools;
 #[ignore = "requires local debugger fixture"]
 fn preview_and_watch_live_edits() {
     live_tools::check(&launch(None));
+}
+
+fn fixture_point(s: &LiveSession) -> u64 {
+    let point = request(
+        s,
+        Command::Inspect(Inspect::BreakSymbol("inspect_here".into())),
+    )
+    .view
+    .unwrap();
+    let bp = &point.breakpoints[0];
+    request(s, Command::Inspect(Inspect::Remove(bp.id)));
+    bp.address.unwrap()
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn software_rules_and_relaunch() {
+    let s = launch(None);
+    let address = fixture_point(&s);
+    let advanced = |kind| Inspect::Advanced {
+        address,
+        kind,
+        condition: Some(("rcx".into(), 41)),
+        ignore: 0,
+        once: false,
+        log: false,
+    };
+    let unsupported = request(&s, Command::Inspect(advanced(BreakKind::Hardware)))
+        .view
+        .unwrap();
+    assert!(unsupported.breakpoints.is_empty() && !unsupported.warnings.is_empty());
+    let set = request(&s, Command::Inspect(advanced(BreakKind::Software)))
+        .view
+        .unwrap();
+    let rule = set.breakpoints[0].rule.as_ref().unwrap();
+    // The worker calls inspect_here(40) and then inspect_here(41).
+    let hit = request(&s, Command::Resume);
+    assert_eq!(hit.message, "Breakpoint #1");
+    let hit = hit.view.unwrap();
+    assert_eq!(hit.breakpoints[0].hits, 1);
+    assert!(
+        hit.registers
+            .iter()
+            .any(|r| r.name == "rcx" && r.value == "0x0000000000000029")
+    );
+    assert_eq!(
+        request(&s, Command::Resume).message,
+        "Exited with status 42"
+    );
+    let next = s.relaunch().unwrap();
+    let entry = wait(&next).view.unwrap();
+    assert_eq!(entry.breakpoints[0].hits, 0);
+    assert_eq!(entry.breakpoints[0].rule.as_ref(), Some(rule));
+    assert_eq!(
+        request(&next, Command::Resume).view.unwrap().breakpoints[0].hits,
+        1
+    );
+    assert_eq!(request(&next, Command::Terminate).message, "Terminated");
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn skip_and_one_shot_logpoints() {
+    for log in [false, true] {
+        let s = launch(None);
+        let address = fixture_point(&s);
+        request(
+            &s,
+            Command::Inspect(Inspect::Advanced {
+                address,
+                kind: BreakKind::Software,
+                condition: None,
+                ignore: u32::from(!log),
+                once: true,
+                log,
+            }),
+        );
+        if !log {
+            let hit = request(&s, Command::Resume);
+            assert_eq!(hit.message, "Breakpoint #1");
+            let view = hit.view.unwrap();
+            assert!(view.breakpoints.is_empty());
+            let rcx = view.registers.iter().find(|r| r.name == "rcx").unwrap();
+            assert_eq!(rcx.value, "0x0000000000000029");
+        }
+        assert_eq!(
+            request(&s, Command::Resume).message,
+            "Exited with status 42"
+        );
+        assert_eq!(s.output().matches("Logpoint #").count(), usize::from(log));
+        let next = s.relaunch().unwrap();
+        assert!(wait(&next).view.unwrap().breakpoints.is_empty());
+        assert_eq!(request(&next, Command::Terminate).message, "Terminated");
+    }
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn run_to_cursor_interruption_and_failed_resume() {
+    let s = launch(None);
+    let address = fixture_point(&s);
+    let listing = request(&s, Command::Inspect(Inspect::Listing(address)))
+        .view
+        .unwrap();
+    let next = listing.listing[1].address;
+    request(&s, Command::Inspect(Inspect::BreakAt(address)));
+    let preview = request(
+        &s,
+        Command::Inspect(Inspect::Preview(Edit::Register("rax".into(), 42))),
+    )
+    .view
+    .unwrap();
+    assert!(preview.tools.preview.is_some());
+    let duplicate = request(&s, Command::RunTo(address)).view.unwrap();
+    assert!(!duplicate.warnings.is_empty());
+    assert!(duplicate.tools.preview.is_none());
+    assert_eq!(request(&s, Command::RunTo(next)).message, "Breakpoint #1");
+    // The interrupted temporary destination must not survive a plain resume.
+    let again = request(&s, Command::Resume);
+    assert_eq!(again.message, "Breakpoint #1");
+    assert_eq!(again.view.unwrap().breakpoints[0].hits, 2);
+    let reached = request(&s, Command::RunTo(next));
+    assert_eq!(reached.message, "Step complete");
+    assert_eq!(reached.view.unwrap().listing[0].address, next);
+    assert_eq!(
+        request(&s, Command::Resume).message,
+        "Exited with status 42"
+    );
 }

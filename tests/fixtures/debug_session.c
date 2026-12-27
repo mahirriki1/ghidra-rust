@@ -15,6 +15,11 @@ static __attribute__((noinline)) int inspect_here(int value) {
     return value + 1;
 }
 
+static __attribute__((noinline)) int watch_here(volatile unsigned char *byte) {
+    *byte = 7;
+    return *byte;
+}
+
 static void *worker(void *unused) {
     (void)unused;
     volatile int value = inspect_here(41);
@@ -23,6 +28,13 @@ static void *worker(void *unused) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "policies") == 0) {
+        volatile unsigned char byte = 0;
+        int value = inspect_here(41);
+        value = inspect_here(value);
+        value = inspect_here(value);
+        return watch_here(&byte) + value;
+    }
     if (argc == 2 && strcmp(argv[1], "threads") == 0) {
         pthread_t thread;
         if (pthread_create(&thread, NULL, worker, NULL)) return 4;

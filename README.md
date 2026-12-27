@@ -1,6 +1,6 @@
 # <img src="docs/images/ghidra-rust-logo.svg" width="40" height="40" alt="Ghidra Rust logo"> Ghidra Rust
 
-Ghidra Rust is an early-alpha desktop for static binary analysis. Open a
+Ghidra Rust is an early-alpha desktop for binary analysis. Open a
 program to browse its disassembly, control-flow graphs, and C-like pseudocode
 side by side. The native app uses a Ghidra-derived decompiler and runs without
 Java or Python.
@@ -35,7 +35,11 @@ On Linux and Windows x64, **Debug** opens an experimental local debugger.
 Launch a trusted executable by absolute path or attach to a permitted PID.
 The session toolbar stays available when you collapse the lower panel.
 Use **Live listing** to set breakpoints with `F9`, then inspect registers,
-memory, threads and stack frames at a stop. Open the same executable and enable
+memory, threads and stack frames at a stop. **Map** shows mapped regions.
+**Watches** evaluates bounded expressions. **Edits** previews register and
+private memory changes before applying them to the stopped process. Live
+changes can crash the target and have no undo. They are never saved to the
+binary or project. Open the same executable and enable
 **Follow RIP** to synchronize the listing, graph and mapped pseudocode.
 Targets run with your permissions. Linux uses GDB and Windows uses the native debug API.
 [Linux debugger](docs/linux.md#local-debugging) · [Windows debugger](docs/windows.md#local-debugging)
