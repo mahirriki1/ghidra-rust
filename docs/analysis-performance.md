@@ -5,6 +5,7 @@ Choose the workload that matches what you want to measure.
 | Question | Workload |
 | --- | --- |
 | How much time and memory do the Linux client and worker use? | [Linux worker baseline](#linux-worker-baseline) |
+| Did a new build get slower, use more memory or change results? | [Linux regression checks](analysis-regressions.md) |
 | How do discovery and decompilation results compare with Ghidra? | [Differential benchmark](#differential-comparison-with-ghidra) |
 | Where does the Windows desktop spend time? | [Windows desktop sampler](#native-windows-phase-tracing-and-desktop-sampling) |
 | How much does revisiting a function cost? | [Function result store](#per-function-store-measurements) |
@@ -19,10 +20,13 @@ CARGO_BUILD_JOBS=2 cargo +1.98.1 test --release --locked \
   --test analysis_baseline -- --ignored --nocapture
 ```
 
-Reports are written under `target/analysis-baseline/`. Three fresh workers
-per fixture open generated x86-64 ELF and AArch64 ELF/PE/Mach-O inputs, run
-discovery, request a graph and decompilation, then shut down. The harness
+Reports are written under `target/analysis-baseline/`. By default, three
+rounds each visit all generated x86-64 ELF and AArch64 ELF/PE/Mach-O inputs.
+Each visit starts a fresh worker, opens the image, runs discovery, requests
+graphs and decompilations, checks cached visits and shuts down. The harness
 also checks that a second discovery after queue exhaustion does no work.
+Use [regression checks](analysis-regressions.md) to record a reference,
+choose a sampling mode and compare a new build automatically.
 
 ## Timing and memory scope
 

@@ -686,6 +686,7 @@ fn run_arm(
                     "leaked_descendants": measured.leaked_descendants,
                     "export_present": exported,
                     "memory": {"scope": "launched process and all observed descendants",
+                        "tree_source": sampler.source,
                         "sample_interval_ms": SAMPLE_INTERVAL.as_millis(),
                         "samples": sampler.samples, "max_gap_ms": ms(sampler.max_gap),
                         "collection_ms": ms(sampler.collection),
