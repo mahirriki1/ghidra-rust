@@ -478,6 +478,73 @@ Double-click a result or press Enter to open its location. Results can be
 **Partial** if a source is unavailable, loading, or over budget. Program-text
 results go **Stale** when the underlying text changes. Search again to refresh.
 
+## Data Type Manager
+
+With a binary or project open, choose **View → Data Type Manager** or press
+`Ctrl+T`. On macOS, use Command in place of Ctrl for the manager shortcuts.
+Filter the tree by name or kind. **Built-ins** shows the C spelling, size
+and alignment for the open binary. Select a category before using **New**
+to create a definition inside it. Change a category's parent to move its
+contents together.
+
+### Build a structure
+
+1. Click **+ Structure** and name it `Node`. Rename the first field to `tag`.
+   Click its type and select `uint8_t`.
+2. Click **+ Field**, name the field `next`, and use **+ Pointer**. In the type
+   picker, search for `self` and select `Node`. A structure can point to itself.
+   Embedding itself by value would make its size unbounded.
+3. Check the memory strip. On x86-64 ELF with natural packing, `next` starts at
+   `0x08`. Seven padding bytes separate it from `tag`, for a total of 16 bytes.
+   Change **Packing** to **Pack 1** and the pointer moves to `0x01`, for a
+   total of 9 bytes. Click a segment to select its field. On a union, repeated
+   clicks cycle through members covering that position.
+4. Choose **Apply** or press `Ctrl+Enter`. Close the manager and save the project
+   with `Ctrl+S` to keep the definition across sessions.
+
+**Natural** uses the program's ABI. **Pack** limits member alignment and
+**GNU packed** is available on supported ABIs. **Manual** copies a valid
+layout's offsets, bit positions, size and alignment. Edit **Size** and
+**Offset** by entering decimal or `0x` hexadecimal values. The same formats
+work for array counts, bit widths and starting bits.
+**Sort offsets** orders manual structure fields by byte and bit position.
+Switching back to a computed layout recalculates offsets and size. **Bits**
+sets an integer bitfield's width. The bit position counts from the least
+significant bit. Only an unnamed computed bitfield may have width zero.
+
+### Connect types and review changes
+
+- Use the type picker for built-ins, nested project types and forward
+  declarations. Each **+ Pointer** or **+ Array** wraps the current type.
+  An array count of zero denotes a flexible member at the end of a structure.
+  Select a layer to edit its count or pointer width, or remove it.
+- **New** also creates unions, enums, typedefs, function signatures, opaque
+  types and categories. Define an opaque structure or union in place to
+  preserve references to its ID. **Uses** and **Used by** link directly
+  related project definitions, including pointers and function parameters.
+- **Apply** validates the draft and its dependents together. An invalid
+  layout leaves the project untouched. **Revert** discards a draft after
+  confirmation. Delete a type only after removing other definitions' references
+  to it. Delete a category only when it is empty.
+- **Undo** and **Redo** in the manager affect applied type changes across
+  the project. Annotation undo remains separate. Save the project as a
+  `.grproj` file. Exporting annotations as JSON does not save types.
+
+Project types currently describe layouts. Assigning them to decompiler
+variables, function parameters or memory locations is not yet supported.
+
+### Check the Windows x64 desktop
+
+With the [Windows test fixture](windows.md#desktop-check) open, use
+`Ctrl+T` and check the built-in table. For x64 PE, pointers are 8 bytes,
+`long` is 4 bytes and `wchar_t` is 2 bytes. Follow the `Node` example
+above. Apply the 16-byte natural layout, then apply **Pack 1** and confirm
+the size is 9 bytes. Use **Undo** and **Redo** to check both offsets.
+Reopen the packing menu and switch to **Manual**. Setting `next` to offset
+`0` should flag an overlap and disable **Apply**. Revert the draft, close
+the manager and save. Reopen the project and check that the packed
+`Node*` field is still at `0x01` and the listing selection still works.
+
 ## Project formats and saved analysis
 
 A `.grproj` file stores annotations, the known function inventory, selection,
@@ -495,15 +562,14 @@ reassigned. Older releases may reject these projects. Incompatible analysis
 caches are dropped while annotations and type definitions are retained.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
-back a failed edit. `undo_types` restores the preceding definitions. History
-is session-local and limited to 32 edits or 16 MiB of encoded snapshots.
+back a failed edit. `undo_types` and `redo_types` move through the same
+session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
 Changes clear saved pseudocode, mappings and semantic information while
 preserving graphs and discovery. A project can store up to 8 MiB of type
 definitions and categories. Layout validation uses the binary's architecture
 and container. x86-64 Mach-O lacks a supported type layout and can still be
 analyzed without custom types. Definitions stay in the project and are
-excluded from JSON annotation exports. The desktop preserves them but does
-not yet offer a type editor or apply them to decompilation.
+excluded from JSON annotation exports.
 
 The saved Listing address reopens in its known function or lands on its
 Program row when possible. Reopening labels results **Saved analysis**.

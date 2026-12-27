@@ -397,6 +397,16 @@ impl TypeRecord {
         }
     }
 
+    /// Does this validated record refer directly to a user type, including
+    /// through field pointers, arrays and nested function signatures?
+    pub(crate) fn refers_to(&self, id: TypeId) -> bool {
+        let mut found = false;
+        for_each_ref(&self.kind, &mut |reference| {
+            found |= reference == TypeRef::User(id)
+        });
+        found
+    }
+
     /// The name conflict handling compares: the original name of a
     /// generated alias, otherwise the displayed name.
     pub fn logical_name(&self) -> &str {
@@ -483,8 +493,19 @@ impl TypeStore {
         self.records.get(&id)
     }
 
+    /// The identity a successful insert would receive on this snapshot.
+    /// A draft may refer to it through a pointer before inserting itself.
+    pub fn next_type_id(&self) -> TypeId {
+        TypeId(self.next_id)
+    }
+
     pub fn records(&self) -> impl Iterator<Item = &TypeRecord> {
         self.records.values()
+    }
+
+    /// The root is implicit and has no category record.
+    pub fn category(&self, id: CategoryId) -> Option<&Category> {
+        self.categories.get(&id)
     }
 
     pub fn categories(&self) -> impl Iterator<Item = &Category> {
@@ -507,21 +528,8 @@ impl TypeStore {
                 "A program can have at most {MAX_CATEGORIES} categories"
             ));
         }
-        check_category_name(name)?;
-        if self
-            .category_depth(parent)
-            .is_none_or(|d| d >= MAX_CATEGORY_DEPTH)
-        {
-            return Err("Unknown parent category or categories nested too deeply".into());
-        }
-        if self
-            .categories
-            .values()
-            .any(|c| c.parent == parent && c.name == name)
-        {
-            return Err(format!("Category {name} already exists"));
-        }
         let id = CategoryId(self.next_category);
+        self.check_category_placement(id, parent, name)?;
         self.next_category = self
             .next_category
             .checked_add(1)
@@ -535,6 +543,28 @@ impl TypeStore {
             },
         );
         Ok(id)
+    }
+
+    fn check_category_placement(
+        &self,
+        id: CategoryId,
+        parent: CategoryId,
+        name: &str,
+    ) -> Result<(), String> {
+        check_category_name(name)?;
+        if self
+            .category_depth(parent)
+            .is_none_or(|d| d >= MAX_CATEGORY_DEPTH)
+        {
+            return Err("Unknown parent category or categories nested too deeply".into());
+        }
+        if self
+            .categories()
+            .any(|c| c.id != id && c.parent == parent && c.name == name)
+        {
+            return Err(format!("Category {name} already exists"));
+        }
+        Ok(())
     }
 
     /// Depth of a category below the root (root = 0); `None` if unknown or
@@ -1108,7 +1138,7 @@ fn walk_ty(ty: &Ty, f: &mut dyn FnMut(&Ty)) {
 
 /// Every record reference a record holds, in field order: every type edge,
 /// including pointers, aliases and nested function shapes.
-fn for_each_ref(kind: &Kind, f: &mut dyn FnMut(TypeRef)) {
+pub(crate) fn for_each_ref(kind: &Kind, f: &mut dyn FnMut(TypeRef)) {
     for_each_ty(kind, &mut |ty| {
         walk_ty(ty, &mut |t| {
             if let Ty::Ref(r) = t {

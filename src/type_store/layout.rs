@@ -1084,7 +1084,7 @@ pub(super) fn pack_union(
 
 /// Alignment of a composite whose packing is disabled (Ghidra's
 /// non-packed alignment).
-pub(super) fn unpacked_alignment(alignment: Alignment, org: &DataOrganization) -> u32 {
+pub(crate) fn unpacked_alignment(alignment: Alignment, org: &DataOrganization) -> u32 {
     minimum_alignment(alignment, org).map_or(1, |a| a as u32)
 }
 

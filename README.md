@@ -69,6 +69,7 @@ See the architecture guide for exclusions and platform validation.
 | `S` / `Ctrl+F` | Search memory / loaded program text |
 | `L` / `;` | Rename / edit a comment |
 | `Alt+Left` / `Alt+Right` | Go back / forward |
+| `Ctrl+T` | Open the Data Type Manager |
 | `Ctrl+S` | Save a project |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
@@ -77,8 +78,14 @@ inspection, and editing. [Desktop workflows](docs/analysis.md#desktop-workflows)
 
 ## Projects
 
-A `.grproj` project stores annotations and selected analysis results. It
-includes the binary by default. For an external-binary project, select the
+Use **View → Data Type Manager** to create structures, unions, enums,
+typedefs, function types and forward declarations. Inspect field offsets,
+alignment and padding for the open binary, then **Apply** and save the
+project. Custom definitions do not yet change pseudocode.
+[Editing data types](docs/analysis.md#data-type-manager)
+
+A `.grproj` project stores annotations, types and selected analysis results.
+It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**
 until recomputed. Open projects only from trusted sources because SQLite
 parses them in the desktop process. [Projects](docs/analysis.md#project-formats-and-saved-analysis)

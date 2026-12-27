@@ -112,6 +112,7 @@ mod managed_upgrade;
 mod program_cursor;
 mod program_listing;
 mod project_restore;
+mod type_manager;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -170,6 +171,7 @@ enum Shortcut {
     Forward,
     PreviousFunction,
     NextFunction,
+    Types,
     Save,
     Undo,
     Xrefs,
@@ -228,6 +230,7 @@ fn shortcut(event: &egui::Event) -> Option<Shortcut> {
     if (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift {
         return match key {
             egui::Key::S => Some(Shortcut::Save),
+            egui::Key::T => Some(Shortcut::Types),
             egui::Key::Z => Some(Shortcut::Undo),
             egui::Key::F => Some(Shortcut::SearchText),
             _ => None,
@@ -897,6 +900,7 @@ pub struct DesktopApp {
     binary_protection: Option<BinaryProtection>,
     session: Option<Session>,
     types: crate::type_store::history::ProjectTypes,
+    type_manager: Option<Box<type_manager::Manager>>,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
     project_binary: Option<EmbeddedBinary>,
@@ -1120,6 +1124,7 @@ impl DesktopApp {
             binary_protection: None,
             session: None,
             types: Default::default(),
+            type_manager: None,
             session_path: None,
             project_path: None,
             project_binary: None,
@@ -1388,6 +1393,7 @@ impl DesktopApp {
     }
 
     fn clear_views(&mut self) {
+        self.type_manager = None;
         self.signature_editor = None;
         self.signature_error = None;
         self.signature_unapplied.clear();
@@ -5372,7 +5378,8 @@ impl DesktopApp {
             } if generation == self.generation => match result {
                 Ok(Some(path)) => {
                     self.session_path = Some(path);
-                    if self.project_path.is_none() {
+                    // A JSON sidecar cannot persist project types.
+                    if self.project_path.is_none() && self.types.pristine() {
                         self.saved_revision = revision;
                     }
                     self.status = "Annotations exported (JSON)".into();
@@ -5457,7 +5464,7 @@ impl DesktopApp {
                         self.session_path = Some(path);
                         self.undo.clear();
                         self.revision = self.revision.wrapping_add(1);
-                        if self.project_path.is_none() {
+                        if self.project_path.is_none() && self.types.pristine() {
                             self.saved_revision = self.revision;
                         }
                         self.editor_address = None;
@@ -5525,8 +5532,8 @@ impl DesktopApp {
         }
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
-            ui.heading("Unsaved annotations");
-            ui.label("Save your annotation changes before continuing?");
+            ui.heading("Unsaved project changes");
+            ui.label("Save your project before continuing?");
             ui.horizontal(|ui| {
                 if ui.button("Save and continue").clicked() {
                     choice = Some(0);
@@ -6534,6 +6541,7 @@ impl DesktopApp {
             Some(Shortcut::PreviousFunction) => self.step_function(false, context),
             Some(Shortcut::NextFunction) => self.step_function(true, context),
             Some(Shortcut::Save) => self.save_project(false, context),
+            Some(Shortcut::Types) => self.begin_type_manager(),
             Some(Shortcut::Undo) => self.undo(context),
             Some(Shortcut::Xrefs) => self.show_selection_xrefs(),
             Some(Shortcut::SearchMemory) => self.open_search_dialog(DialogKind::Memory),
@@ -6794,6 +6802,7 @@ impl DesktopApp {
                     }
                 }
                 ui.separator();
+                self.type_manager_menu(ui);
                 ui.checkbox(&mut self.annotations_open, "Annotations");
                 #[cfg(feature = "test-hooks")]
                 ui.checkbox(&mut self.debugger.open, "Debugger simulator");
@@ -10302,7 +10311,7 @@ impl DesktopApp {
                     .first()
                     .map(|file| file.path().to_owned())
             })
-            .filter(|_| !self.updater.installing())
+            .filter(|_| !self.updater.installing() && self.type_manager.is_none())
         {
             self.request_intent(Intent::OpenPath(path), &context);
         }
@@ -10323,11 +10332,14 @@ impl DesktopApp {
             self.quit_confirmed = true;
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.updater.installing() && context.input(|input| input.viewport().close_requested()) {
+        if (self.updater.installing() || self.type_manager.is_some())
+            && context.input(|input| input.viewport().close_requested())
+        {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         if context.input(|input| input.viewport().close_requested())
             && !self.updater.installing()
+            && self.type_manager.is_none()
             && self.dirty()
             && !self.quit_confirmed
         {
@@ -10414,6 +10426,7 @@ impl DesktopApp {
         self.browser_dialog(&context);
         self.search_dialog_window(&context);
         self.signature_window(&context);
+        self.type_manager_window(&context);
         if self.intent.is_none()
             && self.after_save.is_none()
             && self.file_job.is_none()

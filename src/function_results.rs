@@ -60,6 +60,7 @@ pub enum Invalidation {
     Inventory = 4,
     Signatures = 5,
     Closed = 6,
+    Types = 7,
 }
 
 /// Digest of one function's complete ordered local-name overrides, including
@@ -473,6 +474,12 @@ impl FunctionResults {
         crate::performance::event("function_result_invalidation", reason as u64);
         self.store.invalidate_decompilation(address);
         self.bump_refresh(address);
+    }
+
+    /// A project type can be referenced by any function. Its graph is independent.
+    pub(crate) fn types_changed(&mut self) {
+        self.store.invalidate_decompilations();
+        self.inputs_changed(Invalidation::Types);
     }
 
     fn bump_refresh(&mut self, _address: u64) {

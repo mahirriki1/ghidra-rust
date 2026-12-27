@@ -14,6 +14,7 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Toggle Listing / Graph"),
     ("Alt+Left / Right", "Back / forward"),
     ("Ctrl+Up / Down", "Previous / next function"),
+    (TYPE_KEYS, "Data Type Manager"),
     (SAVE_KEYS, "Save project"),
     (UNDO_KEYS, "Undo annotation"),
     ("Up / Down", "Listing: previous / next row"),
@@ -24,9 +25,13 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 #[cfg(target_os = "macos")]
-const SAVE_KEYS: &str = "Cmd+S";
+pub(crate) const TYPE_KEYS: &str = "Cmd+T";
 #[cfg(not(target_os = "macos"))]
-const SAVE_KEYS: &str = "Ctrl+S";
+pub(crate) const TYPE_KEYS: &str = "Ctrl+T";
+#[cfg(target_os = "macos")]
+pub(crate) const SAVE_KEYS: &str = "Cmd+S";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SAVE_KEYS: &str = "Ctrl+S";
 #[cfg(target_os = "macos")]
 pub(crate) const FIND_KEYS: &str = "Cmd+F";
 #[cfg(not(target_os = "macos"))]

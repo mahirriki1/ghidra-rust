@@ -324,7 +324,7 @@ pub(crate) fn validate_macho_legacy(
     Ok(())
 }
 
-fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
+pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     let format = match info.format.as_str() {
         "ELF" => object::BinaryFormat::Elf,
         "PE" => object::BinaryFormat::Pe,
@@ -350,6 +350,14 @@ impl ProjectData {
 
     pub fn undo_types(&mut self) -> Result<bool, String> {
         if !self.types.undo(type_abi(&self.info)?)? {
+            return Ok(false);
+        }
+        self.clear_type_dependent_results();
+        Ok(true)
+    }
+
+    pub fn redo_types(&mut self) -> Result<bool, String> {
+        if !self.types.redo(type_abi(&self.info)?)? {
             return Ok(false);
         }
         self.clear_type_dependent_results();
@@ -1806,6 +1814,7 @@ mod tests {
                 data.types.store().content_hashes().unwrap()
             );
             assert!(!loaded.data.undo_types().unwrap());
+            assert!(!loaded.data.redo_types().unwrap());
             assert_eq!(
                 loaded.data.session.annotations[&0x1000].comment,
                 "saved note"
@@ -1813,6 +1822,11 @@ mod tests {
         }
         assert!(data.undo_types().unwrap());
         assert_eq!(data.types.store().get(id).unwrap().name, "Coord");
+        data.decompiled = snapshot.decompiled.clone();
+        assert!(data.redo_types().unwrap());
+        assert_eq!(data.types.store().get(id).unwrap().name, "Position");
+        assert!(data.decompiled.is_none() && data.view.is_some());
+        assert!(data.undo_types().unwrap());
         assert!(data.undo_types().unwrap());
         assert!(data.types.store().is_empty());
         data.save(&path, &protection, true).unwrap();
