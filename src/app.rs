@@ -10451,10 +10451,27 @@ impl eframe::App for DesktopApp {
             !self.decompiled().is_empty(),
         );
         frame.finish(0);
+        #[cfg(all(
+            feature = "capture",
+            feature = "performance",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        if desktop_benchmark::tick(self, ui.ctx(), _frame) {
+            return;
+        }
         #[cfg(feature = "capture")]
         self.capture_tick(ui.ctx());
     }
 }
+
+#[cfg(all(
+    feature = "capture",
+    feature = "performance",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod desktop_benchmark;
 
 #[cfg(feature = "capture")]
 impl DesktopApp {

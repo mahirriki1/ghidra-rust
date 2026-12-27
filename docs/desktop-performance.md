@@ -1,0 +1,144 @@
+# Native Linux desktop benchmarks
+
+Use the [desktop runner](../scripts/benchmark-desktop.py) to time the native
+application from process launch through a verified project reopen. The
+[worker baseline](analysis-regressions.md) measures analysis requests and
+process-tree memory separately.
+
+## Record and check
+
+Use a quiet Linux x86-64 host with an X11 display, OpenGL, bubblewrap, working
+unprivileged user namespaces, GCC, GNU nm, Python 3 and Rust 1.98.1 via rustup.
+Use the same display, compositor, refresh rate, power profile, compiler and
+build settings each time. Keep the benchmark window visible and untouched.
+A dedicated display is best. In containers use an init that reaps children.
+
+From the repository root, record a reference on a clean revision.
+
+```sh
+python3 -I -B scripts/benchmark-desktop.py --repeats 9
+```
+
+The runner builds the locked release binary with `capture,performance` and
+uses a private project directory, XDG data/config locations and graphics
+cache. It selects X11 for the child process. Build artifacts go under
+`target/desktop-baseline/build` unless you set `CARGO_TARGET_DIR`. Use a
+dedicated target directory for this instrumented build. The desktop scenario
+is disabled in ordinary builds. No workflow runs it in CI.
+
+Each suite writes a new `target/desktop-baseline/desktop-*.json`. Save the
+exact printed path. On the candidate revision, supply that file to measure
+and check the new build. The runner inherits the reference's round count.
+
+```sh
+python3 -I -B scripts/benchmark-desktop.py --baseline /absolute/path/to/reference.json
+```
+
+For an offline check, supply both reports. This mode needs only Python and
+the repository scripts. Omit `--format json` to print the table.
+
+```sh
+python3 -I -B scripts/benchmark-desktop.py --compare reference.json candidate.json --format json
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Recorded or passed. Check for noise warnings and missed targets. |
+| 1 | Sustained regression or changed result evidence |
+| 2 | Invalid measurement, failed workflow, unstable reference or incompatible reports |
+
+The default is three rounds. Use one for a smoke test and at least nine for
+decisions. Comparisons require 3–20 rounds. A comparison failure leaves
+the candidate report available. No report is promoted automatically.
+
+## Workload
+
+One uncounted launch warms a private graphics cache. Each round launches a
+fresh desktop on each of two GCC-built inputs in order. The first uses
+[sample.c](../tests/fixtures/sample.c). The second adds 1,024 functions and
+2 MiB of mapped read-only data. The generated files are analyzed as data.
+
+1. Launch the application with the fixture path. Dismiss the first-open
+   analysis prompt. Wait for the selected instruction of `main` to be fully
+   visible in the Program listing and for pseudocode to be available.
+2. Navigate to `branch_loop`. Start the default string and function analysis
+   and alternate between two mapped instructions over 60 requested frames.
+3. After analysis settles, search loaded function names for `branch_loop`.
+   Then search memory for `D9 6E A5 ?? B7 C8`. Require complete results,
+   the exact function and both six-byte matches at the marker offsets from
+   the compiled fixture.
+4. Save a new embedded project at a mapped instruction. Close the binary,
+   verify the old client and view are gone, then open the project in the same
+   desktop with a fresh worker. Require a visible instruction at the exact
+   selection, saved graph and pseudocode, and the original binary SHA-256.
+   Recomputing the displayed graph or decompilation during reopen fails.
+5. Compare the saved and restored function inventory, graph, pseudocode,
+   mappings, semantics, strings, discovery statuses and reference evidence.
+   Reports retain hashes, counts and timing data. Temporary projects,
+   traces and fixture binaries are removed when the run ends.
+
+## Reading the results
+
+Times are elapsed milliseconds. The runner uses the Linux monotonic clock
+before process creation and at the end of the first non-discarded desktop
+UI pass. The remaining phases use the existing application trace. A missing,
+dropped, panicking, mixed-process or truncated trace fails the run.
+
+| Field | Scope |
+| --- | --- |
+| `startup_ms` | Launch to first UI pass, including native initialization and initial open scheduling |
+| `listing_ms`, `first_code_ms` | Launch to the first usable listing and the first pass with both listing and pseudocode |
+| `initial_open_ms` | Initial worker Open dispatch through desktop reply adoption |
+| `analysis_ms` | Start of the active frame sequence through adoption of automatic discovery, including strings |
+| `text_ms`, `memory_ms` | Submission to a desktop pass with complete results, including scheduling and adoption |
+| `save_ms`, `project_bytes` | Save request to completion on the desktop, and embedded project size |
+| `reopen_ms` | Project open request to a pass with the restored selection, listing and pseudocode |
+| `reopen_before_open_ms` | Time before sending Open, including file work, scheduling and worker startup |
+| `reopen_open_ms` | Open dispatch through desktop reply adoption |
+| `reopen_after_open_ms` | Remaining time through the restored UI pass |
+| `frame_ui_p95_ms` | Per-run nearest-rank p95 wall time inside the app UI callback, summing extra layout passes |
+| `frame_interval_p95_ms` | Per-run p95 gap between consecutive completed active UI passes, including rendering and scheduling between them |
+
+Open times overlap other metrics. The three reopen components sum to
+`reopen_ms`. Search timings exclude typing and opening the dialog.
+`frames_us` stores 60 pairs of interval and UI duration in microseconds.
+The comparison uses the median of each run's p95. It also reports the
+pooled p95 for intervals that started with analysis active. Their number
+varies by machine and load. This subset is diagnostic only. Idle time and
+delayed repaints outside the active sequence do not count.
+
+Frame intervals do not measure physical display presentation. A 16.67 ms
+budget is a guide to 60 Hz responsiveness. Software rendering can dominate
+the interval even when UI callbacks are short. Use comparable graphics
+hardware for interactive performance claims.
+
+## Regression rules
+
+The [worker comparison rule](analysis-regressions.md#what-the-checks-mean)
+also applies here. A median must exceed its allowance and at least 90% of
+candidate/reference pairs must be slower or larger. Otherwise an over-limit
+median produces a noise warning. The allowance is the largest of three
+reference median absolute deviations, the relative allowance and the floor.
+
+| Metric | Relative | Floor |
+| --- | ---: | ---: |
+| Startup | 15% | 15 ms |
+| Listing and first code | 15% | 25 ms |
+| Initial and reopened worker Open | 20% | 15 ms |
+| Automatic analysis | 20% | 25 ms |
+| Each search and project save | 20% | 10 ms |
+| Project reopen | 15% | 20 ms |
+| Project size | 10% | 16 KiB |
+| UI callback p95 | 25% | 1 ms |
+| Active frame interval p95 | 20% | 3 ms |
+
+A changed evidence hash, selection, search coverage or discovery status
+fails even one round. Matching partial discovery can pass. Check accuracy
+with the [differential corpus](analysis-performance.md#differential-comparison-with-ghidra).
+The runner rejects incompatible fixtures, rounds, engine, renderer, viewport,
+toolchain, recorded build flags, CPU, kernel and measurement code. It cannot
+detect every host difference. Repeat a flagged pair in reverse order.
+
+The table separately flags the proposed targets of 500 ms startup, 250 ms
+to listing, 100 ms per search, 1 s project reopen and 1/60 s active frame
+interval p95. These targets are advisory. A stable workload can miss them.
