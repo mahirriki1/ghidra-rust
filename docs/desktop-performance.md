@@ -203,3 +203,98 @@ The table separately flags the proposed targets of 500 ms startup, 250 ms
 to listing, 16 ms cached navigation, 100 ms per search, 1 s project reopen,
 1/60 s active frame interval p95 and 1% idle CPU. These targets are advisory.
 A stable workload can miss them.
+
+## Linux repeatability check on 2026-12-27
+
+Four suites used the same clean release build at `f3f6923d491c` on a
+shared Linux 6.18.64 x86-64 AMD EPYC 9V74 host with four logical CPUs
+available, Rust 1.98.1 and GCC 14.2.0. A private X11 display used a
+1364 × 920 viewport at scale 1 with Mesa 25.0.7 llvmpipe and two rendering
+threads. Each suite had one warm-up and 15 measured rounds per fixture.
+The order was resources, latency, latency, resources.
+
+All 120 measured launches produced matching evidence for each fixture,
+including both search results and the saved and restored function. The
+sample had 14 known functions and the expanded input had 1,038. Discovery
+reported partial results on both. The 38 regression checks passed with
+one noise warning for peak summed RSS on the expanded fixture.
+These results measure repeatability on this host. A speed comparison with
+Ghidra requires matched inputs, settings and analysis quality.
+
+### Latency
+
+Each cell shows the **reference / repeat** medians in milliseconds unless
+marked. The two latency suites contributed 60 launches.
+
+| Measurement | Sample | Expanded |
+| --- | ---: | ---: |
+| First UI pass | 104.04 / 97.51 | 84.90 / 109.15 |
+| First visible listing | 342.35 / 403.72 | 361.08 / 462.16 |
+| Listing and first pseudocode | 373.56 / 441.82 | 394.45 / 516.84 |
+| Initial worker Open | 146.16 / 165.84 | 156.89 / 221.54 |
+| Cached navigation to visible result | 16.89 / 18.02 | 16.45 / 17.07 |
+| Lookup and adoption (µs) | 13.00 / 10.00 | 12.00 / 13.00 |
+| Automatic analysis | 407.15 / 396.73 | 3426.86 / 3525.86 |
+| Function name search | 42.21 / 46.09 | 43.81 / 44.31 |
+| Memory search | 27.33 / 30.70 | 54.48 / 57.80 |
+| Save embedded project | 18.58 / 28.86 | 59.11 / 67.03 |
+| Reopen to restored view | 245.97 / 246.38 | 273.29 / 273.34 |
+| Worker Open during reopen | 189.97 / 182.75 | 198.03 / 181.13 |
+| Project size (KiB) | 60.00 / 60.00 | 2288.00 / 2288.00 |
+| UI callback p95 | 1.72 / 1.97 | 1.70 / 1.87 |
+| Active frame interval p95 | 21.58 / 23.08 | 19.39 / 20.56 |
+
+All 60 launches met the startup and project reopen goals. All 60 missed
+the first listing goal. Dividing worker Open time by time to listing in
+each run gave median shares of 40–49% across the fixtures and suites.
+The expanded listing median rose 28%. Its repeat median of 462.16 ms
+remained below the 524.78 ms limit, and only 80.9% of run pairs were
+slower. A pass can still leave a large gap to the usability goal.
+
+Both search medians stayed under 100 ms. Two name searches and two
+memory searches reached or exceeded 100 ms. Of 60 cached navigations,
+43 took at least 16 ms to reach a visible result. The lookup itself
+took microseconds.
+
+Of 3,600 active intervals, 2,461 started during analysis. Across the
+whole sequence, 1,011 exceeded the frame budget. The next measurements
+should separate worker processing, desktop reply adoption and rendering
+on a host with a hardware renderer.
+
+### Resources
+
+The other 60 launches contributed 5,065 process-tree snapshots.
+Values are **reference / repeat** medians in MiB unless marked.
+
+| Measurement | Sample | Expanded |
+| --- | ---: | ---: |
+| Peak summed RSS | 203.68 / 154.04 | 171.48 / 219.42 |
+| Peak summed PSS | 132.28 / 132.21 | 146.53 / 143.12 |
+| Idle PSS with project open | 131.23 / 131.28 | 141.91 / 142.05 |
+| Desktop PSS after close | 82.18 / 82.21 | 85.44 / 85.56 |
+| Idle CPU (% of one logical CPU) | 0.00 / 0.00 | 0.00 / 0.00 |
+| Mean time per snapshot (ms) | 19.63 / 17.18 | 19.81 / 17.63 |
+
+Each idle window included four processes. The CPU counters recorded no
+additional ticks at 100 Hz across 302.62 seconds of idle measurement.
+For the expanded fixture, median peak RSS rose by 28.0% but only 119 of
+225 pairs were higher (52.9%). This triggered a noise warning.
+
+The number of runs peaking with five processes went from seven to eight,
+moving the median between groups. For these runs, median peak RSS was
+220.98 / 220.77 MiB. With four processes the figures were 169.27 / 166.96
+MiB. Both groups had slightly lower medians in the repeat suite.
+
+### Why record process counts at the peak?
+
+An earlier pair at `5abac01cbb4a` used the same desktop executable.
+Expanded-input peak RSS rose from 171.38 to 220.82 MiB, a 28.9% increase.
+Only 147 of 225 pairs were higher (65.3%), so the check reported noise.
+Peak PSS moved from 144.49 to 144.59 MiB.
+
+Nine extra expanded runs recorded process counts during sampling. Eight
+peaked with four processes at 163–172 MiB RSS. The other peak included a
+fifth process and reached 220.7 MiB RSS with 121.7 MiB PSS at that snapshot.
+This is consistent with shared pages being counted multiple times. Use
+paired RSS and PSS readings from the same snapshot when investigating
+this warning.
