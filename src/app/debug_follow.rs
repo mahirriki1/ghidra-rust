@@ -1,0 +1,404 @@
+//! A stop is a one-shot navigation request, never a permanent scroll lock.
+//! The debugger supervisor resolves runtime mappings. This side binds them to
+//! the retained static image and requires an exact engine instruction.
+use super::*;
+use crate::debugger::live::{RuntimePc, Status};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
+
+type Stamp = (u64, i64, i64, i64, i64);
+type Checked = Result<Stamp, &'static str>;
+fn verify(source: &BinaryProtection, pc: &RuntimePc, offset: u64, known: Option<Stamp>) -> Checked {
+    let file = source.retained_file();
+    #[cfg(unix)]
+    let stamp = || {
+        file.metadata()
+            .map(|m| {
+                (
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            })
+            .map_err(|_| "Cannot inspect retained image")
+    };
+    #[cfg(windows)]
+    let stamp = || {
+        use std::os::windows::fs::MetadataExt;
+        file.metadata()
+            .map(|m| {
+                (
+                    m.file_size(),
+                    m.last_write_time() as i64,
+                    m.creation_time() as i64,
+                    0,
+                    0,
+                )
+            })
+            .map_err(|_| "Cannot inspect retained image")
+    };
+    let before = stamp()?;
+    if known != Some(before) {
+        source
+            .verify_current_snapshot()
+            .map_err(|_| "Static image changed · reopen it")?;
+    }
+    let mut bytes = [0; 15];
+    let span = bytes
+        .get_mut(..pc.bytes.len())
+        .ok_or("Invalid live instruction")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        if file.seek_read(span, offset).ok() != Some(span.len()) {
+            return Err("Cannot verify instruction bytes");
+        }
+    }
+    #[cfg(unix)]
+    file.read_exact_at(span, offset)
+        .map_err(|_| "Cannot verify instruction bytes")?;
+    if before != stamp()? {
+        return Err("Image changed while checking");
+    }
+    if span != pc.bytes {
+        return Err("Modified runtime code · live listing only");
+    }
+    Ok(before)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    image: u64,
+    session: u64,
+    stop: u64,
+    thread: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cursor {
+    generation: u64,
+    selected: Option<u64>,
+    revision: u64,
+}
+
+struct Check {
+    key: Key,
+    cursor: Cursor,
+    receiver: Receiver<Checked>,
+}
+#[derive(Default)]
+pub(super) struct Follow {
+    binding: (u64, u64),
+    stamp: Option<Stamp>,
+    check: Option<Check>,
+    handled: Option<Key>,
+    pending: Option<(u64, u64, Cursor)>,
+    counted: Option<u64>,
+    pub(super) active: Option<(u64, u64)>,
+    pub(super) blocks: Arc<BTreeMap<(u64, u64), u32>>,
+}
+
+impl DesktopApp {
+    fn debug_cursor(&self) -> Cursor {
+        Cursor {
+            generation: self.selection_generation,
+            selected: self.selected,
+            revision: self.revision,
+        }
+    }
+
+    pub(super) fn follow_debug_stop(&mut self, ctx: &egui::Context) {
+        let binding = (self.generation, self.live_debugger.session_epoch);
+        if self.debug_follow.binding != binding {
+            self.live_debugger.recent.clear();
+            let check = self.debug_follow.check.take();
+            self.debug_follow = Follow {
+                binding,
+                check,
+                ..Default::default()
+            };
+        }
+        let Some(snapshot) = self.live_debugger.snapshot() else {
+            if self.debug_follow.handled.is_some()
+                || !self.debug_follow.blocks.is_empty()
+                || self.debug_follow.check.is_some()
+            {
+                self.debug_follow = Follow::default();
+            }
+            self.live_debugger.recent.clear();
+            return;
+        };
+        if snapshot.pending {
+            return;
+        }
+        let Some(view) = snapshot
+            .view
+            .filter(|_| matches!(snapshot.status, Status::Paused(_)))
+        else {
+            self.debug_follow.active = None;
+            self.debug_follow.pending = None;
+            self.debug_follow.handled = None;
+            self.live_debugger.mapping.clear();
+            return;
+        };
+        let key = Key {
+            image: self.generation,
+            session: binding.1,
+            stop: view.stop_number,
+            thread: view.thread,
+        };
+        if self.debug_follow.handled != Some(key) {
+            self.debug_follow.active = None;
+            self.debug_follow.pending = None;
+        }
+        if self.live_debugger.manual || view.frame != 0 {
+            self.debug_follow.handled = None;
+            self.debug_follow.pending = None;
+            self.debug_follow.active = None;
+            self.live_debugger.mapping = if view.frame != 0 {
+                "Select frame 0 to follow RIP"
+            } else {
+                "Manual navigation"
+            }
+            .into();
+            return;
+        }
+        if self.navigation_shortcuts_blocked(ctx) {
+            return;
+        }
+        let Some(runtime) = view.runtime.as_ref() else {
+            self.live_debugger.mapping = "No executable file mapping for RIP".into();
+            return;
+        };
+        if self.debug_follow.handled == Some(key) {
+            if let Some((owner, pc, cursor)) = self.debug_follow.pending {
+                if cursor != self.debug_cursor() {
+                    self.debug_follow.pending = None;
+                    self.live_debugger.mapping = "Follow cancelled by navigation or edit".into();
+                } else if self.view().is_some_and(|v| v.address == owner) {
+                    self.debug_follow.pending = None;
+                    self.select_live_pc(owner, pc, runtime, key.stop);
+                }
+            }
+            return;
+        }
+        let (Some(info), Some(source)) = (&self.info, &self.binary_protection) else {
+            self.live_debugger.mapping = "Open the same binary for static navigation".into();
+            return;
+        };
+        if source.file_identity() != runtime.identity || source.ensure_bound(&info.sha256).is_err()
+        {
+            self.live_debugger.mapping = "RIP is outside the open image".into();
+            self.debug_follow.handled = Some(key);
+            return;
+        }
+        let Some(pc) = runtime.static_address(info) else {
+            self.live_debugger.mapping = "No unique executable static mapping".into();
+            self.debug_follow.handled = Some(key);
+            return;
+        };
+        if let Some(check) = &self.debug_follow.check {
+            let result = match check.receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Image check interrupted"),
+                Ok(result) => result,
+            };
+            let check = self.debug_follow.check.take().unwrap();
+            if check.key != key {
+                ctx.request_repaint();
+                return;
+            }
+            self.debug_follow.handled = Some(key);
+            if check.cursor != self.debug_cursor() {
+                self.live_debugger.mapping = "Follow cancelled by navigation or edit".into();
+                return;
+            }
+            match result {
+                Ok(stamp) => self.debug_follow.stamp = Some(stamp),
+                Err(reason) => {
+                    self.live_debugger.mapping = reason.into();
+                    return;
+                }
+            }
+        } else {
+            let (tx, receiver) = std::sync::mpsc::sync_channel(1);
+            let source = source.clone();
+            #[cfg(unix)]
+            let offset = runtime.offset;
+            #[cfg(windows)]
+            let Some((_, offset)) = runtime.resolve(info) else {
+                return;
+            };
+            let runtime = runtime.clone();
+            let stamp = self.debug_follow.stamp;
+            let wake = ctx.clone();
+            if std::thread::Builder::new()
+                .name("verify-live-pc".into())
+                .spawn(move || {
+                    let _ = tx.send(verify(&source, &runtime, offset, stamp));
+                    wake.request_repaint();
+                })
+                .is_err()
+            {
+                self.debug_follow.handled = Some(key);
+                self.live_debugger.mapping = "Cannot start image check".into();
+                return;
+            }
+            self.debug_follow.check = Some(Check {
+                key,
+                cursor: self.debug_cursor(),
+                receiver,
+            });
+            self.live_debugger.mapping = "Checking image…".into();
+            return;
+        }
+        // A symbol displacement is only a candidate for loading a graph.
+        // It never creates an instruction, a function or a pseudocode link.
+        let owner = function_at(&info.functions, pc)
+            .map(|f| f.address)
+            .or_else(|| {
+                self.view()
+                    .filter(|_| self.listing().contains(pc))
+                    .map(|v| v.address)
+            })
+            .or_else(|| self.program.cache.owner_of(pc))
+            .or_else(|| {
+                pc.checked_sub(runtime.function_delta?)
+                    .and_then(|a| function_at(&info.functions, a))
+                    .map(|f| f.address)
+            });
+        let Some(owner) = owner else {
+            self.live_debugger.mapping = format!("Static {pc:#x} · no known function");
+            return;
+        };
+        if self.view().is_none_or(|v| v.address != owner) {
+            self.navigate_to(owner, None, false, ctx);
+            if self.view().is_none() {
+                self.live_debugger.mapping = format!("Loading static function {owner:#x}…");
+                self.debug_follow.pending = Some((owner, pc, self.debug_cursor()));
+                return;
+            }
+        }
+        self.select_live_pc(owner, pc, runtime, key.stop);
+    }
+
+    fn select_live_pc(&mut self, owner: u64, pc: u64, runtime: &RuntimePc, stop: u64) {
+        let listing = self.listing();
+        let Some(row) = listing.position(pc) else {
+            self.live_debugger.mapping = format!("Static {pc:#x} · no exact instruction");
+            return;
+        };
+        if listing.get(row).is_none_or(|i| i.bytes != runtime.bytes) {
+            self.live_debugger.mapping = "Instruction bytes differ · live listing only".into();
+            return;
+        }
+        self.program.cursor = None;
+        self.program.follow = None;
+        self.program.reveal = Some(program_listing::Reveal::Address(pc));
+        self.reference_focus = None;
+        self.select_instruction(pc);
+        self.pending_listing_scroll = Some(row);
+        if !matches!(self.tab, Tab::Graph | Tab::Listing) {
+            self.tab = Tab::Listing;
+        }
+        self.debug_follow.active = Some((owner, pc));
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.reveal_instruction(pc);
+            if self.debug_follow.counted != Some(stop)
+                && let Some(block) = canvas.block_for_instruction(pc)
+            {
+                let hits = Arc::make_mut(&mut self.debug_follow.blocks);
+                if hits.len() < 4096 || hits.contains_key(&(owner, block)) {
+                    let count = hits.entry((owner, block)).or_default();
+                    *count = count.saturating_add(1);
+                }
+                self.debug_follow.counted = Some(stop);
+                let recent = &mut self.live_debugger.recent;
+                if recent.len() >= 16 {
+                    recent.pop_front();
+                }
+                recent.push_back((stop, pc, block));
+            }
+        }
+        self.live_debugger.mapping = format!("Live {:#x} → static {pc:#x}", runtime.address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use sha2::{Digest, Sha256};
+    fn pc() -> RuntimePc {
+        RuntimePc {
+            identity: FileIdentity {
+                device: 3,
+                inode: 9,
+                inode_high: 0,
+            },
+            address: 0x7f001004,
+            #[cfg(unix)]
+            offset: 4,
+            #[cfg(windows)]
+            runtime_entry: 0x1004,
+            bytes: vec![0x90],
+            function_delta: Some(4),
+        }
+    }
+    #[test]
+    fn only_an_exact_unmodified_instruction_selects_pseudocode() {
+        let mut app = super::super::tests::semantic_app();
+        app.tab = Tab::Graph;
+        let history = app.history.clone();
+        let mut live = pc();
+        live.bytes[0] = 0xcc;
+        app.select_live_pc(0x1000, 0x1004, &live, 1);
+        assert!(app.debug_follow.active.is_none());
+        assert!(app.semantic.ranges.is_empty());
+        live.bytes[0] = 0x90;
+        app.select_live_pc(0x1000, 0x1003, &live, 1);
+        assert!(app.debug_follow.active.is_none());
+        app.select_live_pc(0x1000, 0x1004, &live, 1);
+        assert_eq!(app.selected, Some(0x1004));
+        assert_eq!(app.pending_listing_scroll, Some(1));
+        assert_eq!(app.semantic.ranges.len(), 1);
+        assert_eq!(app.tab, Tab::Graph);
+        app.select_live_pc(0x1000, 0x1004, &live, 1);
+        assert_eq!(app.debug_follow.blocks[&(0x1000, 0x1000)], 1);
+        app.select_live_pc(0x1000, 0x1000, &live, 2);
+        assert!(app.semantic.ranges.is_empty());
+        assert_eq!(app.history, history);
+        assert_eq!(app.debug_follow.blocks[&(0x1000, 0x1000)], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_offsets_changed_bytes_and_replaced_sources_do_not_link() {
+        let mut info = super::super::tests::keyboard_app().info.unwrap();
+        let mut live = pc();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("image");
+        let bytes = [0x90; 256];
+        std::fs::write(&path, bytes).unwrap();
+        let file = BinaryProtection::open(&path).unwrap();
+        info.source_identity = Some(file.file_identity());
+        info.sha256 = format!("{:x}", Sha256::digest(bytes));
+        let source = file.bind_snapshot(&info).unwrap();
+        assert_eq!(live.static_address(&info), None);
+        live.identity = source.file_identity();
+        assert_eq!(live.static_address(&info), Some(0x1004));
+        let stamp = verify(&source, &live, live.offset, None).unwrap();
+        live.bytes[0] = 0xcc;
+        assert!(verify(&source, &live, live.offset, Some(stamp)).is_err());
+        live.bytes[0] = 0x90;
+        std::fs::write(&path, [0xcc; 256]).unwrap();
+        assert!(verify(&source, &live, live.offset, Some(stamp)).is_err());
+        info.sections.push(info.sections[0].clone());
+        assert_eq!(live.static_address(&info), None);
+        info.sections.pop();
+        info.sections[0].file_size = 5;
+        live.bytes.push(0x90);
+        assert_eq!(live.static_address(&info), None);
+    }
+}

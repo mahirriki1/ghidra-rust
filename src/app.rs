@@ -102,6 +102,8 @@ const UNDO_BYTES: usize = 4 * 1024 * 1024;
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
 mod context_menu;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+mod debug_follow;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
 mod listing_cursor;
@@ -878,6 +880,12 @@ struct SignatureChange {
 }
 
 pub struct DesktopApp {
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    live_debugger: crate::debugger::live_panel::LivePanel,
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    debug_follow: debug_follow::Follow,
+    #[cfg(feature = "test-hooks")]
+    debugger: crate::debugger::Panel,
     client: Option<WorkerClient>,
     pending: Option<Pending>,
     opening: Option<Opening>,
@@ -888,6 +896,7 @@ pub struct DesktopApp {
     binary_path: Option<PathBuf>,
     binary_protection: Option<BinaryProtection>,
     session: Option<Session>,
+    types: crate::type_store::history::ProjectTypes,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
     project_binary: Option<EmbeddedBinary>,
@@ -1094,6 +1103,12 @@ impl DesktopApp {
 
     fn empty(initial_path: Option<PathBuf>) -> Self {
         Self {
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            live_debugger: Default::default(),
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            debug_follow: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            debugger: Default::default(),
             client: None,
             pending: None,
             opening: None,
@@ -1104,6 +1119,7 @@ impl DesktopApp {
             binary_path: None,
             binary_protection: None,
             session: None,
+            types: Default::default(),
             session_path: None,
             project_path: None,
             project_binary: None,
@@ -1357,6 +1373,7 @@ impl DesktopApp {
         self.binary_path = None;
         self.binary_protection = None;
         self.session = None;
+        self.types = Default::default();
         self.session_path = None;
         self.project_path = None;
         self.project_binary = None;
@@ -3677,6 +3694,7 @@ impl DesktopApp {
                         self.revision = self.revision.wrapping_add(1);
                     }
                     self.session = Some(Session::new(info.sha256.clone()));
+                    self.types = Default::default();
                     self.session_path = None;
                     self.project_path = None;
                     self.project_binary = None;
@@ -3690,6 +3708,7 @@ impl DesktopApp {
                 };
                 if let Some(project) = &project {
                     self.session = Some(project.project.data.session.clone());
+                    self.types = project.project.data.types.clone();
                     self.program.evidence.replace_annotations();
                     if project.project.cache_compatible {
                         info.functions = project.project.data.info.functions.clone();
@@ -4632,6 +4651,7 @@ impl DesktopApp {
             .view()
             .map(|view| crate::project::persistable_view(view, &info.sections));
         let mut data = ProjectData {
+            types: self.types.clone(),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
@@ -6482,6 +6502,8 @@ impl DesktopApp {
         if self.navigation_shortcuts_blocked(context) {
             return;
         }
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.live_debugger.shortcuts(context);
         let action = context.input_mut(|input| {
             let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
                 let action = shortcut(event)?;
@@ -6773,6 +6795,8 @@ impl DesktopApp {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.annotations_open, "Annotations");
+                #[cfg(feature = "test-hooks")]
+                ui.checkbox(&mut self.debugger.open, "Debugger simulator");
                 ui.checkbox(&mut self.auto_decompile, "Automatic decompilation");
             });
             ui.menu_button("Analysis", |ui| {
@@ -6849,6 +6873,8 @@ impl DesktopApp {
                     ui.close();
                 }
             });
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            self.live_debugger.menu(ui);
             ui.menu_button("Help", |ui| {
                 if ui.button("Check for updates…").clicked() {
                     self.help_dialog = None;
@@ -9502,6 +9528,11 @@ impl DesktopApp {
                             });
                             xref_menu_items(ui, &targets, Some(view.address), &mut xrefs);
                         };
+                        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                        canvas.set_debug_stops(
+                            self.debug_follow.active,
+                            self.debug_follow.blocks.clone(),
+                        );
                         if let Some(action) = canvas.show_selected(
                             ui,
                             view,
@@ -10280,6 +10311,8 @@ impl DesktopApp {
             self.poll_graph_preparation(&context);
             self.poll_worker(&context);
         }
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.follow_debug_stop(&context);
         self.pump_text_search(&context);
         if let Some(installed) = self.updater.poll(&context) {
             self.status = "Update ready. Restarting…".into();
@@ -10309,20 +10342,43 @@ impl DesktopApp {
         egui::Panel::bottom("status")
             .frame(theme::status_frame(ui.style()))
             .show(ui, |ui| self.status_bar(ui));
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.live_debugger
+            .toolbar(ui, !self.navigation_commands_blocked());
         // Side docks shrink with the window so the central views keep room.
         let (left, right) = dock_ranges(ui.available_width());
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        let debugging = self.live_debugger.expanded();
+        #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
+        let debugging = false;
+        if debugging {
+            // Reserve the full-height decompiler first so the debugger can
+            // span navigation and listing without covering either pane.
+            let remaining = ui.available_width() - left.max;
+            egui::Panel::right("decompiler-dock-v2")
+                .default_size((ui.available_width() - 260.) * 0.48)
+                .size_range(right(remaining))
+                .resizable(true)
+                .frame(theme::view_frame())
+                .show(ui, |ui| self.side_panel(ui));
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            self.live_debugger
+                .dock(ui, !self.navigation_commands_blocked());
+        }
         egui::Panel::left("navigation-dock-v2")
             .default_size(260.0)
             .size_range(left)
             .resizable(true)
             .frame(theme::view_frame())
             .show(ui, |ui| self.navigation_panel(ui));
-        egui::Panel::right("decompiler-dock-v2")
-            .default_size(ui.available_width() * 0.48)
-            .size_range(right(ui.available_width()))
-            .resizable(true)
-            .frame(theme::view_frame())
-            .show(ui, |ui| self.side_panel(ui));
+        if !debugging {
+            egui::Panel::right("decompiler-dock-v2")
+                .default_size(ui.available_width() * 0.48)
+                .size_range(right(ui.available_width()))
+                .resizable(true)
+                .frame(theme::view_frame())
+                .show(ui, |ui| self.side_panel(ui));
+        }
         egui::CentralPanel::default()
             .frame(theme::view_frame())
             .show(ui, |ui| self.main_panel(ui));
@@ -10360,6 +10416,17 @@ impl DesktopApp {
         {
             self.request_intent(Intent::InstallUpdate, &context);
         }
+        #[cfg(feature = "test-hooks")]
+        self.debugger.show(&context);
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.live_debugger.show(
+            &context,
+            !self.navigation_commands_blocked(),
+            self.binary_protection
+                .as_ref()
+                .filter(|_| self.project_binary.is_none())
+                .map(BinaryProtection::path),
+        );
         self.release_menu(&context);
         self.handle_shortcuts(&context);
         // After every click, window and shortcut of this frame: one that
@@ -16323,6 +16390,7 @@ mod tests {
         );
         let source = "int restored_entry() { return 7; }\n";
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -16490,6 +16558,7 @@ mod tests {
         crate::discovery::commit_replacement(&mut state, &info, &batch).unwrap();
         let saved = Arc::new(state.save());
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -18946,6 +19015,7 @@ mod tests {
         );
         assert_eq!(functions.len(), 1);
         let mut data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -20251,6 +20321,7 @@ mod tests {
             },
         );
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -20629,6 +20700,7 @@ mod tests {
         app.function_filter = "shared".into();
         app.restart_filter();
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,

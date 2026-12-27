@@ -31,10 +31,19 @@ code first and then updates it in place with the source prototype once it
 is checked. Turn this off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
 
+On Linux and Windows x64, **Debug** opens an experimental local debugger.
+Launch a trusted executable by absolute path or attach to a permitted PID.
+The session toolbar stays available when you collapse the lower panel.
+Use **Live listing** to set breakpoints with `F9`, then inspect registers,
+memory, threads and stack frames at a stop. Open the same executable and enable
+**Follow RIP** to synchronize the listing, graph and mapped pseudocode.
+Targets run with your permissions. Linux uses GDB and Windows uses the native debug API.
+[Linux debugger](docs/linux.md#local-debugging) · [Windows debugger](docs/windows.md#local-debugging)
+
 ## What you can open
 
 Linked executables and shared libraries need file-backed executable sections.
-Analysis runs on the file without executing it.
+Opening a file for static analysis never executes it.
 
 | Input | Supported architectures |
 | --- | --- |

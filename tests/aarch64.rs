@@ -78,6 +78,7 @@ fn legacy_macho_projects_migrate_exact_stub_additions_and_keep_annotations() {
     old.sections.retain(|section| section.name != "__stubs");
     assert_eq!(info.sections.len(), old.sections.len() + 1);
     let project = ProjectData {
+        types: Default::default(),
         debug_source: None,
         debug_state: String::new(),
         use_debug_info: true,
@@ -257,6 +258,7 @@ fn macho_instruction_and_stub_sections_survive_worker_and_project_validation() {
             .bind_snapshot(&info)
             .unwrap();
         let project = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -638,6 +640,7 @@ fn contained_aarch64_workers_analyze_elf_pe_macho_and_reopen_projects() {
             },
         );
         let project = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,

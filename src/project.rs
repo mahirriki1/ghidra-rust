@@ -11,6 +11,10 @@ use crate::model::{
 };
 use crate::selection::{MappedRanges, validate_mappings};
 use crate::session::{self, BinaryProtection, Session};
+use crate::type_store::{
+    Abi, MAX_STORE_BYTES, TypeStore,
+    history::{ProjectTypes, TypeEdit},
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,8 +30,9 @@ fn default_use_debug_info() -> bool {
 }
 
 const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
-/// Version 6 binds pseudocode to debug state; versions 1–5 still open.
-const VERSION: i64 = 6;
+/// Keep untouched projects readable by version 6 desktops.
+const UNTYPED_VERSION: i64 = 6;
+const VERSION: i64 = 7;
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -41,6 +46,7 @@ const SCHEMA: &str = "CREATE TABLE project_data (key TEXT NOT NULL, value BLOB N
 
 #[derive(Clone, Debug)]
 pub struct ProjectData {
+    pub types: ProjectTypes,
     pub debug_source: Option<crate::debug_info::companion::DebugSource>,
     pub debug_state: String,
     pub use_debug_info: bool,
@@ -177,6 +183,8 @@ struct FunctionRecords {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    type_context: Option<[u8; 32]>,
     #[serde(default)]
     debug_source: Option<crate::debug_info::companion::DebugSource>,
     #[serde(default)]
@@ -316,7 +324,49 @@ pub(crate) fn validate_macho_legacy(
     Ok(())
 }
 
+fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
+    let format = match info.format.as_str() {
+        "ELF" => object::BinaryFormat::Elf,
+        "PE" => object::BinaryFormat::Pe,
+        "Mach-O" => object::BinaryFormat::MachO,
+        _ => return Err("Unsupported project type layout".into()),
+    };
+    Abi::for_container(&info.architecture, format)
+}
+
 impl ProjectData {
+    /// Stage a group of edits on a private copy. Validate the complete graph
+    /// before publishing it and invalidating derived results. Run off the GUI thread.
+    pub fn edit_types<T>(
+        &mut self,
+        edit: impl FnOnce(&mut TypeEdit<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (result, changed) = self.types.commit(type_abi(&self.info)?, edit)?;
+        if changed {
+            self.clear_type_dependent_results();
+        }
+        Ok(result)
+    }
+
+    pub fn undo_types(&mut self) -> Result<bool, String> {
+        if !self.types.undo(type_abi(&self.info)?)? {
+            return Ok(false);
+        }
+        self.clear_type_dependent_results();
+        Ok(true)
+    }
+
+    fn clear_type_dependent_results(&mut self) {
+        self.decompiled = None;
+        self.mappings.clear();
+        self.semantics = Default::default();
+        for saved in &mut self.function_results {
+            saved.decompiled = None;
+            saved.mappings.clear();
+            saved.semantics = Default::default();
+        }
+    }
+
     pub fn save(
         &self,
         path: &Path,
@@ -337,7 +387,18 @@ impl ProjectData {
         }
         let mut persisted_info = self.info.clone();
         persisted_info.source_identity = None; // live file identities are not portable capabilities
+        let types = if self.types.pristine() {
+            None
+        } else {
+            Some(self.types.store().encode(type_abi(&self.info)?)?)
+        };
+        let version = if types.is_some() {
+            VERSION
+        } else {
+            UNTYPED_VERSION
+        };
         let body = Body {
+            type_context: types.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
@@ -399,10 +460,18 @@ impl ProjectData {
             .map_err(sql_error)?;
             db.pragma_update(None, "application_id", APPLICATION_ID)
                 .map_err(sql_error)?;
-            db.pragma_update(None, "user_version", VERSION)
+            db.pragma_update(None, "user_version", version)
                 .map_err(sql_error)?;
             db.execute_batch(SCHEMA).map_err(sql_error)?;
             let transaction = db.transaction().map_err(sql_error)?;
+            if let Some(bytes) = &types {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES ('types',?1)",
+                        params![bytes],
+                    )
+                    .map_err(sql_error)?;
+            }
             for (key, value) in [
                 ("body", body.as_slice()),
                 ("annotations", annotations.as_slice()),
@@ -508,6 +577,19 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
+        let types = if version >= 7 {
+            let bytes =
+                read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
+            if body.type_context != Some(Sha256::digest(&bytes).into()) {
+                return Err("Project type context does not match the type store".into());
+            }
+            ProjectTypes::loaded(TypeStore::decode(&bytes, type_abi(&body.info)?)?)
+        } else {
+            if body.type_context.is_some() {
+                return Err("Project types require version 7".into());
+            }
+            ProjectTypes::default()
+        };
         // Version 1 never recorded discovery; absence is not "never analyzed".
         let discovery = if version >= 2 {
             read_blob(&db, "discovery", MAX_BODY - body_bytes.len())?
@@ -568,6 +650,7 @@ impl ProjectData {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
                 });
         let mut data = ProjectData {
+            types,
             debug_source: body.debug_source,
             debug_state: body.debug_state,
             use_debug_info: body.use_debug_info,
@@ -930,14 +1013,16 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     // Read at most one key beyond the version's record limit. Check their type
     // and length inside SQL before any Rust String allocation or
     // DISTINCT/ordering over attacker-sized keys.
-    let records = if version >= 5 {
+    let records = if version >= 7 {
+        7
+    } else if version >= 5 {
         6
     } else if version >= 2 {
         5
     } else {
         4
     };
-    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 7").map_err(sql_error)?;
+    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 8").map_err(sql_error)?;
     let mut rows = statement.query([]).map_err(sql_error)?;
     let mut keys = std::collections::BTreeSet::new();
     let mut count = 0;
@@ -957,12 +1042,16 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
             "body" | "annotations" | "decompiled" | "binary"
         ) && !(version >= 2 && key == "discovery")
             && !(version >= 5 && key == "functions")
+            && !(version >= 7 && key == "types")
         {
             return Err("Project contains unsupported records".into());
         }
         if !keys.insert(key) {
             return Err("Project contains duplicate records".into());
         }
+    }
+    if version >= 7 && !keys.contains("types") {
+        return Err("Project types are missing".into());
     }
     if !keys.contains("body") || !keys.contains("annotations") {
         return Err("Project metadata or annotations are missing".into());
@@ -991,6 +1080,7 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
     for (key, limit) in [
         ("body", MAX_BODY),
         ("discovery", MAX_BODY),
+        ("types", MAX_STORE_BYTES),
         ("annotations", session::MAX_SESSION_BYTES as usize),
         ("decompiled", MAX_DECOMPILED_BYTES),
         ("binary", MAX_BINARY),
@@ -1462,6 +1552,7 @@ mod tests {
             },
         );
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,
@@ -1661,6 +1752,115 @@ mod tests {
         .unwrap();
         drop(db);
         assert!(ProjectData::load(&path).unwrap_err().contains("size limit"));
+    }
+
+    #[test]
+    fn project_types_commit_atomically_and_invalidate_only_derived_code() {
+        use crate::type_store::{BuiltinId, CategoryId, Kind, Ty, TypeId, TypeRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(dir.path());
+        data.function_results.push(additional_function());
+        let snapshot = data.clone();
+        let alias = |name, ty| TypeRecord::new(name, Kind::typedef(ty));
+        assert!(
+            data.edit_types(|edit| {
+                edit.add_category(CategoryId::ROOT, "lost")?;
+                edit.insert(alias("Missing", Ty::user(TypeId(42))))
+            })
+            .is_err()
+        );
+        data.edit_types(|_| Ok(())).unwrap();
+        assert!(!data.undo_types().unwrap());
+        assert_eq!(data.decompiled, snapshot.decompiled);
+        let (cat, id) = data
+            .edit_types(|edit| {
+                let cat = edit.add_category(CategoryId::ROOT, "geometry")?;
+                let mut record = alias("Coord", Ty::builtin(BuiltinId::Int32));
+                record.category = cat;
+                let id = edit.insert(record)?;
+                edit.insert(alias("CoordPtr", Ty::pointer(Ty::user(id))))?;
+                Ok((cat, id))
+            })
+            .unwrap();
+        assert_eq!(data.types.store().categories().count(), 1);
+        assert!(snapshot.types.store().is_empty());
+        assert!(data.view.is_some() && data.decompiled.is_none() && data.mappings.is_empty());
+        assert!(
+            data.function_results[0].decompiled.is_none()
+                && data.function_results[0].mappings.is_empty()
+        );
+        assert!(data.edit_types(|edit| edit.remove(id)).is_err());
+        data.edit_types(|edit| edit.rename(id, "Position")).unwrap();
+        let path = dir.path().join("typed.grproj");
+        for embed in [true, false] {
+            data.save(&path, &protection, embed).unwrap();
+            let mut loaded = ProjectData::load(&path).unwrap();
+            assert_eq!(loaded.binary.is_some(), embed);
+            assert!(loaded.cache_compatible);
+            assert_eq!(
+                loaded.data.types.store().find(cat, "Position").unwrap().id,
+                id
+            );
+            assert_eq!(
+                loaded.data.types.store().content_hashes().unwrap(),
+                data.types.store().content_hashes().unwrap()
+            );
+            assert!(!loaded.data.undo_types().unwrap());
+            assert_eq!(
+                loaded.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+        }
+        assert!(data.undo_types().unwrap());
+        assert_eq!(data.types.store().get(id).unwrap().name, "Coord");
+        assert!(data.undo_types().unwrap());
+        assert!(data.types.store().is_empty());
+        data.save(&path, &protection, true).unwrap();
+        let mut loaded = ProjectData::load(&path).unwrap().data;
+        loaded
+            .edit_types(|edit| {
+                assert!(edit.add_category(CategoryId::ROOT, "geometry")? > cat);
+                assert!(edit.insert(alias("Other", Ty::builtin(BuiltinId::Int)))?.0 > id.0 + 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn typed_projects_require_matching_bounded_records_and_version() {
+        use crate::type_store::CategoryId;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(dir.path());
+        let path = dir.path().join("typed.grproj");
+        data.edit_types(|edit| edit.add_category(CategoryId::ROOT, "types"))
+            .unwrap();
+        data.save(&path, &protection, true).unwrap();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            7
+        );
+        rewrite_json(&db, "body", |value| value["engine"] = "old".into());
+        drop(db);
+        let loaded = ProjectData::load(&path).unwrap();
+        assert!(!loaded.cache_compatible);
+        assert_eq!(
+            loaded.data.types.store().categories().next().unwrap().name,
+            "types"
+        );
+        for sql in [
+            "DELETE FROM project_data WHERE key='types'",
+            "INSERT INTO project_data SELECT * FROM project_data WHERE key='types'",
+            "UPDATE project_data SET value=x'7b7d' WHERE key='types'",
+            "UPDATE project_data SET value=zeroblob(8388609) WHERE key='types'",
+            "PRAGMA user_version=6",
+            "DELETE FROM project_data WHERE key='types'; PRAGMA user_version=6",
+        ] {
+            data.save(&path, &protection, true).unwrap();
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            assert!(ProjectData::load(&path).is_err(), "{sql}");
+        }
     }
 
     #[test]
@@ -2361,7 +2561,7 @@ mod tests {
         let path = directory.path().join("test.grproj");
         for mutation in [
             "PRAGMA user_version=0",
-            "PRAGMA user_version=7",
+            "PRAGMA user_version=8",
             // Version 1 never had discovery records.
             "DELETE FROM project_data WHERE key='functions'; PRAGMA user_version=1; INSERT INTO project_data VALUES ('discovery',x'7b7d')",
             "INSERT INTO project_data VALUES ('discovery',x'7b7d')",

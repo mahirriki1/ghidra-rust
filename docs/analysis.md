@@ -488,10 +488,22 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. Current saves use schema version 6, which
-adds the debug setting, debug state, and per-function debug skips. Versions
-1–5 remain readable. Older releases may reject newer projects. Incompatible
-analysis caches are dropped while annotations are retained.
+source paths are display hints. The desktop reads versions 1–7. Saves use
+version 6 until a project issues a type or category ID. Such projects use
+version 7 thereafter, including after undo or deletion, so old IDs cannot be
+reassigned. Older releases may reject these projects. Incompatible analysis
+caches are dropped while annotations and type definitions are retained.
+
+The Rust project API groups changes with `ProjectData::edit_types` and rolls
+back a failed edit. `undo_types` restores the preceding definitions. History
+is session-local and limited to 32 edits or 16 MiB of encoded snapshots.
+Changes clear saved pseudocode, mappings and semantic information while
+preserving graphs and discovery. A project can store up to 8 MiB of type
+definitions and categories. Layout validation uses the binary's architecture
+and container. x86-64 Mach-O lacks a supported type layout and can still be
+analyzed without custom types. Definitions stay in the project and are
+excluded from JSON annotation exports. The desktop preserves them but does
+not yet offer a type editor or apply them to decompilation.
 
 The saved Listing address reopens in its known function or lands on its
 Program row when possible. Reopening labels results **Saved analysis**.

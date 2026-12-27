@@ -181,6 +181,13 @@ Report which checks actually ran and any platform validation that remains pendin
 - Put generated executables, build caches, and local test projects outside the
   tracked source tree or under ignored `target/` paths. Do not commit real sample
   binaries or analyst project data.
+- After each build or test task, including failed runs, stop any temporary
+  processes you started and remove disposable files you created once validation
+  is complete. Include temporary fixtures, logs, staging directories, and
+  task-specific build caches. Keep requested deliverables and user data.
+  Check for concurrent work before cleanup. Never wipe a shared `target/`
+  directory or remove files whose ownership is unclear. Verify cleanup and
+  mention any large temporary files left behind and why.
 - Do not add private review reports, agent transcripts, session handoff files,
   or obsolete planning mockups to the repository.
 - Preserve unrelated user changes. Keep edits scoped to the requested task and

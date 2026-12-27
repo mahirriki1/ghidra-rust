@@ -438,7 +438,8 @@ pub struct Layout {
 }
 
 /// Ghidra's packing modes (`PackingType`), plus the GNU `packed` attribute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Packing {
     /// Explicit offsets and size, as Ghidra imports DWARF and PDB.
     Disabled,
@@ -453,7 +454,8 @@ pub enum Packing {
 }
 
 /// Ghidra's minimum-alignment modes (`AlignmentType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Alignment {
     Default,
     /// Ghidra's machine alignment (the cspec value; no compiler spelling).

@@ -284,6 +284,7 @@ fn project_and_annotation_roundtrip_retain_verified_local_names() {
         panic!()
     };
     let project = ProjectData {
+        types: Default::default(),
         debug_source: None,
         debug_state: String::new(),
         use_debug_info: true,

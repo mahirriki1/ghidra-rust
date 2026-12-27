@@ -654,6 +654,7 @@ impl Analyzer {
             data
         } else {
             ProjectData {
+                types: Default::default(),
                 debug_source,
                 debug_state,
                 use_debug_info: enabled,

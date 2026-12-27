@@ -5,8 +5,8 @@
 //! live in a [`TypeStore`] under project-local [`TypeId`]s that are never
 //! reused. Pointers, arrays and function pointers are inline [`Ty`]
 //! expressions. The module is pure data plus algorithms: no file I/O, no
-//! binary parsing, no engine calls. Persistence and engine installation are
-//! later slices; nothing here is reachable from the GUI or worker yet.
+//! binary parsing, no engine calls. Project files use the bounded store codec.
+//! Installing types in the engine is a separate step.
 //!
 //! Validation has two layers. [`check_record`] checks one record's own
 //! content (names, counts, shapes, attribute values) and runs on every
@@ -16,14 +16,17 @@
 //! validates every reachable record, local or archive, before it uses it.
 
 pub mod builtin;
+mod codec;
 pub mod conflict;
 mod eval;
 mod hash;
+pub mod history;
 pub mod layout;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub use builtin::BuiltinId;
+pub use codec::MAX_STORE_BYTES;
 pub use eval::{ArchiveSource, Layouts, NoArchives, RecordLayout, Resolver};
 pub use layout::{Abi, Alignment, BitFieldPacking, DataOrganization, Layout, Packing, Placement};
 
@@ -69,11 +72,17 @@ pub const MAX_EXTERNAL_WORK: usize = 1 << 24;
 pub const MAX_MEMBER_NAMES: usize = 2 * MAX_FIELDS;
 
 /// A project-local record identity; monotonic and never reused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(deny_unknown_fields)]
 pub struct TypeId(pub u32);
 
 /// A category (folder) identity. `CategoryId::ROOT` always exists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(deny_unknown_fields)]
 pub struct CategoryId(pub u32);
 
 impl CategoryId {
@@ -87,10 +96,14 @@ pub struct ArchiveRef {
     pub key: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypeRef {
     Builtin(BuiltinId),
     User(TypeId),
+    #[serde(skip)]
     Archive(ArchiveRef),
 }
 
@@ -101,7 +114,8 @@ pub enum TypeRef {
 /// of rejected values iteratively, but a value must exist before it can be
 /// rejected: decoders of untrusted input must bound depth while they build
 /// values, as `serde_json`'s default recursion limit does.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Ty {
     Ref(TypeRef),
     /// `size` `None` is the ABI pointer size.
@@ -146,7 +160,8 @@ impl Ty {
 /// Calling conventions, mapped to the engine's prototype model names. A
 /// convention the ABI lacks is reported as not applied by later slices.
 /// Discriminants are part of the canonical encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[repr(u8)]
 pub enum Convention {
     Default = 0,
@@ -170,7 +185,8 @@ impl Convention {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct Param {
     /// Empty for an unnamed parameter.
     pub name: String,
@@ -181,9 +197,11 @@ pub struct Param {
 /// an array parameter is a pointer to its element and a function parameter
 /// a function pointer. Unadjusted spellings, direct or through typedefs, are
 /// rejected. An empty parameter list is C's `(void)`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionShape {
     pub ret: Ty,
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_FUNCTION_PARAMETERS }>")]
     pub params: Vec<Param>,
     pub varargs: bool,
     pub convention: Convention,
@@ -192,13 +210,15 @@ pub struct FunctionShape {
 /// A bitfield of `width` bits. `first` is the least significant bit within
 /// the byte at the field's offset (always 0..=7); it is stored for
 /// `Packing::Disabled` and computed otherwise.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct BitField {
     pub width: u8,
     pub first: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     /// Empty for anonymous members and unnamed bitfields.
     pub name: String,
@@ -240,7 +260,8 @@ impl Field {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct Composite {
     pub packing: Packing,
     /// The record's own alignment attribute (or Ghidra's machine alignment).
@@ -248,6 +269,7 @@ pub struct Composite {
     /// Stored for `Packing::Disabled`. Otherwise 0, or the expected computed
     /// size, which validation then checks.
     pub size: u32,
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_FIELDS }>")]
     pub fields: Vec<Field>,
     /// MSVC ABIs with `Packing::Disabled` only: the alignment an enclosing
     /// `#pragma pack` cannot lower, as [`RecordLayout::align_floor`] reports
@@ -275,7 +297,8 @@ impl Composite {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct EnumValue {
     pub name: String,
     /// The value; for unsigned 8-byte enums, the bit pattern.
@@ -286,7 +309,8 @@ pub struct EnumValue {
 /// GNU typedef alignment can raise or lower the alias's alignment; MSVC's
 /// can only raise it. Neither changes the size, so an array of an alias
 /// whose size is not a multiple of its alignment is rejected.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct Typedef {
     pub ty: Ty,
     pub align: Option<u32>,
@@ -294,7 +318,10 @@ pub struct Typedef {
 
 /// The C tag an opaque record was declared with. C++ classes are stored as
 /// structs, so a forward-declared class is `Struct`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[repr(u8)]
 pub enum OpaqueTag {
     Struct = 0,
@@ -303,13 +330,15 @@ pub enum OpaqueTag {
     Unknown = 2,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Kind {
     Struct(Composite),
     Union(Composite),
     Enum {
         size: u8,
         signed: bool,
+        #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_ENUM_VALUES }>")]
         values: Vec<EnumValue>,
     },
     Typedef(Typedef),

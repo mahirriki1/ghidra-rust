@@ -446,6 +446,7 @@ mod tests {
         let source = "int entry() { return 7; }";
         let displayed_entry = Some(view.address);
         let data = ProjectData {
+            types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
             use_debug_info: true,

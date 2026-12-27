@@ -351,6 +351,7 @@ fn real_windows_worker_and_embedded_project_round_trip() {
         },
     );
     let mut project = ProjectData {
+        types: Default::default(),
         debug_source: None,
         debug_state: String::new(),
         use_debug_info: true,

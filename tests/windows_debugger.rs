@@ -1,0 +1,204 @@
+#![cfg(all(windows, target_arch = "x86_64"))]
+use ghidra_rust::{
+    analysis::LoadedProgram,
+    debugger::windows::{Command, Inspect, LiveSession, Snapshot, Status, Target},
+};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{self, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn fixture() -> PathBuf {
+    std::env::var_os("GHIDRA_RUST_DEBUG_FIXTURE")
+        .expect("Build tests/fixtures/windows_debug_session.c first")
+        .into()
+}
+fn wait(s: &LiveSession) -> Snapshot {
+    let start = Instant::now();
+    loop {
+        let state = s.snapshot();
+        if !state.pending && state.status != Status::Running {
+            return state;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timeout {:?} {}",
+            state.status,
+            state.message
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+fn request(s: &LiveSession, c: Command) -> Snapshot {
+    s.request(c).unwrap();
+    wait(s)
+}
+fn launch(arg: Option<&str>) -> LiveSession {
+    let s = LiveSession::start(Target::Launch {
+        program: fixture(),
+        directory: None,
+        arguments: arg.into_iter().map(String::from).collect(),
+        environment: vec!["FIXTURE_VALUE=yes".into()],
+    })
+    .unwrap();
+    let st = wait(&s);
+    assert_eq!(st.message, "Program entry");
+    s
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn native_windows_session() {
+    let program = LoadedProgram::open(fixture().to_str().unwrap()).unwrap();
+    let s = launch(None);
+    let first = wait(&s);
+    let view = first.view.unwrap();
+    assert!(view.registers.iter().any(|r| r.name == "rsp"));
+    assert!(view.memory.as_ref().unwrap().bytes[0].is_some());
+    assert!(!view.listing.is_empty());
+    let live = view.runtime.as_ref().expect("entry mapping");
+    assert_eq!(
+        live.static_address(&program.info),
+        Some(program.info.entry),
+        "{live:?} static identity {:?}",
+        program.info.source_identity
+    );
+    let second = request(&s, Command::Step);
+    assert_eq!(second.message, "Single step");
+    let pc = second.view.unwrap().listing[0].address;
+    assert_ne!(live.address, pc);
+    let named = request(
+        &s,
+        Command::Inspect(Inspect::BreakSymbol("inspect_here".into())),
+    );
+    let v = named.view.unwrap();
+    assert_eq!(v.breakpoints.len(), 1, "{:?}", v.warnings);
+    let hit = request(&s, Command::Resume);
+    assert!(hit.message.starts_with("Breakpoint"), "{}", hit.message);
+    let v = hit.view.unwrap();
+    assert!(v.threads.len() >= 2);
+    assert!(
+        v.modules
+            .iter()
+            .any(|(_, n)| n.to_ascii_lowercase().ends_with("version.dll"))
+    );
+    assert!(v.frames.len() >= 2, "{:?}", v.frames);
+    assert_eq!(v.breakpoints[0].hits, 1);
+    assert!(s.output().contains("fixture output"));
+    let frame = request(&s, Command::Inspect(Inspect::Frame(1)))
+        .view
+        .unwrap();
+    assert_eq!(frame.listing[0].address, v.frames[1].address.unwrap());
+    request(&s, Command::Inspect(Inspect::Frame(0)));
+    let second = request(&s, Command::Finish);
+    assert_eq!(second.message, "Step complete");
+    let again = request(&s, Command::Resume);
+    assert_eq!(again.view.unwrap().breakpoints[0].hits, 2);
+    let done = request(&s, Command::Resume);
+    assert_eq!(done.message, "Exited with status 42");
+    let next = s.relaunch().unwrap();
+    let start = wait(&next);
+    assert_eq!(start.message, "Program entry");
+    assert_eq!(start.view.unwrap().breakpoints[0].hits, 0);
+    assert_eq!(request(&next, Command::Resume).message, "Breakpoint #1");
+    assert_eq!(request(&next, Command::Terminate).message, "Terminated");
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn exception_and_pause() {
+    let s = launch(Some("exception"));
+    let ex = request(&s, Command::Resume);
+    assert!(ex.message.contains("0xe0123456"), "{}", ex.message);
+    assert_eq!(
+        request(&s, Command::Resume).message,
+        "Exited with status 17"
+    );
+    let s = launch(Some("wait"));
+    s.request(Command::Resume).unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(request(&s, Command::Pause).message, "Paused");
+    assert_eq!(request(&s, Command::Terminate).message, "Terminated");
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn attach_and_detach() {
+    for running in [false, true] {
+        detach_fixture(running);
+    }
+}
+fn detach_fixture(running: bool) {
+    let mut child = process::Command::new(fixture())
+        .arg("attach")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "ready");
+    let s = LiveSession::start(Target::Attach(child.id())).unwrap();
+    assert_eq!(wait(&s).message, "Attached");
+    if running {
+        // The child calls inspect_here after detach. A leftover INT3 would
+        // raise an unhandled exception instead of letting it exit normally.
+        let b = request(
+            &s,
+            Command::Inspect(Inspect::BreakSymbol("inspect_here".into())),
+        );
+        assert_eq!(b.view.unwrap().breakpoints.len(), 1);
+        s.request(Command::Resume).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.snapshot().status != Status::Running {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(request(&s, Command::Detach).message, "Detached");
+    child.stdin.take().unwrap().write_all(b"q\n").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn relaunch_rejects_in_place_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("changed fixture.exe");
+    std::fs::copy(fixture(), &program).unwrap();
+    let s = LiveSession::start(Target::Launch {
+        program: program.clone(),
+        arguments: vec![],
+        directory: None,
+        environment: vec![],
+    })
+    .unwrap();
+    assert_eq!(wait(&s).message, "Program entry");
+    assert_eq!(request(&s, Command::Resume).message, "Exited with status 2");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&program)
+        .unwrap()
+        .write_all(&[0])
+        .unwrap();
+    let ended = wait(&s.relaunch().unwrap());
+    assert_eq!(ended.status, Status::Ended);
+    assert!(
+        ended.message.contains("Executable changed"),
+        "{}",
+        ended.message
+    );
+}
+
+#[path = "support/live_tools.rs"]
+mod live_tools;
+#[test]
+#[ignore = "requires local debugger fixture"]
+fn preview_and_watch_live_edits() {
+    live_tools::check(&launch(None));
+}

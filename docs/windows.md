@@ -13,6 +13,68 @@ file IDs. NTFS is recommended. The file chooser supports spaces and Unicode.
 Press **Ctrl+L** to type a path. UNC shares, mapped network drives, alternate
 data streams, and device paths are unsupported.
 
+## Local debugging
+
+**Debug** opens the native Windows x64 debugger. Choose a trusted local
+`.exe` or **Use open file**, then **Launch to program entry**. Arguments
+go on separate lines without shell quoting. The working directory and
+`NAME=value` environment overrides are optional. The loader and TLS
+callbacks can run before entry. Alternatively, **Attach** pauses a local
+process by PID if Windows grants access. The debugger does not elevate
+privileges. WOW64 and ARM64 targets are unsupported.
+
+**Only debug trusted programs.** A launched executable runs with your
+permissions and full access to your files and network. Only the selected
+process is debugged. Child processes can survive termination. The Windows
+debugger uses the Windows debug API and DbgHelp and needs no GDB installation.
+
+- Use **F5** to continue, **F6** to pause, **F11** to step one instruction,
+  **F10** to step over a call, and **Shift+F11** to step out when the caller
+  can be unwound. **Shift+F5** terminates a launched program or detaches
+  from an attached process. End the session before quitting.
+- Click the **Live listing** gutter or press **F9** on a selected instruction.
+  **Breakpoints** accepts a runtime address starting with `0x` or a simple
+  function name available to DbgHelp. Up to 64 software breakpoints can
+  be enabled, disabled or removed. They temporarily replace a byte with
+  INT3 while running. Use instruction boundaries. Avoid self-modifying code.
+- The lower panel shows general registers and flags, a 256-byte memory
+  page, threads, the call stack and loaded modules. Selecting a caller
+  changes the listing. Registers and stack memory still refer to the live
+  thread. **Output** shows the last 32 KiB of debug strings sent through
+  `OutputDebugString`. Console I/O is unavailable.
+- First- and second-chance exceptions show the exception code. Continuing
+  passes an unowned exception to Windows for normal handling. An unhandled
+  second-chance exception can end the process.
+- **Follow RIP** links an exact stopped instruction to the open PE image
+  using file identity, entry-relative addressing, executable section bounds
+  and byte checks. The graph shows observed stops. Pseudocode highlights
+  require an engine mapping. **Relaunch with breakpoints** uses offsets
+  within the main executable and resets hit counts. DLL breakpoints and
+  attached sessions cannot be relaunched.
+
+### Exercise the Windows debugger fixture
+
+From an x64 MSVC developer PowerShell in the checkout, build the cooperative
+fixture in a new temporary directory and run the opt-in tests serially.
+
+```powershell
+$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+$previous = $env:GHIDRA_RUST_DEBUG_FIXTURE
+try {
+    $env:GHIDRA_RUST_DEBUG_FIXTURE = Join-Path $work.FullName 'fixture.exe'
+    $source = (Resolve-Path tests/fixtures/windows_debug_session.c).Path
+    Push-Location $work.FullName
+    try {
+        cl /nologo /Od /Zi $source /Fe:fixture.exe /link /DEBUG
+        if ($LASTEXITCODE) { throw 'Fixture compilation failed' }
+    } finally { Pop-Location }
+    cargo test --locked --test windows_debugger -- --ignored --test-threads=1
+} finally {
+    $env:GHIDRA_RUST_DEBUG_FIXTURE = $previous
+    Remove-Item -LiteralPath $work.FullName -Recurse -Force
+}
+```
+
 ## Build and launch
 
 Install Rust through rustup and Visual Studio Build Tools with **Desktop

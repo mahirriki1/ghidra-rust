@@ -5,6 +5,13 @@ use std::path::PathBuf;
 
 fn main() -> std::process::ExitCode {
     let argument = std::env::args_os().nth(1);
+    #[cfg(feature = "test-hooks")]
+    if argument.as_deref() == Some(std::ffi::OsStr::new("--debug-simulator")) {
+        return match ghidra_rust::debugger::run_simulator() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     #[cfg(windows)]
     if argument.as_deref() == Some(std::ffi::OsStr::new("--update-helper")) {
         return ghidra_rust::updater::run_helper().map_or_else(

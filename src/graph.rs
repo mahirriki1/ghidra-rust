@@ -178,6 +178,8 @@ enum Reveal {
 }
 
 pub struct GraphCanvas {
+    live_pc: Option<u64>,
+    stop_counts: Arc<BTreeMap<(u64, u64), u32>>,
     function: u64,
     /// Geometry without comment rows, reused while the function has none.
     base: Arc<GraphGeometry>,
@@ -228,6 +230,24 @@ fn instruction_action(view: &FunctionView, address: u64, double_clicked: bool) -
 }
 
 impl GraphCanvas {
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    pub(crate) fn block_for_instruction(&self, pc: u64) -> Option<u64> {
+        let (node, _) = self.layout.instruction(pc)?;
+        Some(self.layout.nodes[node].address)
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    pub(crate) fn set_debug_stops(
+        &mut self,
+        pc: Option<(u64, u64)>,
+        counts: Arc<BTreeMap<(u64, u64), u32>>,
+    ) {
+        self.live_pc = pc
+            .filter(|(owner, _)| *owner == self.function)
+            .map(|(_, pc)| pc);
+        self.stop_counts = counts;
+    }
+
     pub fn new(view: &FunctionView) -> Self {
         Self::with_geometry(view, Arc::new(GraphGeometry::new(view)))
     }
@@ -236,6 +256,8 @@ impl GraphCanvas {
     pub fn with_geometry(view: &FunctionView, geometry: Arc<GraphGeometry>) -> Self {
         Self {
             function: view.address,
+            live_pc: None,
+            stop_counts: Default::default(),
             layout: geometry.clone(),
             base: geometry,
             zoom: 1.0,
@@ -542,6 +564,7 @@ impl GraphCanvas {
         }
         // Selection is resolved through the exact address index once per
         // frame, never by scanning each block's rows.
+        let live = self.live_pc.and_then(|pc| layout.instruction(pc));
         let mut highlighted = vec![false; layout.nodes.len()];
         let mut accents = Vec::new();
         for &address in selected.iter().chain(related) {
@@ -564,7 +587,8 @@ impl GraphCanvas {
                 continue;
             }
             let rect = Rect::from_min_max(screen(node.rect.min), screen(node.rect.max));
-            let is_selected = highlighted[index];
+            let is_live = live.is_some_and(|(node, _)| node == index);
+            let is_selected = highlighted[index] || is_live;
             let radius = theme::scaled_radius(zoom);
             painter.rect_filled(rect, radius, theme::VIEW);
             painter.rect_stroke(
@@ -572,7 +596,9 @@ impl GraphCanvas {
                 radius,
                 Stroke::new(
                     if is_selected { 2.0 } else { 1.0 },
-                    if is_selected {
+                    if is_live {
+                        theme::ACCENT
+                    } else if is_selected {
                         theme::BLUE
                     } else {
                         theme::BORDER
@@ -611,6 +637,17 @@ impl GraphCanvas {
                     theme::TEXT,
                 );
             }
+            if zoom >= HEADER_TEXT_ZOOM
+                && let Some(count) = self.stop_counts.get(&(view.address, node.address))
+            {
+                node_painter.text(
+                    header.right_center() - vec2(8. * zoom, 0.),
+                    Align2::RIGHT_CENTER,
+                    format!("{count} stop{}", if *count == 1 { "" } else { "s" }),
+                    FontId::monospace(12. * zoom),
+                    theme::ACCENT,
+                );
+            }
             let rows = node.visible_rows(world);
             let row_rect = |row: usize, count: usize| {
                 Rect::from_min_size(
@@ -635,6 +672,13 @@ impl GraphCanvas {
                             area.shrink2(vec2(2.0, 0.0)),
                             0.0,
                             theme::CURRENT_LINE,
+                        );
+                    }
+                    if live == Some((index, row)) {
+                        node_painter.rect_filled(
+                            Rect::from_min_size(area.min, vec2(4. * zoom, area.height())),
+                            0.,
+                            theme::ACCENT,
                         );
                     }
                     let color = match line.kind {

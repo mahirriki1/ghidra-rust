@@ -10,6 +10,123 @@ You need a glibc-based x86-64 system, an X11 or Wayland desktop with OpenGL,
 and bubblewrap (`bwrap`) with working unprivileged user namespaces. Keep the
 archive's licenses and notices when redistributing the app.
 
+## Local debugging
+
+The experimental **Debug** tool supports a single local x86-64 Linux
+process using GDB/MI 3. Install GDB at `/usr/bin/gdb` to use it. Static
+analysis works without GDB. The debugger was tested with GDB 18.1.
+
+**Only launch trusted executables.** The target runs with your permissions,
+outside the analysis worker’s bubblewrap sandbox. It can access your files,
+environment and network. GDB starts with initialization files, automatic
+script loading, debuginfod and shell startup disabled. These settings do
+not isolate a target. Use a disposable VM for unfamiliar programs.
+
+1. Choose **Debug** in the menu row. No static image needs to be open.
+2. For **Launch**, enter the absolute executable path or choose **Use open file**
+   for a file opened directly from disk. Put each argument on
+   its own line without shell quoting. Optionally enter an absolute working
+   directory and environment overrides, one `NAME=value` per line. Blank
+   directory and environment fields use the debugger's defaults.
+3. Choose **Launch to program entry**. GDB stops at the relocated ELF entry,
+   which usually precedes `main`. The dynamic loader may run before this stop.
+   A signal or early exit can interrupt startup.
+4. Alternatively, select **Attach**, enter the PID of a process you control
+   and choose **Attach and pause**. Linux tracing permissions can deny this
+   even for a process owned by your user. The debugger does not elevate
+   privileges or change host tracing policy.
+
+| Key | Action during a session |
+| --- | --- |
+| `F5` | Continue |
+| `F6` | Pause |
+| `F9` | Toggle a breakpoint on the selected Live listing instruction |
+| `F11` | Step one machine instruction |
+| `F10` | Step over an instruction, including a call |
+| `Shift+F11` | Run to the current frame’s return when GDB can unwind it |
+| `Shift+F5` | Terminate a launched target or detach from an attached one |
+
+Session controls sit below the main toolbar. Drag the top edge of the lower
+panel to resize it. Toggle **Debug panel** to hide or show the inspector
+while keeping the controls and stepping shortcuts available. While paused
+in a launched program, toggle **Output** to switch between the inspector
+and program output. The decompiler stays visible on the right.
+
+End the session explicitly before quitting. On normal desktop shutdown GDB is asked to quit,
+which terminates a launched process or detaches from an attached one.
+
+### Inspect a stopped process
+
+For a first run, launch an executable with symbols. Open **Breakpoints**, enter
+`main`, choose **Add breakpoint** and continue with `F5`. When it stops, open
+**Call stack** and select a frame to see its code.
+
+- **Live listing** shows instructions decoded by GDB at runtime addresses.
+  Click the gutter or select an instruction and press `F9` to add or remove
+  a software breakpoint. **Go to RIP** returns to the live instruction.
+- **Breakpoints** accepts a runtime address prefixed with `0x` or a simple
+  function name such as `main`. An unresolved name stays pending. Enable,
+  disable or remove a breakpoint, inspect its hit count, or click a resolved
+  address to open the live listing. The session supports up to 64 breakpoints.
+- **Registers** shows general and segment registers, flags, x87, XMM0–15 and
+  MXCSR when available. Hover over a flag for its meaning. Choose **Memory**
+  or **Code** beside a value to inspect that address.
+- **Memory** shows 256 bytes per page in hex and ASCII. **Follow stack**
+  tracks the selected frame’s stack pointer. Enter a hex address and choose
+  **Go** to pin a page across stops. Unavailable bytes appear as `??`.
+  Orange marks changed registers and bytes compared with the preceding stop
+  when the thread and frame level match.
+- **Threads** selects a thread and refreshes its stack and registers.
+  **Call stack** selects a frame for inspection. The toolbar shows the
+  selected thread and frame. Execution controls act on that thread’s innermost
+  frame. GDB may be unable to recover some caller registers.
+
+Views are read-only apart from breakpoint controls. The debugger displays
+up to 128 threads and 64 frames. A GDB result over 64 KiB can make a view
+unavailable. The debugger reports signals and exit status and retains the
+last 32 KiB of combined terminal output from launched
+programs. There is no interactive stdin or output capture for attached
+processes.
+Launch settings and process state are independent of open projects and are
+never persisted in them.
+
+### Follow execution in the static views
+
+Open the **same ELF file** for static analysis, then launch it in **Debug**
+or attach to a process that has mapped it. Leave **Follow RIP** enabled
+and select frame 0. A verified stop selects the exact instruction in the
+listing and highlights its expression in the decompiler when the engine
+provides a mapping. Switch to the graph with `Space` to see the current
+block outlined in orange. Turn off **Follow RIP** to keep the static
+selection fixed while stepping.
+
+The debugger reads the stopped process’s executable mappings at each stop
+and uses file offsets to account for PIE and ASLR. It checks the device and
+inode against the retained analyzed file, verifies its snapshot on first
+use and after metadata changes, and compares the stopped instruction bytes.
+A separately copied executable, including an embedded project extraction,
+has a different identity. Open the actual mapped file for synchronization.
+The same checks apply when the open image is a shared library. Unmapped
+addresses, ambiguous offsets, modified instructions and instructions without
+a known function or an exact graph row stay in the live listing. The debugger
+does not import runtime code into the static image.
+
+**Recent stops** lists up to 16 verified stops. Graph counters record stops
+in up to 4,096 blocks for the current session and image. They do not count
+instructions executed between stops or imply a complete trace.
+
+After a launched program ends, **Relaunch with breakpoints** starts it with
+the previous settings and resets hit counts. It resolves symbols again and
+translates executable breakpoints through unique file offsets. Relaunch is
+unavailable for attached sessions or when an address breakpoint cannot be
+bound to the main executable. Changes to the executable’s identity, size or
+change timestamp require returning to setup. No live settings are saved to
+disk.
+
+To exercise the opt-in live tests with GCC, GDB and local tracing permission,
+run `cargo test --locked --test linux_debugger -- --ignored`. The tests launch
+local fixtures and attach only to a cooperating child of the test harness.
+
 ## Menu entry and icon
 
 Each time the desktop starts, it adds itself to your application menu, so
