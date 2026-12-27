@@ -17,6 +17,8 @@ pub fn local_fingerprint(context: &str) -> &'static str {
 }
 
 pub const MAX_TOKENS: usize = 32_768;
+pub const MAX_GLOBAL_TOKENS: usize = 4_096;
+pub const MAX_GLOBAL_NAME_BYTES: usize = 256;
 pub const MAX_LOCALS: usize = 4096;
 pub const MAX_LOCAL_RENAMES: usize = 4096;
 pub const MAX_FUNCTION_RENAMES: usize = 64;
@@ -41,6 +43,23 @@ pub struct LocalIdentity {
     pub verification: String,
 }
 impl LocalIdentity {
+    /// A stack displacement is signed at the address width of the program.
+    /// Register offsets, in contrast, are unsigned indices in register space.
+    pub(crate) fn storage_description(&self, address_bytes: u32) -> String {
+        match self.storage {
+            LocalStorage::Register => format!("register {:#x}", self.offset),
+            LocalStorage::Stack => {
+                let offset = if address_bytes == 4 {
+                    i64::from(self.offset as i32)
+                } else {
+                    self.offset as i64
+                };
+                let sign = if offset < 0 { '-' } else { '+' };
+                format!("stack {sign}{:#x}", offset.unsigned_abs())
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.storage == LocalStorage::Register
             && self.offset.checked_add(u64::from(self.size)).is_none()
@@ -189,6 +208,49 @@ pub struct SemanticToken {
     #[serde(flatten)]
     pub kind: TokenKind,
 }
+
+/// A printed data symbol and the base of its unique global mapping.
+/// The byte range covers the name, excluding any member expression.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalToken {
+    pub start: usize,
+    pub end: usize,
+    pub address: u64,
+}
+
+/// Check the ordering required for logarithmic range queries, including
+/// zero-filled tails. Used when accepting project and worker metadata.
+pub(crate) fn validate_data_sections(sections: &[SectionInfo]) -> Result<(), String> {
+    if sections.len() > crate::model::MAX_SECTIONS {
+        return Err("Too many sections for data types".into());
+    }
+    let mut end = 0;
+    for section in sections {
+        if section.address < end || section.file_size > section.size {
+            return Err("Invalid or unordered section mapping for data types".into());
+        }
+        end = section
+            .address
+            .checked_add(section.size)
+            .ok_or("Section address overflows")?;
+    }
+    Ok(())
+}
+
+/// Whether the entire object fits in one data section of a checked image.
+pub(crate) fn mapped_data_span(sections: &[SectionInfo], base: u64, size: u64) -> bool {
+    let index = sections.partition_point(|s| s.address <= base);
+    let Some(section) = index.checked_sub(1).and_then(|i| sections.get(i)) else {
+        return false;
+    };
+    size != 0
+        && !section.executable
+        && base
+            .checked_add(size)
+            .is_some_and(|end| base >= section.address && end - section.address <= section.size)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrototypeSource {
@@ -207,6 +269,14 @@ pub struct SemanticInfo {
         deserialize_with = "crate::bounded::vec::<_, _, { MAX_TOKENS }>"
     )]
     pub tokens: Vec<SemanticToken>,
+    // Keep this optional and separate so readers of older projects can
+    // still decode all local and call tokens even when globals are present.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, { MAX_GLOBAL_TOKENS }>"
+    )]
+    pub globals: Vec<GlobalToken>,
     #[serde(
         default,
         deserialize_with = "crate::bounded::vec::<_, _, { MAX_LOCALS }>"
@@ -224,13 +294,20 @@ impl SemanticInfo {
             .get(self.tokens.partition_point(|t| t.end <= byte))
             .filter(|t| t.start <= byte && byte < t.end)
     }
+    pub fn global_at(&self, byte: usize) -> Option<&GlobalToken> {
+        self.globals
+            .get(self.globals.partition_point(|t| t.end <= byte))
+            .filter(|t| t.start <= byte && byte < t.end)
+    }
+
     pub fn validate(
         &self,
         text: &str,
         function: u64,
         sections: &[SectionInfo],
     ) -> Result<(), String> {
-        if self.tokens.len() > MAX_TOKENS
+        if self.globals.len() > MAX_GLOBAL_TOKENS
+            || self.tokens.len() > MAX_TOKENS.saturating_sub(self.globals.len())
             || self.locals.len() > MAX_LOCALS
             || self.warnings.len() > MAX_FUNCTION_RENAMES
             || self.warnings.iter().any(|w| w.len() > 256)
@@ -287,6 +364,30 @@ impl SemanticInfo {
             }
             previous = token.end;
         }
+        if !self.globals.is_empty() {
+            validate_data_sections(sections)?;
+            let mut previous = 0;
+            let mut tokens = self.tokens.iter().peekable();
+            for global in &self.globals {
+                while tokens.peek().is_some_and(|t| t.end <= global.start) {
+                    tokens.next();
+                }
+                if global.start < previous
+                    || global.start >= global.end
+                    || global.end - global.start > MAX_GLOBAL_NAME_BYTES
+                    || tokens.peek().is_some_and(|t| t.start < global.end)
+                    || text
+                        .get(global.start..global.end)
+                        .is_none_or(|name| name.chars().any(char::is_control))
+                {
+                    return Err("Invalid or overlapping global name span".into());
+                }
+                if !mapped_data_span(sections, global.address, 1) {
+                    return Err("Global name does not point into mapped data".into());
+                }
+                previous = global.end;
+            }
+        }
         Ok(())
     }
 }
@@ -305,6 +406,103 @@ mod tests {
         }
     }
     #[test]
+    fn global_names_are_distinct_mapped_utf8_spans_including_zero_fill() {
+        let sections = [
+            SectionInfo {
+                name: ".text".into(),
+                address: 0x1000,
+                size: 16,
+                file_size: 16,
+                file_offset: 0,
+                executable: true,
+            },
+            SectionInfo {
+                name: ".data".into(),
+                address: 0x2000,
+                size: 8,
+                file_size: 4,
+                file_offset: 16,
+                executable: false,
+            },
+        ];
+        let text = "p += 界.right;";
+        let global = GlobalToken {
+            start: 5,
+            end: 8,
+            address: 0x2004,
+        };
+        let mut info = SemanticInfo {
+            tokens: vec![SemanticToken {
+                start: 0,
+                end: 1,
+                kind: TokenKind::Local { local: None },
+            }],
+            globals: vec![global],
+            ..Default::default()
+        };
+        info.validate(text, 0x1000, &sections).unwrap();
+        assert_eq!(info.global_at(5), Some(&global));
+        assert!(info.global_at(4).is_none() && info.global_at(8).is_none());
+        let encoded = serde_json::to_vec(&info).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<SemanticInfo>(&encoded).unwrap(),
+            info
+        );
+        for address in [0x1000, 0x1fff, 0x2008, u64::MAX] {
+            info.globals[0].address = address;
+            assert!(info.validate(text, 0x1000, &sections).is_err());
+        }
+        for (start, end) in [(0, 1), (6, 8), (5, 7), (8, 8), (5, usize::MAX)] {
+            info.globals[0] = GlobalToken {
+                start,
+                end,
+                ..global
+            };
+            assert!(info.validate(text, 0x1000, &sections).is_err());
+        }
+        info.globals = vec![global; 2];
+        assert!(info.validate(text, 0x1000, &sections).is_err());
+        info.globals.clear();
+        let legacy = serde_json::to_value(&info).unwrap();
+        assert!(legacy.get("globals").is_none());
+        assert_eq!(
+            serde_json::from_value::<SemanticInfo>(legacy).unwrap(),
+            info
+        );
+        assert!(mapped_data_span(&sections, 0x2000, 8));
+        assert!(!mapped_data_span(&sections, 0x2001, 8));
+        assert!(!mapped_data_span(&sections, 0x2001, u64::MAX));
+        assert!(!mapped_data_span(&sections, 0x1000, 1));
+    }
+
+    #[test]
+    fn global_metadata_is_bounded_at_decode_and_shares_the_token_budget() {
+        let mut info = SemanticInfo {
+            globals: vec![
+                GlobalToken {
+                    start: 0,
+                    end: 1,
+                    address: 1
+                };
+                MAX_GLOBAL_TOKENS + 1
+            ],
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        assert!(serde_json::from_slice::<SemanticInfo>(&bytes).is_err());
+        info.globals.truncate(1);
+        info.tokens = vec![
+            SemanticToken {
+                start: 0,
+                end: 1,
+                kind: TokenKind::Local { local: None }
+            };
+            MAX_TOKENS
+        ];
+        assert!(info.validate("x", 1, &[]).unwrap_err().contains("limits"));
+    }
+
+    #[test]
     fn tokens_reject_overlap_utf8_misbound_variables_and_unmapped_targets() {
         let sections = vec![SectionInfo {
             name: ".text".into(),
@@ -316,6 +514,7 @@ mod tests {
         }];
         let mut info = SemanticInfo {
             prototype_source: Default::default(),
+            globals: vec![],
             tokens: vec![SemanticToken {
                 start: 0,
                 end: 2,

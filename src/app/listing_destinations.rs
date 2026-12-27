@@ -4,8 +4,8 @@
 //! starts at the destination. Where none starts there, the covering row is
 //! made to hold one: a collapsed `??` row expands the 4 KiB page(s) holding
 //! the span, a data row entered past its start expands its item (each
-//! capped at one expand step), and a zero-filled tail gains a session-only
-//! split mark without any byte read. A destination inside a pending body
+//! capped at one expand step), and a zero-filled tail or a typed object gains
+//! a session-only split mark. A destination inside a pending body
 //! lands once that body's rows arrive. A destination inside a decoded
 //! instruction has no row; callers then keep opening Hex (Show in Listing
 //! alone lands on the covering instruction).
@@ -47,7 +47,7 @@ impl DesktopApp {
     /// Puts the Program cursor on the row starting at exactly `address`,
     /// preferring `rank` among rows sharing it, and shows the Listing. A
     /// collapsed `??` or data row covering it is expanded first, and a
-    /// zero-filled tail split there; inside a pending body the cursor waits
+    /// zero-filled tail or typed object split there; inside a pending body the cursor waits
     /// for the body. Returns false, changing nothing, outside Program scope,
     /// outside every section row, and inside a decoded instruction unless
     /// `covering`, which lands on that instruction's own row instead.
@@ -105,7 +105,7 @@ impl DesktopApp {
                 };
                 self.program.expanded.expand(start, end, keep);
             }
-            Row::ZeroFill { .. } => self.program.anchor = Some(address),
+            Row::ZeroFill { .. } | Row::Typed { .. } => self.program.anchor = Some(address),
             Row::Pending { .. } => {
                 self.await_landing(address, length);
                 return Outcome::Pending;
@@ -587,6 +587,51 @@ mod tests {
 
     fn listing(address: u64, rank: Rank) -> Place {
         Place::Listing { address, rank }
+    }
+
+    #[test]
+    fn typed_interiors_land_exactly_and_survive_history_without_byte_expansion() {
+        use crate::type_store::{Abi, BuiltinId, Ty};
+        let mut app = dest_app();
+        app.types
+            .commit(Abi::X64Gcc, |edit| {
+                for base in [0x18000, 0x40040] {
+                    edit.set_memory_type(base, Some(Ty::array(Ty::builtin(BuiltinId::UInt32), 4)))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut h = Harness::new(app);
+        h.go_to("18005");
+        assert_eq!(h.app.program_memory_address(), Some(0x18005));
+        assert_eq!(
+            h.cursor(),
+            Some(Row::Typed {
+                start: 0x18005,
+                end: 0x18010,
+                base: 0x18000
+            })
+        );
+        let context = h.context.clone();
+        assert!(h.app.land_destination(0x4004a, 1, true, &context));
+        h.frame();
+        assert_eq!(h.app.program_memory_address(), Some(0x4004a));
+        assert_eq!(
+            h.cursor(),
+            Some(Row::Typed {
+                start: 0x4004a,
+                end: 0x40050,
+                base: 0x40040
+            })
+        );
+        h.step(false);
+        assert_eq!(h.app.program_memory_address(), Some(0x18005));
+        h.step(true);
+        assert_eq!(h.app.program_memory_address(), Some(0x4004a));
+        assert!(h.app.program.expanded.is_empty());
+        assert!(h.app.program.members.is_empty());
+        assert_eq!(h.graph_requests(), 0);
+        assert_eq!(h.byte_requests(), 0);
     }
 
     #[test]

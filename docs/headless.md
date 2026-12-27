@@ -51,8 +51,8 @@ Startup and transport failures return a failing process exit status.
 
 | Command kind | Fields | Result |
 | --- | --- | --- |
-| `info` | — | Verified image metadata, debug setting and status, known functions, unapplied saved signatures |
-| `annotations` | — | Session annotations, local overrides, and signatures |
+| `info` | — | Verified image metadata, debug setting and status, known functions, unapplied saved signatures and memory type warnings |
+| `annotations` | — | Session annotations, local renames and signatures |
 | `function` | `address`, optional `refresh` (false) | Listing/CFG, pseudocode, mappings, semantic data, origins, cache status |
 | `discover` | — | One bounded discovery step, committed snapshot, and `complete` |
 | `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16LE results, with truncation status |
@@ -67,7 +67,7 @@ Startup and transport failures return a failing process exit status.
 | `search_memory` | `pattern`, optional `match_case` (false), `cursor`, `limit` | Mapped-byte matches and whether the bounded scan completed |
 | `search_text` | `query`, optional `match_case` (false), `sources` (all), `cursor`, `limit` | Matches in names, imports, exports, labels, comments and scanned strings |
 | `listing` | `address`, `length`, optional `rank` (`section`), `limit` | Program-listing rows that start in the range |
-| `data` | `address` | Section, candidate data item, exact function entry, and reference counts |
+| `data` | `address` | Section, saved type definition if present, candidate data item, exact function entry, and reference counts |
 
 In a session started with `--output-project PATH`, send these lines after
 `info`. Replace `4198400` with a function entry from that reply.
@@ -178,13 +178,14 @@ the value shown only illustrates the form.
   the same query and unchanged sources. A new first page, a `strings` scan
   or a discovery step that changes the inventory invalidates them.
 - **Listing** returns rows that start in `[address, address + length)`,
-  with `length` up to 64 KiB: `section` and `function` headers,
-  `instruction`, `undefined`, `zero_fill`, `pending`, and `data` rows. Rows
-  sharing an address are ordered section, function, then body; `rank`
-  starts a page at one of them. Instructions come only from function views
-  the page loads, using one worker listing request for up to 32 functions:
-  the function entered at or before `address`, then entries inside the range.
-  Other bytes stay `undefined`; nothing is linearly disassembled. A
+  with `length` up to 64 KiB. A row's exclusive `end` can extend past the
+  requested range. Rows sharing an address are ordered by `rank` as
+  `section`, `function`, then `body`. Body rows have kind `instruction`,
+  `undefined`, `zero_fill`, `pending`, `data`, or `typed`. Instructions come
+  only from views the page loads. One worker request loads up to 32
+  functions, starting with the function entered at or before `address`
+  and then entries inside the range. The listing leaves unclassified
+  file bytes `undefined` without attempting linear disassembly. A
   function body that this page did not load ends a non-empty page, so the
   next page loads it; as a first row it is returned as `pending`. `next` is
   the next position to query: copy `next.address`, `next.rank` and
@@ -197,15 +198,101 @@ the value shown only illustrates the form.
   owning `function` can therefore differ at a page boundary, and
   concatenated pages need not equal one larger page. Function headers carry `origin`;
   string `data` rows carry `origin` (`saved` until this session's `strings`
-  command); `evidence` says whether reference evidence that split data
-  rows is `saved` or `computed`.
-- **Data** reports the section holding `address`, and the candidate data
-  item covering it with its bytes (up to 64 KiB). Candidates are import slots,
-  pointer-table witnesses from this session's discovery, and scanned strings.
-  They are evidence, not defined data: nothing is typed or created. `data`
-  also returns the inventory function entered exactly at `address`, with its
-  `origin`, and the reference counts. It answers one address and does not
-  page.
+  command). The page's `evidence` tracks reference evidence independently
+  of saved types. A `typed` row takes precedence over overlapping candidate
+  `data` rows.
+- **Data** reports the section holding `address` and includes `definition`
+  when a saved memory object covers that byte. The separate `item` field
+  reports any candidate covering the byte, including up to 64 KiB of that
+  candidate's bytes. Candidates include import slots, pointer-table witnesses
+  and scanned strings. A definition and a candidate can overlap and have
+  different bounds. With neither present, `definition` is absent and `item`
+  is null. The reply also includes the function entered exactly at `address`
+  with its `origin`, and the reference counts.
+
+## Saved types
+
+Open a `.grproj` with `--project` to reuse its memory definitions and
+decompiler variable types. `save_project` preserves both. API v1 has no
+type-editing command. Use the desktop to edit assignments and reopen the
+saved project in a new session. The `annotations` command returns the
+session annotations only. Applying types leaves the input bytes unchanged.
+
+### Looking up a memory object
+
+Each `definition` describes the whole object. Its `base` is the first
+address, `size` is the byte count for the image ABI, and `name` is the type
+spelling, including the category path for named project types. Use
+`[base, base + size)` to identify an object's extent. The project allows
+up to 4,096 non-overlapping memory objects. Each must occupy 1 byte to
+16 MiB within one non-executable section, including any zero-filled tail.
+
+The headless listing keeps structures and arrays collapsed. A label, comment,
+reference or boundary between file bytes and zero fill can split an object
+into multiple `typed` rows. Each row repeats the same `definition`. When
+paging, follow `next` even if its address is inside that object. Starting
+a listing inside an existing row skips that row. Use `data` to look up any
+interior byte, including padding, and `bytes` to read the object's contents.
+
+Suppose a project defines four 16-bit samples at 4210688 and labels the
+second sample at 4210690. The first request asks for one body row, the
+second continues from `next`, and the third looks up the last byte.
+
+```json
+{"api_version":1,"id":12,"command":{"kind":"listing","address":4210688,"rank":"body","length":8,"limit":1}}
+{"api_version":1,"id":13,"command":{"kind":"listing","address":4210690,"rank":"body","length":6,"limit":1}}
+{"api_version":1,"id":14,"command":{"kind":"data","address":4210695}}
+```
+
+These replies assume the samples are in `.data`, discovery has supplied
+no reference evidence, and no candidate overlaps the last byte.
+
+```json
+{"api_version":1,"id":12,"result":{"kind":"listing","address":4210688,"end":4210696,"rows":[{"kind":"typed","address":4210688,"end":4210690,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":{"address":4210690,"rank":"body","length":6},"evidence":"none"}}
+{"api_version":1,"id":13,"result":{"kind":"listing","address":4210690,"end":4210696,"rows":[{"kind":"typed","address":4210690,"end":4210696,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":null,"evidence":"none"}}
+{"api_version":1,"id":14,"result":{"kind":"data","address":4210695,"section":{"index":3,"name":".data","executable":false,"file_backed":true},"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"},"item":null,"function":null,"references":{"calls":0,"accesses":0,"addresses":0},"evidence":"none"}}
+```
+
+### Following a global in pseudocode
+
+In a `function` reply, `result.analysis.semantics.globals` links printed
+data symbols to memory. Each entry covers the UTF-8 bytes `[start, end)`
+in `result.analysis.text` and supplies the symbol's base `address`. Pass
+that address to `data` to look up any saved definition.
+
+For example, if the text starts with `return record.right;` and `record`
+is at 4210688, the entry is `{"start":7,"end":13,"address":4210688}`.
+The range covers `record` alone. The address stays at the start of the
+record even when the field is several bytes into it.
+
+The engine includes only names it can map to a unique data symbol.
+The field is omitted when empty. A saved render from an older version
+can also lack this field. Use `"refresh":true` to recompute it.
+There are at most 4,096 global name ranges and at most 32,768 entries
+across `globals` and `tokens` together. The latter holds local and call
+tokens. Ranges are ordered within each list and never overlap.
+
+### Decompiler replay
+
+The controller restores saved types on verified analysis workers before
+decompilation. Run `info` to check `result.type_warnings` before requesting
+any function. This list reports memory assignments the decompiler could
+not install, for example because of a conflicting loader symbol or an
+unsupported layout. The engine reports the first eight failures and
+summarizes any remaining count. The saved definition remains visible in
+`data` and `listing`. The last successful replay supplies these warnings,
+even after a worker stops. The JSON field is omitted when the list is empty.
+
+A `function` request can reuse a compatible saved result. Send
+`"refresh":true` to recompute with the same assignments. Check
+`result.analysis.semantics.warnings` for variables the engine could not
+uniquely identify or retype, as well as memory type warnings.
+
+The project allows up to 4,096 typed variables, with at most 64 in a
+function. A type must exactly fill the variable's original stack or
+register storage (1 to 256 bytes). The decompiler checks the function,
+storage and analysis identity before retyping a variable. An ambiguous
+or stale match leaves the saved assignment available for desktop review.
 
 ## Debug information
 
@@ -273,14 +360,14 @@ fields and new commands may be added, so clients must ignore unknown fields.
 [`headless-v1.schema.json`](headless-v1.schema.json) is a JSON Schema
 (2020-12) for request and reply lines. Validate a request against
 `#/$defs/request` and a reply against `#/$defs/reply`. It describes the
-read-only queries completely. For the earlier results, it describes only the
-top-level fields. A few rules are enforced only by the server, and the
-schema names them in each property's `description`: `hex` `bytes` and
-`mask` have equal lengths; `utf16_le` text is at most 256 UTF-8 bytes and
-256 encoded bytes (the schema bounds it at 128 characters); a
-`search_text` query is at most 256 UTF-8 bytes (the schema counts
-characters); and a continuation must come from the same session, query
-and current result. JSON Schema compares numbers by value, so it accepts
+read-only queries completely. For the earlier results, it describes the
+top-level fields and global symbol ranges in function replies. The server
+also checks the combined token count, text boundaries and mapped addresses.
+Other server checks include equal lengths for `hex` `bytes` and `mask`
+and the session, query and result that own each continuation.
+`utf16_le` text is at most 256 UTF-8 bytes and 256 encoded bytes (the schema
+bounds it at 128 characters). A `search_text` query is at most 256 UTF-8 bytes
+(the schema counts characters). JSON Schema compares numbers by value, so it accepts
 `1.0` or `1e0` wherever it accepts `1`; the server requires the
 plain-digit spelling described under
 [Framing and commands](#framing-and-commands).
@@ -294,7 +381,7 @@ plain-digit spelling described under
   requests. File I/O and console output have separate lifetimes.
 - On a failed discovery step, completed batches stay committed. Failed
   seeds or interrupted scans get one retry. A later `discover` may start
-  a verified replacement worker and replay names and signatures. At most
+  a verified replacement worker and replay names, types and signatures. At most
   three replacement attempts are allowed per session.
 - A stopped worker leaves committed results in the controller. `info`,
   `annotations`, `hello`, `functions` and `xrefs` read that retained state,

@@ -1,5 +1,7 @@
 //! Project-local transactions. Only validated states are shared with save jobs.
-use super::{Abi, Category, CategoryId, MAX_STORE_BYTES, TypeId, TypeRecord, TypeStore};
+use super::{Abi, Category, CategoryId, MAX_STORE_BYTES, Ty, TypeId, TypeRecord, TypeStore};
+use crate::semantic::LocalIdentity;
+use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc};
 
 const MAX_HISTORY: usize = 32;
@@ -8,10 +10,20 @@ const HISTORY_BYTES: usize = 2 * MAX_STORE_BYTES;
 #[derive(Clone, Debug, Default)]
 pub struct ProjectTypes {
     current: Arc<TypeStore>,
+    // Only assigned projects need an encoded snapshot for worker replay.
+    // Compute both payload and digest here, never while rendering the UI.
+    payload: Option<Arc<AssignmentPayload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
     undo: VecDeque<Arc<[u8]>>,
     redo: VecDeque<Arc<[u8]>>,
+}
+
+#[derive(Debug)]
+struct AssignmentPayload {
+    abi: Abi,
+    bytes: Arc<[u8]>,
+    digest: String,
 }
 
 /// A transaction can change records but cannot replace the ID allocator.
@@ -80,11 +92,43 @@ impl TypeEdit<'_> {
     pub fn remove(&mut self, id: TypeId) -> Result<TypeRecord, String> {
         self.0.remove(id).ok_or_else(|| "Unknown type".into())
     }
+
+    /// Assign or replace the type of this exact semantic identity. Pass
+    /// `None` to clear it. Storage width is checked after all edits.
+    pub fn set_local_type(
+        &mut self,
+        identity: LocalIdentity,
+        ty: Option<Ty>,
+    ) -> Result<(), String> {
+        self.0.assignments.set_local(identity, ty)
+    }
+
+    /// Set or clear the object starting at this address. A replacement can
+    /// resize it if the resulting span fits and overlaps no other object.
+    pub fn set_memory_type(&mut self, address: u64, ty: Option<Ty>) -> Result<(), String> {
+        self.0.assignments.set_memory(address, ty)
+    }
 }
 
 impl ProjectTypes {
     pub fn store(&self) -> &TypeStore {
         &self.current
+    }
+
+    pub fn assignment_bytes(&self) -> Option<Arc<[u8]>> {
+        self.payload.as_ref().map(|p| p.bytes.clone())
+    }
+
+    pub fn assignment_digest(&self) -> &str {
+        self.payload.as_ref().map_or("", |p| &p.digest)
+    }
+
+    pub(crate) fn encoded(&self, abi: Abi) -> Result<Arc<[u8]>, String> {
+        match &self.payload {
+            Some(p) if p.abi == abi => Ok(p.bytes.clone()),
+            Some(_) => Err("Applied types belong to a different ABI".into()),
+            None => Ok(self.current.encode(abi)?.into()),
+        }
     }
 
     /// A stale job must be rejected even after an undo to identical content.
@@ -101,15 +145,34 @@ impl ProjectTypes {
     }
 
     pub(crate) fn pristine(&self) -> bool {
-        self.current.next_id == 1 && self.current.next_category == 1
+        self.current.next_id == 1
+            && self.current.next_category == 1
+            && !self.current.has_assignments()
     }
 
-    pub(crate) fn loaded(store: TypeStore) -> Self {
-        Self {
-            current: Arc::new(store),
-            undo: VecDeque::new(),
-            redo: VecDeque::new(),
-        }
+    pub(crate) fn loaded(bytes: &[u8], abi: Abi) -> Result<Self, String> {
+        let store = TypeStore::decode(bytes, abi)?;
+        // A valid external document need not have canonical ordering or
+        // spacing. Never forward unnormalized project bytes to a worker.
+        let encoded = if store.has_assignments() {
+            store.encode(abi)?
+        } else {
+            Vec::new()
+        };
+        let mut types = Self::default();
+        types.publish(store, abi, encoded);
+        Ok(types)
+    }
+
+    fn publish(&mut self, store: TypeStore, abi: Abi, bytes: Vec<u8>) {
+        self.payload = store.has_assignments().then(|| {
+            Arc::new(AssignmentPayload {
+                abi,
+                digest: format!("{:x}", Sha256::digest(&bytes)),
+                bytes: bytes.into(),
+            })
+        });
+        self.current = Arc::new(store);
     }
 
     pub(crate) fn commit<T>(
@@ -120,14 +183,14 @@ impl ProjectTypes {
         let mut next = (*self.current).clone();
         let result = edit(&mut TypeEdit(&mut next))?;
         let after = next.encode(abi)?;
-        let before = self.current.encode(abi)?;
-        if before == after {
+        let before = self.encoded(abi)?;
+        if before.as_ref() == after {
             return Ok((result, false));
         }
         self.redo.clear();
-        self.undo.push_back(before.into());
+        self.undo.push_back(before);
         self.trim_history();
-        self.current = Arc::new(next);
+        self.publish(next, abi, after);
         Ok((result, true))
     }
 
@@ -140,12 +203,8 @@ impl ProjectTypes {
     }
 
     fn restore(&mut self, abi: Abi, redo: bool) -> Result<bool, String> {
-        let (from, to) = if redo {
-            (&mut self.redo, &mut self.undo)
-        } else {
-            (&mut self.undo, &mut self.redo)
-        };
-        let Some(bytes) = from.back() else {
+        let source = if redo { &self.redo } else { &self.undo };
+        let Some(bytes) = source.back() else {
             return Ok(false);
         };
         let mut restored = TypeStore::decode(bytes, abi)?;
@@ -153,12 +212,17 @@ impl ProjectTypes {
         restored.next_id = self.current.next_id;
         restored.next_category = self.current.next_category;
         // The larger counters can push a near-limit store over its byte cap.
-        restored.encode(abi)?;
-        let before = self.current.encode(abi)?;
+        let after = restored.encode(abi)?;
+        let before = self.encoded(abi)?;
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
         from.pop_back();
-        to.push_back(before.into());
+        to.push_back(before);
         self.trim_history();
-        self.current = Arc::new(restored);
+        self.publish(restored, abi, after);
         Ok(true)
     }
 

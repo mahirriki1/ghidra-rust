@@ -70,6 +70,7 @@ See the architecture guide for exclusions and platform validation.
 | `L` / `;` | Rename / edit a comment |
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+T` | Open the Data Type Manager |
+| `T` | Set or clear the type of a decompiler variable or a data address |
 | `Ctrl+S` | Save a project |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
@@ -80,8 +81,11 @@ inspection, and editing. [Desktop workflows](docs/analysis.md#desktop-workflows)
 
 Use **View → Data Type Manager** to create structures, unions, enums,
 typedefs, function types and forward declarations. Inspect field offsets,
-alignment and padding for the open binary, then **Apply** and save the
-project. Custom definitions do not yet change pseudocode.
+alignment and padding for the open binary, then **Apply**. Select a local
+variable, parameter, mapped global or data address and press **T** to use
+the definition.
+For example, applying a pointer to a structure can turn pointer arithmetic
+into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
 A `.grproj` project stores annotations, types and selected analysis results.

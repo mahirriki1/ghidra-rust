@@ -138,6 +138,148 @@ fn data_address(api: &Analyzer) -> u64 {
 }
 
 #[test]
+fn project_data_definitions_survive_listing_pagination_and_interior_queries() {
+    use crate::type_store::{BuiltinId, CategoryId, Kind, Ty, TypeRecord};
+    let Some(f) = fixture() else { return };
+    let path = f.directory.path().join("defined-data.grproj");
+    let mut api = open(&f, Some(path.clone()));
+    let base = api
+        .data
+        .info
+        .sections
+        .iter()
+        .find(|s| !s.executable && s.file_size.min(s.size) >= 16)
+        .expect("file-backed data")
+        .address;
+    api.data
+        .edit_types(|edit| {
+            let mut word = TypeRecord::new("Sample", Kind::typedef(Ty::builtin(BuiltinId::UInt16)));
+            word.category = edit.add_category(CategoryId::ROOT, "demo")?;
+            let id = edit.insert(word)?;
+            edit.set_memory_type(base, Some(Ty::array(Ty::user(id), 4)))
+        })
+        .unwrap();
+    api.data.session.annotations.insert(
+        base + 2,
+        crate::session::Annotation {
+            label: "second_sample".into(),
+            ..Default::default()
+        },
+    );
+    api.execute(Command::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+    let mut api = Analyzer::open(
+        Input::Project {
+            path,
+            external_binary: None,
+        },
+        &executable(),
+        Options::default(),
+    )
+    .unwrap();
+    let query =
+        |api: &mut Analyzer, command| serde_json::to_value(api.execute(command).unwrap()).unwrap();
+    let definition = serde_json::json!({"base": base, "size": 8, "name": "/demo/Sample[4]"});
+    let first = query(
+        &mut api,
+        Command::Listing {
+            address: base,
+            length: 8,
+            rank: queries::ListingRank::Body,
+            limit: Some(1),
+        },
+    );
+    assert_eq!(
+        first["rows"][0],
+        serde_json::json!({
+            "kind": "typed", "address": base, "end": base + 2, "definition": definition,
+        })
+    );
+    assert_eq!(first["next"]["address"], base + 2);
+    let second = query(
+        &mut api,
+        Command::Listing {
+            address: base + 2,
+            length: 6,
+            rank: queries::ListingRank::Body,
+            limit: Some(1),
+        },
+    );
+    assert_eq!(second["rows"][0]["definition"], definition);
+    assert_eq!(
+        query(&mut api, Command::Data { address: base + 7 })["definition"],
+        definition
+    );
+    assert!(
+        query(&mut api, Command::Data { address: base + 8 })
+            .get("definition")
+            .is_none()
+    );
+}
+
+#[test]
+fn info_retains_memory_type_warnings_until_a_successful_replay() {
+    use crate::type_store::{BuiltinId, Composite, Field, Kind, Ty, TypeRecord};
+    let Some(f) = fixture() else { return };
+    let checkpoint = f.directory.path().join("type-warnings.grproj");
+    let mut api = open(&f, Some(checkpoint.clone()));
+    let info =
+        |api: &mut Analyzer| serde_json::to_value(api.execute(Command::Info {}).unwrap()).unwrap();
+    assert!(info(&mut api).get("type_warnings").is_none());
+
+    // A union bitfield has a valid saved layout but the decompiler cannot
+    // import it. A script should learn this before requesting any function.
+    let address = data_address(&api);
+    api.data
+        .edit_types(|edit| {
+            let flag = Field::bitfield("flag", Ty::builtin(BuiltinId::UInt8), 1);
+            let id = edit.insert(TypeRecord::new(
+                "Flags",
+                Kind::Union(Composite::packed(vec![flag])),
+            ))?;
+            edit.set_memory_type(address, Some(Ty::user(id)))
+        })
+        .unwrap();
+    api.execute(Command::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+    let mut api = Analyzer::open(
+        Input::Project {
+            path: checkpoint,
+            external_binary: None,
+        },
+        &executable(),
+        Options::default(),
+    )
+    .unwrap();
+    let opened = info(&mut api);
+    let warnings = opened["type_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let message = warnings[0].as_str().unwrap();
+    assert!(message.contains(&format!("{address:#x}")) && message.contains("union bitfields"));
+    let Output::Data(data) = api.execute(Command::Data { address }).unwrap() else {
+        panic!("expected data");
+    };
+    assert_eq!(data.definition.unwrap().name, "/Flags");
+
+    // Change only the private test snapshot. A rejected replacement must
+    // leave the last diagnostics intact until a verified replay succeeds.
+    api.stop();
+    assert_eq!(info(&mut api)["type_warnings"], opened["type_warnings"]);
+    api.data
+        .edit_types(|edit| edit.set_memory_type(address, None))
+        .unwrap();
+    let entry = api.data.info.entry;
+    api.data.info.entry ^= 1;
+    assert_eq!(api.restart().unwrap_err().code, ErrorCode::WorkerFailed);
+    assert_eq!(info(&mut api)["type_warnings"], opened["type_warnings"]);
+    api.data.info.entry = entry;
+    api.restart().unwrap();
+    assert!(info(&mut api).get("type_warnings").is_none());
+}
+
+#[test]
 fn failed_and_cancelled_sessions_still_checkpoint_completed_work() {
     let Some(f) = fixture() else {
         return;
@@ -906,6 +1048,7 @@ fn managed_debug_sibling_replays_an_acknowledged_long_name() {
         .unwrap();
     entry.name.clone_from(&acknowledged);
     api.peer_context = Some(Arc::new(PeerContext {
+        types: None,
         launch: api.worker.as_ref().unwrap().peer_launch(),
         enabled: true,
         skip: Vec::new(),

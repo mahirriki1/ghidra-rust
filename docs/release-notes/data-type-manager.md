@@ -8,5 +8,4 @@
 - Check layouts and dependent types before applying changes. Undo and redo
   project type changes independently of annotations. Save definitions in
   the project file. Annotation JSON does not contain project types.
-- Custom definitions do not yet affect decompiler output. Type editing is
-  unavailable for x86-64 Mach-O.
+- Type editing is unavailable for x86-64 Mach-O.

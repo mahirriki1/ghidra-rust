@@ -172,6 +172,7 @@ enum Shortcut {
     PreviousFunction,
     NextFunction,
     Types,
+    ApplyType,
     Save,
     Undo,
     Xrefs,
@@ -199,6 +200,7 @@ fn shortcut(event: &egui::Event) -> Option<Shortcut> {
         return match key {
             egui::Key::F1 => Some(Shortcut::Help),
             egui::Key::L => Some(Shortcut::Rename),
+            egui::Key::T => Some(Shortcut::ApplyType),
             egui::Key::G => Some(Shortcut::GoTo),
             egui::Key::Semicolon => Some(Shortcut::Comment),
             egui::Key::Space => Some(Shortcut::ToggleGraph),
@@ -336,6 +338,7 @@ fn resumes_discovery(request: &Request) -> bool {
         request,
         Request::Open { .. }
             | Request::SyncFunctions { .. }
+            | Request::SyncTypes { .. }
             | Request::SyncSignatures { .. }
             | Request::Discover
     )
@@ -356,6 +359,7 @@ static NO_SEMANTICS: SemanticInfo = SemanticInfo {
     prototype_source: crate::semantic::PrototypeSource::Inferred,
     prototype: None,
     tokens: Vec::new(),
+    globals: Vec::new(),
     locals: Vec::new(),
     warnings: Vec::new(),
 };
@@ -781,6 +785,7 @@ fn request_task(request: &Request) -> &'static str {
         | Request::RenderDebugOnce { .. } => "Decompiling",
         Request::Discover | Request::DiscoverBatch { .. } => "Discovering functions",
         Request::SyncFunctions { .. } => "Restoring function context",
+        Request::SyncTypes { .. } => "Applying project types",
         Request::SyncSignatures { .. } => "Applying function signatures",
         Request::Rename { .. } => "Renaming function",
         Request::Bytes { .. } => "Reading bytes",
@@ -863,6 +868,8 @@ struct Edit {
 }
 
 struct SignatureReplay {
+    /// Applied types must precede prototypes on every fresh engine.
+    types: Option<crate::type_replay::Replay>,
     signatures: Vec<FunctionSignature>,
     context: String,
     generation: u64,
@@ -901,6 +908,10 @@ pub struct DesktopApp {
     session: Option<Session>,
     types: crate::type_store::history::ProjectTypes,
     type_manager: Option<Box<type_manager::Manager>>,
+    type_warnings: Vec<String>,
+    /// A manual-mode type edit requested one replacement render. A new
+    /// inventory can require a fresh graph before that render is possible.
+    pending_type_refresh: Option<u64>,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
     project_binary: Option<EmbeddedBinary>,
@@ -986,6 +997,9 @@ pub struct DesktopApp {
     cached_crypto: bool,
     semantic: SemanticSelection,
     selected_local: Option<usize>,
+    /// A verified data symbol in this exact render. The instruction
+    /// selection still follows the code mapping under the clicked byte.
+    selected_global: Option<crate::semantic::GlobalToken>,
     decompiler_rename_context: bool,
     pending_code_scroll: Option<usize>,
     pending_comment_scroll: Option<u64>,
@@ -1125,6 +1139,8 @@ impl DesktopApp {
             session: None,
             types: Default::default(),
             type_manager: None,
+            type_warnings: Vec::new(),
+            pending_type_refresh: None,
             session_path: None,
             project_path: None,
             project_binary: None,
@@ -1192,6 +1208,7 @@ impl DesktopApp {
             cached_crypto: false,
             semantic: SemanticSelection::default(),
             selected_local: None,
+            selected_global: None,
             decompiler_rename_context: false,
             pending_code_scroll: None,
             pending_comment_scroll: None,
@@ -1394,6 +1411,8 @@ impl DesktopApp {
 
     fn clear_views(&mut self) {
         self.type_manager = None;
+        self.type_warnings.clear();
+        self.pending_type_refresh = None;
         self.signature_editor = None;
         self.signature_error = None;
         self.signature_unapplied.clear();
@@ -1443,6 +1462,7 @@ impl DesktopApp {
         self.semantic.clear();
         self.comment_rows_key = None;
         self.selected_local = None;
+        self.selected_global = None;
         self.decompiler_rename_context = false;
         self.pending_code_scroll = None;
         self.pending_comment_scroll = None;
@@ -1517,6 +1537,7 @@ impl DesktopApp {
     }
 
     fn stop_worker(&mut self) {
+        self.pending_type_refresh = None;
         self.discovery_activity = None;
         self.analysis_plan = None;
         self.stop_worker_transport();
@@ -2060,13 +2081,7 @@ impl DesktopApp {
             return;
         }
         if self.client.is_none() || self.pending.is_some() {
-            // A user action preempts an automatic scan; run that scan again later.
-            if let (Some(pending), Some(plan)) = (&self.pending, &mut self.analysis_plan)
-                && let Some(step) = plan.current.filter(|step| step.owns(&pending.request))
-            {
-                plan.steps.push_front(step);
-                plan.current = None;
-            }
+            self.requeue_preempted_scan();
             if let Some(path) = self.binary_path.clone() {
                 let continue_discovery = self.discovery_running;
                 let origin = self.request_origin();
@@ -2076,6 +2091,17 @@ impl DesktopApp {
             }
         } else {
             self.schedule_action(queued);
+        }
+    }
+
+    /// A user action may replace the worker during an automatic scan.
+    /// Discovery has a separate resumable cursor and is never queued here.
+    fn requeue_preempted_scan(&mut self) {
+        if let (Some(pending), Some(plan)) = (&self.pending, &mut self.analysis_plan)
+            && let Some(step) = plan.current.filter(|step| step.owns(&pending.request))
+        {
+            plan.steps.push_front(step);
+            plan.current = None;
         }
     }
 
@@ -2281,10 +2307,17 @@ impl DesktopApp {
                 self.request_bytes(address, length, ByteDestination::HexPage { token }, context);
             }
             HexAction::Decode { address, bytes } => self.decode_loaded_bytes(address, bytes),
+            HexAction::ApplyType(address) => self.begin_memory_type(address),
             HexAction::ShowListing { address, length } => {
                 self.show_in_listing(address, length, context);
             }
         }
+    }
+
+    fn focus_hex(&mut self) {
+        self.decompiler_rename_context = false;
+        self.selected_local = None;
+        self.selected_global = None;
     }
 
     fn open_hex_section(&mut self, index: usize, context: &egui::Context) {
@@ -2293,6 +2326,7 @@ impl DesktopApp {
             self.hex.open_section(index, &info.sections)
         };
         self.tab = Tab::Hex;
+        self.focus_hex();
         if let Some(action) = action {
             self.handle_hex_action(action, context);
         }
@@ -2314,8 +2348,11 @@ impl DesktopApp {
                 let _lookup_adoption = crate::performance::span("function_result_lookup_adoption");
                 let state = self.local_override_state(address);
                 let hit = self.results.lookup(address, &state);
-                let requests =
-                    FunctionResults::miss_requests(&hit, address, self.should_auto_decompile());
+                let requests = FunctionResults::miss_requests(
+                    &hit,
+                    address,
+                    self.wants_decompilation(address),
+                );
                 if let Some((graph, origin)) = hit.graph {
                     self.adopt_graph(graph, origin);
                 }
@@ -2453,6 +2490,7 @@ impl DesktopApp {
     /// Drops queued and follow-up function work of a superseded selection,
     /// including a recovery, and keeps everything else.
     fn retire_function_work(&mut self) {
+        self.pending_type_refresh = None;
         self.queue.retain(|queued| !function_work(queued));
         if let Some(opening) = &mut self.opening
             && opening.follow.as_ref().is_some_and(function_work)
@@ -2502,7 +2540,7 @@ impl DesktopApp {
         let state = self.local_override_state(address);
         if let Some((code, origin)) = self.results.lookup(address, &state).decompiled {
             self.adopt_decompilation(code, origin);
-        } else if self.should_auto_decompile() {
+        } else if self.wants_decompilation(address) {
             crate::performance::event("function_result_miss_decompile", address);
             // Presentation can finish while linkage/search maintenance owns
             // the worker. Never replace that request's pending reply binding.
@@ -2522,11 +2560,13 @@ impl DesktopApp {
     /// Drops the displayed decompilation and every selection derived from it.
     fn clear_decompilation(&mut self) {
         self.cancel_upgrade();
+        self.pending_type_refresh = None;
         self.code = None;
         self.saved_analysis = false;
         self.semantic.clear();
         self.comment_rows_key = None;
         self.selected_local = None;
+        self.selected_global = None;
         self.selected_call = None;
         self.selected_call_byte = None;
         self.decompiler_rename_context = false;
@@ -2585,7 +2625,9 @@ impl DesktopApp {
     /// Shows one indivisible decompilation for the displayed graph.
     fn adopt_decompilation(&mut self, code: Shared<PreparedDecompilation>, origin: ResultOrigin) {
         let _adoption = crate::performance::span("function_result_adopt_decompilation");
+        self.pending_type_refresh = None;
         self.selected_local = None;
+        self.selected_global = None;
         self.selected_call = None;
         self.selected_call_byte = None;
         self.decompiler_rename_context = false;
@@ -2646,6 +2688,7 @@ impl DesktopApp {
         self.pending_comment_scroll = None;
         self.pending_code_scroll = None;
         self.selected_local = None;
+        self.selected_global = None;
         self.decompiler_rename_context = false;
         if self.selected != Some(address) {
             // The Program row kind belongs to the previous address.
@@ -2663,6 +2706,7 @@ impl DesktopApp {
         self.xref_choices = None;
         self.pending_comment_scroll = None;
         self.decompiler_rename_context = true;
+        self.selected_global = self.semantics().global_at(byte).copied();
         self.selected_local = match self.semantics().token_at(byte).map(|t| &t.kind) {
             Some(TokenKind::Local { local }) => *local,
             _ => None,
@@ -3293,13 +3337,25 @@ impl DesktopApp {
 
     fn poll_worker(&mut self, context: &egui::Context) {
         self.poll_files(context);
-        if self.results.poll_inputs()
+        // Discovery can finish while a type draft is bound to the current
+        // decompilation. Keep its one pending inventory update until the
+        // draft is applied or cancelled, then re-resolve the displayed code.
+        let editing_code_type = self
+            .type_manager
+            .as_deref()
+            .is_some_and(type_manager::Manager::editing_displayed_code);
+        if !editing_code_type
+            && self.results.poll_inputs()
             && self.data_location.is_none()
             && let Some(address) = self.view().map(|view| view.address)
         {
-            // Re-resolving the displayed function keeps a selected tree row.
+            // Publishing a different inventory drops all cached graphs. The
+            // quiet navigation retires the old requests, including a type
+            // edit's Decompile. Carry that demand to the replacement graph.
+            let refresh = self.pending_type_refresh.filter(|&entry| entry == address);
             let linkage_focus = self.linkage_focus;
             self.reresolve_displayed(address, self.selected, context);
+            self.pending_type_refresh = refresh;
             self.linkage_focus = linkage_focus;
         }
         if !self.results.preparing()
@@ -3309,7 +3365,7 @@ impl DesktopApp {
         }
         self.poll_discovery(context);
         self.poll_linkage();
-        if self.results.preparing() {
+        if !editing_code_type && self.results.preparing() {
             context.request_repaint_after(Duration::from_millis(10));
         }
         // A failed/canceled edit restores the committed state once. Recovery
@@ -3799,8 +3855,13 @@ impl DesktopApp {
                             .map(|session| session.signatures.clone())
                     })
                     .unwrap_or_default();
-                if !signatures.is_empty() || self.signature_change.is_some() {
+                let types = self
+                    .info
+                    .as_ref()
+                    .and_then(|info| crate::type_replay::Replay::new(&self.types, &info.sha256));
+                if types.is_some() || !signatures.is_empty() || self.signature_change.is_some() {
                     self.signature_replay = Some(SignatureReplay {
+                        types,
                         context: signatures::state_digest(&signatures),
                         signatures,
                         generation: self.generation,
@@ -3967,6 +4028,47 @@ impl DesktopApp {
                 self.receive_prepared(pending, response, context);
             }
             (Request::SyncFunctions { .. }, Response::FunctionsSynced) => {}
+            (Request::SyncTypes { .. }, reply @ Response::TypesSynced { .. }) => {
+                let Some(replay) = self.signature_replay.as_mut().filter(|r| {
+                    !r.sent
+                        && r.generation == self.generation
+                        && r.revision == self.revision
+                        && r.epoch == self.worker_epoch
+                }) else {
+                    self.stop_worker();
+                    self.status = "Stale project type acknowledgement. Reopen the binary.".into();
+                    return;
+                };
+                match replay
+                    .types
+                    .as_mut()
+                    .ok_or_else(|| "Unexpected type acknowledgement".to_owned())
+                    .and_then(|types| types.accept(reply))
+                {
+                    Err(message) => {
+                        self.stop_worker();
+                        self.status = message;
+                        return;
+                    }
+                    Ok(Some(warnings)) => {
+                        replay.types = None;
+                        if let Some(manager) = self.type_manager.as_mut() {
+                            manager.warnings.clone_from(&warnings);
+                        }
+                        self.type_warnings = warnings;
+                        if replay.signatures.is_empty() && self.signature_change.is_none() {
+                            self.signature_replay = None;
+                            self.signature_unapplied.clear();
+                        }
+                        self.status = self
+                            .type_warnings
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "Project types loaded".into());
+                    }
+                    Ok(None) => {}
+                }
+            }
             (
                 Request::SyncSignatures {
                     binary_sha256: expected_binary,
@@ -3988,6 +4090,7 @@ impl DesktopApp {
                         .is_some_and(|info| info.sha256 == binary_sha256)
                     && self.signature_replay.as_ref().is_some_and(|replay| {
                         replay.sent
+                            && replay.types.is_none()
                             && replay.context == actual_context
                             && replay.generation == self.generation
                             && replay.revision == self.revision
@@ -4487,6 +4590,10 @@ impl DesktopApp {
                 .is_some_and(crate::packing::has_upx_warning)
     }
 
+    fn wants_decompilation(&self, address: u64) -> bool {
+        self.should_auto_decompile() || self.pending_type_refresh == Some(address)
+    }
+
     fn string_request(&self) -> Request {
         Request::StringsWithOptions {
             minimum_length: self
@@ -4505,6 +4612,23 @@ impl DesktopApp {
             .filter(|(_, string)| filter.is_empty() || string.text.to_lowercase().contains(&filter))
             .map(|(index, _)| index)
             .collect();
+    }
+
+    /// Comments, labels and local names do not change the project types or
+    /// committed signatures being installed on a fresh worker. Keep that
+    /// transfer alive while still invalidating requests for rendered results.
+    /// Never revive a stale transfer or rebase a pending signature edit.
+    fn annotation_edited(&mut self) {
+        let previous = self.revision;
+        self.revision = previous.wrapping_add(1);
+        if self.signature_change.is_none()
+            && let Some(replay) = &mut self.signature_replay
+            && replay.generation == self.generation
+            && replay.epoch == self.worker_epoch
+            && replay.revision == previous
+        {
+            replay.revision = self.revision;
+        }
     }
 
     fn edit_annotation(&mut self, address: u64, annotation: Annotation) {
@@ -4547,7 +4671,7 @@ impl DesktopApp {
         {
             self.undo.pop_front();
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.annotation_edited();
         self.program_evidence_annotation(address);
     }
 
@@ -4569,7 +4693,7 @@ impl DesktopApp {
                 if let Some(before) = before {
                     session.local_renames.push(before);
                 }
-                self.revision = self.revision.wrapping_add(1);
+                self.annotation_edited();
                 self.refresh_local_function(identity.function, context);
             }
             return;
@@ -4590,7 +4714,6 @@ impl DesktopApp {
                     session.annotations.remove(&edit.address);
                 }
             }
-            self.revision = self.revision.wrapping_add(1);
             self.editor_address = None;
             let name = session
                 .annotations
@@ -4599,6 +4722,7 @@ impl DesktopApp {
                 .filter(|label| !label.is_empty())
                 .or(edit.function_name)
                 .unwrap_or_else(|| format!("FUN_{:x}", edit.address));
+            self.annotation_edited();
             if name_changed
                 && self.info.as_ref().is_some_and(|info| {
                     info.functions
@@ -4637,7 +4761,9 @@ impl DesktopApp {
         self.selected
             .filter(|_| self.data_location.is_none())
             .or(self.code_selection)
-            .filter(|&address| file_backed(info, address))
+            .filter(|&address| {
+                file_backed(info, address) || self.types.store().memory_at(address).is_some()
+            })
             .or_else(|| self.view().map(|view| view.address))
             .or_else(|| start_address(info))
     }
@@ -5768,6 +5894,11 @@ impl DesktopApp {
         let Some(replay) = &mut self.signature_replay else {
             return;
         };
+        if let Some(types) = &replay.types {
+            let request = types.request();
+            self.send_direct(request);
+            return;
+        }
         let Some(info) = &self.info else {
             return;
         };
@@ -6081,7 +6212,7 @@ impl DesktopApp {
         {
             self.undo.pop_front();
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.annotation_edited();
         self.refresh_local_function(identity.function, context);
         Ok(())
     }
@@ -6542,6 +6673,7 @@ impl DesktopApp {
             Some(Shortcut::NextFunction) => self.step_function(true, context),
             Some(Shortcut::Save) => self.save_project(false, context),
             Some(Shortcut::Types) => self.begin_type_manager(),
+            Some(Shortcut::ApplyType) => self.apply_selected_type(),
             Some(Shortcut::Undo) => self.undo(context),
             Some(Shortcut::Xrefs) => self.show_selection_xrefs(),
             Some(Shortcut::SearchMemory) => self.open_search_dialog(DialogKind::Memory),
@@ -6705,6 +6837,7 @@ impl DesktopApp {
                     self.begin_rename();
                     ui.close();
                 }
+                self.apply_type_menu(ui);
                 if ui
                     .add_enabled(
                         self.selected.is_some(),
@@ -6798,6 +6931,9 @@ impl DesktopApp {
                         continue;
                     }
                     if ui.selectable_value(&mut self.tab, tab, label).clicked() {
+                        if tab == Tab::Hex {
+                            self.focus_hex();
+                        }
                         ui.close();
                     }
                 }
@@ -8023,6 +8159,8 @@ impl DesktopApp {
                             if clicked {
                                 navigate = Some(target);
                             }
+                        } else if let Some(byte) = pointer_byte {
+                            self.decompiler_type_hover(&response, byte);
                         }
                     }
                     // Egui retains context menus after the pointer leaves the row,
@@ -8558,6 +8696,7 @@ impl DesktopApp {
         self.selected_call_byte = None;
         self.xref_choices = None;
         self.selected_local = None;
+        self.selected_global = None;
         self.decompiler_rename_context = false;
         self.linkage.select(item);
         self.linkage_focus = true;
@@ -9432,6 +9571,7 @@ impl DesktopApp {
         if self.searches.current.is_some() {
             tabs.push((Tab::Search, "Search"));
         }
+        let previous_tab = self.tab;
         theme::dock_tabs(
             ui,
             &mut self.tab,
@@ -9993,6 +10133,12 @@ impl DesktopApp {
                 }
             }
             Tab::Hex => {
+                if previous_tab != Tab::Hex
+                    || (ui.rect_contains_pointer(ui.available_rect_before_wrap())
+                        && ui.input(|i| i.pointer.primary_pressed()))
+                {
+                    self.focus_hex();
+                }
                 let action = {
                     let sections = self
                         .info
@@ -10148,6 +10294,7 @@ impl DesktopApp {
                     pending.request,
                     Request::Open { .. }
                         | Request::SyncFunctions { .. }
+                        | Request::SyncTypes { .. }
                         | Request::SyncSignatures { .. }
                 )
             })
@@ -11640,6 +11787,7 @@ mod tests {
             undone,
         });
         app.signature_replay = Some(SignatureReplay {
+            types: None,
             signatures: signatures.clone(),
             context: context.clone(),
             generation: app.generation,
@@ -11753,6 +11901,92 @@ mod tests {
                 assert_eq!((app.revision, app.undo.len()), (4, 0));
                 assert!(app.session.as_ref().unwrap().annotations.is_empty());
                 assert_eq!(app.session.as_ref().unwrap().signatures, [saved]);
+            }
+        }
+    }
+
+    #[test]
+    fn comment_and_undo_during_type_sync_preserve_only_a_current_transfer() {
+        use crate::type_store::{Abi, BuiltinId, Ty};
+        let context = egui::Context::default();
+        for stale in [false, true] {
+            let mut app = keyboard_app();
+            let info = app.info.as_mut().unwrap();
+            info.sections.push(SectionInfo {
+                name: ".bss".into(),
+                address: 0x2000,
+                size: 8,
+                file_offset: 256,
+                file_size: 0,
+                executable: false,
+            });
+            app.types
+                .commit(Abi::X64Gcc, |edit| {
+                    edit.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt32)))
+                })
+                .unwrap();
+            let types = crate::type_replay::Replay::new(&app.types, &info.sha256).unwrap();
+            let request = types.request();
+            let Request::SyncTypes {
+                binary_sha256,
+                context: digest,
+                total,
+                ..
+            } = &request
+            else {
+                unreachable!()
+            };
+            let reply = Response::TypesSynced {
+                binary_sha256: binary_sha256.clone(),
+                context: digest.clone(),
+                received: *total,
+                warnings: vec!["Verified fixture warning".into()],
+            };
+            let pending = Pending {
+                id: 1,
+                request,
+                started: Instant::now(),
+                selection: app.selection_generation,
+                revision: app.revision,
+                byte_origin: (app.selected, app.tab),
+                bytes: None,
+                result: None,
+            };
+            app.signature_replay = Some(SignatureReplay {
+                types: Some(types),
+                signatures: vec![],
+                context: signatures::state_digest(&[]),
+                generation: app.generation,
+                revision: app.revision,
+                epoch: app.worker_epoch,
+                sent: false,
+            });
+            if stale {
+                app.revision += 1;
+            }
+            app.edit_annotation(
+                0x1000,
+                Annotation {
+                    comment: "Check the data field".into(),
+                    ..Default::default()
+                },
+            );
+            app.undo(&context);
+            assert!(
+                !app.session
+                    .as_ref()
+                    .unwrap()
+                    .annotations
+                    .contains_key(&0x1000)
+            );
+            assert_ne!(app.revision, pending.revision);
+            app.receive(pending, reply, &context);
+            assert!(app.signature_replay.is_none());
+            if stale {
+                assert!(app.status.contains("Stale project type"), "{}", app.status);
+                assert!(app.type_warnings.is_empty());
+            } else {
+                assert_eq!(app.type_warnings, ["Verified fixture warning"]);
             }
         }
     }
@@ -16955,6 +17189,7 @@ mod tests {
         assert_eq!(app.analysis_presentation(now).unwrap().phase, "Restoring");
         app.pending = None;
         app.signature_replay = Some(SignatureReplay {
+            types: None,
             signatures: vec![],
             context: String::new(),
             generation: app.generation,
@@ -21909,6 +22144,7 @@ mod tests {
                 }
                 2 => {
                     app.signature_replay = Some(SignatureReplay {
+                        types: None,
                         signatures: vec![],
                         context: String::new(),
                         generation: app.generation,

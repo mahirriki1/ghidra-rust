@@ -419,6 +419,28 @@ pub enum DataEvidence {
     },
 }
 
+/// A project-defined object. A row may cover just one part of it, for
+/// example when an annotation splits the object at an interior address.
+/// The bounded type spelling avoids copying an entire definition onto
+/// every row of a page.
+#[derive(Debug, Serialize)]
+pub struct DataDefinition {
+    pub base: u64,
+    pub size: u32,
+    pub name: String,
+}
+
+impl DataDefinition {
+    fn at(store: &crate::type_store::TypeStore, address: u64) -> Option<Self> {
+        let (base, ty, size) = store.memory_at(address)?;
+        Some(Self {
+            base,
+            size,
+            name: store.describe_type(ty),
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ListingRow {
@@ -458,6 +480,11 @@ pub enum ListingRow {
         address: u64,
         end: u64,
         evidence: DataEvidence,
+    },
+    Typed {
+        address: u64,
+        end: u64,
+        definition: DataDefinition,
     },
 }
 
@@ -501,8 +528,11 @@ pub struct ReferenceCounts {
 pub struct DataAt {
     pub address: u64,
     pub section: SectionRef,
-    /// The candidate data span covering the address, if any. Nothing is
-    /// defined there; the span is evidence, as in the desktop's listing.
+    /// The analyst's definition covering the address, independently of
+    /// any candidate identified by analysis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DataDefinition>,
+    /// The candidate data span covering the address, if any.
     pub item: Option<DataItem>,
     /// The inventory function entered exactly here.
     pub function: Option<FunctionRow>,
@@ -1590,8 +1620,8 @@ impl Analyzer {
     /// Rows that start in `[address, address + length)`. Bodies come only
     /// from views this page loads: the function entered at or before
     /// `address`, then entries inside the range, at most one worker
-    /// listing request. Bytes no loaded view decoded stay undefined; a
-    /// body not yet loaded ends the page so the next page loads it.
+    /// listing request. Project memory definitions take precedence over
+    /// evidence. An unloaded body ends the page so the next page loads it.
     pub(super) fn listing_page(
         &mut self,
         address: u64,
@@ -1648,7 +1678,12 @@ impl Analyzer {
         );
         let expansions = Expansions::default();
         let functions = &self.data.info.functions;
-        let layout = rows.layout(functions, &expansions).with_evidence(&evidence);
+        let members = Default::default();
+        let types = self.data.types.store();
+        let layout = rows
+            .layout(functions, &expansions)
+            .with_evidence(&evidence)
+            .with_types(types, &members);
         let instruction = |owner: u64, start: u64| {
             indexes
                 .iter()
@@ -1732,6 +1767,13 @@ impl Analyzer {
                     address: start,
                     end,
                     evidence: self.data_evidence(kind),
+                },
+                Row::Typed { start, end, base } => ListingRow::Typed {
+                    address: start,
+                    end,
+                    definition: DataDefinition::at(types, base).ok_or_else(|| {
+                        Error::new(ErrorCode::CommandFailed, "Listing row lost its data type")
+                    })?,
                 },
             });
             row = layout.next(&current);
@@ -1856,6 +1898,7 @@ impl Analyzer {
         Ok(Output::Data(Box::new(DataAt {
             address,
             section,
+            definition: DataDefinition::at(self.data.types.store(), address),
             item,
             function: function_at(&self.data.info.functions, address)
                 .map(|f| self.queries.function_row(f)),

@@ -1,5 +1,6 @@
 //! A modal editor for the active program's type store. Applied changes use
 //! their own bounded history. The file and worker lifecycles stay with DesktopApp.
+mod assignment;
 mod browser;
 mod checks;
 mod composite;
@@ -45,6 +46,7 @@ fn kind_label(kind: &Kind) -> &'static str {
 #[derive(Clone, Copy)]
 enum Action {
     Select(Item),
+    Assign(usize),
     New(New),
     Revert,
     Apply,
@@ -67,9 +69,28 @@ pub(super) struct Manager {
     dirty: bool,
     confirm: Option<Action>,
     checks: Checks,
+    editor: Option<Box<assignment::Editor>>,
+    applied: Option<Vec<assignment::Target>>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// TextEdit retains undo history by widget ID, even across visits to the
+/// same record or assignment. Scope every independent draft separately.
+fn next_draft_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
+    NEXT_DRAFT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Manager {
+    /// Local and global types opened from pseudocode depend on its render.
+    /// Edits from the listing, Hex and saved assignments stand alone.
+    pub(super) fn editing_displayed_code(&self) -> bool {
+        self.editor
+            .as_deref()
+            .is_some_and(assignment::Editor::depends_on_render)
+    }
+
     fn new(generation: u64, abi: Abi, types: ProjectTypes) -> Self {
         let mut browser = Browser::default();
         browser.rebuild(types.store());
@@ -86,6 +107,9 @@ impl Manager {
             dirty: false,
             confirm: None,
             checks: Checks::default(),
+            editor: None,
+            applied: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -94,11 +118,7 @@ impl Manager {
         self.dirty = dirty;
         self.composite = Default::default();
         self.other = Default::default();
-        // TextEdit retains its own undo stack by widget ID, even across
-        // separate visits to the same project and record.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
-        self.draft_id = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
+        self.draft_id = next_draft_id();
         self.focus_name = dirty;
         self.checks.reset();
         if dirty || matches!(self.draft, Draft::Record(_)) {
@@ -121,6 +141,7 @@ impl Manager {
         let selected = prepared.selected;
         let keep_inspector = self.dirty && self.draft.item() == Some(selected);
         self.types = prepared.types.clone();
+        self.applied = None;
         if let Some(index) = prepared.index.take() {
             self.browser.install(index);
         }
@@ -167,6 +188,14 @@ impl Manager {
         }
         let selected = current.unwrap_or(Item::ROOT);
         match action {
+            Action::Assign(index) => {
+                if let Some(target) = self.applied.as_ref().and_then(|rows| rows.get(index)) {
+                    self.start_assignment(assignment::Editor::saved(
+                        target.clone(),
+                        self.types.store(),
+                    ));
+                }
+            }
             Action::Select(item) => {
                 self.browser.reveal(self.types.store(), item);
                 self.set_draft(Draft::load(self.types.store(), item), false);
@@ -210,6 +239,9 @@ impl Manager {
 
     fn show(&mut self, ctx: &egui::Context, can_publish: bool) -> bool {
         self.checks.poll(ctx, &self.types, self.abi, &self.draft);
+        if self.editor.is_some() {
+            return self.edit_assignment(ctx, can_publish);
+        }
         if self.checks.applying
             && !self.checks.pending()
             && can_publish
@@ -445,5 +477,7 @@ impl Manager {
     }
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

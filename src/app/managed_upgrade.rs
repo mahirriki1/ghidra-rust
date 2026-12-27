@@ -415,6 +415,7 @@ impl DesktopApp {
         };
         Some(Arc::new(managed::PeerContext {
             launch: client.peer_launch(),
+            types: crate::type_replay::Replay::new(&self.types, &info.sha256),
             enabled: self.use_debug_info,
             skip: self.debug_skip.clone(),
             info: Arc::new(image),
@@ -624,6 +625,12 @@ impl DesktopApp {
             && (upgrade.result.is_none() || self.results.current(upgrade.result.as_ref()))
             && self.local_override_state(address) == upgrade.local
             && self.signature_editor.is_none()
+            // Even a warning-only settlement replaces the source allocation
+            // and would expire a type draft opened from that render.
+            && !self
+                .type_manager
+                .as_deref()
+                .is_some_and(type_manager::Manager::editing_displayed_code)
             && self
                 .browser_dialog
                 .as_ref()
@@ -712,6 +719,9 @@ impl DesktopApp {
             self.xref_choices = None;
         }
         self.selected_local = local;
+        // Names and offsets are render-specific. Keep the selected machine
+        // addresses, but require another click to target a global symbol.
+        self.selected_global = None;
         if local.is_none() {
             self.decompiler_rename_context = false;
         }
@@ -1134,6 +1144,164 @@ mod tests {
             code.semantics().prototype_source,
             crate::semantic::PrototypeSource::Inferred
         );
+    }
+
+    #[test]
+    fn variable_type_draft_survives_candidate_and_warning_only_settlements() {
+        use crate::semantic::{LOCAL_FINGERPRINT, LocalStorage, LocalVariable, SemanticToken};
+
+        for candidate in [Some(UPGRADED), None] {
+            let context = egui::Context::default();
+            theme::install(&context);
+            let mut app = semantic_app();
+            let mut baseline = prepared(9);
+            let Response::PreparedDecompile {
+                semantics,
+                mappings,
+                offer,
+                ..
+            } = &mut baseline
+            else {
+                unreachable!()
+            };
+            let start = BASELINE.find("param_1").unwrap();
+            semantics.locals.push(LocalVariable {
+                identity: LocalIdentity {
+                    function: 0x1000,
+                    engine: LOCAL_FINGERPRINT.into(),
+                    storage: LocalStorage::Register,
+                    offset: 16,
+                    size: 4,
+                    verification: "a".repeat(64),
+                },
+                name: "param_1".into(),
+                signature_parameter: None,
+            });
+            semantics.tokens.push(SemanticToken {
+                start,
+                end: start + "param_1".len(),
+                kind: TokenKind::Local { local: Some(0) },
+            });
+            offer.binding.baseline = crate::analysis::managed::baseline_digest(
+                0x1000,
+                BASELINE,
+                mappings,
+                semantics,
+                &offer.calls,
+            );
+            let mut reply = settled(9, candidate);
+            let Response::DebugFinished { measured, .. } = &mut reply.response else {
+                unreachable!()
+            };
+            measured.clone_from(&offer.binding);
+            app.receive(pending(&app), baseline, &context);
+            app.test_upgrade_reply(7);
+            frame(&context, &mut app);
+            let shown = Arc::clone(app.code.as_ref().unwrap());
+            let revision = app.result_revision;
+            app.select_decompiled_byte(start);
+            app.apply_selected_type();
+            assert!(app.type_manager.is_some());
+            app.receive_worker_reply(reply, &context);
+            app.poll_upgrade(&context);
+            assert!(app.upgrade.is_none());
+            assert!(Arc::ptr_eq(app.code.as_ref().unwrap(), &shown));
+            assert_eq!(app.result_revision, revision);
+            let mut output =
+                context.run_ui(Default::default(), |_| app.type_manager_window(&context));
+            output.textures_delta.clear();
+            assert!(app.type_manager.is_some(), "{}", app.status);
+        }
+    }
+
+    fn app_with_data() -> DesktopApp {
+        let mut app = semantic_app();
+        app.info
+            .as_mut()
+            .unwrap()
+            .sections
+            .push(crate::model::SectionInfo {
+                name: ".bss".into(),
+                address: 0x2000,
+                file_offset: 256,
+                file_size: 0,
+                size: 16,
+                executable: false,
+            });
+        app
+    }
+
+    #[test]
+    fn warning_only_settlement_expires_global_selection_but_preserves_an_open_draft() {
+        for editing in [false, true] {
+            let context = egui::Context::default();
+            theme::install(&context);
+            let mut app = app_with_data();
+            let mut baseline = prepared(10);
+            let Response::PreparedDecompile {
+                semantics,
+                mappings,
+                offer,
+                ..
+            } = &mut baseline
+            else {
+                unreachable!()
+            };
+            let start = BASELINE.find("café").unwrap();
+            semantics.globals.push(crate::semantic::GlobalToken {
+                start,
+                end: start + "café".len(),
+                address: 0x2000,
+            });
+            offer.binding.baseline = crate::analysis::managed::baseline_digest(
+                0x1000,
+                BASELINE,
+                mappings,
+                semantics,
+                &offer.calls,
+            );
+            let mut reply = settled(10, None);
+            let Response::DebugFinished { measured, .. } = &mut reply.response else {
+                unreachable!()
+            };
+            measured.clone_from(&offer.binding);
+            app.receive(pending(&app), baseline, &context);
+            app.test_upgrade_reply(7);
+            frame(&context, &mut app);
+            let shown = Arc::clone(app.code.as_ref().unwrap());
+            app.select_decompiled_byte(start);
+            let pc = app.selected;
+            assert!(app.selected_global.is_some());
+            if editing {
+                app.apply_selected_type();
+                assert!(app.type_manager.is_some(), "{}", app.status);
+            }
+            app.receive_worker_reply(reply, &context);
+            app.poll_upgrade(&context);
+            assert_eq!(app.selected, pc);
+            assert_eq!(Arc::ptr_eq(app.code.as_ref().unwrap(), &shown), editing);
+            assert_eq!(app.selected_global.is_some(), editing);
+            if !editing {
+                app.apply_selected_type();
+                assert!(app.type_manager.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn memory_type_draft_allows_the_displayed_function_to_upgrade() {
+        let context = egui::Context::default();
+        theme::install(&context);
+        let mut app = app_with_data();
+        app.receive(pending(&app), prepared(10), &context);
+        app.test_upgrade_reply(7);
+        app.begin_memory_type(0x2000);
+        assert!(app.type_manager.is_some());
+        app.receive_worker_reply(settled(10, Some(UPGRADED)), &context);
+        frame(&context, &mut app);
+        app.poll_upgrade(&context);
+        assert_eq!(app.decompiled(), UPGRADED);
+        assert!(app.type_manager.is_some());
     }
 
     /// Any change of what the baseline was bound to discards its

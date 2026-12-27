@@ -205,6 +205,14 @@ Rename and undo, add a comment, and reopen an embedded and an external
 project. Verify saved provenance, unchanged fixture bytes, and worker
 shutdown. [Fixture checklist](../tests/fixtures/README.md)
 
+Create a typedef for `uint32_t` in the Data Type Manager. Select a verified
+four-byte variable in `branch_loop`, press **T** and assign the typedef.
+Confirm the declaration changes and the instruction selection still follows
+uses of that variable. In the Program Listing, apply a two-field structure to
+eight bytes of mapped data. Expand it, check the field offsets, then save
+and reopen the project. Clear one assignment and use **Undo** in the manager
+to restore it. [Applying types](analysis.md#apply-a-type)
+
 Then open `target\windows-fixture\sample-dwarf.exe`. Check that inferred
 code is usable while optional work runs and that the debug declaration
 replaces it in place. Click an instruction or call during the wait and check

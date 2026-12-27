@@ -4,8 +4,12 @@
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
+mod globals;
 #[cfg(target_os = "linux")]
 mod probe_process;
+mod typed;
+
+pub(crate) use typed::{AppliedTypes, install_types};
 
 use crate::model::{
     CodeMapping, MAX_CODE_ADDRESS_REFS, MAX_CODE_MAPPINGS, MAX_DECOMPILED_BYTES,
@@ -42,6 +46,8 @@ struct Capture {
     calls: BTreeMap<OpId, u64>,
     call_walk_complete: bool,
     locals: crate::local_symbols::Locals,
+    globals: globals::Globals,
+    type_locks: typed::LocalLocks,
     tokens: Vec<SemanticToken>,
     prototype: Option<crate::signatures::InferredSignature>,
     abi_evidence: crate::debug_info::abi::Evidence,
@@ -68,6 +74,7 @@ struct CaptureAction {
     capture: Shared,
     executable: ExecutableRanges,
     renames: Vec<LocalRename>,
+    types: Option<Arc<AppliedTypes>>,
     signature_context: String,
     signature_owned: bool,
     abi: String,
@@ -133,25 +140,39 @@ impl Action for CaptureAction {
                 &self.executable,
             ));
         }
+        // The reference pass owns the recovered identities and ABI evidence.
+        // Temporary custom local types must never become caller prototypes.
         capture.prototype = Some(crate::signatures::capture(data, architecture, &self.abi));
-        capture.locals = crate::local_symbols::capture(
+        let mut locals = crate::local_symbols::capture(
             data,
             architecture,
-            &self.renames,
             &self.signature_context,
             self.signature_owned,
         )?;
-        if capture.locals.variables.is_empty() && capture.locals.warnings.is_empty() {
-            capture.locals.warnings = self
-                .renames
-                .iter()
-                .map(|r| {
-                    format!(
-                        "Local rename '{}' not applied: no supported recovered identity",
-                        r.name
-                    )
-                })
-                .collect();
+        if let Some(types) = &self.types {
+            types.apply(
+                data,
+                architecture,
+                self.inner.as_deref_mut().expect("Installed action"),
+                &mut locals,
+                &mut capture.type_locks,
+                &self.signature_context,
+                self.signature_owned,
+            )?;
+        }
+        crate::local_symbols::rename(&mut locals, architecture, &self.renames)?;
+        capture.globals = globals::Globals::capture(
+            data,
+            architecture,
+            std::mem::take(&mut locals.global_members),
+        );
+        capture.locals = locals;
+        let warnings = &mut capture.locals.warnings;
+        let limit = crate::semantic::MAX_FUNCTION_RENAMES;
+        if warnings.len() > limit {
+            let omitted = warnings.len() - (limit - 1);
+            warnings.truncate(limit - 1);
+            warnings.push(format!("{omitted} more rename or type warnings"));
         }
         let code_space = architecture.manager.get_default_code_space();
         let mut current = data.obank.begin_alive();
@@ -274,6 +295,7 @@ pub(crate) fn render_named_with_calls(
         signature_owned,
         names,
         false,
+        None,
     )
     .map(|render| (render.text, render.mappings, render.semantics, render.calls))
 }
@@ -307,6 +329,7 @@ pub(crate) fn render_full(
     signature_owned: bool,
     names: Option<Arc<SymbolTable>>,
     caller: bool,
+    types: Option<Arc<AppliedTypes>>,
 ) -> Result<Render> {
     render_impl(
         program,
@@ -317,6 +340,7 @@ pub(crate) fn render_full(
         signature_owned,
         names,
         Mode::Render { caller },
+        types,
     )
 }
 
@@ -339,6 +363,7 @@ pub(crate) fn probe_abi(
         false,
         None,
         Mode::Probe,
+        None,
     );
     program.architecture().allacts.set_current(&previous)?;
     result.map(|render| render.evidence)
@@ -492,6 +517,7 @@ fn render_impl(
     signature_owned: bool,
     names: Option<Arc<SymbolTable>>,
     mode: Mode,
+    types: Option<Arc<AppliedTypes>>,
 ) -> Result<Render> {
     let probe = mode == Mode::Probe;
     crate::semantic::validate_renames(renames, Some(address)).map_err(Error::Lowlevel)?;
@@ -537,6 +563,7 @@ fn render_impl(
             capture: Arc::clone(&capture),
             executable,
             renames: renames.to_vec(),
+            types,
             signature_context: signature_context.into(),
             signature_owned,
             abi,
@@ -575,6 +602,11 @@ fn render_impl(
         });
         if let Some(symbol) = symbol {
             architecture.with_function(symbol, |function, architecture| {
+                capture
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .type_locks
+                    .restore(function, architecture)?;
                 // Action implementations may cache IDs until reset.
                 architecture.with_current_action(|action, architecture| {
                     action.reset(function, architecture);
@@ -612,6 +644,9 @@ fn render_impl(
     let semantics = SemanticInfo {
         prototype_source: Default::default(),
         prototype: capture.prototype.take(),
+        globals: capture
+            .globals
+            .finish(&text, sections, capture.tokens.len()),
         tokens: std::mem::take(&mut capture.tokens),
         locals: std::mem::take(&mut capture.locals.variables),
         warnings: std::mem::take(&mut capture.locals.warnings),
@@ -873,7 +908,13 @@ impl Emit for LocationEmitter {
         }
         let start = self.text.len();
         self.token(text, op)?;
-        if matches!(
+        if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len() {
+            self.capture
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .globals
+                .emit(start, text, node, op);
+        } else if matches!(
             highlight,
             SyntaxHighlight::VarColor | SyntaxHighlight::ParamColor
         ) {

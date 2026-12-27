@@ -1,7 +1,8 @@
 //! The Listing tab's opt-in Program scope: every section and known function
 //! in address order, positioned by address rather than row index. Function
 //! bodies come only from genuine views: the displayed graph, else views a
-//! bounded `Request::Listing` returned. Everything else stays undefined.
+//! bounded `Request::Listing` returned. Project memory definitions override
+//! byte expansion and inferred evidence in non-executable sections.
 //! Scope, scroll position and cached views are session-only.
 //!
 //! Undefined gaps also show the session's listing evidence: import slots,
@@ -13,6 +14,9 @@
 //! labels or comments change. Witnesses are session-only:
 //! after a project reopen they return only once discovery runs again.
 
+mod typed;
+
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,8 +30,8 @@ use crate::model::{
     FunctionView, ListingBinding, ListingOutcome, MAX_LISTING_FUNCTIONS, Request, function_at,
 };
 use crate::program_listing::{
-    AddressScale, BodySource, ByteCache, CachedBody, Expansions, ListingCache, Position,
-    ProgramRows, Rank, Row,
+    AddressScale, BodySource, ByteCache, CachedBody, Expansions, ListingCache, MAX_BYTE_PAGES,
+    Position, ProgramRows, Rank, Row,
 };
 use crate::result_store::{ProgramContext, Stored};
 use crate::theme;
@@ -100,6 +104,8 @@ struct WindowKey {
     inventory: (u64, usize, usize, u64, u64),
     expansions: u64,
     evidence: u64,
+    /// Changes with type assignments, layout edits and type undo/redo.
+    revision: u64,
     anchor: Option<u64>,
     after: usize,
 }
@@ -197,16 +203,18 @@ pub(super) struct ProgramPane {
     pub(super) follow: Option<super::program_cursor::Follow>,
     /// Expanded byte intervals; session-only, cleared with the binary.
     pub(super) expanded: Expansions,
-    /// Bytes shown by byte rows.
+    /// Typed objects whose fields or array elements are visible.
+    pub(super) members: BTreeSet<u64>,
+    /// Bytes shown by byte and typed rows.
     pub(super) bytes: ByteCache,
-    /// Pages of byte rows in view lacking bytes (top first), and the pages
-    /// of every byte row in view, as of the last pane frame.
+    /// Wanted byte pages (selection first) and the bounded set of visible
+    /// pages protected from eviction as of the last pane frame.
     byte_wanted: Vec<(u64, usize)>,
     byte_visible: Vec<u64>,
     /// Data rows and split marks; session-only, cleared with the binary.
     pub(super) evidence: Evidence,
-    /// The one session-only split mark a destination inside a zero-filled
-    /// tail placed; it gives that address a row without reading bytes.
+    /// A destination inside a zero-filled tail or typed object splits its
+    /// row at the exact address without changing the definition.
     pub(super) anchor: Option<u64>,
     /// A destination inside a pending body, landed once rows change.
     pub(super) landing: Option<super::listing_destinations::Landing>,
@@ -728,6 +736,7 @@ impl DesktopApp {
         let layout = rows
             .layout(&info.functions, &self.program.expanded)
             .with_evidence(&self.program.evidence.index)
+            .with_types(self.types.store(), &self.program.members)
             .with_anchor(self.program.anchor);
         // One-shot reveal: center only a row that is not fully shown, then
         // pin it where it is on screen.
@@ -805,6 +814,7 @@ impl DesktopApp {
             ),
             expansions: self.program.expanded.epoch(),
             evidence: self.program.evidence.epoch,
+            revision: self.revision,
             anchor: self.program.anchor,
             after: (page + WINDOW_BEFORE).min(WINDOW_ROWS - WINDOW_BEFORE - 1),
         };
@@ -1151,6 +1161,29 @@ impl DesktopApp {
                         response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
                     }
                 }
+                Row::Typed { start, end, .. } => {
+                    let (response, toggle) = self.typed_row(
+                        ui,
+                        rect,
+                        &columns,
+                        digits,
+                        *row,
+                        cursor == Some(row.position()),
+                    );
+                    if response.clicked() {
+                        stop = Some(*row);
+                    }
+                    if toggle {
+                        toggled = Some(*row);
+                    }
+                    let source = super::MenuSource::Span {
+                        address: start,
+                        length: end - start,
+                    };
+                    if let Some(source) = self.menu_shown(&response, source, &mut menu_opened) {
+                        response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
+                    }
+                }
                 Row::Data { start, end, kind } => {
                     let response = theme::row_response(
                         ui,
@@ -1311,22 +1344,30 @@ impl DesktopApp {
                 );
             }
         }
-        // Pages of the byte rows in view, top first; those lacking bytes
-        // are wanted.
+        // A sparse set of definitions can put many pages in view. Give
+        // the selected object priority, then fill the bounded cache from
+        // the top. A preview spans at most two consecutive file pages.
         let mut byte_wanted: Vec<(u64, usize)> = Vec::new();
         let mut byte_visible: Vec<u64> = Vec::new();
-        for row in shown {
-            let Row::Byte { address } = *row else {
+        let selected = shown.iter().find(|row| Some(row.position()) == cursor);
+        'previews: for row in selected.into_iter().chain(shown) {
+            let Some((start, end)) = typed::preview_range(row) else {
                 continue;
             };
-            let Some(page) = layout.byte_page(address) else {
-                continue;
-            };
-            if !byte_visible.contains(&page.0) {
+            for address in [start, end - 1] {
+                let Some(page) = layout.byte_page(address) else {
+                    continue;
+                };
+                if bytes.is_failed(page.0) || byte_visible.contains(&page.0) {
+                    continue;
+                }
                 byte_visible.push(page.0);
-            }
-            if bytes.byte(address).is_none() && !byte_wanted.contains(&page) {
-                byte_wanted.push(page);
+                if !bytes.contains(page.0) {
+                    byte_wanted.push(page);
+                }
+                if byte_visible.len() == MAX_BYTE_PAGES {
+                    break 'previews;
+                }
             }
         }
         self.program.byte_wanted = byte_wanted;
@@ -1354,7 +1395,7 @@ impl DesktopApp {
             self.move_program_cursor(row, context);
         }
         if let Some(row) = toggled {
-            self.toggle_bytes(row);
+            self.toggle_program_row(row);
             context.request_repaint();
         }
         if let Some(entry) = witness {
@@ -2847,6 +2888,57 @@ mod tests {
             bytes: origin.bytes,
             result: None,
         }
+    }
+
+    #[test]
+    fn typed_previews_request_complete_file_pages_prioritize_selection_and_skip_zero_fill() {
+        use crate::program_listing::BYTE_PAGE;
+        use crate::type_store::{Abi, BuiltinId, Ty};
+        let mut app = program_app();
+        let base = 0x2000;
+        let page = BYTE_PAGE as u64;
+        let info = app.info.as_mut().unwrap();
+        info.sections[1].size = 7 * page;
+        info.sections[1].file_size = 6 * page;
+        info.file_len = 0x100 + 6 * page;
+        app.types
+            .commit(Abi::X64Gcc, |edit| {
+                edit.set_memory_type(base + page - 4, Some(Ty::builtin(BuiltinId::UInt64)))?;
+                for i in 2..=6 {
+                    edit.set_memory_type(base + i * page, Some(Ty::builtin(BuiltinId::UInt8)))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut h = Harness::new(app);
+        h.height = 1000.0;
+        h.frame(vec![]);
+        let pane = &h.app.program;
+        assert_eq!(pane.byte_visible.len(), MAX_BYTE_PAGES);
+        assert_eq!(
+            pane.byte_wanted[..2],
+            [(base, BYTE_PAGE), (base + page, BYTE_PAGE)]
+        );
+        let mut first = vec![0; BYTE_PAGE];
+        first[BYTE_PAGE - 4] = 0x11;
+        h.app.receive_listing_page(base, BYTE_PAGE, first);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(text.iter().any(|t| t == "uint64_t  8 B"), "{text:?}");
+        h.app
+            .receive_listing_page(base + page, BYTE_PAGE, vec![0; BYTE_PAGE]);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(text.iter().any(|t| t == "uint64_t  8 B = 17"), "{text:?}");
+        assert!(
+            text.iter().any(|t| t == "uint8_t  1 B  zero-filled"),
+            "{text:?}"
+        );
+        assert!(
+            h.app
+                .land_in_listing(base + 5 * page, 1, None, false, &h.context)
+        );
+        h.frame(vec![]);
+        assert_eq!(h.app.program.byte_wanted[0], (base + 5 * page, BYTE_PAGE));
+        assert!(!h.app.program.byte_visible.contains(&(base + 6 * page)));
     }
 
     #[test]

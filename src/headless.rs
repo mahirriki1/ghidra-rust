@@ -258,6 +258,10 @@ pub enum Output {
         /// (saved by earlier versions; a worker stop no longer adds one).
         debug_skipped_functions: Vec<u64>,
         unapplied_signatures: Vec<SignatureStatus>,
+        /// Memory assignments skipped by the decompiler during the last
+        /// successful replay. Function-local warnings accompany the render.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        type_warnings: Vec<String>,
     },
     Annotations {
         session: Box<Session>,
@@ -331,7 +335,7 @@ pub struct Analyzer {
     /// Distinct per worker so discovery bindings never cross a restart.
     worker_epoch: u64,
     discovery_resumes: u8,
-    unapplied_signatures: Vec<SignatureStatus>,
+    replay_status: ReplayStatus,
     peer_context: Option<Arc<crate::client::managed_decompile::PeerContext>>,
     decision_book: crate::client::managed_decompile::DecisionBook,
     recover_optional_primary: bool,
@@ -498,8 +502,6 @@ fn start_open_worker(
     }
 }
 
-/// Replays complete effective names before prototypes, and both before any
-/// analysis. Returns the worker's unapplied saved signatures.
 /// The engine spelling of every controller function name, as replayed.
 fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
     data.info
@@ -512,11 +514,20 @@ fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
         .collect()
 }
 
+/// Publish both sets of diagnostics only after the worker has accepted
+/// the complete sequence of names, memory and variable types, and signatures.
+#[derive(Default)]
+struct ReplayStatus {
+    unapplied_signatures: Vec<SignatureStatus>,
+    type_warnings: Vec<String>,
+}
+
 fn replay(
     worker: &mut WorkerClient,
     data: &ProjectData,
     options: &Options,
-) -> Result<Vec<SignatureStatus>, Error> {
+) -> Result<ReplayStatus, Error> {
+    let mut status = ReplayStatus::default();
     let effective = effective_functions(data);
     for chunk in sync_chunks(&effective) {
         if !matches!(
@@ -536,8 +547,20 @@ fn replay(
             ));
         }
     }
+    if let Some(mut replay) = crate::type_replay::Replay::new(&data.types, &data.info.sha256) {
+        loop {
+            let reply = exchange(worker, replay.request(), options).map_err(fatal)?;
+            if let Some(warnings) = replay
+                .accept(reply)
+                .map_err(|message| Error::new(ErrorCode::WorkerFailed, message))?
+            {
+                status.type_warnings = warnings;
+                break;
+            }
+        }
+    }
     if data.session.signatures.is_empty() {
-        return Ok(Vec::new());
+        return Ok(status);
     }
     let context = crate::signatures::state_digest(&data.session.signatures);
     match exchange(
@@ -555,7 +578,10 @@ fn replay(
             binary_sha256,
             context: actual,
             unapplied,
-        } if binary_sha256 == data.info.sha256 && actual == context => Ok(unapplied),
+        } if binary_sha256 == data.info.sha256 && actual == context => {
+            status.unapplied_signatures = unapplied;
+            Ok(status)
+        }
         _ => Err(Error::new(
             ErrorCode::WorkerFailed,
             "Unexpected signature synchronization reply",
@@ -702,7 +728,7 @@ impl Analyzer {
         } else {
             Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
         };
-        let unapplied_signatures = replay(&mut worker, &data, &options)?;
+        let replay_status = replay(&mut worker, &data, &options)?;
         queries.opened(&data);
         let mut analyzer = Self {
             worker: Some(worker),
@@ -722,7 +748,7 @@ impl Analyzer {
             recover_optional_primary: false,
             worker_epoch: 1,
             discovery_resumes: 0,
-            unapplied_signatures,
+            replay_status,
             linkage: None,
             queries,
         };
@@ -980,7 +1006,8 @@ impl Analyzer {
                     use_debug_info: self.data.use_debug_info,
                     debug_skipped_functions: self.data.debug_skip.clone(),
                     info: Box::new(info),
-                    unapplied_signatures: self.unapplied_signatures.clone(),
+                    unapplied_signatures: self.replay_status.unapplied_signatures.clone(),
+                    type_warnings: self.replay_status.type_warnings.clone(),
                 })
             }
             Command::Annotations {} => Ok(Output::Annotations {
@@ -1455,6 +1482,7 @@ impl Analyzer {
         } else {
             let context = Arc::new(managed::PeerContext {
                 launch: worker.peer_launch(),
+                types: crate::type_replay::Replay::new(&self.data.types, &self.data.info.sha256),
                 enabled: self.data.use_debug_info,
                 skip: self.data.debug_skip.clone(),
                 info: Arc::new(self.data.info.clone()),
@@ -1462,7 +1490,7 @@ impl Analyzer {
                 functions: Arc::new(effective_functions(&self.data)),
                 long_names: Vec::new(),
                 signatures: Arc::new(self.data.session.signatures.clone()),
-                unapplied: self.unapplied_signatures.clone(),
+                unapplied: self.replay_status.unapplied_signatures.clone(),
                 signature_context: self.signature_context(),
             });
             self.peer_context = Some(Arc::clone(&context));
@@ -1646,8 +1674,8 @@ impl Analyzer {
     }
 
     /// Starts a replacement worker for the same verified image. Its identity,
-    /// hash and mapping must match the session; the controller's names and
-    /// signatures are replayed before any analysis. Each attempt, successful
+    /// hash and mapping must match the session. The controller replays names,
+    /// types and signatures before analysis. Each attempt, successful
     /// or not, spends one of the session's [`MAX_DISCOVERY_RESUMES`].
     fn restart(&mut self) -> Result<(), Error> {
         self.restart_worker(true)
@@ -1694,7 +1722,7 @@ impl Analyzer {
             self.data.semantics = Default::default();
             self.results.set_debug_state(&self.data.debug_state);
         }
-        self.unapplied_signatures = replay(&mut worker, &self.data, &self.options)?;
+        self.replay_status = replay(&mut worker, &self.data, &self.options)?;
         self.queries.worker_opened(opened.symbols);
         self.inventory = None;
         self.worker = Some(worker);

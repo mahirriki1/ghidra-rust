@@ -4,12 +4,12 @@ use super::Item;
 use super::draft::{Change, Draft, Prepared};
 use crate::type_store::{Abi, history::ProjectTypes};
 use eframe::egui;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
 pub(super) enum Operation {
     Edit,
+    Assign(Box<super::assignment::Change>),
     Delete(Item),
     Undo(Item),
     Redo(Item),
@@ -22,6 +22,7 @@ struct Running {
 
 #[derive(Default)]
 pub(super) struct Checks {
+    image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,
@@ -34,6 +35,10 @@ pub(super) struct Checks {
 }
 
 impl Checks {
+    pub(super) fn bind(&mut self, info: &crate::model::BinaryInfo) {
+        self.image = Some(Arc::new((info.architecture.clone(), info.sections.clone())));
+    }
+
     pub(super) fn reset(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.queued = None;
@@ -48,12 +53,15 @@ impl Checks {
         // A rejected delete or history step leaves the selected definition
         // unchanged. Keep its placements and dependency links available.
         let previous = match op {
-            Operation::Edit => None,
+            Operation::Edit | Operation::Assign(_) => None,
             _ => self.ready.take(),
         };
         self.reset();
         self.queued = Some((Instant::now() + delay, op));
-        self.applying = !matches!(op, Operation::Edit);
+        self.applying = !matches!(
+            self.queued,
+            Some((_, Operation::Edit | Operation::Assign(_)))
+        );
         if self.applying {
             self.ready = previous;
         }
@@ -107,21 +115,23 @@ impl Checks {
             }
             self.running = None;
         }
-        let Some((when, op)) = self.queued else {
+        let Some((when, _)) = &self.queued else {
             return;
         };
         if let Some(delay) = when.checked_duration_since(Instant::now()) {
             ctx.request_repaint_after(delay);
             return;
         }
-        self.queued = None;
+        let (_, op) = self.queued.take().expect("checked queued operation");
         let change = match op {
             Operation::Edit => Change::Edit(draft.clone()),
+            Operation::Assign(edit) => Change::Assign(edit),
             Operation::Delete(item) => Change::Delete(item),
             Operation::Undo(item) => Change::Undo(item),
             Operation::Redo(item) => Change::Redo(item),
         };
         let types = types.clone();
+        let image = self.image.clone();
         let retired = self.retired.take();
         let wake = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
@@ -129,7 +139,17 @@ impl Checks {
             .name("project-type-preview".into())
             .spawn(move || {
                 drop(retired);
-                let _ = tx.send(change.prepare(types, abi));
+                let ready = change.prepare(types, abi).and_then(|prepared| {
+                    let store = prepared.types.store();
+                    if store.has_assignments() {
+                        let (architecture, sections) = image
+                            .as_deref()
+                            .ok_or("Open a binary before applying types")?;
+                        store.validate_assignments(architecture, sections)?;
+                    }
+                    Ok(prepared)
+                });
+                let _ = tx.send(ready);
                 wake.request_repaint();
             }) {
             Ok(_) => {

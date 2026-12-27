@@ -11,12 +11,16 @@
 //! instructions, pending bodies and zero-filled tails ignore expansions.
 //!
 //! Body rows are derived in three steps. `Layout::unexpanded` finds the row
-//! covering an address from decoded runs, entries and section bounds; an
+//! covering an address from decoded runs, entries, applied types and section bounds; an
 //! undefined zone it returns is then split by `Layout::undefined` into byte
 //! rows and the collapsed parts between intervals; `Layout::collapsed` then
 //! divides a collapsed part by evidence. Because expanded intervals override
 //! data rows, an item overlapping an interval is no row and its bytes fall
 //! back to the zone there.
+//!
+//! An applied type takes precedence over both evidence and byte expansion.
+//! Its base remains the assignment target even where a label, destination,
+//! field boundary or zero-fill boundary splits the object across rows.
 //!
 //! The evidence is the session's [`ListingEvidence`]: inside one collapsed
 //! part, an item whose whole span lies in that part is one [`Row::Data`];
@@ -31,6 +35,10 @@ use crate::function_presentation::{Listing, ListingIndex};
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
 use crate::model::{FunctionInfo, FunctionView, MAX_BYTE_READ, SectionInfo, function_at};
 use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET};
+use crate::type_store::TypeStore;
+
+mod typed;
+pub(crate) use typed::{Members, unalias};
 
 /// Order of rows sharing one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,6 +105,12 @@ pub enum Row {
         end: u64,
         kind: EvidenceKind,
     },
+    /// Part or all of one project-defined object at `base`. Never code.
+    Typed {
+        start: u64,
+        end: u64,
+        base: u64,
+    },
 }
 
 impl Row {
@@ -109,6 +123,7 @@ impl Row {
             | Self::ZeroFill { start, .. }
             | Self::Pending { start, .. }
             | Self::Data { start, .. }
+            | Self::Typed { start, .. }
             | Self::Byte { address: start } => Position::new(start, Rank::Body),
         }
     }
@@ -121,6 +136,7 @@ impl Row {
             | Self::Undefined { start, end }
             | Self::ZeroFill { start, end }
             | Self::Pending { start, end, .. }
+            | Self::Typed { start, end, .. }
             | Self::Data { start, end, .. } => Some((start, end)),
             Self::Byte { address } => Some((address, address + 1)),
         }
@@ -155,6 +171,7 @@ impl Row {
 #[derive(Clone, Copy, Debug)]
 struct Span {
     section: usize,
+    executable: bool,
     start: u64,
     file_end: u64,
     end: u64,
@@ -197,6 +214,7 @@ impl ProgramRows {
             }
             spans.push(Span {
                 section: index,
+                executable: section.executable,
                 start: section.address,
                 file_end: section.address + section.size.min(section.file_size),
                 end,
@@ -245,6 +263,7 @@ impl ProgramRows {
             functions,
             expansions,
             evidence: None,
+            types: None,
             anchor: None,
         }
     }
@@ -288,8 +307,9 @@ pub struct Layout<'a> {
     functions: &'a [FunctionInfo],
     expansions: &'a Expansions,
     evidence: Option<&'a ListingEvidence>,
-    /// A session-only split mark that only divides zero-filled tails, so a
-    /// destination there has a row of its own without any byte read.
+    types: Option<(&'a TypeStore, &'a BTreeSet<u64>)>,
+    /// A session-only split mark giving a destination in a zero-filled
+    /// tail or a typed object its own row without expanding the span.
     anchor: Option<u64>,
 }
 
@@ -302,7 +322,15 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// This layout with a zero-fill split mark at `anchor`.
+    /// `expanded` holds the bases of objects showing their member rows.
+    pub fn with_types(self, types: &'a TypeStore, expanded: &'a BTreeSet<u64>) -> Self {
+        Self {
+            types: (!types.memory_types().is_empty()).then_some((types, expanded)),
+            ..self
+        }
+    }
+
+    /// This layout with an exact destination at `anchor`.
     pub fn with_anchor(self, anchor: Option<u64>) -> Self {
         Self { anchor, ..self }
     }
@@ -399,7 +427,7 @@ impl Layout<'_> {
         Row::Undefined { start, end }
     }
 
-    /// The zero-filled `[start, end)` holding `address`, clipped to the
+    /// The zero-filled or typed `[start, end)` holding `address`, clipped to the
     /// nearest split marks and the anchor.
     fn split(&self, address: u64, start: u64, end: u64) -> (u64, u64) {
         let (mut start, mut end) = match self.evidence {
@@ -442,6 +470,28 @@ impl Layout<'_> {
         }
         if let Some(entry) = self.next_entry(address, end) {
             end = entry;
+        }
+        if !span.executable
+            && let Some((types, expanded)) = self.types
+        {
+            if let Some((base, ty, size)) = types.memory_preceding(address)
+                && let Some(limit) = base.checked_add(u64::from(size))
+            {
+                if address < limit {
+                    let mut bounds = (start.max(base), end.min(limit));
+                    if expanded.contains(&base)
+                        && let Some(members) = Members::new(types, ty, size)
+                    {
+                        bounds = members.clip(base, address, bounds);
+                    }
+                    let (start, end) = self.split(address, bounds.0, bounds.1);
+                    return Row::Typed { start, end, base };
+                }
+                start = start.max(limit);
+            }
+            if let Some((&next, _)) = types.memory_types().range(address + 1..end).next() {
+                end = next;
+            }
         }
         if address >= span.file_end {
             Row::ZeroFill { start, end }
@@ -607,6 +657,13 @@ impl Layout<'_> {
     /// See [`ProgramRows::contains`].
     pub fn contains(&self, address: u64) -> bool {
         self.rows.contains(address)
+    }
+
+    /// Only non-executable mapped sections admit project data definitions.
+    pub fn is_data(&self, address: u64) -> bool {
+        self.rows
+            .span_at(address)
+            .is_some_and(|span| !span.executable)
     }
 
     /// The expanded run holding the byte row at `address`: its undefined
@@ -2002,6 +2059,163 @@ mod evidence_tests {
 
     fn data(start: u64, end: u64, kind: EvidenceKind) -> Row {
         Row::Data { start, end, kind }
+    }
+
+    #[test]
+    fn applied_data_clips_byte_runs_and_preserves_exact_anchors_across_zero_fill() {
+        use crate::type_store::{Abi, BuiltinId, Ty, history::ProjectTypes};
+        let sections = [section(0x1000, 0x60, 0x40)];
+        let strings = [string(0x1010, 16), string(0x1020, 8)];
+        let session = labelled(&[0x1019, 0x1043]);
+        let evidence =
+            ListingEvidence::build(&info(&sections), None, [], &strings, None, Some(&session))
+                .unwrap();
+        let program = rows(&sections, &[]);
+        let mut types = ProjectTypes::default();
+        types
+            .commit(Abi::X64Gcc, |e| {
+                e.set_memory_type(0x1014, Some(Ty::builtin(BuiltinId::UInt64)))?;
+                e.set_memory_type(0x103c, Some(Ty::array(Ty::builtin(BuiltinId::UInt32), 4)))
+            })
+            .unwrap();
+        let mut bytes = Expansions::default();
+        bytes.expand(0x1012, 0x101f, None);
+        let members = BTreeSet::from([0x103c]);
+        let layout = program
+            .layout(&[], &bytes)
+            .with_evidence(&evidence)
+            .with_types(types.store(), &members)
+            .with_anchor(Some(0x1046));
+        let all = walk(&layout, &sections);
+        assert!(
+            !all.iter()
+                .any(|r| matches!(r, Row::Data { start: 0x1010, .. }))
+        );
+        assert!(all.contains(&data(0x1020, 0x1028, EvidenceKind::String(1))));
+        assert_eq!(layout.byte_run(0x1012), Some((0x1012, 0x1014)));
+        assert_eq!(layout.byte_run(0x1015), None);
+        assert_eq!(layout.byte_run(0x101d), Some((0x101c, 0x101f)));
+        let spans: Vec<_> = all
+            .iter()
+            .filter_map(|r| match *r {
+                Row::Typed { base, start, end } => Some((base, start, end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0x1014, 0x1014, 0x1019),
+                (0x1014, 0x1019, 0x101c),
+                (0x103c, 0x103c, 0x1040),
+                (0x103c, 0x1040, 0x1043),
+                (0x103c, 0x1043, 0x1044),
+                (0x103c, 0x1044, 0x1046),
+                (0x103c, 0x1046, 0x1048),
+                (0x103c, 0x1048, 0x104c),
+            ]
+        );
+        assert_eq!(layout.byte_page(0x1040), None);
+        assert!(all.contains(&Row::ZeroFill {
+            start: 0x104c,
+            end: 0x1060
+        }));
+        // Apply/clear is independent of the transient expansion and evidence.
+        types.undo(Abi::X64Gcc).unwrap();
+        let layout = program
+            .layout(&[], &NONE)
+            .with_evidence(&evidence)
+            .with_types(types.store(), &members);
+        assert!(walk(&layout, &sections).contains(&data(0x1010, 0x1020, EvidenceKind::String(0))));
+    }
+
+    #[test]
+    fn manual_layout_padding_and_bitfields_visit_each_storage_byte_once() {
+        use crate::type_store::{
+            Abi, BuiltinId, Composite, Field, Kind, Packing, Ty, TypeRecord, history::ProjectTypes,
+        };
+        let byte = Ty::builtin(BuiltinId::UInt8);
+        let mut types = ProjectTypes::default();
+        types
+            .commit(Abi::X64Windows, |e| {
+                let mut lo = Field::bitfield("lo", byte.clone(), 3);
+                let mut hi = Field::bitfield("hi", byte.clone(), 5);
+                lo.offset = 2;
+                hi.offset = 2;
+                hi.bits.as_mut().unwrap().first = 3;
+                let mut tail = Field::new("tail", Ty::builtin(BuiltinId::UInt32));
+                tail.offset = 8;
+                let record = e.insert(TypeRecord::new(
+                    "Packet",
+                    Kind::Struct(Composite {
+                        packing: Packing::Disabled,
+                        size: 16,
+                        ..Composite::packed(vec![lo, hi, tail])
+                    }),
+                ))?;
+                let alias = e.insert(TypeRecord::new("Alias", Kind::typedef(Ty::user(record))))?;
+                e.set_memory_type(0x2000, Some(Ty::user(alias)))
+            })
+            .unwrap();
+        let sections = [section(0x2000, 16, 16)];
+        let rows = rows(&sections, &[]);
+        let members = BTreeSet::from([0x2000]);
+        let layout = rows.layout(&[], &NONE).with_types(types.store(), &members);
+        let all = walk(&layout, &sections);
+        assert_eq!(
+            all.iter().filter_map(Row::span).collect::<Vec<_>>(),
+            [
+                (0x2000, 0x2002),
+                (0x2002, 0x2003),
+                (0x2003, 0x2008),
+                (0x2008, 0x200c),
+                (0x200c, 0x2010),
+            ]
+        );
+        for offset in 0..16 {
+            let address = 0x2000 + offset;
+            let row = layout.resolve(Position::new(address, Rank::Body)).unwrap();
+            assert!(all.contains(&row));
+            let (start, end) = row.span().unwrap();
+            assert!((start..end).contains(&address));
+        }
+    }
+
+    #[test]
+    fn maximum_sized_arrays_resolve_the_final_element_without_materializing_other_rows() {
+        use crate::type_store::{Abi, BuiltinId, MAX_TYPE_SIZE, Ty, history::ProjectTypes};
+        let mut types = ProjectTypes::default();
+        let size = u64::from(MAX_TYPE_SIZE);
+        let base = u64::MAX - size;
+        types
+            .commit(Abi::X64Gcc, |e| {
+                e.set_memory_type(
+                    base,
+                    Some(Ty::array(Ty::builtin(BuiltinId::UInt32), MAX_TYPE_SIZE / 4)),
+                )
+            })
+            .unwrap();
+        let sections = [section(base, size, 0)];
+        let program = rows(&sections, &[]);
+        let members = BTreeSet::from([base]);
+        let layout = program
+            .layout(&[], &NONE)
+            .with_types(types.store(), &members);
+        let last = Row::Typed {
+            start: u64::MAX - 4,
+            end: u64::MAX,
+            base,
+        };
+        assert_eq!(layout.last(), Some(last));
+        assert_eq!(
+            layout.resolve(Position::new(u64::MAX - 1, Rank::Body)),
+            Some(last)
+        );
+        assert_eq!(layout.next(&last), None);
+        assert_eq!(
+            layout.previous(&last).unwrap().position().address,
+            u64::MAX - 8
+        );
     }
 
     #[test]

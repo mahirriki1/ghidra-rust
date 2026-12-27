@@ -196,6 +196,7 @@ impl Draft {
 
 pub(super) enum Change {
     Edit(Draft),
+    Assign(Box<super::assignment::Change>),
     Delete(Item),
     Undo(Item),
     Redo(Item),
@@ -219,6 +220,7 @@ impl Change {
         // Most field edits leave the browser unchanged. Rebuild its sorted
         // index on this worker only for changes to the tree or kind labels.
         let reindex = match &self {
+            Self::Assign(_) => false,
             Self::Edit(Draft::Record(r)) => types.store().get(r.id).is_none_or(|old| {
                 r.name != old.name
                     || r.category != old.category
@@ -228,6 +230,10 @@ impl Change {
         };
         let selected = match self {
             Self::Edit(draft) => draft.stage(&mut types, abi)?,
+            Self::Assign(change) => {
+                types.commit(abi, |edit| change.apply(edit))?;
+                Item::ROOT
+            }
             Self::Delete(item) => {
                 let (parent, _) = types.commit(abi, |edit| match item {
                     Item::Record(id) => {

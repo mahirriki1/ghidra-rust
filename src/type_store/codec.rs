@@ -17,14 +17,17 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Abi, BuiltinId, Category, CategoryId, Kind, MAX_CATEGORIES, MAX_COMMENT, MAX_TYPE_NAME,
-    MAX_TYPE_RECORDS, Origin, TypeId, TypeRecord, TypeRef, TypeStore, for_each_ref,
+    Abi, BuiltinId, Category, CategoryId, Kind, MAX_CATEGORIES, MAX_COMMENT, MAX_LOCAL_TYPES,
+    MAX_MEMORY_TYPES, MAX_TYPE_NAME, MAX_TYPE_RECORDS, Origin, Ty, TypeId, TypeRecord, TypeRef,
+    TypeStore, assignments::Assignments, for_each_ref,
 };
+use crate::semantic::LocalIdentity;
 
 /// Maximum encoded size of a persistent [`TypeStore`] (8 MiB).
 pub const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 
-const SCHEMA_VERSION: u32 = 1;
+const DEFINITIONS_VERSION: u32 = 1;
+const ASSIGNMENTS_VERSION: u32 = 2;
 /// Conservative node ceiling for any JSON document within [`MAX_STORE_BYTES`].
 const MAX_JSON_NODES: usize = MAX_STORE_BYTES / 2;
 
@@ -49,11 +52,19 @@ impl TypeStore {
             .collect();
         let records: Vec<RecordRef<'_>> = self.records.values().map(RecordRef::from).collect();
         let doc = StoreDocRef {
-            version: SCHEMA_VERSION,
+            version: if self.has_assignments() {
+                ASSIGNMENTS_VERSION
+            } else {
+                DEFINITIONS_VERSION
+            },
             next_id: self.next_id,
             next_category: self.next_category,
             categories,
             records,
+            assignments: self.has_assignments().then(|| AssignmentsRef {
+                locals: self.local_types().iter().collect(),
+                memory: self.memory_types().iter().collect(),
+            }),
         };
         let mut out = Capped {
             bytes: Vec::new(),
@@ -73,12 +84,14 @@ impl TypeStore {
             .map_err(|e| format!("Invalid type store JSON: {e}"))?;
         let doc: StoreDoc =
             serde_json::from_slice(bytes).map_err(|e| format!("Invalid type store format: {e}"))?;
-        if doc.version != SCHEMA_VERSION {
-            return Err(format!(
-                "Unsupported type store version {} (expected {SCHEMA_VERSION})",
-                doc.version
-            ));
-        }
+        let assignments = match (doc.version, doc.assignments) {
+            (DEFINITIONS_VERSION, None) => Assignments::default(),
+            (ASSIGNMENTS_VERSION, Some(applied)) => applied.into_assignments()?,
+            (DEFINITIONS_VERSION | ASSIGNMENTS_VERSION, _) => {
+                return Err("Applied types do not match the type store version".into());
+            }
+            _ => return Err(format!("Unsupported type store version {}", doc.version)),
+        };
         if doc.next_id == 0 || doc.next_category == 0 {
             return Err("Type store next identities must be positive".into());
         }
@@ -112,6 +125,7 @@ impl TypeStore {
             categories,
             names: HashMap::new(),
             overrides: HashMap::new(),
+            assignments,
         };
         store.validate(abi)?;
         // Populate internal lookup indexes only after uniqueness is verified.
@@ -220,6 +234,14 @@ struct StoreDocRef<'a> {
     next_category: u32,
     categories: Vec<CategoryRef<'a>>,
     records: Vec<RecordRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignments: Option<AssignmentsRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct AssignmentsRef<'a> {
+    locals: Vec<(&'a LocalIdentity, &'a Ty)>,
+    memory: Vec<(&'a u64, &'a Ty)>,
 }
 
 #[derive(Serialize)]
@@ -266,6 +288,43 @@ struct StoreDoc {
     categories: Vec<CategoryDoc>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_TYPE_RECORDS }>")]
     records: Vec<RecordDoc>,
+    #[serde(default, deserialize_with = "assignment_doc")]
+    assignments: Option<AssignmentsDoc>,
+}
+
+// Absent on v1, required and non-null on v2. Pairs rather than JSON maps
+// support structured local keys and allow duplicate detection before insert.
+fn assignment_doc<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AssignmentsDoc>, D::Error> {
+    AssignmentsDoc::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentsDoc {
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_LOCAL_TYPES }>")]
+    locals: Vec<(LocalIdentity, Ty)>,
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_MEMORY_TYPES }>")]
+    memory: Vec<(u64, Ty)>,
+}
+
+impl AssignmentsDoc {
+    fn into_assignments(self) -> Result<Assignments, String> {
+        if self.locals.is_empty() && self.memory.is_empty() {
+            return Err("An applied type store must have at least one assignment".into());
+        }
+        let mut applied = Assignments::default();
+        for (identity, ty) in self.locals {
+            if applied.locals.insert(identity, ty).is_some() {
+                return Err("Duplicate local type assignment".into());
+            }
+        }
+        for (address, ty) in self.memory {
+            if applied.memory.insert(address, ty).is_some() {
+                return Err(format!("Duplicate memory type assignment at {address:#x}"));
+            }
+        }
+        Ok(applied)
+    }
 }
 
 #[derive(Deserialize)]

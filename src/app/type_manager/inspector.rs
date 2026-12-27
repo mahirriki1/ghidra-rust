@@ -16,7 +16,17 @@ impl Manager {
                 ui.heading("Project types");
                 overview(ui, self.browser.counts(CategoryId::ROOT), action);
                 ui.add_space(12.);
-                ui.weak("Save types in the project file. Definitions do not yet change decompiler output.");
+                ui.weak("Close the manager, select a variable, global or data address, then press T. Save changes in a project.");
+                if store.has_assignments() {
+                    super::assignment::overview(
+                        ui,
+                        store,
+                        self.abi,
+                        &mut self.applied,
+                        &self.warnings,
+                        action,
+                    );
+                }
                 let records = self.browser.records(CategoryId::ROOT);
                 if let Some(item) = contents(ui, store, records, self.abi) {
                     *action = Some(Action::Select(item));

@@ -103,9 +103,10 @@ fn local_storage_identity_renames_all_and_only_its_tokens_across_reanalysis() {
     };
     let (renamed, second) = decompile(&mut program, branch, vec![rename.clone()]);
     assert!(second.warnings.is_empty(), "{:?}", second.warnings);
-    // Compare the entire printed output after replacing precisely the captured
-    // variable spans. No identifier matching or edits to strings/comments.
+    // A long identifier may wrap the for-loop header. Check both the
+    // semantic spans and the entire output, allowing the printer to reflow.
     let mut expected = original.clone();
+    let mut expected_uses = 0;
     for token in first
         .tokens
         .iter()
@@ -113,8 +114,22 @@ fn local_storage_identity_renames_all_and_only_its_tokens_across_reanalysis() {
         .filter(|t| matches!(t.kind, TokenKind::Local { local: Some(i) } if i == index))
     {
         expected.replace_range(token.start..token.end, &rename.name);
+        expected_uses += 1;
     }
-    assert_eq!(renamed, expected);
+    let mut observed_uses = 0;
+    for token in &second.tokens {
+        if let TokenKind::Local { local: Some(i) } = token.kind
+            && second.locals[i].identity == rename.identity
+        {
+            assert_eq!(&renamed[token.start..token.end], rename.name);
+            observed_uses += 1;
+        }
+    }
+    assert_eq!(observed_uses, expected_uses);
+    assert_eq!(
+        renamed.split_ascii_whitespace().collect::<Vec<_>>(),
+        expected.split_ascii_whitespace().collect::<Vec<_>>()
+    );
     decompile(&mut program, main, vec![]);
     assert_eq!(
         decompile(&mut program, branch, vec![rename.clone()]).0,

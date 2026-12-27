@@ -36,7 +36,11 @@ impl DesktopApp {
         let Some(info) = self.info.as_ref() else {
             return;
         };
-        let saved = saved.filter(|&address| file_backed(info, address));
+        // A validated type can also anchor a saved row in a zero-filled
+        // section. Landing there still issues no byte read.
+        let saved = saved.filter(|&address| {
+            file_backed(info, address) || self.types.store().memory_at(address).is_some()
+        });
         let SavedResults {
             view,
             decompiled,
@@ -396,6 +400,37 @@ mod tests {
             (Some(0x1000), Some(0x1000))
         );
         assert!(!graph_requested(&app, 0x2010));
+    }
+
+    #[test]
+    fn typed_zero_fill_reopens_at_the_exact_interior_byte() {
+        use crate::type_store::{Abi, BuiltinId, Ty};
+        for graph in [Some(view(0x1000, 4)), None] {
+            let mut app = opened(ListingScope::Program);
+            let mut saved = project(&app, graph, Some(0x3013), Some(0x1000));
+            saved
+                .project
+                .data
+                .types
+                .commit(Abi::X64Gcc, |edit| {
+                    edit.set_memory_type(0x3010, Some(Ty::builtin(BuiltinId::UInt64)))
+                })
+                .unwrap();
+            // The worker's opened response installs these before restore.
+            app.types = saved.project.data.types.clone();
+            restore(&mut app, saved);
+            assert_eq!(app.project_selection(), Some(0x3013));
+            assert_eq!(
+                cursor(&app),
+                Some(Row::Typed {
+                    base: 0x3010,
+                    start: 0x3013,
+                    end: 0x3018,
+                })
+            );
+            assert!(!graph_requested(&app, 0x3013));
+            assert_eq!(app.program_layout().unwrap().byte_page(0x3013), None);
+        }
     }
 
     #[test]

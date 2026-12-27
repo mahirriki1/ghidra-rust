@@ -10,12 +10,13 @@ resolve code. Use the status-bar warning indicator for details.
 ### Listing and graph
 
 - **Listing → Program** shows sections, known functions, decoded instructions,
-  and undefined bytes in address order. Bodies near the viewport load in the
+  typed data and undefined bytes in address order. Bodies near the viewport load in the
   background. Switch to **Function** to see only the current function.
 - Click the Listing to use arrows and Page Up/Down. Home/End jump to the ends
-  of the current function, section, or expanded byte run. Ctrl+Home/End jump to
-  the ends of the Program listing. Pausing the cursor on a function row updates
-  the Graph and Decompiler. Cursor movement adds no history.
+  of the current function, section, expanded byte run or expanded typed object.
+  Ctrl+Home/End jump to the ends of the Program listing. Enter expands or
+  collapses byte runs and typed objects that have members. Pausing the cursor
+  on a function row updates the Graph and Decompiler. Cursor movement adds no history.
 - In the graph, pan and zoom or select **Fit** for an overview and **Entry**
   for readable entry code. The minimap recenters the view. **Legend** explains
   edge labels, and the warning menu explains incomplete graphs.
@@ -446,7 +447,8 @@ this view. Zero-fill has no file offset. [Decode and FindCrypt](crypto-signature
 
 Program scope shows each undefined gap as a `??` row. Enter or double-click
 expands up to 64 KiB into byte rows. Repeat on a byte row to collapse its run.
-Zero-filled rows do not expand.
+Undefined zero-filled rows do not expand. [Applied types](#apply-a-type)
+can describe both file-backed and zero-filled data.
 
 Import slots, recovered absolute pointer entries, and scanned strings can
 appear on undefined rows. Check the hover text for their evidence. A pointer
@@ -524,14 +526,75 @@ significant bit. Only an unnamed computed bitfield may have width zero.
   related project definitions, including pointers and function parameters.
 - **Apply** validates the draft and its dependents together. An invalid
   layout leaves the project untouched. **Revert** discards a draft after
-  confirmation. Delete a type only after removing other definitions' references
-  to it. Delete a category only when it is empty.
+  confirmation. Before deleting a type, remove assignments and references
+  from other definitions that use it. Delete a category only when it is empty.
 - **Undo** and **Redo** in the manager affect applied type changes across
   the project. Annotation undo remains separate. Save the project as a
   `.grproj` file. Exporting annotations as JSON does not save types.
 
-Project types currently describe layouts. Assigning them to decompiler
-variables, function parameters or memory locations is not yet supported.
+### Apply a type
+
+1. Select a variable in the **Decompiler**, a data row in **Listing → Program**,
+   or a byte range in **Hex / Memory Map**. Press **T** or choose
+   **Edit → Set data type…**. You can also right-click a variable or data
+   row, or use **Set type…** in Hex.
+2. Click the type name and search for a built-in or project definition.
+   Press Enter for a single result or a unique exact name. If several
+   categories contain the same name, click the row in the desired category.
+   Use **+ Pointer** or **+ Array** to wrap the type.
+   Check the resulting size and destination, then choose **Apply** or
+   press **Ctrl+Enter**.
+3. Save with **Ctrl+S**. To change or remove an assignment, press **T** at
+   the same location and choose a different type or **Clear type**. The
+   definition stays in the manager. **Undo** and **Redo** cover assignments
+   and definition edits together.
+
+**Variables.** Select a declaration or use with a verified stack or register
+identity. The type must match the storage size. For example, create a
+structure `Pair` with two `uint32_t` fields named `left` and `right`. For an
+eight-byte pointer on x86-64, select `Pair` and click **+ Pointer**. When the
+function reads the two fields, the engine can now print `p->left + p->right`.
+A parameter assignment applies inside this function. To change what callers
+see, use the separate signature editor.
+
+The worker checks the function, storage and original analysis on each fresh
+render. It skips assignments that no longer match a unique variable and
+reports a warning. If a variable disappears during reanalysis with its new
+type, the decompiler shows that result with a warning about the lost identity.
+Open **Data Type Manager → Project → Applied types** to review, edit or clear
+the assignment even if the original variable has disappeared.
+
+**Globals.** In an expression like `record.right`, select `record` and
+press **T** to edit the memory object at its base. The decompiler must
+provide an unambiguous mapping to that data symbol. If the name has no
+verified mapping, use the address in the Program Listing or Hex instead.
+Refresh a saved result from an older release to recover these links.
+
+**Memory.** The selected address, or the first selected byte in Hex, is the
+base. The type determines the size. The entire object must fit inside one
+non-executable mapped section and cannot overlap another typed object. A
+selection inside an existing object edits the whole object. An assignment
+changes project analysis only. The original file and live memory stay
+unchanged.
+
+In the Program Listing, press Enter or double-click to expand the top level
+of a structure or array. Hover over a union for its alternatives. Scalar
+previews need all bytes of the value available. Reference and string
+evidence stays available even where a definition takes precedence in the
+Listing. When a layout changes, the manager checks all affected assignments
+before publishing it.
+
+**Engine limits.** Some layouts can appear in the Listing even when the
+decompiler cannot use them. Examples include union bitfields, unsupported
+calling conventions and conflicts with existing global symbols. The importer
+also limits the work needed to compare nested types or assign storage to
+callback arguments. A small union with many nested alternatives can exceed
+that limit even if it fits in memory. The engine
+treats standalone `undefined1`, `undefined2`, `undefined4`, `undefined8` and
+their aliases as size hints, so it skips those assignments. You can still
+use them for fields, array elements and pointer targets. Check the decompiler
+warnings and the manager's **Applied types** section. Flexible array tails
+add no fixed bytes.
 
 ### Check the Windows x64 desktop
 
@@ -555,18 +618,22 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–7. Saves use
-version 6 until a project issues a type or category ID. Such projects use
-version 7 thereafter, including after undo or deletion, so old IDs cannot be
-reassigned. Older releases may reject these projects. Incompatible analysis
-caches are dropped while annotations and type definitions are retained.
+source paths are display hints. The desktop reads versions 1–8. Projects
+with assignments save as version 8, including assignments of built-ins.
+After clearing all assignments, saves use version 7 if the project has ever
+issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
+Older releases may reject newer formats. Incompatible analysis caches are
+dropped while annotations, type definitions and assignments are retained.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
-back a failed edit. `undo_types` and `redo_types` move through the same
+back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
+`set_memory_type` with the base address inside the edit. Pass `Some(ty)`
+to assign a type and `None` to clear it. `undo_types` and `redo_types` use the same
 session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
 Changes clear saved pseudocode, mappings and semantic information while
-preserving graphs and discovery. A project can store up to 8 MiB of type
-definitions and categories. Layout validation uses the binary's architecture
+preserving graphs and discovery. A project can store up to 4,096 typed
+variables (64 per function) and 4,096 typed memory objects. Definitions,
+categories and assignments share an 8 MiB limit. Layout validation uses the binary's architecture
 and container. x86-64 Mach-O lacks a supported type layout and can still be
 analyzed without custom types. Definitions stay in the project and are
 excluded from JSON annotation exports.
