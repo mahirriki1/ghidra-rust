@@ -8,12 +8,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("benchmark-desktop.py")
 spec = importlib.util.spec_from_file_location("desktop", SCRIPT)
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
+resources = desktop.resources
 
 
 def report():
@@ -38,6 +40,7 @@ def report():
                 "startup_ms": 150, "listing_ms": 350, "first_code_ms": 410, "text_ms": 30,
                 "memory_ms": 45, "save_ms": 55, "reopen_ms": 300, "project_bytes": 3200000,
                 "initial_open_ms": 100, "reopen_open_ms": 210, "analysis_ms": 130,
+                "cached_ms": 14, "cached_adoption_ms": 0.007,
                 "reopen_before_open_ms": 60, "reopen_after_open_ms": 30,
                 "frames_us": [[15000, 3000] for _ in range(60)], "analysis_frames": 9,
                 "evidence": {
@@ -64,6 +67,10 @@ def records():
     emit("gui_reply_adoption", elapsed=500)
     emit("desktop_listing")
     emit("desktop_code")
+    emit("desktop_cached_begin", 1234)
+    emit("function_result_lookup", 2)
+    emit("function_result_lookup_adoption", elapsed=7)
+    emit("desktop_cached_end", 1234)
     emit("desktop_active", 90)
     emit("desktop_analyzing", 0)
     for frame in range(1, 61):
@@ -102,6 +109,7 @@ class DesktopTraceTests(unittest.TestCase):
         row = self.measure(records())
         self.assertEqual((row["startup_ms"], row["listing_ms"], row["first_code_ms"]), (200, 204, 205))
         self.assertEqual(row["analysis_frames"], 8)
+        self.assertEqual((row["cached_ms"], row["cached_adoption_ms"]), (3, 0.007))
         self.assertEqual(row["frames_us"], [[6000, 580]] + [[4000, 580]] * 6
                          + [[5000, 580]] + [[3000, 580]] * 52)
         self.assertEqual(row["analysis_ms"], 32)
@@ -116,6 +124,8 @@ class DesktopTraceTests(unittest.TestCase):
         for phase, key, bad in [
             ("desktop_first", "value", 99), ("desktop_code", "start_us", 1),
             ("desktop_active", "value", 199), ("desktop_analyzing", "value", 3),
+            ("desktop_cached_end", "value", 5555), ("function_result_lookup", "value", 1),
+            ("function_result_lookup_adoption", "elapsed_us", 9999),
             ("discovery_action_adopted", "phase", "discovery_action_interrupted"),
             ("discovery_action_adopted", "value", 2),
             ("desktop_save_end", "phase", "desktop_save_begin"), ("desktop_verified", "phase", "other"),
@@ -141,6 +151,15 @@ class DesktopTraceTests(unittest.TestCase):
             with self.subTest(phase=phase), self.assertRaises(ValueError):
                 self.measure(rows)
 
+    def test_cache_hit_must_not_send_new_graph_or_decompilation_requests(self):
+        for phase in ("graph", "decompile", "prepare_decompile"):
+            rows = records()
+            index = next(i for i, r in enumerate(rows) if r["phase"] == "desktop_cached_end")
+            rows.insert(index, dict(rows[index - 1], phase=phase))
+            rows[-1]["value"] += 1
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                self.measure(rows)
+
     def test_nearest_rank_frame_tail_and_invalid_samples(self):
         samples = [[10000, 1000]] * 56 + [[30000, 2000]] * 4
         self.assertEqual(desktop.frame_metrics(samples),
@@ -148,6 +167,65 @@ class DesktopTraceTests(unittest.TestCase):
         for bad in (samples[:-1], samples + [[4, 1]], [[5, 6]] * 60, [[True, 1]] * 60, [[0, 0]] * 60):
             with self.assertRaises(ValueError):
                 desktop.frame_metrics(bad)
+
+
+class DesktopResourceTests(unittest.TestCase):
+    def test_process_names_and_reaped_child_cpu(self):
+        # The last ')' ends comm even with whitespace or non-UTF-8 bytes.
+        fields = [b"S", b"17"] + [b"0"] * 9 + [b"10", b"3", b"8", b"1"] + [b"0"] * 4 + [b"400"]
+        with patch.object(Path, "read_bytes", return_value=b"23 (x) \xff (y)) " + b" ".join(fields)):
+            self.assertEqual(resources.stat(23), (17, 400, 22))
+        with patch.object(Path, "read_bytes", return_value=b"23 (gone) Z 1"):
+            self.assertIsNone(resources.stat(23))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc sampling")
+    def test_samples_include_live_descendants_and_stop_at_root(self):
+        script = ("import subprocess, sys\n"
+                  "with subprocess.Popen([sys.executable, '-I', '-B', '-c', 'input()'],"
+                  " stdin=subprocess.PIPE) as p:\n"
+                  " print(p.pid, flush=True)\n"
+                  " sys.stdin.readline()\n"
+                  " p.communicate(b'\\n', timeout=5)")
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", script], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            try:
+                descendant = int(child.stdout.readline())
+                data = resources.sample(child.pid, "active")
+                self.assertEqual({pid for pid, birth in data.ticks}, {child.pid, descendant})
+                self.assertGreater(data.pss, 0)
+                self.assertGreaterEqual(data.rss, data.pss)
+            finally:
+                child.communicate(b"\n", timeout=10)
+        self.assertEqual(child.returncode, 0)
+
+    def test_idle_must_be_between_verification_and_close_with_same_worker(self):
+        # The first event's wall-clock anchor is 1 s after trace origin.
+        events = [{"phase": "desktop_first", "value": 2 * 10**9, "start_us": 10**6},
+                  {"phase": "desktop_verified", "start_us": 2 * 10**6},
+                  {"phase": "resource_idle_end", "start_us": 9 * 10**6},
+                  {"phase": "resource_closed", "start_us": 9_100_000}]
+
+        def snap(phase, ms, ticks):
+            return resources.Sample(phase, ms * 10**6, (ms + 5) * 10**6, ticks, 13000, 2000 * len(ticks))
+
+        opened = {(17, 10): 230, (21, 12): 120}
+        samples = [snap("active", 2200, opened), snap("active", 2400, opened),
+                   snap("start", 4010, opened), snap("end", 9020, {(17, 10): 231, (21, 12): 122}),
+                   snap("closing", 10680, {(17, 10): 239})]
+        data = resources.summarize(samples, events, 17)
+        self.assertEqual((data["idle_ticks"], data["idle_ns"]), (3, 5_010_000_000))
+        self.assertEqual((data["loaded_pss_kib"], data["closed_pss_kib"]), (4000, 2000))
+        self.assertAlmostEqual(desktop.resource_metrics(data, {"ticks_per_second": 100})["idle_cpu_percent"],
+                               3 / 5.01)
+        for index, change in [
+                (2, snap("start", 3200, opened)), (3, snap("end", 10200, opened)),
+                (3, snap("end", 9010, opened)), (3, snap("end", 9020, {(17, 10): 236, (21, 99): 123})),
+                (3, snap("end", 9020, {(17, 10): 229, (21, 12): 122})),
+                (4, snap("closing", 10680, opened)), (4, snap("closing", 10300, {(17, 10): 239}))]:
+            modified = samples.copy()
+            modified[index] = change
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                resources.summarize(modified, events, 17)
 
 
 class DesktopComparisonTests(unittest.TestCase):
@@ -183,9 +261,51 @@ class DesktopComparisonTests(unittest.TestCase):
         self.assertEqual(case["analysis_frames"], 27)
         self.assertIn("above target", self.compare(0, "table"))
 
+    def add_resources(self, doc):
+        doc["sampler"] = {"period_ms": 50, "ticks_per_second": 100}
+        for row in doc["runs"]:
+            row["resources"] = {"peak_rss_kib": 99000, "peak_pss_kib": 84000, "loaded_pss_kib": 80000,
+                                "closed_pss_kib": 40000, "samples": 35, "active_samples": 19,
+                                "idle_processes": 3, "idle_ticks": 0, "idle_ns": 5_000_000_000,
+                                "collection_ns": 350_000_000}
+
+    def test_resource_mode_isolates_timing_and_gates_cpu_and_memory(self):
+        self.add_resources(self.base)
+        self.assertIn("incompatible sampler", self.compare(2))
+        self.add_resources(self.new)
+        for row in self.new["runs"]:
+            row["text_ms"] *= 10
+        case = self.compare(0)["fixtures"]["sample"]
+        self.assertTrue(case["metrics"]["idle_cpu_percent"]["meets_target"])
+        self.assertNotIn("text_ms", case["metrics"])
+        self.assertEqual(case["median_sample_ms"], 10)
+        for row in self.new["runs"][::2]:
+            row["resources"].update(idle_ticks=6, loaded_pss_kib=110000, closed_pss_kib=50000,
+                                    peak_pss_kib=120000, peak_rss_kib=135000)
+        case = self.compare(1)["fixtures"]["sample"]
+        self.assertTrue(all(m["regression"] for m in case["metrics"].values()))
+        self.assertIsNone(case["metrics"]["idle_cpu_percent"]["change_percent"])
+        self.assertFalse(case["metrics"]["idle_cpu_percent"]["meets_target"])
+        self.assertIn("process-tree sample", self.compare(1, "table"))
+
+    def test_resource_samples_must_be_complete(self):
+        self.add_resources(self.base)
+        for key, bad in (("peak_pss_kib", 70000), ("idle_ticks", -1), ("idle_ns", 4000000000),
+                         ("idle_processes", 1), ("closed_pss_kib", 0), ("active_samples", 0)):
+            self.new = copy.deepcopy(self.base)
+            self.new["runs"][0]["resources"][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
+        self.new = copy.deepcopy(self.base)
+        self.new["sampler"]["ticks_per_second"] = 250
+        self.assertIn("incompatible sampler", self.compare(2))
+        self.new["runs"][0].pop("resources")
+        self.assertIn("mode mismatch", self.compare(2))
+
     def test_sustained_startup_search_project_and_frame_regressions(self):
         for row in self.new["runs"][1::2]:
             row.update(startup_ms=250, listing_ms=600, first_code_ms=700, text_ms=80, memory_ms=75,
+                       cached_ms=22,
                        save_ms=150, reopen_ms=400, project_bytes=4000000,
                        initial_open_ms=160, reopen_open_ms=310, analysis_ms=250, analysis_frames=17)
             row["frames_us"][-5:] = [[33000, 8500]] * 5
@@ -220,7 +340,8 @@ class DesktopComparisonTests(unittest.TestCase):
         for key, bad in (("repeat", True), ("fixture", "expanded"), ("frames_us", []),
                          ("startup_ms", -1), ("reopen_ms", 0), ("first_code_ms", 10),
                          ("reopen_open_ms", 600), ("initial_open_ms", 360),
-                         ("analysis_frames", 0), ("analysis_frames", 3), ("project_bytes", "50")):
+                         ("analysis_frames", 0), ("analysis_frames", 3), ("project_bytes", "50"),
+                         ("cached_adoption_ms", 15), ("memory_ms", 100000)):
             self.new = report()
             self.new["runs"][0][key] = bad
             with self.subTest(key=key):

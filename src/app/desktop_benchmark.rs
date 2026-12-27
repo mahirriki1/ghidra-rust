@@ -12,6 +12,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub(super) fn tick(app: &mut DesktopApp, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
     thread_local! {
@@ -34,6 +35,8 @@ enum Stage {
     Listing,
     Code,
     Navigate,
+    ReturnToMain,
+    Cached,
     Frames(usize),
     Analysis,
     Text,
@@ -41,6 +44,9 @@ enum Stage {
     Save,
     Closed,
     Reopen,
+    Idle(Instant),
+    AfterClose,
+    Released(Instant),
     Done,
 }
 
@@ -133,6 +139,8 @@ impl Scenario {
         }
         let idle = app.worker_idle()
             && app.file_job.is_none()
+            && app.preparing_baseline.is_none()
+            && app.upgrade.is_none()
             && !app.graph_preparation.awaits(|_| true)
             && app.deferred_restore.is_none()
             && app.symbol_fetch.is_none();
@@ -167,14 +175,28 @@ impl Scenario {
                 Stage::Navigate
             }
             Stage::Navigate if idle => {
-                self.evidence["main_sha256"] = json!(digest(&(
-                    app.view().unwrap(),
-                    app.decompiled(),
-                    app.semantic.mappings.as_ref(),
-                    app.semantics()
-                )));
+                self.evidence["main_sha256"] = json!(function_hash(app));
                 self.branch = entry(app, "branch_loop");
                 app.navigate(self.branch, true, ctx);
+                Stage::ReturnToMain
+            }
+            Stage::ReturnToMain if idle && listed(app) && !app.decompiled().is_empty() => {
+                assert_eq!(app.view().unwrap().address, self.branch);
+                let main = entry(app, "main");
+                event("desktop_cached_begin", main);
+                app.navigate(main, true, ctx);
+                // Both components must be available synchronously. Stop
+                // timing only after the following pass has shown the row.
+                assert_eq!(app.view().unwrap().address, main);
+                assert!(app.worker_idle() && !app.decompiled().is_empty());
+                Stage::Cached
+            }
+            Stage::Cached if listed(app) && !app.decompiled().is_empty() => {
+                event("desktop_cached_end", app.view().unwrap().address);
+                assert_eq!(function_hash(app), self.evidence["main_sha256"]);
+                app.navigate(self.branch, true, ctx);
+                assert_eq!(app.view().unwrap().address, self.branch);
+                assert!(app.worker_idle() && !app.decompiled().is_empty());
                 Stage::Frames(0)
             }
             Stage::Frames(0) if !idle || !listed(app) || app.decompiled().is_empty() => return,
@@ -257,13 +279,41 @@ impl Scenario {
                 assert_eq!(app.selected, Some(self.pcs[0]));
                 assert_eq!(analysis_hash(app), self.evidence["analysis_sha256"]);
                 assert!(!app.dirty());
+                event("desktop_verified", 1);
+                // The optional external sampler waits for this complete line
+                // before measuring an undisturbed slice of the idle window.
                 println!(
                     "{}",
                     json!({"display":self.display, "evidence":self.evidence,
                         "engine_fingerprint": crate::project::ENGINE_FINGERPRINT,
                         "logical_cpus_available": std::thread::available_parallelism().unwrap().get()})
                 );
-                event("desktop_verified", 1);
+                if std::env::var_os("GHIDRA_RUST_BENCH_RESOURCES").is_some() {
+                    Stage::Idle(Instant::now() + Duration::from_secs(7))
+                } else {
+                    app.request_intent(Intent::Quit, ctx);
+                    Stage::Done
+                }
+            }
+            Stage::Idle(deadline) | Stage::Released(deadline) if Instant::now() < deadline => {
+                // Let eframe sleep or repaint as usual. Polling here would
+                // measure the driver's CPU consumption instead of idle cost.
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+                return;
+            }
+            Stage::Idle(_) => {
+                assert!(idle && app.client.is_some());
+                event("resource_idle_end", 0);
+                app.request_intent(Intent::Close, ctx);
+                Stage::AfterClose
+            }
+            Stage::AfterClose => {
+                assert!(app.info.is_none() && app.view().is_none() && app.client.is_none());
+                event("resource_closed", 0);
+                Stage::Released(Instant::now() + Duration::from_secs(1))
+            }
+            Stage::Released(_) => {
+                assert!(app.info.is_none() && app.client.is_none());
                 app.request_intent(Intent::Quit, ctx);
                 Stage::Done
             }
@@ -348,6 +398,15 @@ fn entry(app: &DesktopApp, name: &str) -> u64 {
         .find(|f| f.name == name)
         .unwrap()
         .address
+}
+
+fn function_hash(app: &DesktopApp) -> String {
+    digest(&(
+        app.view().unwrap(),
+        app.decompiled(),
+        app.semantic.mappings.as_ref(),
+        app.semantics(),
+    ))
 }
 
 fn analysis_hash(app: &DesktopApp) -> String {

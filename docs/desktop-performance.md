@@ -19,6 +19,14 @@ From the repository root, record a reference on a clean revision.
 python3 -I -B scripts/benchmark-desktop.py --repeats 9
 ```
 
+For memory and idle CPU, record a separate reference. This mode needs access
+to Linux `/proc` and the measured processes' `smaps_rollup`. Both modes use
+the Python standard library.
+
+```sh
+python3 -I -B scripts/benchmark-desktop.py --resources --repeats 9
+```
+
 The runner builds the locked release binary with `capture,performance` and
 uses a private project directory, XDG data/config locations and graphics
 cache. It selects X11 for the child process. Build artifacts go under
@@ -28,7 +36,8 @@ is disabled in ordinary builds. No workflow runs it in CI.
 
 Each suite writes a new `target/desktop-baseline/desktop-*.json`. Save the
 exact printed path. On the candidate revision, supply that file to measure
-and check the new build. The runner inherits the reference's round count.
+and check the new build. The runner inherits the reference's round count and
+measurement mode.
 
 ```sh
 python3 -I -B scripts/benchmark-desktop.py --baseline /absolute/path/to/reference.json
@@ -61,18 +70,22 @@ fresh desktop on each of two GCC-built inputs in order. The first uses
 1. Launch the application with the fixture path. Dismiss the first-open
    analysis prompt. Wait for the selected instruction of `main` to be fully
    visible in the Program listing and for pseudocode to be available.
-2. Navigate to `branch_loop`. Start the default string and function analysis
-   and alternate between two mapped instructions over 60 requested frames.
-3. After analysis settles, search loaded function names for `branch_loop`.
+2. Wait for background pseudocode preparation to finish, navigate to
+   `branch_loop` and wait for it to settle too. Revisit `main` from cache.
+   Require immediate hits for the graph and pseudocode, the same result
+   fingerprint and a visible instruction. Return to `branch_loop` from cache.
+3. Start the default string and function analysis and alternate between two
+   mapped instructions over 60 requested frames.
+4. After analysis settles, search loaded function names for `branch_loop`.
    Then search memory for `D9 6E A5 ?? B7 C8`. Require complete results,
    the exact function and both six-byte matches at the marker offsets from
    the compiled fixture.
-4. Save a new embedded project at a mapped instruction. Close the binary,
+5. Save a new embedded project at a mapped instruction. Close the binary,
    verify the old client and view are gone, then open the project in the same
    desktop with a fresh worker. Require a visible instruction at the exact
    selection, saved graph and pseudocode, and the original binary SHA-256.
    Recomputing the displayed graph or decompilation during reopen fails.
-5. Compare the saved and restored function inventory, graph, pseudocode,
+6. Compare the saved and restored function inventory, graph, pseudocode,
    mappings, semantics, strings, discovery statuses and reference evidence.
    Reports retain hashes, counts and timing data. Temporary projects,
    traces and fixture binaries are removed when the run ends.
@@ -89,6 +102,8 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 | `startup_ms` | Launch to first UI pass, including native initialization and initial open scheduling |
 | `listing_ms`, `first_code_ms` | Launch to the first usable listing and the first pass with both listing and pseudocode |
 | `initial_open_ms` | Initial worker Open dispatch through desktop reply adoption |
+| `cached_ms` | Cached navigation request to the pass showing the selected instruction and pseudocode |
+| `cached_adoption_ms` | Lookup and adoption within that navigation, reported separately for diagnosis |
 | `analysis_ms` | Start of the active frame sequence through adoption of automatic discovery, including strings |
 | `text_ms`, `memory_ms` | Submission to a desktop pass with complete results, including scheduling and adoption |
 | `save_ms`, `project_bytes` | Save request to completion on the desktop, and embedded project size |
@@ -112,6 +127,41 @@ budget is a guide to 60 Hz responsiveness. Software rendering can dominate
 the interval even when UI callbacks are short. Use comparable graphics
 hardware for interactive performance claims.
 
+## Desktop memory and idle CPU
+
+`--resources` runs the same workflow. It checks the same results and gates
+resource use separately. Reading process memory can affect timing, so use
+the default mode for the latency and frame checks.
+
+The [external sampler](../scripts/desktop-resources.py) waits 50 ms between
+active snapshots. It follows parent IDs and checks process birth ticks, then
+reads RSS and PSS for the desktop and its descendants, including bubblewrap
+and the worker. The X server, compositor and observer are outside that tree.
+RSS counts shared pages in each process. PSS divides them among the processes
+sharing them. Snapshots are sequential and may miss brief peaks. Check the
+reported collection time and keep the PID namespace and load consistent.
+
+After the verified reopen, the desktop stays open for seven seconds without
+scripted interaction. The sampler allows one second to settle and takes two
+readings five seconds apart, suspending sampling in between. It requires the
+same live processes at both readings and checks the interval against the
+desktop trace. The desktop then closes the project and stays open for one
+second. A surviving observed worker or missing desktop-only sample fails
+the run.
+
+| Metric | Scope |
+| --- | --- |
+| `peak_rss_kib`, `peak_pss_kib` | Highest observed sum of resident or proportional memory across the tree |
+| `loaded_pss_kib` | Tree PSS at the start of the idle measurement |
+| `closed_pss_kib` | Desktop PSS at the first sample at least 500 ms after close |
+| `idle_cpu_percent` | Tree user and system CPU time divided by elapsed time, as a percentage of one logical CPU |
+
+The report retains the clock frequency, elapsed nanoseconds and CPU ticks.
+At 100 ticks per second, one tick in five seconds is about 0.2 percentage
+points. A reading of zero means no observed tick increase. Closing the
+project leaves the UI, graphics resources and allocator active. Retained
+memory alone does not prove a leak.
+
 ## Regression rules
 
 The [worker comparison rule](analysis-regressions.md#what-the-checks-mean)
@@ -125,12 +175,15 @@ reference median absolute deviations, the relative allowance and the floor.
 | Startup | 15% | 15 ms |
 | Listing and first code | 15% | 25 ms |
 | Initial and reopened worker Open | 20% | 15 ms |
+| Cached navigation to visible result | 20% | 3 ms |
 | Automatic analysis | 20% | 25 ms |
 | Each search and project save | 20% | 10 ms |
 | Project reopen | 15% | 20 ms |
 | Project size | 10% | 16 KiB |
 | UI callback p95 | 25% | 1 ms |
 | Active frame interval p95 | 20% | 3 ms |
+| Each desktop memory measurement | 10% | 4 MiB |
+| Idle CPU | 25% | 0.5 percentage points |
 
 A changed evidence hash, selection, search coverage or discovery status
 fails even one round. Matching partial discovery can pass. Check accuracy
@@ -140,5 +193,6 @@ toolchain, recorded build flags, CPU, kernel and measurement code. It cannot
 detect every host difference. Repeat a flagged pair in reverse order.
 
 The table separately flags the proposed targets of 500 ms startup, 250 ms
-to listing, 100 ms per search, 1 s project reopen and 1/60 s active frame
-interval p95. These targets are advisory. A stable workload can miss them.
+to listing, 16 ms cached navigation, 100 ms per search, 1 s project reopen, 1/60 s active frame
+interval p95 and 1% idle CPU. These targets are advisory. A stable workload
+can miss them.

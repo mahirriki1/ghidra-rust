@@ -10638,6 +10638,9 @@ impl DesktopApp {
         let busy = self.pending.is_some()
             || self.opening.is_some()
             || !self.queue.is_empty()
+            // The first displayed pseudocode can still be awaiting cache admission.
+            || self.preparing_baseline.is_some()
+            || self.upgrade.is_some()
             || self.file_job.is_some()
             || self.analysis_plan.is_some()
             || self.discovery_running

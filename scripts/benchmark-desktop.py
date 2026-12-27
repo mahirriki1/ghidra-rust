@@ -27,6 +27,7 @@ LIMITS = {
     "listing_ms": (0.15, 25),
     "first_code_ms": (0.15, 25),
     "initial_open_ms": (0.20, 15),
+    "cached_ms": (0.20, 3),
     "analysis_ms": (0.20, 25),
     "text_ms": (0.20, 10),
     "memory_ms": (0.20, 10),
@@ -38,7 +39,7 @@ LIMITS = {
     "frame_interval_p95_ms": (0.20, 3),
 }
 # Aspirational budgets are independent of the same-machine regression check.
-TARGETS = {"startup_ms": 500, "listing_ms": 250, "text_ms": 100,
+TARGETS = {"startup_ms": 500, "listing_ms": 250, "cached_ms": 16, "text_ms": 100, "idle_cpu_percent": 1,
            "memory_ms": 100, "reopen_ms": 1000, "frame_interval_p95_ms": 1000 / 60}
 
 
@@ -52,6 +53,7 @@ def sibling(name):
 
 gate = sibling("compare-analysis-baseline")
 trace = sibling("summarize-analysis-trace")
+resources = sibling("desktop-resources")
 require, field = gate.require, gate.field
 
 
@@ -129,7 +131,8 @@ def measure_trace(records, pid, started_ns, ended_ns):
             and all(r["pid"] == pid and not r["dropped"] and r.get("panicking") is False
                     and r["phase"] != "trace_limit_reached" for r in records),
             "incomplete, mixed, panicking or dropped desktop trace")
-    expected = ["first", "listing", "code", "text_begin", "text_end", "memory_begin", "memory_end",
+    expected = ["first", "listing", "code", "cached_begin", "cached_end",
+                "text_begin", "text_end", "memory_begin", "memory_end",
                 "save_begin", "save_end", "project_bytes", "reopen_begin", "reopen_end", "verified"]
     markers = {}
     active = []
@@ -140,7 +143,7 @@ def measure_trace(records, pid, started_ns, ended_ns):
         if phase == "gui_frame_cpu":
             ui_us += record["elapsed_us"]
         elif phase == "desktop_active":
-            require(list(markers) == expected[:3], "active frame outside workload")
+            require(list(markers) == expected[:5], "active frame outside workload")
             active.append((record["value"], record["start_us"], ui_us))
             ui_us = 0
         elif phase == "desktop_analyzing":
@@ -156,7 +159,14 @@ def measure_trace(records, pid, started_ns, ended_ns):
             "incorrect search result counts")
     times = {key: r["start_us"] for key, r in markers.items()}
     require(list(times.values()) == sorted(times.values()), "out-of-order desktop timestamps")
-    require(len(active) == FRAMES + 1 and times["code"] <= active[0][1] < active[-1][1] <= times["text_begin"]
+    cached = [r for r in records if times["cached_begin"] <= r["start_us"] < times["cached_end"]]
+    adoption = [r for r in cached if r["phase"] == "function_result_lookup_adoption"]
+    require(markers["cached_begin"]["value"] == markers["cached_end"]["value"] > 0
+            and [r["value"] for r in cached if r["phase"] == "function_result_lookup"] == [2]
+            and len(adoption) == 1 and adoption[0]["start_us"] + adoption[0]["elapsed_us"] <= times["cached_end"]
+            and not any(r["phase"] in ("graph", "prepare_decompile", "decompile") for r in cached),
+            "cached navigation did not reuse both results")
+    require(len(active) == FRAMES + 1 and times["cached_end"] <= active[0][1] < active[-1][1] <= times["text_begin"]
             and analyzing and analyzing == list(range(len(analyzing))), "incomplete active frame series")
     analysis = [r for r in records if r["phase"] in ("strings", "crypto")
                 or r["phase"].startswith("discovery_action_")]
@@ -175,18 +185,19 @@ def measure_trace(records, pid, started_ns, ended_ns):
         "startup_ms": startup,
         "listing_ms": startup + (times["listing"] - times["first"]) / 1000,
         "first_code_ms": startup + (times["code"] - times["first"]) / 1000,
+        "cached_adoption_ms": adoption[0]["elapsed_us"] / 1000,
         "analysis_ms": (analysis[2]["start_us"] - active[0][1]) / 1000,
         "project_bytes": markers["project_bytes"]["value"],
         "frames_us": samples, "analysis_frames": min(len(analyzing), FRAMES),
     }
-    for phase in ("text", "memory", "save", "reopen"):
+    for phase in ("cached", "text", "memory", "save", "reopen"):
         result[phase + "_ms"] = (times[phase + "_end"] - times[phase + "_begin"]) / 1000
     result.update(open_costs(records, 0, times["listing"], reopening=False))
     result.update(open_costs(records, times["reopen_begin"], times["reopen_end"], reopening=True))
     return result
 
 
-def run_desktop(executable, binary, identity, directory):
+def run_desktop(executable, binary, identity, directory, *, sample_resources=False):
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GHIDRA_RUST_")}
@@ -195,13 +206,20 @@ def run_desktop(executable, binary, identity, directory):
         env.update(GHIDRA_RUST_BENCH_DESKTOP=identity["input_sha256"], GHIDRA_RUST_PERF_DIR=temporary,
                    XDG_DATA_HOME=temporary, XDG_CONFIG_HOME=temporary, TMPDIR=temporary,
                    XDG_CACHE_HOME=str(directory / "cache"))
+        if sample_resources:
+            env["GHIDRA_RUST_BENCH_RESOURCES"] = "1"
         start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         with subprocess.Popen([executable, binary], env=env, cwd=root, start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
-                out, err = child.communicate(timeout=TIMEOUT)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                os.killpg(child.pid, signal.SIGKILL)
+                if sample_resources:
+                    out, err, samples = resources.observe(child, TIMEOUT)
+                else:
+                    out, err = child.communicate(timeout=TIMEOUT)
+            except BaseException:
+                # A failed /proc read must also stop the isolated scenario.
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
                 child.communicate()
                 raise
         end = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
@@ -212,6 +230,8 @@ def run_desktop(executable, binary, identity, directory):
         records, partial = trace.read_trace(files[0])
         require(not partial, "truncated desktop trace")
         result.update(measure_trace(records, child.pid, start, end))
+        if sample_resources:
+            result["resources"] = resources.summarize(samples, records, child.pid)
         require(digest(binary) == identity["input_sha256"], "fixture changed during measurement")
         return result
 
@@ -230,6 +250,19 @@ def frame_metrics(samples):
     return {"frame_interval_p95_ms": p95_ms(intervals), "frame_ui_p95_ms": p95_ms(ui)}
 
 
+def resource_metrics(data, sampler):
+    memory = {key: field(data, key) for key in resources.LIMITS if key.endswith("_kib")}
+    require(0 < memory["loaded_pss_kib"] <= memory["peak_pss_kib"] <= memory["peak_rss_kib"]
+            and 0 < memory["closed_pss_kib"] <= memory["peak_pss_kib"], "invalid desktop memory samples")
+    require(2 <= field(data, "idle_processes") <= 64
+            and 2 <= field(data, "active_samples") <= field(data, "samples") - 3
+            and 0 < field(data, "collection_ns") < TIMEOUT * 10**9, "incomplete resource samples")
+    duration = field(data, "idle_ns")
+    require(4_999_000_000 <= duration < TIMEOUT * 10**9, "invalid idle window")
+    seconds = field(data, "idle_ticks") / sampler["ticks_per_second"]
+    return dict(memory, idle_cpu_percent=100 * seconds * 10**9 / duration)
+
+
 def validate(doc, *, comparison):
     require(isinstance(doc, dict) and doc.get("document_type") == "linux_desktop_baseline"
             and field(doc, "schema_version") == 1, "expected a version 1 Linux desktop baseline")
@@ -246,6 +279,10 @@ def validate(doc, *, comparison):
             and all(type(display.get(k)) in (int, float) and 0 < display[k] <= 65536
                     for k in ("width", "height", "scale")), "invalid desktop display")
     repeats = field(doc, "repeats")
+    if "sampler" in doc:
+        sampler = doc["sampler"]
+        require(field(sampler, "ticks_per_second") > 0 and field(sampler, "period_ms") == resources.PERIOD_MS,
+                "invalid resource sampler")
     require((3 if comparison else 1) <= repeats <= 20,
             "need 3–20 rounds for comparisons or 1–20 to record")
     inputs = doc.get("inputs")
@@ -261,11 +298,17 @@ def validate(doc, *, comparison):
         require(isinstance(row, dict) and row.get("fixture") == name and field(row, "repeat") == repeat,
                 f"expected {name} round {repeat}")
         try:
+            require(("resources" in row) == ("sampler" in doc), "resource mode mismatch")
+            if "resources" in row:
+                resource_metrics(row["resources"], sampler)
             for k in LIMITS:
                 if not k.startswith("frame_"):
-                    require(field(row, k) > 0, f"missing measurement for {k}")
+                    value = field(row, k)
+                    require(value > 0 and (not k.endswith("_ms") or value < TIMEOUT * 1000),
+                            f"invalid measurement for {k}")
             require(row["startup_ms"] <= row["listing_ms"] <= row["first_code_ms"] < TIMEOUT * 1000,
                     "invalid startup sequence")
+            require(field(row, "cached_adoption_ms") <= row["cached_ms"], "inconsistent cache timing")
             reopen = sum(field(row, key) for key in ("reopen_before_open_ms", "reopen_open_ms",
                                                      "reopen_after_open_ms"))
             require(abs(reopen - row["reopen_ms"]) < 1e-6 and row["initial_open_ms"] <= row["listing_ms"],
@@ -295,7 +338,7 @@ def validate(doc, *, comparison):
             raise ValueError(f"{name} round {repeat}: {error}") from None
 
 
-def record(repeats):
+def record(repeats, sample_resources):
     require(sys.platform == "linux" and platform.machine() == "x86_64" and os.environ.get("DISPLAY"),
             "native desktop benchmark requires Linux x86-64 with an X11 display")
     require(1 <= repeats <= 20, "use 1–20 repetitions")
@@ -309,6 +352,8 @@ def record(repeats):
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                if line.startswith("model name"))
     protocol = [Path(__file__), ROOT / "src/app/desktop_benchmark.rs"]
+    if sample_resources:
+        protocol.append(Path(resources.__file__))
     report = {
         "document_type": "linux_desktop_baseline", "schema_version": 1,
         "git_commit": command("git", "rev-parse", "HEAD"),
@@ -320,6 +365,8 @@ def record(repeats):
         "harness_sha256": hashlib.sha256("".join(map(digest, protocol)).encode()).hexdigest(),
         "repeats": repeats, "runs": [],
     }
+    if sample_resources:
+        report["sampler"] = {"period_ms": resources.PERIOD_MS, "ticks_per_second": os.sysconf("SC_CLK_TCK")}
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
         fixtures = {name: fixture(folder, name) for name in CASES}
@@ -330,7 +377,7 @@ def record(repeats):
                 if not repeat and name != CASES[0]:
                     continue
                 print(f"{name} {repeat}/{repeats}" if repeat else "Warming up desktop", file=sys.stderr)
-                row = run_desktop(executable, binary, identity, folder)
+                row = run_desktop(executable, binary, identity, folder, sample_resources=sample_resources)
                 for key in ("display", "engine_fingerprint", "logical_cpus_available"):
                     value = row.pop(key)
                     require(report.setdefault(key, value) == value, f"{key} changed during measurement")
@@ -362,14 +409,19 @@ def summary(doc, baseline=None):
 
     if baseline is not None:
         validate(doc, comparison=True)
+        require(doc.get("sampler") == baseline.get("sampler"), "incompatible sampler or measurement mode")
         for key in ("platform", "kernel", "cpu_model", "logical_cpus_available", "rustc", "gcc",
                     "build_flags_sha256", "harness_sha256", "engine_fingerprint", "display", "repeats", "inputs"):
             require(doc[key] == baseline[key], f"incompatible {key}")
     result = {"schema_version": 1, "status": "recorded" if baseline is None else "passed",
               "baseline": build_id(baseline) if baseline else None, "candidate": build_id(doc),
-              "display": doc["display"], "repeats": doc["repeats"], "fixtures": {}}
+              "display": doc["display"], "repeats": doc["repeats"], "fixtures": {},
+              "mode": "resources" if "sampler" in doc else "latency"}
     for name in CASES:
         def rows(source):
+            if "sampler" in source:
+                return [dict(r, **resource_metrics(r["resources"], source["sampler"]))
+                        for r in source["runs"] if r["fixture"] == name]
             return [dict(r, **frame_metrics(r["frames_us"])) for r in source["runs"] if r["fixture"] == name]
 
         current = rows(doc)
@@ -378,7 +430,7 @@ def summary(doc, baseline=None):
         require(all(row["evidence"] == evidence for row in reference), f"{name}: unstable reference evidence")
         changed = [r["repeat"] for r in current if r["evidence"] != evidence]
         metrics = {}
-        for key, limits in LIMITS.items():
+        for key, limits in (resources.LIMITS if "sampler" in doc else LIMITS).items():
             values = [r[key] for r in current]
             if baseline is None:
                 metric = {"candidate": statistics.median(values)}
@@ -389,16 +441,21 @@ def summary(doc, baseline=None):
             metrics[key] = metric
         if changed or any(m.get("regression") for m in metrics.values()):
             result["status"] = "failed"
+        case = result["fixtures"][name] = {
+            "metrics": metrics, "output_changes": changed, "analysis_partial": evidence["analysis_partial"],
+            "input_sha256": doc["inputs"][name]["input_sha256"],
+        }
+        if "sampler" in doc:
+            case["median_sample_ms"] = statistics.median(
+                r["resources"]["collection_ns"] / r["resources"]["samples"] / 1e6 for r in current)
+            continue
         # The amount of analysis overlapping the fixed 60 frames varies. Report
         # its pooled p95 separately, without using it as a fixed-work gate.
         overlap = [pair[0] for r in current for pair in r["frames_us"][:r["analysis_frames"]]]
-        result["fixtures"][name] = {
-            "metrics": metrics, "output_changes": changed, "analysis_partial": evidence["analysis_partial"],
-            "input_sha256": doc["inputs"][name]["input_sha256"],
-            "analysis_frames": len(overlap), "analysis_interval_p95_ms": p95_ms(overlap),
-            "frames": len(current) * FRAMES,
-            "over_budget": sum(pair[0] * 60 > 1_000_000 for r in current for pair in r["frames_us"]),
-        }
+        case.update(cached_adoption_ms=statistics.median(r["cached_adoption_ms"] for r in current),
+                    analysis_frames=len(overlap), analysis_interval_p95_ms=p95_ms(overlap),
+                    frames=len(current) * FRAMES,
+                    over_budget=sum(pair[0] * 60 > 1_000_000 for r in current for pair in r["frames_us"]))
     return result
 
 
@@ -408,10 +465,14 @@ def table(result):
 
     prefix = revision(result["baseline"]) + " -> " if result["baseline"] else ""
     rounds = "round" if result["repeats"] == 1 else "rounds"
-    print(f"{prefix}{revision(result['candidate'])}  |  {result['repeats']} {rounds}  |  medians")
+    print(f"{prefix}{revision(result['candidate'])}  |  {result['repeats']} {rounds}  |  {result['mode']} medians")
     for name, case in result["fixtures"].items():
-        print(f"{name}  |  {case['analysis_frames']}/{case['frames']} frames started during analysis"
-              f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  {case['over_budget']} over 16.67 ms overall")
+        if "median_sample_ms" in case:
+            print(f"{name}  |  {case['median_sample_ms']:.2f} ms per process-tree sample")
+        else:
+            print(f"{name}  |  {case['analysis_frames']}/{case['frames']} frames started during analysis"
+                  f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  {case['over_budget']} over 16.67 ms overall")
+            print(f"  Cached lookup and adoption took {1000 * case['cached_adoption_ms']:.1f} µs")
         if case["analysis_partial"]:
             print("  Partial discovery in reference")
         if case["output_changes"]:
@@ -427,6 +488,7 @@ def table(result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, help="rounds per fixture, default 3 (9+ recommended)")
+    parser.add_argument("--resources", action="store_true", help="sample memory and idle CPU instead of gating time")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--baseline", type=Path, help="check the new measurement against this report")
@@ -434,13 +496,14 @@ def main():
     args = parser.parse_args()
     try:
         if args.compare:
-            require(args.repeats is None, "--repeats applies only when recording")
+            require(args.repeats is None and not args.resources, "--repeats and --resources apply only when recording")
             before, after = map(load, args.compare)
         else:
             before = load(args.baseline) if args.baseline else None
             repeats = args.repeats if args.repeats is not None else before["repeats"] if before else 3
             require(not before or repeats == before["repeats"], "incompatible repeats")
-            after = record(repeats)
+            require(not before or not args.resources or "sampler" in before, "expected a resource baseline")
+            after = record(repeats, args.resources or bool(before and "sampler" in before))
         result = summary(after, before)
     except (ValueError, OSError, subprocess.SubprocessError, RecursionError, OverflowError, KeyError) as error:
         print(f"Cannot benchmark desktop: {error}", file=sys.stderr)

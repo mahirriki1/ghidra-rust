@@ -7,6 +7,7 @@ Choose the workload that matches what you want to measure.
 | How much time and memory do the Linux client and worker use? | [Linux worker baseline](#linux-worker-baseline) |
 | Did a new build get slower, use more memory or change results? | [Linux regression checks](analysis-regressions.md) |
 | How quickly does the native Linux desktop start, search, draw and reopen a project? | [Desktop workflow and regression checks](desktop-performance.md) |
+| How much memory and idle CPU do the Linux desktop and its workers use? | [Desktop resource measurements](desktop-performance.md#desktop-memory-and-idle-cpu) |
 | How do discovery and decompilation results compare with Ghidra? | [Differential benchmark](#differential-comparison-with-ghidra) |
 | Where does the Windows desktop spend time? | [Windows desktop sampler](#native-windows-phase-tracing-and-desktop-sampling) |
 | How much does revisiting a function cost? | [Function result store](#per-function-store-measurements) |
