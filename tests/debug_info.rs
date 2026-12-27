@@ -359,7 +359,7 @@ fn clang_x86_32_and_64_linked_dwarf_use_the_engine_abi() {
     for target in ["i386-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("abi");
-        let output = Command::new("/usr/bin/clang")
+        let output = Command::new("clang")
             .args([
                 "-target",
                 target,
@@ -730,7 +730,7 @@ fn original_coff_fixtures_cover_i386_prefix_and_codeview_negative() {
             let dir = tempfile::tempdir().unwrap();
             let object = dir.path().join("fixture.obj");
             let image = dir.path().join("fixture.exe");
-            let mut command = Command::new("/usr/bin/clang");
+            let mut command = Command::new("clang");
             if target.starts_with("i686") {
                 command.arg("-DFIXTURE_STDCALL");
             }
@@ -1226,7 +1226,7 @@ fn coff_sysv_register_inputs_veto_the_default_windows_model() {
     let dir = tempfile::tempdir().unwrap();
     let object = dir.path().join("abi.obj");
     let image = dir.path().join("abi.exe");
-    let output = Command::new("/usr/bin/clang")
+    let output = Command::new("clang")
         .args([
             "-target",
             "x86_64-pc-windows-msvc",

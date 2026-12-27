@@ -11,7 +11,7 @@ On Ubuntu 24.04, install the build and packaging dependencies, then run:
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends -y \
-  build-essential pkg-config binutils python3 openssl bubblewrap \
+  build-essential clang pkg-config binutils python3 openssl bubblewrap \
   libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev \
   libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 rustup toolchain install 1.98.1 --component rustfmt,clippy
@@ -19,6 +19,8 @@ rustup run 1.98.1 bash scripts/build-linux.sh
 ```
 
 Linux worker tests require working unprivileged user namespaces.
+The [optional multi-architecture corpus](analysis-correctness.md#run-the-worker-corpus)
+also uses LLD.
 [Linux runtime setup](linux.md#runtime-compatibility) ·
 [Windows build and package steps](windows.md#reproduce-the-windows-checks-and-portable-zip)
 

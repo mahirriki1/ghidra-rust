@@ -26,7 +26,7 @@ if [[ "${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}" != x86_64-unknown-linux-
 fi
 tools=(cargo rustc pkg-config strip readelf python3)
 if ((run_tests)); then
-    tools+=(gcc objdump bwrap)
+    tools+=(gcc g++ clang objdump bwrap)
 fi
 for tool in "${tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then

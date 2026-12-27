@@ -181,7 +181,7 @@ impl LoadedProgram {
                     self.coverage.add(address, &walk.intervals());
                     let mut targets = Vec::new();
                     for (&source, node) in &walk.nodes {
-                        if !node.terminal {
+                        if !node.terminal || walk.exceptional.contains_key(&source) {
                             continue;
                         }
                         for &(target, kind) in &node.next {
@@ -234,6 +234,7 @@ impl LoadedProgram {
                             &mut added,
                             &mut name_bytes,
                             &mut admissions,
+                            &mut switches,
                         )?;
                     }
                     None
@@ -338,6 +339,7 @@ impl LoadedProgram {
                     &mut added,
                     &mut name_bytes,
                     &mut admissions,
+                    &mut switches,
                 )?;
             }
         }
@@ -360,6 +362,7 @@ impl LoadedProgram {
         added: &mut BTreeMap<u64, String>,
         name_bytes: &mut usize,
         admissions: &mut Vec<FunctionAdmission>,
+        switches: &mut SwitchBudget,
     ) -> Result<(), String> {
         let entry = witness.entry;
         if witness.owner.is_some_and(|owner| {
@@ -391,19 +394,24 @@ impl LoadedProgram {
             &self.no_return,
             None,
         )?;
-        walk.run(
-            &self.program,
-            &Bounds {
-                tail_entry: None,
-                sections: &self.info.sections,
-                is_function: &|a| {
-                    known(a) || metadata.fdes.contains_key(&a) || metadata.forwarders.contains(&a)
-                },
-                pe_ranges: &self.pe_ranges,
+        let bounds = Bounds {
+            tail_entry: None,
+            sections: &self.info.sections,
+            is_function: &|a| {
+                known(a) || metadata.fdes.contains_key(&a) || metadata.forwarders.contains(&a)
             },
-            &mut budget,
-            None,
-        );
+            pe_ranges: &self.pe_ranges,
+        };
+        walk.run(&self.program, &bounds, &mut budget, None);
+        // Do not register an unvalidated candidate just to recover a table.
+        // Reuse the originating function's engine flow and both request
+        // budgets, then require the same complete walk and boundary checks.
+        if witness.reason == AdmissionReason::CorroboratedTail
+            && let Some(owner) = witness.owner
+            && walk.switches_from(&mut self.program, owner, &self.info.sections, switches)
+        {
+            walk.run(&self.program, &bounds, &mut budget, None);
+        }
         *remaining -= MAX_INSTRUCTIONS - budget;
         let metadata_entry = matches!(
             witness.reason,

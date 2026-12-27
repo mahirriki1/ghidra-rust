@@ -16,6 +16,12 @@ names. It excludes `cexit`, `c_exit`, `reboot`, and `CxxFrameHandler3` and
 adds ELF `__stack_chk_fail_local` and `__libc_start_main`. Compiler-specific
 Rust and Go lists require compiler identification and are outside this policy.
 Analyst renames and saved results do not affect recognition.
+On x86-64 ELF, [one-hop wrapper checks](../../src/no_return/wrappers.rs)
+use a narrow subset of these imported targets. The [ELF slot reader](../../src/no_return/elf_slots.rs)
+also checks the loader's relocation, symbol and read-only mapping evidence
+for supported indirect calls. A throwing call can transfer
+to a [local landing pad](../../docs/analysis.md#elf-exception-metadata)
+without returning normally.
 [Recognition details](../../docs/analysis.md#no-return-calls) ·
 [Name normalization](../../src/no_return.rs)
 

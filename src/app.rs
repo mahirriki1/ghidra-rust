@@ -7783,7 +7783,7 @@ impl DesktopApp {
             actions.push(theme::DockAction {
                 id: Action::Warnings,
                 label: "Warnings",
-                tooltip: "Names not applied",
+                tooltip: "Decompiler warnings",
                 enabled: true,
                 priority: 2,
                 kind: theme::DockActionKind::Warnings(warnings),
@@ -8989,7 +8989,9 @@ impl DesktopApp {
                     false,
                 )
                 .on_hover_text(match (over_kind, propagated, size) {
-                    (true, true, _) => "* Address from register constants in this block.",
+                    (true, true, _) => {
+                        "* Address from register constants carried from earlier instructions."
+                    }
                     (true, false, None) => "Address taken",
                     _ => "Click to open the source instruction",
                 });
@@ -10646,6 +10648,9 @@ impl DesktopApp {
                 _ => Tab::Listing,
             };
             self.navigate(address, true, context);
+            // Cached navigation may complete immediately without another
+            // worker event to advance the capture scenario.
+            context.request_repaint();
             return;
         }
         if !busy
@@ -10656,6 +10661,7 @@ impl DesktopApp {
             if let Some(canvas) = &mut self.canvas {
                 canvas.reveal_instruction(address);
             }
+            context.request_repaint();
             return;
         }
         if !busy && std::mem::take(&mut capture.updates) {
@@ -12600,11 +12606,9 @@ mod tests {
         let pos = text_position(&output, "Read*", 0) + egui::vec2(6.0, 5.0);
         frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
         let output = frame(&mut app, vec![]);
-        assert!(
-            rendered_text(&output)
-                .iter()
-                .any(|text| text.contains("* Address from register constants in this block."))
-        );
+        assert!(rendered_text(&output).iter().any(|text| {
+            text.contains("* Address from register constants carried from earlier instructions.")
+        }));
         frame(&mut app, pointer_events(pos));
         assert_eq!(app.selected, Some(0x1004));
         assert!(app.tab == Tab::Listing);

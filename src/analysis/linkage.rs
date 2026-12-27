@@ -513,7 +513,7 @@ pub(crate) fn table(
                 }
                 _ => builder.gap(LinkageGap::Malformed),
             }
-            (builder, SymbolFormat::Other)
+            (builder, SymbolFormat::Elf)
         }
         "Mach-O" => {
             let mut builder = Builder::default();

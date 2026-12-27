@@ -239,6 +239,12 @@ pub(super) struct Walk {
     pub(super) indirect: BTreeSet<u64>,
     /// Branch/destination pairs established by an engine jump table.
     pub(super) switched: BTreeSet<(u64, u64)>,
+    /// A call can transfer to its landing pad even without a normal return.
+    pub(super) exceptional: BTreeMap<u64, u64>,
+    pending_handlers: VecDeque<u64>,
+    /// A single engine recovery can include nested switches in cases the
+    /// instruction walk has not reached yet. Consume only on exact ownership.
+    deferred: BTreeMap<u64, crate::switch_analysis::Table>,
     pub(super) no_return: Arc<crate::no_return::NoReturnIndex>,
 }
 
@@ -271,11 +277,21 @@ impl Walk {
             visited: BTreeSet::new(),
             nodes: BTreeMap::new(),
             leaders: BTreeSet::from([entry]),
-            warnings: Vec::new(),
+            warnings: if no_return.exceptions.has_personality(entry) {
+                vec![
+                    "ELF exception metadata is present. Only supported local landing pads are shown. Catch filters are not evaluated."
+                        .into(),
+                ]
+            } else {
+                Vec::new()
+            },
             calls: Vec::new(),
             call_evidence: Vec::new(),
             indirect: BTreeSet::new(),
             switched: BTreeSet::new(),
+            exceptional: BTreeMap::new(),
+            pending_handlers: VecDeque::new(),
+            deferred: BTreeMap::new(),
             no_return: Arc::clone(no_return),
         })
     }
@@ -294,9 +310,14 @@ impl Walk {
             tail_entry,
         } = *bounds;
         let (entry, alignment) = (self.entry, self.alignment);
-        let warnings = &mut self.warnings;
-        let nodes = &mut self.nodes;
-        while let Some(address) = self.pending.pop_front() {
+        // Give ordinary instruction boundaries priority over metadata.
+        while let Some(address) = self
+            .pending
+            .pop_front()
+            .or_else(|| self.pending_handlers.pop_front())
+        {
+            let warnings = &mut self.warnings;
+            let nodes = &mut self.nodes;
             if !self.visited.insert(address) {
                 continue;
             }
@@ -399,7 +420,7 @@ impl Walk {
             }
             let call_start = self.calls.len();
             let no_return = &self.no_return;
-            let (next, terminal, indirect) = flow(
+            let (mut next, mut terminal, indirect) = flow(
                 &pcode,
                 next_address,
                 &mut self.calls,
@@ -417,12 +438,26 @@ impl Walk {
             if indirect {
                 self.indirect.insert(address);
             }
+            if self.calls.len() == call_start + 1
+                && (!terminal || self.calls[call_start].no_return.is_some())
+                && let Some(pad) = no_return
+                    .exceptions
+                    .landing_pad(entry, address, next_address)
+                && (terminal || pad != next_address)
+                && !is_function(pad)
+            {
+                self.exceptional.insert(address, pad);
+                next.push((Some(pad), EdgeKind::Branch));
+                terminal = true;
+            }
             for (target, kind) in &next {
                 if let Some(target) = target {
                     if terminal {
                         self.leaders.insert(*target);
                     }
-                    if *kind == EdgeKind::Branch
+                    if self.exceptional.get(&address) == Some(target) {
+                        self.pending_handlers.push_back(*target);
+                    } else if *kind == EdgeKind::Branch
                         && *target != entry
                         && tail_entry.is_some_and(|test| test(*target))
                     {
@@ -445,6 +480,9 @@ impl Walk {
                     terminal,
                 },
             );
+            if indirect && let Some(table) = self.deferred.remove(&address) {
+                self.apply_table(table, sections);
+            }
         }
     }
 
@@ -464,6 +502,18 @@ impl Walk {
         sections: &[SectionInfo],
         budget: &mut SwitchBudget,
     ) -> bool {
+        self.switches_from(program, self.entry, sections, budget)
+    }
+
+    /// The engine can already see an unregistered tail destination through
+    /// its caller. Only tables owned by exact local jumps are applied.
+    pub(super) fn switches_from(
+        &mut self,
+        program: &mut Program,
+        established: u64,
+        sections: &[SectionInfo],
+        budget: &mut SwitchBudget,
+    ) -> bool {
         if self.indirect.is_empty() {
             return false;
         }
@@ -473,7 +523,7 @@ impl Walk {
         }
         budget.invocations += 1;
         let started = Instant::now();
-        let recovered = crate::switch_analysis::recover(program, self.entry);
+        let recovered = crate::switch_analysis::recover(program, established);
         budget.spent += started.elapsed();
         match recovered {
             Ok(recovered) => self.apply(recovered, sections),
@@ -498,52 +548,77 @@ impl Walk {
                 "Switch recovery reached its table limits; some destinations were not examined.",
             );
         }
-        let mut queued = false;
+        // Conflicting records must not depend on engine enumeration order.
+        let mut duplicate = BTreeSet::new();
         for table in recovered.tables {
-            // Ownership comes from the exact decoded branch, never proximity.
-            if !self.indirect.contains(&table.branch) {
-                continue;
+            let branch = table.branch;
+            if self.deferred.insert(branch, table).is_some() {
+                duplicate.insert(branch);
             }
-            let mut rejected = false;
-            let mut targets = BTreeSet::new();
-            for target in table.targets {
-                if target.is_multiple_of(self.alignment)
-                    && executable(sections, target, self.alignment as usize)
-                {
-                    targets.insert(target);
-                } else {
-                    rejected = true;
-                }
-            }
-            if targets.is_empty() {
-                continue;
-            }
-            let Some(node) = self.nodes.get_mut(&table.branch) else {
-                continue;
-            };
-            node.next = targets
-                .iter()
-                .map(|&target| (Some(target), EdgeKind::Branch))
-                .collect();
-            if table.partial || rejected {
-                node.next.push((None, EdgeKind::Unknown));
-                warning(
-                    &mut self.warnings,
-                    format!(
-                        "The switch at {:#x} was only partly recovered.",
-                        table.branch
-                    ),
-                );
-            }
-            self.indirect.remove(&table.branch);
-            for target in targets {
-                self.switched.insert((table.branch, target));
-                self.leaders.insert(target);
-                self.pending.push_back(target);
-            }
-            queued = true;
+        }
+        for branch in duplicate {
+            self.deferred.remove(&branch);
+        }
+        let ready: Vec<_> = self
+            .deferred
+            .keys()
+            .copied()
+            .filter(|branch| self.indirect.contains(branch))
+            .collect();
+        let mut queued = false;
+        for branch in ready {
+            let table = self.deferred.remove(&branch).expect("pending table");
+            queued |= self.apply_table(table, sections);
         }
         queued
+    }
+
+    fn apply_table(
+        &mut self,
+        table: crate::switch_analysis::Table,
+        sections: &[SectionInfo],
+    ) -> bool {
+        if !self.indirect.contains(&table.branch) {
+            return false;
+        }
+        let mut rejected = false;
+        let mut targets = BTreeSet::new();
+        for target in table.targets {
+            if target.is_multiple_of(self.alignment)
+                && executable(sections, target, self.alignment as usize)
+            {
+                targets.insert(target);
+            } else {
+                rejected = true;
+            }
+        }
+        if targets.is_empty() {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&table.branch) else {
+            return false;
+        };
+        node.next = targets
+            .iter()
+            .map(|&target| (Some(target), EdgeKind::Branch))
+            .collect();
+        if table.partial || rejected {
+            node.next.push((None, EdgeKind::Unknown));
+            warning(
+                &mut self.warnings,
+                format!(
+                    "The switch at {:#x} was only partly recovered.",
+                    table.branch
+                ),
+            );
+        }
+        self.indirect.remove(&table.branch);
+        for target in targets {
+            self.switched.insert((table.branch, target));
+            self.leaders.insert(target);
+            self.pending.push_back(target);
+        }
+        true
     }
 
     pub(super) fn finish(
@@ -627,14 +702,32 @@ impl Walk {
                         source: start,
                         target: *target,
                         kind: *kind,
-                        evidence: target
-                            .is_some_and(|target| self.switched.contains(&(current, target)))
-                            .then_some(EdgeEvidence::EngineJumpTable),
+                        evidence: target.and_then(|target| {
+                            if self.exceptional.get(&current) == Some(&target) {
+                                Some(EdgeEvidence::ExceptionLandingPad { call: current })
+                            } else {
+                                self.switched
+                                    .contains(&(current, target))
+                                    .then_some(EdgeEvidence::EngineJumpTable)
+                            }
+                        }),
                     });
                 }
                 break;
             }
             blocks.push(block);
+        }
+        // Unsupported or overlapping pads may have failed to decode.
+        // Never publish an exceptional destination without a displayed block.
+        if !self.exceptional.is_empty() {
+            edges.retain(|edge| {
+                !matches!(
+                    edge.evidence,
+                    Some(EdgeEvidence::ExceptionLandingPad { .. })
+                ) || edge.target.is_some_and(|target| {
+                    blocks.binary_search_by_key(&target, |b| b.address).is_ok()
+                })
+            });
         }
         if assigned.len() < nodes.len() {
             warning(
@@ -643,7 +736,11 @@ impl Walk {
             );
         }
         if let Some(data) = data.as_mut() {
-            data.propagate(entry, blocks.iter());
+            data.propagate(
+                entry,
+                &blocks,
+                if warnings.is_empty() { &edges } else { &[] },
+            );
         }
         let partial = !warnings.is_empty();
         Ok(GraphRecovery {
@@ -771,3 +868,6 @@ pub(super) fn flow(
         (vec![(Some(fallthrough), EdgeKind::Branch)], false, false)
     }
 }
+
+#[cfg(test)]
+mod propagation_tests;
