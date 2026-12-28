@@ -10,7 +10,7 @@ use crate::model::*;
 /// Saved discovery format and evidence semantics. A different value discards a
 /// project's saved discovery while keeping its other cached results.
 pub const DISCOVERY_FINGERPRINT: &str =
-    "discovery-v1-calls-v1-data-v1-switch-v1-patterns-v2-noreturn-v1-pointers-v1-addresses-v1";
+    "discovery-v1-calls-v1-data-v2-switch-v2-patterns-v2-noreturn-v2-pointers-v2-addresses-v2";
 
 /// Committed discovery results as stored in a project. After loading they are
 /// display-only: Discover starts a fresh queue instead of trusting saved
@@ -2080,8 +2080,8 @@ mod tests {
         assert_eq!(addresses.references.len(), MAX_ADDRESS_REFERENCES);
         assert!(addresses.partial && state.partial());
 
-        // Forged replies leave the publication unchanged: x86 evidence cannot
-        // be propagated, and owners must be this batch's examined seeds.
+        // Forged replies leave the publication unchanged: entry instructions cannot
+        // inherit registers, and owners must be this batch's examined seeds.
         let request = state.begin(1, 1, 0).unwrap();
         let mut second = batch(request, &info);
         second.analysis.addresses = Some(Box::new(AddressAnalysis {

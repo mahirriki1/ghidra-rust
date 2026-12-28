@@ -1,4 +1,6 @@
-//! A bounded ELF64 init/fini and `.eh_frame` range reader, not an unwinder.
+//! Bounded x86-64 ELF init/fini, unwind range and exception metadata readers.
+mod exceptions;
+pub(crate) use exceptions::Exceptions;
 use std::collections::{BTreeMap, BTreeSet};
 
 use object::elf;
@@ -43,23 +45,9 @@ impl FunctionMetadata {
                     .or_insert(end);
             }
         }
-        if let Some(section) = file.section_by_name(".eh_frame") {
-            // Name locates the section; allocation, backing and contents establish evidence.
-            let size = section.size();
-            if info
-                .sections
-                .iter()
-                .any(|s| !s.executable && s.backs(section.address(), size))
-            {
-                match section
-                    .data()
-                    .ok()
-                    .and_then(|data| read_fdes(data, section.address(), info, &mut result.records))
-                {
-                    Some(ranges) => result.fdes = ranges,
-                    None => result.partial = true,
-                }
-            }
+        match frames(bytes, info, &mut result.records) {
+            Some(frames) => result.fdes = frames.ranges,
+            None => result.partial = true,
         }
         let mut tags = BTreeMap::new();
         let mut dynamic_count = 0;
@@ -292,11 +280,11 @@ fn witness(entry: u64, source: u64, encoding: PointerEncoding) -> FunctionAdmiss
 }
 
 fn code_range(info: &BinaryInfo, start: u64, end: u64) -> bool {
-    end > start
-        && info
-            .sections
-            .iter()
-            .any(|s| s.executable && s.backs(start, end - start))
+    let index = info.sections.partition_point(|s| s.address <= start);
+    end > start && index > 0 && {
+        let section = &info.sections[index - 1];
+        section.executable && section.backs(start, end - start)
+    }
 }
 
 struct Reader<'a> {
@@ -349,12 +337,56 @@ impl Reader<'_> {
     }
 }
 
-fn read_fdes(
-    bytes: &[u8],
-    base: u64,
+/// Unwind ranges corroborate boundaries. A language personality may
+/// transfer control to a handler missing from the machine-level graph.
+#[derive(Default)]
+pub(crate) struct Frames {
+    pub ranges: BTreeMap<u64, u64>,
+    /// Start of each frame with a personality, and its LSDA if available.
+    personalities: BTreeMap<u64, Option<u64>>,
+}
+
+fn unwind_data<'a>(
+    bytes: &'a [u8],
     info: &BinaryInfo,
-    records: &mut usize,
-) -> Option<BTreeMap<u64, u64>> {
+    section: &impl ObjectSection<'a>,
+) -> Option<&'a [u8]> {
+    if section.size() > 16 * 1024 * 1024
+        || !matches!(section.flags(), object::SectionFlags::Elf { sh_flags }
+            if sh_flags & u64::from(elf::SHF_ALLOC) != 0
+                && sh_flags & u64::from(elf::SHF_EXECINSTR | elf::SHF_WRITE) == 0)
+    {
+        return None;
+    }
+    // Require the exact bytes the loader maps here. A second copy at
+    // another file offset or a matching section name alone is insufficient.
+    let data = crate::pe_symbols::mapped_bytes(
+        bytes,
+        &info.sections,
+        section.address(),
+        section.size(),
+        false,
+    )?;
+    std::ptr::eq(data, section.data().ok()?).then_some(data)
+}
+
+pub(crate) fn frames(bytes: &[u8], info: &BinaryInfo, records: &mut usize) -> Option<Frames> {
+    let file = elf64(bytes)?;
+    let mut matching = file
+        .sections()
+        .filter(|s| s.name_bytes() == Ok(b".eh_frame"));
+    let Some(section) = matching.next() else {
+        return Some(Frames::default());
+    };
+    if matching.next().is_some() {
+        return None;
+    }
+    let data = unwind_data(bytes, info, &section)?;
+    read_fdes(data, section.address(), info, records)
+}
+
+fn read_fdes(bytes: &[u8], base: u64, info: &BinaryInfo, records: &mut usize) -> Option<Frames> {
+    let mut personalities = BTreeMap::new();
     let mut cursor = 0usize;
     let mut cies = BTreeMap::new();
     let mut ranges = BTreeMap::new();
@@ -386,10 +418,13 @@ fn read_fdes(
             if !matches!(version, 1 | 3) {
                 return None;
             }
-            // Only zR is understood. Unknown augmentations establish no ranges.
-            if [r.byte()?, r.byte()?, r.byte()?] != *b"zR\0" {
-                return None;
-            }
+            // Recognize only exact zR and GNU/Clang zPLR. Never follow a
+            // personality pointer. A separate reader checks the LSDA.
+            let personality = match [r.byte()?, r.byte()?, r.byte()?] {
+                [b'z', b'R', 0] => false,
+                [b'z', b'P', b'L'] if [r.byte()?, r.byte()?] == [b'R', 0] => true,
+                _ => return None,
+            };
             if r.uleb()? == 0 {
                 return None;
             }
@@ -399,13 +434,33 @@ fn read_fdes(
             } else {
                 r.uleb()?;
             }
-            if r.uleb()? != 1 || r.byte()? != 0x1b {
+            let lsda_encoding = if personality {
+                // PIE uses an indirect PC-relative personality and PC-relative
+                // LSDA. Non-PIE GCC can use two absolute unsigned encodings.
+                if r.uleb()? != 7 {
+                    return None;
+                }
+                let p = r.byte()?;
+                r.u32()?;
+                let l = r.byte()?;
+                if !matches!((p, l), (0x9b, 0x1b) | (0x03, 0x03)) {
+                    return None;
+                }
+                Some(l)
+            } else {
+                if r.uleb()? != 1 {
+                    return None;
+                }
+                None
+            };
+            if r.byte()? != 0x1b {
+                // R: pcrel sdata4
                 return None;
-            } // pcrel|sdata4
-            cies.insert(cursor, ());
+            }
+            cies.insert(cursor, lsda_encoding);
         } else {
             let cie = id_at.checked_sub(id)?;
-            cies.get(&cie)?;
+            let lsda_encoding = *cies.get(&cie)?;
             let pc_base = base.checked_add(r.pos as u64)?;
             let displacement = i64::from(r.u32()? as i32);
             let start = pc_base.checked_add_signed(displacement)?;
@@ -416,8 +471,21 @@ fn read_fdes(
             }
             let high = start.checked_add(u64::from(length))?;
             let augmentation = usize::try_from(r.uleb()?).ok()?;
-            if r.pos.checked_add(augmentation)? > end || !code_range(info, start, high) {
+            if !code_range(info, start, high)
+                || augmentation != if lsda_encoding.is_some() { 4 } else { 0 }
+            {
                 return None;
+            }
+            if let Some(encoding) = lsda_encoding {
+                let field = base.checked_add(r.pos as u64)?;
+                let raw = r.u32()?;
+                let address = match (encoding, raw) {
+                    (_, 0) => None,
+                    (0x1b, _) => field.checked_add_signed(i64::from(raw as i32)),
+                    (0x03, _) => Some(u64::from(raw)),
+                    _ => return None,
+                };
+                personalities.insert(start, address);
             }
             if ranges.insert(start, high).is_some() {
                 return None;
@@ -429,7 +497,10 @@ fn read_fdes(
     if ordered.windows(2).any(|w| *w[0].1 > *w[1].0) {
         return None;
     }
-    Some(ranges)
+    Some(Frames {
+        ranges,
+        personalities,
+    })
 }
 
 #[cfg(test)]
@@ -483,7 +554,7 @@ mod tests {
         bytes
     }
     fn parse(bytes: &[u8]) -> Option<BTreeMap<u64, u64>> {
-        read_fdes(bytes, 0x3000, &info(), &mut 0)
+        read_fdes(bytes, 0x3000, &info(), &mut 0).map(|frames| frames.ranges)
     }
 
     #[test]
@@ -524,6 +595,37 @@ mod tests {
         let mut budget = MAX_METADATA_RECORDS;
         assert!(read_fdes(&bytes, 0x3000, &info(), &mut budget).is_none());
         assert!(read_fdes(&bytes, u64::MAX, &info(), &mut 0).is_none());
+    }
+
+    #[test]
+    fn personality_augmentation_is_exact_and_never_followed() {
+        let mut bytes = vec![];
+        record(
+            &mut bytes,
+            &[
+                0, 0, 0, 0, 1, b'z', b'P', b'L', b'R', 0, 1, 0x78, 16, 7, 0x9b, 0, 0, 0, 0, 0x1b,
+                0x1b,
+            ],
+        );
+        let id = bytes.len() as u32 + 4;
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&(0x1020i32 - (0x3000 + id as i32 + 4)).to_le_bytes());
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(&[4, 0xff, 0xff, 0xff, 0xff]);
+        record(&mut bytes, &body);
+        let frames = read_fdes(&bytes, 0x3000, &info(), &mut 0).unwrap();
+        assert_eq!(
+            frames.personalities,
+            BTreeMap::from([(0x1020, Some(0x3029))])
+        );
+        assert_eq!(frames.ranges, BTreeMap::from([(0x1020, 0x1028)]));
+        for (offset, replacement) in [(17, 8), (18, 0x1b), (23, 0), (24, 0), (41, 3)] {
+            let mut bad = bytes.clone();
+            bad[offset] = replacement;
+            assert!(parse(&bad).is_none(), "accepted bad field at {offset}");
+        }
+        bytes.pop();
+        assert!(parse(&bytes).is_none());
     }
 
     #[test]

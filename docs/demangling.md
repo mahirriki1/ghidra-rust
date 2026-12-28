@@ -4,6 +4,11 @@ Ghidra Rust shows compact names for Itanium C++, Rust legacy and v0, and MSVC
 symbols in PE. For example, `demo::Widget::operator+` appears without its
 parameter list or return type. Hover a name for the exact raw symbol.
 
+ELF display names preserve version and import-stub suffixes. For example,
+`_ZN4demo3fooEi@@API_2.1` displays as `demo::foo@@API_2.1`. The same rule
+applies to Rust symbols and `@plt` stubs. The suffix counts toward the display
+limit. Malformed versions fall back to the original name.
+
 ## Naming policy and identity
 
 An analyst label takes precedence. Otherwise a demangled name is shown where

@@ -1,5 +1,5 @@
 //! Bounded memory-access evidence from public engine p-code: instruction-local
-//! constant pointers, plus AArch64 block-local register-constant propagation.
+//! constant pointers, plus register constants agreed on by all incoming paths.
 //! The same evaluation separately records address formation: concrete
 //! pointer-width values left in general registers or stored to memory.
 //!
@@ -8,6 +8,8 @@
 //! (9a723ce99952771b8368329503aa589ae233e916), Apache-2.0, and its COPY,
 //! STORE and INT_ADD pointer-value checks (Ghidra 12.2,
 //! 8ca9077040cc43cd790babcfccf19475622a3e9a), Apache-2.0. See NOTICE.
+mod flow;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ghidra_decompiler::opcodes::OpCode;
@@ -22,7 +24,7 @@ pub(crate) struct DataCollector<'a> {
     references: BTreeSet<DataReference>,
     report: DataAnalysis,
     /// Compact p-code of the current function's admitted instructions, kept
-    /// only when block-local propagation is enabled. A missing address is a
+    /// only when propagation is enabled. A missing address is a
     /// barrier that clears all known values.
     retained: Option<BTreeMap<u64, Retained>>,
     retained_operations: usize,
@@ -110,7 +112,7 @@ pub(crate) fn mask(size: u32) -> u64 {
 }
 
 /// Known little-endian values in register or unique storage, keyed by start.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Values {
     entries: BTreeMap<(bool, u64), (u32, Known)>,
     exhausted: bool,
@@ -182,6 +184,19 @@ impl Values {
         }
     }
 
+    /// Both the fixed-point pass and the evidence pass must invalidate
+    /// exactly the same aliases. Never track loaded memory or cross a call.
+    fn apply(&mut self, op: &Op) {
+        match op.opcode {
+            OpCode::Call | OpCode::Callind => *self = Self::default(),
+            _ => {
+                if let Some(output) = op.output {
+                    self.write(output, evaluate(op, self));
+                }
+            }
+        }
+    }
+
     fn end_instruction(&mut self) {
         self.entries.retain(|&(unique, _), _| !unique);
         for (_, known) in self.entries.values_mut() {
@@ -210,7 +225,7 @@ fn evaluate(op: &Op, values: &Values) -> Option<Known> {
             let (a, x) = input(0)?;
             same(a).then_some((x.value, x.carried, x.fresh))?
         }
-        (IntAdd | IntSub | IntAnd | IntOr | IntXor, 2) => {
+        (IntAdd | IntSub | IntMult | IntAnd | IntOr | IntXor, 2) => {
             let ((a, x), (b, y)) = (input(0)?, input(1)?);
             if !same(a) || !same(b) {
                 return None;
@@ -218,6 +233,7 @@ fn evaluate(op: &Op, values: &Values) -> Option<Known> {
             let value = match op.opcode {
                 IntAdd => x.value.wrapping_add(y.value),
                 IntSub => x.value.wrapping_sub(y.value),
+                IntMult => x.value.wrapping_mul(y.value),
                 IntAnd => x.value & y.value,
                 IntOr => x.value | y.value,
                 _ => x.value ^ y.value,
@@ -313,8 +329,7 @@ impl<'a> DataCollector<'a> {
         }
     }
 
-    /// Enables AArch64 block-local propagation; other targets stay
-    /// instruction-local.
+    /// Retain compact p-code for the completed graph.
     pub fn with_propagation(mut self) -> Self {
         self.retained = Some(BTreeMap::new());
         self
@@ -364,10 +379,12 @@ impl<'a> DataCollector<'a> {
             return;
         }
         if code.operations.len() > MAX_DATA_OPERATIONS_PER_INSTRUCTION
-            || code
-                .operations
-                .iter()
-                .any(|operation| !supported(operation))
+            || code.operations.iter().enumerate().any(|(i, operation)| {
+                // A transfer followed by further p-code can skip writes
+                // and accesses (e.g. x86 REP string operations).
+                !supported(operation)
+                    || (i + 1 < code.operations.len() && transfer(operation.opcode))
+            })
         {
             self.report.unsupported_instructions += 1;
             self.report.partial = true;
@@ -492,15 +509,21 @@ impl<'a> DataCollector<'a> {
         );
     }
 
-    /// Resolves retained accesses using register constants carried forward
-    /// within each basic block. Knowledge resets at every block start, so
-    /// joins, loops, and other predecessors never contribute values.
-    pub fn propagate<'b>(&mut self, function: u64, blocks: impl Iterator<Item = &'b BasicBlock>) {
+    /// Only complete walks supply edges. An incomplete graph may be
+    /// missing a conflicting predecessor, so use block-local facts alone.
+    pub fn propagate(&mut self, function: u64, blocks: &[BasicBlock], edges: &[Edge]) {
         let Some(mut retained) = self.retained.take() else {
             return;
         };
+        let mut inputs =
+            flow::incoming(function, blocks, edges, &retained, self.retained_operations)
+                .unwrap_or_else(|| {
+                    self.report.partial = true;
+                    self.address_partial();
+                    BTreeMap::new()
+                });
         for block in blocks {
-            let mut values = Values::default();
+            let mut values = inputs.remove(&block.address).unwrap_or_default();
             let mut formed = BTreeMap::new();
             for instruction in &block.instructions {
                 let Some(code) = retained.remove(&instruction.address) else {
@@ -550,12 +573,7 @@ impl<'a> DataCollector<'a> {
             .any(|op| matches!(op.opcode, Call | Callind));
         // Values written around a transfer may be conditional or flow
         // destinations (return addresses), so they form no addresses.
-        let transfer = code.operations.iter().any(|op| {
-            matches!(
-                op.opcode,
-                Call | Callind | Branch | Cbranch | Branchind | Return
-            )
-        });
+        let transfer = code.operations.iter().any(|op| transfer(op.opcode));
         // Sink registers this instruction reads or writes, including aliases.
         let (mut read, mut written) = (BTreeSet::new(), BTreeSet::new());
         if let Some(state) = &self.addresses {
@@ -626,23 +644,10 @@ impl<'a> DataCollector<'a> {
                     self.address_candidate(function, address, known.value, known.carried);
                 }
             }
-            match op.opcode {
-                // Calls may clobber any register under every supported ABI.
-                OpCode::Call | OpCode::Callind => *values = Values::default(),
-                _ => {
-                    if let Some(output) = op.output {
-                        // Loaded values are never modeled.
-                        let value = (op.opcode != OpCode::Load)
-                            .then(|| evaluate(op, values))
-                            .flatten();
-                        values.write(output, value);
-                        if values.exhausted {
-                            self.address_partial();
-                            // Instruction-local evaluation resolves no access.
-                            self.report.partial |= formed.is_some();
-                        }
-                    }
-                }
+            values.apply(op);
+            if values.exhausted {
+                self.address_partial();
+                self.report.partial |= formed.is_some();
             }
         }
         if self.addresses.is_some() {
@@ -901,6 +906,14 @@ fn address_target(sections: &[SectionInfo], target: u64, pointer_bytes: u32) -> 
         && mapped_range(sections, target, 1, pointer_bytes, false)
 }
 
+fn transfer(opcode: OpCode) -> bool {
+    use OpCode::*;
+    matches!(
+        opcode,
+        Call | Callind | Branch | Cbranch | Branchind | Return
+    )
+}
+
 fn supported(operation: &PcodeOperation) -> bool {
     use OpCode::*;
     if operation.inputs.len() > MAX_DATA_OPERATION_INPUTS {
@@ -1046,7 +1059,7 @@ impl DataAnalysis {
                 || (index > 0 && self.references[index - 1] >= *reference)
                 || (index > 0 && same_access(&self.references[index - 1], reference))
                 || (reference.provenance == DataProvenance::Propagated
-                    && info.architecture != "AArch64")
+                    && reference.address == reference.function)
             {
                 return Err("Invalid data evidence addresses, ordering, or duplicates".into());
             }
@@ -1109,7 +1122,7 @@ impl AddressAnalysis {
                         >= (reference.function, reference.address, reference.target)
                 })
                 || (reference.provenance == DataProvenance::Propagated
-                    && info.architecture != "AArch64")
+                    && reference.address == reference.function)
             {
                 return Err("Invalid address evidence addresses, ordering, or duplicates".into());
             }
@@ -1279,7 +1292,7 @@ mod tests {
                     .collect(),
             })
             .collect();
-        collector.propagate(0x1000, blocks.iter());
+        collector.propagate(0x1000, &blocks, &[]);
         let report = collector.finish();
         assert!(
             report.references.len() + report.unresolved_accesses + report.omitted_accesses
@@ -1446,7 +1459,7 @@ mod tests {
         collector.inspect(0x1000, &instruction(operations), "");
         collector.propagate(
             0x1000,
-            [&BasicBlock {
+            &[BasicBlock {
                 address: 0x1000,
                 instructions: vec![Instruction {
                     address: 0x1000,
@@ -1454,8 +1467,8 @@ mod tests {
                     mnemonic: String::new(),
                     operands: String::new(),
                 }],
-            }]
-            .into_iter(),
+            }],
+            &[],
         );
         let report = collector.finish();
         assert!(report.references.is_empty());
@@ -1544,6 +1557,22 @@ mod tests {
         );
         assert_eq!(
             eval(op(OpCode::IntMult, vec![constant(2, 8), constant(2, 8)], 8)),
+            Some(4)
+        );
+        assert_eq!(
+            eval(op(
+                OpCode::IntMult,
+                vec![constant(0xc1, 1), constant(4, 1)],
+                1
+            )),
+            Some(4)
+        );
+        assert_eq!(
+            eval(op(OpCode::IntMult, vec![constant(2, 4), constant(2, 8)], 8)),
+            None
+        );
+        assert_eq!(
+            eval(op(OpCode::IntDiv, vec![constant(2, 8), constant(2, 8)], 8)),
             None
         );
     }
@@ -1996,7 +2025,7 @@ mod tests {
                     .collect(),
             })
             .collect();
-        collector.propagate(0x1000, blocks.iter());
+        collector.propagate(0x1000, &blocks, &[]);
         let report = collector.finish_all().1.unwrap();
         assert!(report.references.len() + report.omitted_candidates <= report.candidates_examined);
         report
@@ -2300,7 +2329,10 @@ mod tests {
         }
         let mut x86 = info.clone();
         x86.architecture = "x86-64".into();
-        assert!(report.validate_evidence(&x86, &x86.functions, 1).is_err());
+        report.validate_evidence(&x86, &x86.functions, 1).unwrap();
+        let mut at_entry = report.clone();
+        at_entry.references[0].provenance = DataProvenance::Propagated;
+        assert!(at_entry.validate_evidence(&x86, &x86.functions, 1).is_err());
         for forged in [
             AddressAnalysis {
                 candidates_examined: 1,

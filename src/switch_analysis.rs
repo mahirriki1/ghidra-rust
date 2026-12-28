@@ -120,7 +120,8 @@ pub(crate) fn recover(program: &mut Program, entry: u64) -> Result<Recovered, St
                     }
                     let cut = table.addresstable.len() > available;
                     recovered.truncated |= cut;
-                    entries += targets.len();
+                    // Foreign entries also cost work, even when rejected.
+                    entries += table.addresstable.len().min(available);
                     recovered.tables.push(Table {
                         branch: branch.get_offset(),
                         targets,

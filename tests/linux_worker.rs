@@ -1,6 +1,8 @@
 //! Exercise the production bubblewrap path, including the host loader layout.
 #![cfg(target_os = "linux")]
 
+#[cfg(target_arch = "x86_64")]
+mod correctness;
 mod inventory;
 mod linkage;
 
