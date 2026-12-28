@@ -31,9 +31,21 @@ code first and then updates it in place with the source prototype once it
 is checked. Turn this off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
 
-On Linux and Windows x64, **Debug** opens an experimental local debugger.
+Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
+to give the listing more space. **Recent** in the Functions pane limits
+the filtered list to the last 32 distinct functions viewed in this binary,
+newest first. Turn it off to return to the full, sortable inventory.
+
+On Linux and Windows x64, the pencil, bug and clock switch between
+**Analysis**, **Debug** and **Timeline**. **Debug** opens an experimental local debugger.
 Launch a trusted executable by absolute path or attach to a permitted PID.
-The session toolbar stays available when you collapse the lower panel.
+Switching to Analysis hides the inspector and leaves the session controls
+and stepping shortcuts active. **Session** shows threads, stack frames
+and breakpoints. Choose **Browser** to bring back the trees and functions.
+The lower inspector opens on **Registers**. Its filter shows changed
+registers only. Previous values and watch deltas compare consecutive
+observed stops in the same thread and frame. Wide inspectors also show
+watches beside registers. Use the overflow menu for tabs that do not fit.
 Use **Live listing** to set breakpoints with `F9`, then inspect registers,
 memory, threads and stack frames at a stop. **Map** shows mapped regions.
 **Watches** evaluates bounded expressions. **Edits** previews register and
@@ -44,7 +56,7 @@ binary or project. Open the same executable and enable
 Targets run with your permissions. Linux uses GDB and Windows uses the native debug API.
 [Linux debugger](docs/linux.md#local-debugging) · [Windows debugger](docs/windows.md#local-debugging)
 
-While paused on frame 0, choose **Record…** to capture stops. The read-only
+While paused on frame 0, choose the red circle to record stops. The read-only
 **Timeline** compares registers, selected memory, call stacks and modules.
 Verify coverage against an open binary to see sampled instructions and blocks.
 Export to a new `.grtrace` file to compare runs later. These files can contain
