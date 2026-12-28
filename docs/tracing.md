@@ -15,7 +15,7 @@ See [Resource limits and trust boundaries](analysis.md#resource-limits-and-trust
 1. [Launch or attach on Linux](linux.md#local-debugging) or
    [Windows](windows.md#local-debugging). Pause and select frame 0. Finish
    or cancel any pending edit preview.
-2. Choose **Record…**. The default is 512 stops with no additional memory
+2. Choose the red circle (**Record paused stops…**). The default is 512 stops with no additional memory
    ranges. **+ Stack** follows the selected thread's stack pointer at each
    stop. **+ Address** reads the same hexadecimal address each time.
    Select up to four ranges of 1–256 bytes each.
@@ -24,7 +24,8 @@ See [Resource limits and trust boundaries](analysis.md#resource-limits-and-trust
    Browsing the live listing, changing frames and refreshing the inspector
    do not add stops. Auto-continued logpoints and internal breakpoint
    maintenance are omitted.
-4. While paused, choose **Timeline** to review stops or **End recording**
+4. While paused, choose the clock (**Timeline**) to review stops or the
+   circled square (**End recording**)
    to finish capture without resuming. The timeline opens even when the live
    inspector is collapsed. Returning to live debugging restores the inspector
    layout and normal **Follow RIP** behavior. You can still browse after exit.
@@ -94,7 +95,7 @@ The results cannot establish total instruction executions or function calls.
 
 ## Export and reopen
 
-Choose **Export…** and a new filename. Export saves the current recording
+Choose the timeline's save icon (**Export…**) and a new filename. Export saves the current recording
 through the last captured stop, including all selected memory. It leaves
 any previous file intact. **Compress** enables zlib and is on by default.
 Coverage is recomputed on demand. The executable, live controls, launch

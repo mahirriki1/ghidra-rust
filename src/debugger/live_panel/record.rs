@@ -97,41 +97,42 @@ impl LivePanel {
         s: &Snapshot,
         recording: &crate::debugger::live::Recording,
     ) {
+        use crate::theme::icons::Icon;
         if let Some(trace) = &recording.trace {
             let count = trace.stops.len();
             if recording.active {
                 ui.colored_label(theme::ERROR, format!("REC {count}"));
-                if ui
-                    .add_enabled(
-                        s.allows(&Command::StopRecording),
-                        egui::Button::new("End recording"),
+                let can_end = s.allows(&Command::StopRecording);
+                if Icon::EndRecording
+                    .button(
+                        ui,
+                        if can_end {
+                            "End recording"
+                        } else {
+                            "Pause before ending the recording"
+                        },
+                        can_end,
+                        false,
                     )
-                    .on_disabled_hover_text("Pause before ending the recording")
                     .clicked()
                 {
                     self.request(s, Command::StopRecording);
                 }
             }
-            if ui
-                .add_enabled(
-                    !s.pending && matches!(s.status, Status::Paused(_) | Status::Ended),
-                    egui::Button::new(format!("Timeline ({count})")),
-                )
-                .on_hover_text("Browse recorded stops without changing the process")
-                .on_disabled_hover_text("Pause to browse recorded stops")
-                .clicked()
-            {
-                self.cancel_preview(s);
-                self.history.enter();
-                self.static_request = None;
-            }
         } else if s.status != Status::Ended {
             let available = s.allows(&Command::StartRecording(TraceConfig::default()))
                 && s.view.as_ref().is_some_and(|v| v.tools.preview.is_none());
-            if ui
-                .add_enabled(available, egui::Button::new("Record…"))
-                .on_disabled_hover_text("Pause on frame 0 and finish any edit preview")
-                .on_hover_text("Record paused stops, starting with this one")
+            if Icon::Record
+                .button(
+                    ui,
+                    if available {
+                        "Record paused stops…"
+                    } else {
+                        "Pause on frame 0 and finish any edit preview"
+                    },
+                    available,
+                    false,
+                )
                 .clicked()
             {
                 self.setup_recording = Some(Setup {

@@ -3,6 +3,7 @@
 //! The pane layout follows Ghidra's docking providers; titles use editor-style
 //! tabs and the syntax colors follow One Dark. Controls remain native egui
 //! widgets.
+pub(crate) mod icons;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui,
 };
@@ -37,8 +38,8 @@ pub const RELATED: Color32 = Color32::from_rgb(52, 42, 34);
 pub const ROW_HEIGHT: f32 = 20.0;
 /// Bytes shown in the Listing's byte column before eliding the remainder.
 pub const LISTING_BYTES: usize = 8;
-const ADDRESS: Color32 = MUTED;
-const BYTES: Color32 = Color32::from_rgb(92, 99, 112);
+const ADDRESS: Color32 = Color32::from_rgb(154, 161, 173);
+const BYTES: Color32 = Color32::from_rgb(140, 148, 161);
 /// A byte whose page could not be read: a muted error tone.
 pub const BYTES_FAILED: Color32 = Color32::from_rgb(150, 86, 92);
 /// The target name of a pointer-table witness row.
@@ -154,7 +155,7 @@ pub fn inner_frame() -> Frame {
 }
 
 pub fn toolbar_frame(style: &egui::Style) -> Frame {
-    Frame::side_top_panel(style).inner_margin(Margin::symmetric(8, 3))
+    Frame::side_top_panel(style).inner_margin(Margin::symmetric(6, 2))
 }
 
 pub fn status_frame(style: &egui::Style) -> Frame {
@@ -814,16 +815,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
         } else {
             HEADER
         };
-        tab_painter.rect_filled(
-            tab,
-            CornerRadius {
-                nw: 4,
-                ne: 4,
-                sw: 0,
-                se: 0,
-            },
-            fill,
-        );
+        tab_painter.rect_filled(tab, 0, fill);
         if selected {
             tab_painter.hline(
                 tab.x_range().shrink(1.0),

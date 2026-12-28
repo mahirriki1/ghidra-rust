@@ -79,7 +79,7 @@ such as `RSP + 0x20`. Numbers default to decimal. Brackets such as
 `[RSP + 8]` read one little-endian eight-byte value. Unreadable results
 show as unavailable. Watches do not stop the program.
 
-**Edits** requires frame 0. Choose **Edit** beside a register or memory row
+**Edits** requires frame 0. Choose the pencil beside a register or **Edit** on a memory row
 or enter the destination directly. Enter a hex value for a general register
 or `eflags` (only CF, PF, AF, ZF, SF and OF may change). For memory, use a
 `0x` address and 1–32 hex byte pairs in one committed private
@@ -93,7 +93,7 @@ crash the target or change its future behavior.** There is no undo. A partial
 or unverified write may already have changed the process. Check its state
 before continuing. These edits never update the executable or project.
 
-Choose **Record…** at frame 0 to keep a read-only history. Windows records
+Choose the red circle at frame 0 to keep a read-only history. Windows records
 the process and thread IDs and the reported bases of the main module and
 loaded DLLs. Coverage maps the main PE image relative to its entry point.
 See [Recording and comparing stops](tracing.md) for capture limits,

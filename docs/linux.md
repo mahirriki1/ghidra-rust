@@ -46,10 +46,11 @@ not isolate a target. Use a disposable VM for unfamiliar programs.
 | `Shift+F11` | Run to the current frame’s return when GDB can unwind it |
 | `Shift+F5` | Terminate a launched target or detach from an attached one |
 
-Session controls sit below the main toolbar. Drag the top edge of the lower
-panel to resize it. Toggle **Debug panel** to hide or show the inspector
+Session controls sit on the main toolbar. Hover over an icon for its action
+and shortcut. Drag the top edge of the lower panel to resize it. Toggle
+the inspector icon at the end of the controls to hide or show the inspector
 while keeping the controls and stepping shortcuts available. While paused,
-toggle **Output** to see logpoints and any captured terminal output. The
+select **Output** to see logpoints and any captured terminal output. The
 last 32 KiB remain available after exit until you close or replace the
 session. The decompiler stays visible on the right.
 
@@ -74,15 +75,17 @@ For a first run, launch an executable with symbols. Open **Breakpoints**, enter
   address to open the live listing or watched memory. The 64-point limit
   includes disabled points, watchpoints and the run-to-cursor destination.
 - **Registers** shows general and segment registers, flags, x87, XMM0–15 and
-  MXCSR when available. Hover over a flag for its meaning. Choose **Memory**
-  or **Code** beside a value to inspect that address.
+  MXCSR when available. Hover over a flag for its meaning. Use the memory
+  or code icon beside a value to inspect that address. The filter icon shows
+  changed registers only. The Previous column compares consecutive observed
+  stops on the same thread and frame.
 - **Memory** shows 256 bytes per page in hex and ASCII. **Follow stack**
   tracks the selected frame’s stack pointer. Enter a hex address and choose
   **Go** to pin a page across stops. Unavailable bytes appear as `??`.
-  Orange marks changed registers and bytes compared with the preceding stop
+  Color highlights changed registers and bytes compared with the preceding stop
   when the thread and frame level match.
 - **Threads** selects a thread and refreshes its stack and registers.
-  **Call stack** selects a frame for inspection. The toolbar shows the
+  **Call stack** selects a frame for inspection. The inspector shows the
   selected thread and frame. Execution controls act on that thread’s innermost
   frame. GDB may be unable to recover some caller registers.
 
@@ -130,8 +133,8 @@ address and `[RSP + 0x20]` reads eight bytes there in little-endian order.
 Unavailable values stay explicit. Watches do not run arbitrary GDB commands
 or stop execution when values change.
 
-**Edits** changes the live process only. Select frame 0, then choose **Edit**
-beside a register or writable memory row, or enter a destination directly.
+**Edits** changes the live process only. Select frame 0, then choose the
+pencil beside a register or **Edit** on a writable memory row, or enter a destination directly.
 Use a hexadecimal value for a general register or `eflags`. Only CF, PF, AF,
 ZF, SF and OF may change. For memory, enter a `0x` address and 1–32 hex byte
 pairs within one private, writable, non-executable region (`rw-p`).
@@ -170,7 +173,7 @@ does not import runtime code into the static image.
 in up to 4,096 blocks for the current session and image. They do not count
 instructions executed between stops or imply a complete trace.
 
-Choose **Record…** at frame 0 to keep a longer history. Linux records the
+Choose the red circle at frame 0 to keep a longer history. Linux records the
 process ID and GDB thread number, which may differ from the kernel thread
 ID. Its module list shows file-backed executable mappings with their start
 addresses. Coverage verifies stops in the main ELF image using file offsets.
