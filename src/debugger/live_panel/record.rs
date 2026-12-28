@@ -70,12 +70,7 @@ impl Setup {
         for (i, r) in self.ranges.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 if let Some(address) = &mut r.address {
-                    ui.add(
-                        egui::TextEdit::singleline(address)
-                            .char_limit(18)
-                            .hint_text("Hex address")
-                            .desired_width(172.),
-                    );
+                    ui.add(views::address_field(address).desired_width(172.));
                 } else {
                     ui.label("Stack pointer at each stop");
                 }
@@ -203,6 +198,72 @@ impl LivePanel {
         });
         if !close && !modal.should_close() {
             self.setup_recording = Some(setup);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton};
+
+    fn paste(input: &str) -> Setup {
+        let mut setup = Setup {
+            revision: 0,
+            limit: 10,
+            ranges: vec![Range {
+                address: Some(String::new()),
+                length: 32,
+            }],
+        };
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| setup.ranges(ui, None),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let pos = frame(vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Hex address" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("empty address field");
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true), click(false)]);
+        frame(vec![Event::Paste(input.into())]);
+        setup
+    }
+
+    #[test]
+    fn recording_address_paste_never_accepts_a_truncated_prefix() {
+        for text in [" 0x0000000000401000", "0X0000000000401000 ", "401000"] {
+            let config = paste(text).config().unwrap();
+            assert_eq!(config.ranges[0].address, Some(0x401000), "{text}");
+        }
+        for text in [
+            format!("0x{:064x}", 0x401000),
+            format!("0x40100{}0", " ".repeat(256)),
+        ] {
+            let setup = paste(&text);
+            let actual = setup.ranges[0].address.as_deref().unwrap();
+            assert!(!actual.is_empty() && actual.len() < text.len());
+            assert!(setup.config().is_err());
         }
     }
 }

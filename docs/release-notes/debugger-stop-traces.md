@@ -7,6 +7,8 @@
 - Refresh the debugger toolbar on pause and exit. With **Follow RIP** on,
   the listing selects the verified instruction without another mouse click,
   even when the live inspector is collapsed.
+- Accept whitespace around pasted debugger addresses. Reject overlong input
+  before recording, viewing or editing memory at a truncated address.
 - Show the stop list when opening the timeline and restore the previous
   inspector layout on return to the live session.
 - Verify recorded instruction bytes against the open executable, inspect
