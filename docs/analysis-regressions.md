@@ -80,6 +80,9 @@ the harness, CPU model and available parallelism, kernel, compiler versions,
 engine fingerprint, recorded build flags, sampling mode and process-tree
 method, sampling interval, fixture order, repetitions, input hashes and
 sizes, both function addresses, cache budget and visits.
+The build flags distinguish `desktop-profile` from `capture,performance`
+because the profiler enables additional tracing. Record a new reference
+after updating the harness.
 The worker and test executables may change between builds. Matching metadata
 cannot establish that two machines or their loads are equivalent.
 

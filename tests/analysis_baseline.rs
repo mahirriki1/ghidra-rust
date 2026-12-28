@@ -54,6 +54,8 @@ fn build_flags_hash() -> String {
         cfg!(feature = "performance"),
         cfg!(feature = "test-hooks"),
         cfg!(feature = "capture"),
+        // Adds tracing on top of capture and performance.
+        cfg!(feature = "desktop-profile"),
         overrides,
     ))
 }

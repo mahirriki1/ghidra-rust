@@ -4,3 +4,5 @@
 - Measure worker memory on Linux kernels without per-thread `children` files.
   The fallback uses parent IDs from `/proc`. Choose latency mode to keep
   memory collection outside pending requests.
+- Linux analysis benchmarks reject comparisons between builds with desktop
+  profiling enabled and builds with only capture and performance enabled.
