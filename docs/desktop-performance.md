@@ -127,6 +127,11 @@ budget is a guide to 60 Hz responsiveness. Software rendering can dominate
 the interval even when UI callbacks are short. Use comparable graphics
 hardware for interactive performance claims.
 
+To separate worker dispatch, reply handling, UI callbacks, drawing and the
+return from a native buffer swap, use the [Linux desktop profiler](desktop-profiling.md).
+The profiler has its own build and report format. Continue to use the
+standard runner above for latency and resource comparisons.
+
 ## Desktop memory and idle CPU
 
 `--resources` runs the same workflow. It checks the same results and gates
@@ -257,9 +262,10 @@ memory searches reached or exceeded 100 ms. Of 60 cached navigations,
 took microseconds.
 
 Of 3,600 active intervals, 2,461 started during analysis. Across the
-whole sequence, 1,011 exceeded the frame budget. The next measurements
-should separate worker processing, desktop reply adoption and rendering
-on a host with a hardware renderer.
+whole sequence, 1,011 exceeded the frame budget. The
+[follow-up profile](desktop-profiling.md#linux-measurements)
+separates reply handling and rendering on the software renderer. Hardware
+rendering still needs a separate measurement.
 
 ### Resources
 
