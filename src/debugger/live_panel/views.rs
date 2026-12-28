@@ -1,14 +1,15 @@
 use crate::{
     debugger::live::{BreakKind, BreakRule, Edit, Inspect, PAGE, REGS, StopView},
-    theme,
+    theme::{self, icons::Icon},
 };
 use eframe::egui::{self, RichText, Ui};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Tab {
-    #[default]
     Listing,
+    #[default]
     Registers,
+    Output,
     Memory,
     Threads,
     Frames,
@@ -23,6 +24,10 @@ enum Tab {
 #[derive(Default)]
 pub(super) struct Views {
     tab: Tab,
+    latest: Values,
+    previous: Option<Values>,
+    revision: Option<u64>,
+    changes: bool,
     selected: Option<u64>,
     origin: Option<u64>,
     address: String,
@@ -134,7 +139,252 @@ fn toggle(view: &StopView, pc: u64) -> Inspect {
         .map_or(Inspect::BreakAt(pc), |bp| Inspect::Remove(bp.id))
 }
 
+// Retain only the last displayed register and watch values for each of
+// two consecutive stops, never another process snapshot.
+#[derive(Default)]
+struct Values {
+    stop: u64,
+    thread: u32,
+    frame: u32,
+    registers: Vec<(String, String)>,
+    watches: Vec<(String, Option<u64>)>,
+}
+
+impl Values {
+    fn precedes(&self, view: &StopView) -> bool {
+        self.stop.checked_add(1) == Some(view.stop_number)
+    }
+
+    fn comparable(&self, view: &StopView) -> bool {
+        self.precedes(view)
+            && self.thread != 0
+            && self.thread == view.thread
+            && self.frame == view.frame
+    }
+}
+
+fn difference(value: &str, prior: Option<&str>, changed: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let format = |color| egui::TextFormat::simple(egui::FontId::monospace(13.), color);
+    let prefix = prior
+        .filter(|old| old.len() == value.len() && value.is_ascii())
+        .map_or(0, |old| {
+            value
+                .bytes()
+                .zip(old.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+    job.append(&value[..prefix], 0., format(theme::TEXT));
+    job.append(
+        &value[prefix..],
+        0.,
+        format(if changed { theme::WARNING } else { theme::TEXT }),
+    );
+    job
+}
+
 impl Views {
+    pub(super) fn output(&self) -> bool {
+        self.tab == Tab::Output
+    }
+
+    pub(super) fn observe(&mut self, revision: u64, view: &StopView) {
+        if self.revision == Some(revision) {
+            return;
+        }
+        self.revision = Some(revision);
+        if self.latest.stop != view.stop_number {
+            // Stepping initially publishes frame 0. The matching caller
+            // or thread can be selected later during this same stop.
+            self.previous = self
+                .latest
+                .precedes(view)
+                .then(|| std::mem::take(&mut self.latest));
+        }
+        self.latest = Values {
+            stop: view.stop_number,
+            thread: view.thread,
+            frame: view.frame,
+            registers: view
+                .registers
+                .iter()
+                .map(|r| (r.name.clone(), r.value.clone()))
+                .collect(),
+            watches: view.tools.watches.clone(),
+        };
+    }
+
+    pub(super) fn sidebar(
+        &mut self,
+        ui: &mut Ui,
+        view: &StopView,
+        collapsed: &mut bool,
+    ) -> Option<Inspect> {
+        let mut action = None;
+        let h = (ui.available_height() - 78.).max(90.);
+        for (tab, title, count, part) in [
+            (Tab::Threads, "Threads", view.threads.len(), 0.22),
+            (Tab::Frames, "Call stack", view.frames.len(), 0.40),
+            (
+                Tab::Breakpoints,
+                "Breakpoints",
+                view.breakpoints.len(),
+                0.38,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.strong(title);
+                ui.weak(count.to_string());
+                if tab == Tab::Breakpoints
+                    && Icon::Add
+                        .button(ui, "Manage breakpoints", true, false)
+                        .clicked()
+                {
+                    *collapsed = false;
+                    self.tab = Tab::Breakpoints;
+                }
+            });
+            egui::ScrollArea::both()
+                .id_salt(("session", tab))
+                .max_height((h * part).max(theme::ROW_HEIGHT))
+                .show_rows(ui, theme::ROW_HEIGHT, count, |ui, range| {
+                    for i in range {
+                        ui.horizontal(|ui| {
+                            ui.set_height(theme::ROW_HEIGHT);
+                            match tab {
+                                Tab::Threads => {
+                                    let t = &view.threads[i];
+                                    if ui
+                                        .selectable_label(
+                                            t.id == view.thread,
+                                            format!("#{}   {}  {}", t.id, t.name, t.function),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Inspect::Thread(t.id));
+                                    }
+                                }
+                                Tab::Frames => {
+                                    let f = &view.frames[i];
+                                    let name = if f.function.is_empty() {
+                                        &f.module
+                                    } else {
+                                        &f.function
+                                    };
+                                    let pc = f
+                                        .address
+                                        .map_or_else(|| "?".into(), |a| format!("{a:08x}"));
+                                    if ui
+                                        .selectable_label(
+                                            f.level == view.frame,
+                                            RichText::new(format!("#{}  {name}  {pc}", f.level))
+                                                .monospace(),
+                                        )
+                                        .on_hover_text(&f.module)
+                                        .clicked()
+                                    {
+                                        action = Some(Inspect::Frame(f.level));
+                                    }
+                                }
+                                Tab::Breakpoints => {
+                                    let b = &view.breakpoints[i];
+                                    let mut on = b.enabled;
+                                    if ui
+                                        .checkbox(&mut on, "")
+                                        .on_hover_text(format!("Enable breakpoint #{}", b.id))
+                                        .changed()
+                                    {
+                                        action = Some(Inspect::Enable(b.id, on));
+                                    }
+                                    if let Some(a) = b.address {
+                                        if ui
+                                            .link(format!("{a:08x}"))
+                                            .on_hover_text(&b.location)
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(if b.rule.as_ref().is_some_and(watchpoint) {
+                                                    Inspect::Memory(Some(a))
+                                                } else {
+                                                    Inspect::Listing(a)
+                                                });
+                                        }
+                                    } else {
+                                        ui.label(&b.location);
+                                    }
+                                    ui.weak(format!("{} hits", b.hits));
+                                }
+                                _ => unreachable!(),
+                            }
+                        });
+                    }
+                });
+            ui.separator();
+        }
+        if let Some(cmd) = &action {
+            self.reveal(cmd);
+        }
+        action
+    }
+
+    fn reveal(&mut self, cmd: &Inspect) {
+        self.error = None;
+        match cmd {
+            Inspect::Memory(_) => self.tab = Tab::Memory,
+            Inspect::Frame(_) | Inspect::Listing(_) | Inspect::Thread(_) => {
+                self.tab = Tab::Listing;
+                self.selected = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn watches(&mut self, ui: &mut Ui, view: &StopView) -> Option<Inspect> {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.watch)
+                    .desired_width((ui.available_width() - 40.).max(70.))
+                    .char_limit(96)
+                    .hint_text("RAX, RSP + 0x20, [RBP - 8]"),
+            );
+            field.clone().on_hover_text("Brackets read 8 bytes");
+            if Icon::Add.button(ui, "Add watch", true, false).clicked()
+                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                action = Some(Inspect::Watch(self.watch.trim().into()))
+            }
+        });
+        let previous = self.previous.as_ref().filter(|p| p.comparable(view));
+        rows(ui, Tab::Watches, view.tools.watches.len(), |ui, i| {
+            let (name, value) = &view.tools.watches[i];
+            if Icon::Remove
+                .button(ui, "Remove watch", true, false)
+                .clicked()
+            {
+                action = Some(Inspect::Unwatch(i))
+            }
+            ui.monospace(name);
+            if let Some(a) = value {
+                if ui.link(format!("0x{a:x}")).clicked() {
+                    action = Some(Inspect::Memory(Some(*a)))
+                }
+                if let Some(before) =
+                    previous.and_then(|p| p.watches.iter().find(|(n, _)| n == name)?.1)
+                    && *a != before
+                {
+                    let sign = if *a > before { "+" } else { "−" };
+                    ui.colored_label(theme::WARNING, format!("{sign}0x{:x}", a.abs_diff(before)))
+                        .on_hover_text(format!("Previous stop  {before:#x}"));
+                }
+            } else {
+                ui.weak("Unavailable");
+            }
+        });
+        action
+    }
+
     pub fn f9(&self, view: &StopView) -> Option<Inspect> {
         if self.tab != Tab::Listing {
             return None;
@@ -146,25 +396,28 @@ impl Views {
     }
     pub fn show(&mut self, ui: &mut Ui, view: &StopView, rip: u64) -> Option<Inspect> {
         let previous = self.tab;
-        ui.horizontal_wrapped(|ui| {
-            for (tab, title) in [
-                (Tab::Listing, "Live listing"),
+        if theme::dock_tabs(
+            ui,
+            &mut self.tab,
+            &[
                 (Tab::Registers, "Registers"),
                 (Tab::Memory, "Memory"),
+                (Tab::Output, "Output"),
+                (Tab::Listing, "Live listing"),
+                (Tab::Watches, "Watches"),
+                (Tab::Breakpoints, "Breakpoints"),
                 (Tab::Threads, "Threads"),
                 (Tab::Frames, "Call stack"),
-                (Tab::Breakpoints, "Breakpoints"),
                 (Tab::Map, "Map"),
-                (Tab::Watches, "Watches"),
                 (Tab::Edits, "Edits"),
                 #[cfg(windows)]
                 (Tab::Modules, "Modules"),
-            ] {
-                if ui.selectable_value(&mut self.tab, tab, title).clicked() {
-                    self.error = None;
-                }
-            }
-        });
+            ],
+            None,
+            |_| {},
+        ) {
+            self.error = None;
+        }
         if !view.warnings.is_empty() || self.error.is_some() {
             egui::ScrollArea::vertical()
                 .id_salt("debug-warnings")
@@ -293,33 +546,8 @@ impl Views {
                     ui.label(&r.name);
                 });
             }
-            Tab::Watches => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.watch)
-                            .char_limit(96)
-                            .hint_text("RAX, RSP + 0x20, [RBP - 8]"),
-                    );
-                    if ui.button("Add watch").clicked() {
-                        action = Some(Inspect::Watch(self.watch.trim().into()))
-                    }
-                    ui.weak("Brackets read 8 bytes");
-                });
-                rows(ui, self.tab, view.tools.watches.len(), |ui, i| {
-                    let (name, value) = &view.tools.watches[i];
-                    if ui.small_button("Remove").clicked() {
-                        action = Some(Inspect::Unwatch(i))
-                    }
-                    ui.monospace(name);
-                    if let Some(a) = value {
-                        if ui.link(format!("0x{a:016X}")).clicked() {
-                            action = Some(Inspect::Memory(Some(*a)))
-                        }
-                    } else {
-                        ui.weak("Unavailable");
-                    }
-                });
-            }
+            Tab::Watches => action = self.watches(ui, view),
+            Tab::Output => {}
             Tab::Edits => {
                 ui.colored_label(
                     theme::WARNING,
@@ -427,7 +655,24 @@ impl Views {
                 });
             }
             Tab::Registers => {
+                if ui.available_width() >= 745. {
+                    egui::Panel::right("watch-inspector")
+                        .resizable(true)
+                        .default_size(275.)
+                        .size_range(230. ..=ui.available_width() - 480.)
+                        .frame(theme::view_frame())
+                        .show(ui, |ui| {
+                            ui.strong("Watches");
+                            action = self.watches(ui, view);
+                        });
+                }
                 ui.horizontal_wrapped(|ui| {
+                    if Icon::Filter
+                        .button(ui, "Changed registers only", true, self.changes)
+                        .clicked()
+                    {
+                        self.changes = !self.changes;
+                    }
                     if let Some(flags) = view
                         .registers
                         .iter()
@@ -454,31 +699,90 @@ impl Views {
                         }
                     }
                 });
-                rows(ui, self.tab, view.registers.len(), |ui, i| {
-                    let r = &view.registers[i];
-                    ui.monospace(format!("{:8}", r.name.to_ascii_uppercase()));
-                    if view.frame == 0
-                        && REGS.contains(&r.name.as_str())
-                        && address(&r.value).is_some()
-                        && ui.small_button("Edit").clicked()
-                    {
-                        self.destination = r.name.clone();
-                        self.value = r.value.clone();
-                        self.tab = Tab::Edits;
+                let previous = self.previous.as_ref().filter(|p| p.comparable(view));
+                let mut entries = Vec::with_capacity(view.registers.len());
+                for r in &view.registers {
+                    let old = previous
+                        .and_then(|p| p.registers.iter().find(|(name, _)| *name == r.name))
+                        .map(|(_, v)| v.as_str());
+                    let changed = old.is_some_and(|value| value != r.value);
+                    if !self.changes || changed {
+                        entries.push((r, old, changed));
                     }
+                }
+                let width = theme::glyph_width(ui);
+                let name_width = width * 9.;
+                let value_width = width * 20.;
+                theme::column_header(
+                    ui,
+                    &[
+                        ("Name", 0.),
+                        ("Value", name_width),
+                        ("Previous", name_width + value_width),
+                    ],
+                    0.,
+                );
+                if entries.is_empty() && self.changes {
+                    ui.weak("No changed registers");
+                }
+                rows(ui, self.tab, entries.len(), |ui, i| {
+                    let (r, old, changed) = entries[i];
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    let cell = |ui: &mut Ui, w, text: egui::WidgetText| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, theme::ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(w);
+                                ui.add(egui::Label::new(text).truncate())
+                            },
+                        )
+                        .inner
+                    };
+                    cell(
+                        ui,
+                        name_width,
+                        RichText::new(r.name.to_ascii_uppercase())
+                            .monospace()
+                            .color(if changed { theme::WARNING } else { theme::TEXT })
+                            .into(),
+                    );
+                    cell(ui, value_width, difference(&r.value, old, changed).into())
+                        .on_hover_text(&r.value);
+                    let before = old.filter(|_| changed).unwrap_or("—");
+                    cell(
+                        ui,
+                        value_width,
+                        RichText::new(before).monospace().color(theme::MUTED).into(),
+                    )
+                    .on_hover_text(before);
                     if let Some(a) = address(&r.value) {
-                        if ui.small_button("Memory").clicked() {
+                        if Icon::Analysis
+                            .button(
+                                ui,
+                                "Edit register",
+                                view.frame == 0 && REGS.contains(&r.name.as_str()),
+                                false,
+                            )
+                            .clicked()
+                        {
+                            self.destination = r.name.clone();
+                            self.value = r.value.clone();
+                            self.tab = Tab::Edits;
+                        }
+                        if Icon::Memory
+                            .button(ui, "Show in memory", true, false)
+                            .clicked()
+                        {
                             action = Some(Inspect::Memory(Some(a)));
                         }
-                        if ui.small_button("Code").clicked() {
+                        if Icon::Code
+                            .button(ui, "Show in live listing", true, false)
+                            .clicked()
+                        {
                             action = Some(Inspect::Listing(a));
                         }
                     }
-                    ui.label(RichText::new(&r.value).monospace().color(if r.changed {
-                        theme::ACCENT
-                    } else {
-                        theme::TEXT
-                    }));
                 });
             }
             Tab::Memory => {
@@ -608,15 +912,7 @@ impl Views {
             }
         }
         if let Some(cmd) = &action {
-            self.error = None;
-            match cmd {
-                Inspect::Memory(_) => self.tab = Tab::Memory,
-                Inspect::Frame(_) | Inspect::Listing(_) | Inspect::Thread(_) => {
-                    self.tab = Tab::Listing;
-                    self.selected = None;
-                }
-                _ => {}
-            }
+            self.reveal(cmd);
         }
         action
     }
@@ -726,6 +1022,110 @@ impl Views {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comparison_view(stop: u64, thread: u32, frame: u32, value: u64) -> StopView {
+        let mut view = StopView {
+            stop_number: stop,
+            thread,
+            frame,
+            registers: vec![crate::debugger::live::Register {
+                name: "rax".into(),
+                value: format!("{value:#x}"),
+                // A backend may compare publications within the same stop.
+                changed: true,
+            }],
+            ..Default::default()
+        };
+        view.tools.watches.push(("rax".into(), Some(value)));
+        view
+    }
+
+    fn changed_inspector(views: &mut Views, revision: u64, view: &StopView) -> Vec<String> {
+        views.observe(revision, view);
+        views.changes = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 320.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            views.show(ui, view, 0);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stop_comparison_recovers_the_prior_frame_after_the_initial_publication() {
+        let mut views = Views::default();
+        views.observe(1, &comparison_view(8, 7, 1, 0x10));
+        // The last refresh at stop 8 is the baseline, even though stepping
+        // initially presents the innermost frame at stop 9.
+        views.observe(2, &comparison_view(8, 7, 1, 0x11));
+        let inner = changed_inspector(&mut views, 3, &comparison_view(9, 7, 0, 0x20));
+        assert!(
+            inner.iter().any(|s| s == "No changed registers"),
+            "{inner:?}"
+        );
+        assert!(!inner.iter().any(|s| s == "+0xf"));
+        let mut caller = comparison_view(9, 7, 1, 0x15);
+        caller.registers[0].changed = false;
+        let shown = changed_inspector(&mut views, 4, &caller);
+        for label in ["RAX", "0x11", "+0x4"] {
+            assert!(
+                shown.iter().any(|s| s == label),
+                "{label} missing from {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_comparison_ignores_publication_changes_without_a_matching_baseline() {
+        let mut views = Views::default();
+        for (revision, view) in [
+            (1, comparison_view(1, 7, 0, 0x10)),
+            (2, comparison_view(1, 7, 0, 0x11)),
+            (3, comparison_view(2, 8, 0, 0x12)),
+            (4, comparison_view(4, 8, 0, 0x13)),
+            (5, comparison_view(5, 8, 0, 0x13)),
+        ] {
+            let shown = changed_inspector(&mut views, revision, &view);
+            assert!(
+                shown.iter().any(|s| s == "No changed registers"),
+                "{revision}: {shown:?}"
+            );
+            assert!(!shown.iter().any(|s| s == "RAX" || s == "+0x1"));
+        }
+    }
+
+    #[test]
+    fn f9_is_bound_only_to_the_live_listing_after_a_sidebar_jump() {
+        use crate::debugger::live::Instruction;
+        let mut views = Views::default();
+        let mut view = StopView::default();
+        view.listing.push(Instruction {
+            address: 0x4000,
+            function_delta: None,
+            bytes: vec![0x90],
+            text: "nop".into(),
+        });
+        assert_eq!(views.f9(&view), None);
+        views.reveal(&Inspect::Listing(0x4000));
+        assert_eq!(views.f9(&view), Some(Inspect::BreakAt(0x4000)));
+        views.reveal(&Inspect::Memory(Some(0x4000)));
+        assert_eq!(views.f9(&view), None);
+    }
 
     #[test]
     fn options_require_addresses_and_preserve_the_entire_rule() {

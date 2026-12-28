@@ -35,7 +35,7 @@ use crate::session::{Annotation, BinaryProtection, Session};
 use crate::signature_ui::{DraftParameter, SignatureAction, SignatureEditor};
 use crate::signatures::{self, FunctionSignature};
 use crate::table_sort::{SortKey, TableSort, tsv_row};
-use crate::theme;
+use crate::theme::{self, icons::Icon};
 use crate::xrefs::{
     AccessFilter, CallDirection, CallRow, DataRow, TargetKind, TargetSet, XrefTarget,
 };
@@ -1026,6 +1026,9 @@ pub struct DesktopApp {
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
+    sidebar_hidden: bool,
+    recent_only: bool,
+    recent_functions: Vec<u64>,
     function_filter: String,
     function_dock: FunctionDock,
     /// Flat Imports and Exports filters, indexed by `linkage_ui::Table`.
@@ -1220,6 +1223,9 @@ impl DesktopApp {
             data_location: None,
             code_selection: None,
             history_index: 0,
+            sidebar_hidden: false,
+            recent_only: false,
+            recent_functions: Vec::new(),
             function_filter: String::new(),
             function_dock: FunctionDock::Functions,
             linkage_filters: [String::new(), String::new()],
@@ -1468,6 +1474,8 @@ impl DesktopApp {
         self.name_edit.clear();
         self.comment_edit.clear();
         self.history.clear();
+        self.recent_only = false;
+        self.recent_functions.clear();
         self.data_location = None;
         self.code_selection = None;
         self.comment_owners.clear();
@@ -2540,6 +2548,9 @@ impl DesktopApp {
     fn adopt_graph(&mut self, graph: Shared<PreparedGraph>, origin: ResultOrigin) {
         let _adoption = crate::performance::span("function_result_adopt_graph");
         let address = graph.address();
+        self.recent_functions.retain(|&entry| entry != address);
+        self.recent_functions.insert(0, address);
+        self.recent_functions.truncate(32);
         self.graph_preparation.cancel();
         self.canvas = Some(GraphCanvas::with_geometry(graph.view(), graph.geometry()));
         self.cached_graph = origin == ResultOrigin::Saved;
@@ -6908,16 +6919,70 @@ impl DesktopApp {
                     ui.close();
                 }
             });
+            // Paint inside the unused part of the title bar so dragging still
+            // works across the filename on borderless Windows windows.
+            let mut title = ui.available_rect_before_wrap();
+            title.set_height(ui.spacing().interact_size.y);
+            if cfg!(windows) {
+                title.max.x -= 116.;
+            }
+            if title.width() >= 95. {
+                let file = self
+                    .info
+                    .as_ref()
+                    .and_then(|info| std::path::Path::new(&info.path).file_name());
+                let label = file.map_or_else(
+                    || "Ghidra Rust".into(),
+                    |name| format!("{} — Ghidra Rust", crop(&name.to_string_lossy(), 45)),
+                );
+                ui.painter()
+                    .with_clip_rect(title.intersect(ui.clip_rect()))
+                    .text(
+                        title.right_center(),
+                        egui::Align2::RIGHT_CENTER,
+                        label,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        theme::TEXT,
+                    );
+            }
             crate::window_chrome::menu_bar_controls(ui);
         });
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
             let spacing = ui.spacing().item_spacing.x;
-            if ui.button("Open…").clicked() {
+            if Icon::Sidebar
+                .button(
+                    ui,
+                    if self.sidebar_hidden {
+                        "Show sidebar"
+                    } else {
+                        "Hide sidebar"
+                    },
+                    true,
+                    !self.sidebar_hidden,
+                )
+                .clicked()
+            {
+                self.sidebar_hidden = !self.sidebar_hidden;
+            }
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            {
+                ui.separator();
+                self.live_debugger
+                    .workspaces(ui, !self.navigation_commands_blocked());
+            }
+            ui.separator();
+            if Icon::Open.button(ui, "Open binary…", true, false).clicked() {
                 self.request_intent(Intent::OpenDialog, &context);
             }
-            if ui
-                .add_enabled(loaded && self.file_job.is_none(), egui::Button::new("Save"))
+            if Icon::Save
+                .button(
+                    ui,
+                    "Save project (Ctrl+S)",
+                    loaded && self.file_job.is_none(),
+                    false,
+                )
                 .clicked()
             {
                 self.save_project(false, &context);
@@ -6945,7 +7010,9 @@ impl DesktopApp {
                     .hint_text("Go to address")
                     .char_limit(512),
             );
-            if ui.button("Go").clicked()
+            if Icon::Go
+                .button(ui, "Go to address (Enter)", true, false)
+                .clicked()
                 || (entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 // The typed query stays in place when it is rejected.
@@ -6956,8 +7023,8 @@ impl DesktopApp {
                 }
             }
             ui.separator();
-            if ui
-                .add_enabled(loaded, egui::Button::new("Annotate"))
+            if Icon::Annotate
+                .button(ui, "Annotate", loaded, false)
                 .clicked()
             {
                 self.annotations_open = true;
@@ -6965,19 +7032,64 @@ impl DesktopApp {
             if self.dirty() {
                 ui.colored_label(theme::WARNING, "Unsaved");
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(info) = &self.info {
-                    let name = std::path::Path::new(&info.path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    ui.label(RichText::new(crop(&name, 45)).strong());
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            let reserve = self.live_debugger.control_width();
+            #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
+            let reserve = 0.;
+            let width = ui.available_size_before_wrap().x - reserve - 12.;
+            if width > 85.
+                && let Some(view) = self.view()
+            {
+                let entry = view.address;
+                let section = self.info.as_ref().and_then(|info| {
+                    info.sections.iter().take(512).find(|s| {
+                        entry
+                            .checked_sub(s.address)
+                            .is_some_and(|offset| offset < s.size)
+                    })
+                });
+                let name = self
+                    .function_names(entry)
+                    .map_or_else(|| format!("{entry:08x}"), |(label, _)| crop(label, 64));
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 22.), egui::Sense::hover());
+                let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let mut start = rect.left_center() + egui::vec2(8., 0.);
+                if width > 150.
+                    && let Some(section) = section
+                {
+                    start.x = p
+                        .text(
+                            start,
+                            egui::Align2::LEFT_CENTER,
+                            format!("{} / ", crop(&section.name, 12)),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            theme::MUTED,
+                        )
+                        .right();
                 }
-            });
+                p.text(
+                    start,
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::TextStyle::Monospace.resolve(ui.style()),
+                    theme::TEXT,
+                );
+            }
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            self.live_debugger
+                .controls(ui, !self.navigation_commands_blocked());
         });
     }
 
     fn navigation_panel(&mut self, ui: &mut egui::Ui) {
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        if self
+            .live_debugger
+            .session_sidebar(ui, !self.navigation_commands_blocked())
+        {
+            return;
+        }
         let tree_height = (ui.available_height() * 0.36).clamp(160.0, 450.0);
         egui::Panel::top("symbol-tree-dock")
             .default_size(tree_height)
@@ -7285,7 +7397,12 @@ impl DesktopApp {
                 Some(table) => self.linkage.flat_header(ui, table, worker),
                 None => {
                     ui.weak(if filtered {
-                        self.filtered_functions.len().to_string()
+                        if self.recent_only {
+                            self.recent_rows().len()
+                        } else {
+                            self.filtered_functions.len()
+                        }
+                        .to_string()
                     } else {
                         format!("Filtering… {}", self.filtered_functions.len())
                     });
@@ -7323,19 +7440,44 @@ impl DesktopApp {
         }
     }
 
+    fn recent_rows(&self) -> Vec<usize> {
+        let Some(info) = &self.info else {
+            return Vec::new();
+        };
+        // Both the inventory and the unsorted filter result are address ordered.
+        self.recent_functions
+            .iter()
+            .filter_map(|&entry| {
+                info.functions
+                    .binary_search_by_key(&entry, |f| f.address)
+                    .ok()
+            })
+            .filter(|i| self.filtered_functions.binary_search(i).is_ok())
+            .collect()
+    }
+
     fn function_list(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .add(
-                TextEdit::singleline(&mut self.function_filter)
-                    .id(egui::Id::unique("function-filter"))
-                    .hint_text("Filter name or address")
-                    .desired_width(f32::INFINITY)
-                    .char_limit(256),
-            )
-            .changed()
-        {
-            self.restart_filter();
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.recent_only, "Recent")
+                .on_hover_text("Show only recently viewed functions, newest first")
+                .clicked()
+            {
+                self.recent_only = !self.recent_only;
+            }
+            if ui
+                .add(
+                    TextEdit::singleline(&mut self.function_filter)
+                        .id(egui::Id::unique("function-filter"))
+                        .hint_text("Filter name or address")
+                        .desired_width(f32::INFINITY)
+                        .char_limit(256),
+                )
+                .changed()
+            {
+                self.restart_filter();
+            }
+        });
         let Some(info) = &self.info else {
             return;
         };
@@ -7343,13 +7485,20 @@ impl DesktopApp {
         let digits = context_menu::function_digits(info);
         let name_x = (digits + 2) as f32 * glyph;
         let sort = &mut self.table_sorts.functions;
-        let (_, clicked) = theme::sortable_column_header(
-            ui,
-            "function-list-header",
-            &[("Address", 0.0), ("Name", name_x)],
-            0.0,
-            sort.applied(),
-        );
+        let (_, clicked) = if self.recent_only {
+            (
+                theme::column_header(ui, &[("Address", 0.0), ("Name", name_x)], 0.0),
+                None,
+            )
+        } else {
+            theme::sortable_column_header(
+                ui,
+                "function-list-header",
+                &[("Address", 0.0), ("Name", name_x)],
+                0.0,
+                sort.applied(),
+            )
+        };
         if let Some(column) = clicked {
             sort.click(column);
         }
@@ -7379,7 +7528,13 @@ impl DesktopApp {
         let mut menu_chosen = None;
         let displayed = self.view().map(|view| view.address);
         let reveal = self.table_sorts.functions.take_reveal();
-        let rows = self.table_sorts.functions.rows(&self.filtered_functions);
+        let recent;
+        let rows = if self.recent_only {
+            recent = self.recent_rows();
+            recent.as_slice()
+        } else {
+            self.table_sorts.functions.rows(&self.filtered_functions)
+        };
         let reveal = reveal
             .then(|| {
                 displayed.and_then(|address| {
@@ -7390,7 +7545,7 @@ impl DesktopApp {
             .flatten();
         theme::rows::<()>(
             ui,
-            "function-list",
+            ("function-list", self.recent_only),
             rows.len(),
             theme::ROW_HEIGHT,
             0.0,
@@ -9406,6 +9561,26 @@ impl DesktopApp {
         }
     }
 
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    fn paint_live_pc(&self, ui: &egui::Ui, rect: egui::Rect, owner: u64, pc: u64) {
+        // Use the same verified instruction as the graph. Browsing a live
+        // address or a recorded stop is never evidence of current execution.
+        if !self.live_debugger.history.open && self.debug_follow.active == Some((owner, pc)) {
+            let p = ui.painter();
+            let c = rect.left_center();
+            p.rect_filled(rect, 0, theme::WARNING.gamma_multiply(0.12));
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c - egui::vec2(0., 5.),
+                    c + egui::vec2(6., 0.),
+                    c + egui::vec2(0., 5.),
+                ],
+                theme::WARNING,
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+
     fn main_panel(&mut self, ui: &mut egui::Ui) {
         self.main_tabs(ui);
     }
@@ -9667,6 +9842,8 @@ impl DesktopApp {
                             self.selected == Some(instruction.address),
                             self.semantic.addresses.contains(&instruction.address),
                         );
+                        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                        self.paint_live_pc(ui, rect, entry, instruction.address);
                         let call = view
                             .calls
                             .iter()
@@ -10288,6 +10465,11 @@ impl DesktopApp {
                     ui.add(egui::Label::new(RichText::new(identity).weak()).truncate())
                         .on_hover_text(identity);
                 }
+                #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                if wide && let Some(snapshot) = self.live_debugger.snapshot()
+                    && let Some(pid) = snapshot.pid && !self.live_debugger.history.open {
+                    ui.weak(format!("PID {pid}"));
+                }
                 if wide && let Some(offset) = self.location_file_offset() {
                     theme::status_token(ui, &format!("file({offset:#x})"));
                 }
@@ -10380,7 +10562,7 @@ impl DesktopApp {
         if debugging {
             // Reserve the full-height decompiler first so the debugger can
             // span navigation and listing without covering either pane.
-            let remaining = ui.available_width() - left.max;
+            let remaining = ui.available_width() - if self.sidebar_hidden { 0. } else { left.max };
             egui::Panel::right("decompiler-dock-v2")
                 .default_size((ui.available_width() - 260.) * 0.48)
                 .size_range(right(remaining))
@@ -10396,12 +10578,14 @@ impl DesktopApp {
                 }
             }
         }
-        egui::Panel::left("navigation-dock-v2")
-            .default_size(260.0)
-            .size_range(left)
-            .resizable(true)
-            .frame(theme::view_frame())
-            .show(ui, |ui| self.navigation_panel(ui));
+        if !self.sidebar_hidden {
+            egui::Panel::left("navigation-dock-v2")
+                .default_size(260.0)
+                .size_range(left)
+                .resizable(true)
+                .frame(theme::view_frame())
+                .show(ui, |ui| self.navigation_panel(ui));
+        }
         if !debugging {
             egui::Panel::right("decompiler-dock-v2")
                 .default_size(ui.available_width() * 0.48)
@@ -14493,6 +14677,37 @@ mod tests {
     }
 
     #[test]
+    fn recent_functions_follow_adopted_views_and_respect_filter_and_close() {
+        let mut app = keyboard_app();
+        for address in [0x1040, 0x1000, 0x1040] {
+            let view = FunctionView {
+                address,
+                blocks: vec![],
+                edges: vec![],
+                calls: vec![],
+                warnings: vec![],
+            };
+            let graph = app.results.admit_graph(
+                None,
+                PreparedGraph::new(view),
+                ResultOrigin::Computed,
+                None,
+            );
+            app.adopt_graph(graph, ResultOrigin::Computed);
+        }
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.recent_rows(), [1, 0]);
+        app.function_filter = "entry".into();
+        app.rebuild_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.recent_rows(), [0]);
+        app.recent_only = true;
+        app.clear_binary();
+        assert!(!app.recent_only);
+        assert!(app.recent_functions.is_empty());
+    }
+
+    #[test]
     fn toolbar_go_shares_resolution_and_keeps_rejected_text() {
         let context = egui::Context::default();
         theme::install(&context);
@@ -14563,8 +14778,9 @@ mod tests {
 
         // The Go button uses the same resolver, including operator names.
         app.address = "a-b".into();
-        let output = frame(&mut app, vec![]);
-        frame(&mut app, pointer_events(text_position(&output, "Go", 1)));
+        frame(&mut app, vec![]);
+        let go = context.read_response(field).unwrap().rect.right_center() + egui::vec2(14., 0.);
+        frame(&mut app, pointer_events(go));
         assert_eq!((app.tab, app.selected), (Tab::Listing, Some(0x10a0)));
         assert_eq!(app.result_scope, Some(0x10a0));
         assert_eq!(

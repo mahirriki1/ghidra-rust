@@ -239,6 +239,7 @@ impl Timeline {
     }
 
     pub(super) fn toolbar(&mut self, ui: &mut Ui, session: Option<&Snapshot>) -> bool {
+        use theme::icons::Icon;
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(theme::BLUE, RichText::new("Read-only timeline").strong())
                 .on_hover_text("Browsing a snapshot never changes the live process.");
@@ -247,17 +248,17 @@ impl Timeline {
                     Status::Ended => "Back to session",
                     _ => "Return to live",
                 };
-                if ui.button(label).clicked() {
+                if Icon::Debug.button(ui,label,true,false).clicked() {
                     self.open = false;
                 }
             } else {
-                if ui.button("Close timeline").clicked() {
+                if Icon::Close.button(ui,"Close timeline",true,false).clicked() {
                     self.open = false;
                 }
-                if ui.button("Open trace…").clicked() {
+                if Icon::Open.button(ui,"Open trace…",true,false).clicked() {
                     self.file = Some(FileAction::Open);
                 }
-                if self.other.is_some() && ui.button("Swap sessions").clicked() {
+                if self.other.is_some() && Icon::Swap.button(ui,"Swap sessions",true,false).clicked() {
                     std::mem::swap(&mut self.current, &mut self.other);
                     self.reset();
                 }
@@ -271,17 +272,13 @@ impl Timeline {
                 });
             }
             ui.separator();
-            if ui
-                .button("Compare file…")
-                .on_hover_text("Choose a second trace of the same executable")
+            if Icon::Compare.button(ui,"Compare file… · Choose a second trace of the same executable",true,false)
                 .clicked()
             {
                 self.file = Some(FileAction::Compare);
             }
             if let Some(track) = &self.current {
-                if ui
-                    .button("Export…")
-                    .on_hover_text("Save all recorded stops to a new, unencrypted .grtrace file")
+                if Icon::Save.button(ui,"Export… · Save all stops to a new, unencrypted .grtrace file",true,false)
                     .clicked()
                 {
                     self.file = Some(FileAction::Export {
@@ -368,19 +365,20 @@ impl Timeline {
             .show(ui, |ui| {
                 stop_list(ui, &trace, &mut self.selected, &mut self.reveal);
             });
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
+        theme::dock_tabs(
+            ui,
+            &mut self.tab,
+            &[
                 (Tab::Stop, "Stop"),
                 (Tab::Registers, "Registers"),
                 (Tab::Memory, "Memory"),
                 (Tab::Stack, "Stack"),
                 (Tab::Modules, "Modules"),
                 (Tab::Coverage, "Coverage"),
-            ] {
-                theme::tab(ui, &mut self.tab, tab, label);
-            }
-        });
-        ui.separator();
+            ],
+            None,
+            |_| {},
+        );
         if self.tab == Tab::Coverage {
             let previous = self.selected;
             self.verified.show(
