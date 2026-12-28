@@ -492,6 +492,27 @@ struct Pending {
     result: Option<ResultBinding>,
 }
 
+impl Pending {
+    fn new(
+        id: u64,
+        request: Request,
+        started: Instant,
+        origin: RequestOrigin,
+        result: Option<ResultBinding>,
+    ) -> Self {
+        Self {
+            id,
+            request,
+            started,
+            selection: origin.selection,
+            revision: origin.revision,
+            byte_origin: origin.byte_origin,
+            bytes: origin.bytes,
+            result,
+        }
+    }
+}
+
 /// Whether a user request arriving while `pending` runs queues behind it
 /// instead of restarting the worker: bounded background work, including the
 /// Program listing's bodies and byte pages.
@@ -812,8 +833,7 @@ enum FileEvent {
     },
     WorkerStarted {
         epoch: u64,
-        options: crate::debug_info::DebugOptions,
-        result: Result<Box<WorkerClient>, String>,
+        result: Result<Box<(WorkerClient, Pending)>, String>,
     },
     DebugChosen {
         generation: u64,
@@ -1706,6 +1726,7 @@ impl DesktopApp {
             skip,
         };
         let ctx = context.clone();
+        let origin = self.request_origin();
         let source = if preserve {
             self.project_binary.clone()
         } else {
@@ -1725,18 +1746,23 @@ impl DesktopApp {
                         enabled,
                     )
                 })
-                .map(Box::new);
-            let result = result.map(|mut client| {
-                if let Some(source) = source {
-                    client.retain_source(Arc::new(source));
-                }
-                client
-            });
-            FileEvent::WorkerStarted {
-                epoch,
-                options,
-                result,
-            }
+                .and_then(|mut client| {
+                    if let Some(source) = source {
+                        client.retain_source(Arc::new(source));
+                    }
+                    // Start loading while the GUI paints its first frame. A
+                    // cancelled job drops both the worker and its private
+                    // response queue. The deadline starts at dispatch.
+                    let request = Request::Open {
+                        path: path.to_string_lossy().into_owned(),
+                        debug: options,
+                    };
+                    let started = Instant::now();
+                    let id = client.send(request.clone())?;
+                    let pending = Pending::new(id, request, started, origin, None);
+                    Ok(Box::new((client, pending)))
+                });
+            FileEvent::WorkerStarted { epoch, result }
         });
     }
 
@@ -1934,27 +1960,22 @@ impl DesktopApp {
             Ok(id) => {
                 self.sent_intent =
                     (!matches!(intent, ScheduledAction::Ordinary)).then_some((id, intent));
-                let _context = crate::performance::context(id);
-                crate::performance::event("generation", self.generation);
-                crate::performance::event("epoch", self.worker_epoch);
-                crate::performance::event("selection", self.selection_generation);
-                crate::performance::event("annotation_revision", self.revision);
-                self.pending = Some(Pending {
-                    id,
-                    request,
-                    started,
-                    selection: origin.selection,
-                    revision: origin.revision,
-                    byte_origin: origin.byte_origin,
-                    bytes: origin.bytes,
-                    result,
-                });
+                self.install_pending(Pending::new(id, request, started, origin, result));
             }
             Err(error) => {
                 self.stop_worker();
                 self.status = error;
             }
         }
+    }
+
+    fn install_pending(&mut self, pending: Pending) {
+        let _context = crate::performance::context(pending.id);
+        crate::performance::event("generation", self.generation);
+        crate::performance::event("epoch", self.worker_epoch);
+        crate::performance::event("selection", self.selection_generation);
+        crate::performance::event("annotation_revision", self.revision);
+        self.pending = Some(pending);
     }
 
     /// The exact local-name override records the engine receives for `function`.
@@ -5292,33 +5313,15 @@ impl DesktopApp {
                     self.status = "Desktop selection changed during the trace operation".into();
                 }
             }
-            FileEvent::WorkerStarted {
-                epoch,
-                options,
-                result,
-            } => {
+            FileEvent::WorkerStarted { epoch, result } => {
                 if epoch != self.worker_epoch || self.opening.is_none() {
                     return;
                 }
                 match result {
-                    Ok(mut client) => {
-                        let opening = self.opening.as_ref().unwrap();
-                        let source = if opening.preserve {
-                            self.project_binary.as_ref()
-                        } else {
-                            self.opening_project
-                                .as_ref()
-                                .and_then(|p| p.project.binary.as_ref())
-                        };
-                        if let Some(binary) = source {
-                            client.retain_source(Arc::new(binary.clone()));
-                        }
-                        let path = opening.path.to_string_lossy().into_owned();
-                        self.client = Some(*client);
-                        self.send_direct(Request::Open {
-                            path,
-                            debug: options,
-                        });
+                    Ok(started) => {
+                        let (client, pending) = *started;
+                        self.client = Some(client);
+                        self.install_pending(pending);
                     }
                     Err(error) => {
                         self.stop_worker();
@@ -5650,6 +5653,22 @@ impl DesktopApp {
                     .clicked();
             });
         });
+        // The first Open queued a graph while the function inventory was
+        // being digested. Give that job a nonblocking poll after layout so
+        // the worker can build the graph while the prompt is painted.
+        if first_open
+            && !self.updater.installing()
+            && self.client.is_some()
+            && self.pending.is_none()
+            && self.view().is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
+            && self.results.poll_inputs()
+        {
+            self.dispatch_queued(context);
+        }
         if analyze {
             self.analyze_prompt = None;
             self.start_auto_analysis();
@@ -10663,10 +10682,27 @@ impl eframe::App for DesktopApp {
             !self.decompiled().is_empty(),
         );
         frame.finish(0);
+        #[cfg(all(
+            feature = "capture",
+            feature = "performance",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        if desktop_benchmark::tick(self, ui.ctx(), _frame) {
+            return;
+        }
         #[cfg(feature = "capture")]
         self.capture_tick(ui.ctx());
     }
 }
+
+#[cfg(all(
+    feature = "capture",
+    feature = "performance",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod desktop_benchmark;
 
 #[cfg(feature = "capture")]
 impl DesktopApp {
@@ -10833,6 +10869,9 @@ impl DesktopApp {
         let busy = self.pending.is_some()
             || self.opening.is_some()
             || !self.queue.is_empty()
+            // The first displayed pseudocode can still be awaiting cache admission.
+            || self.preparing_baseline.is_some()
+            || self.upgrade.is_some()
             || self.file_job.is_some()
             || self.analysis_plan.is_some()
             || self.discovery_running
@@ -22212,6 +22251,76 @@ mod tests {
         app.file_job = Some(rx);
         app.poll_files(&context);
         assert!(app.debug_path.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_during_first_paint_preserves_dispatch_time_and_rejects_stale_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("sample");
+        assert!(
+            std::process::Command::new("gcc")
+                .args(["-O0", "-g", "tests/fixtures/sample.c", "-o"])
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let context = egui::Context::default();
+        let mut app = DesktopApp::empty(None);
+        let start = |app: &mut DesktopApp| {
+            app.start_open(binary.clone(), false, None, &context);
+            app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap()
+        };
+        let stale = start(&mut app);
+        let mut current = start(&mut app);
+        app.apply_file_event(stale, &context);
+        assert!(app.client.is_none() && app.pending.is_none() && app.opening.is_some());
+
+        // Without running a UI pass, the new worker must already be able
+        // to return Open. Consume that reply here, then adopt it normally.
+        let FileEvent::WorkerStarted {
+            result: Ok(job), ..
+        } = &mut current
+        else {
+            panic!("worker failed to start");
+        };
+        let (client, pending) = job.as_mut();
+        let started = pending.started;
+        let reply = loop {
+            match client.poll() {
+                Some(WorkerEvent::Reply(reply)) => break reply,
+                Some(WorkerEvent::Failed(error)) => panic!("{error}"),
+                None => {
+                    assert!(started.elapsed() < DEADLINE, "Open waited for the UI");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert!(matches!(reply.response, Response::Opened { .. }));
+        app.apply_file_event(current, &context);
+        let pending = app.pending.as_ref().unwrap();
+        assert_eq!((pending.id, pending.started), (reply.id, started));
+        app.receive_worker_reply(*reply, &context);
+        assert!(
+            app.info.is_some() && app.opening.is_none(),
+            "{}",
+            app.status
+        );
+
+        // The first-open prompt can send the initial graph without waiting
+        // for the next poll_worker, but only with a completed cache binding.
+        let deadline = Instant::now() + DEADLINE;
+        while app.pending.is_none() {
+            context
+                .run_ui(egui::RawInput::default(), |_| app.analyze_window(&context))
+                .textures_delta
+                .clear();
+            assert!(Instant::now() < deadline, "initial graph was never sent");
+        }
+        let graph = app.pending.as_ref().unwrap();
+        assert!(matches!(graph.request, Request::Graph { .. }));
+        assert!(app.results.current(graph.result.as_ref()));
     }
 
     fn receive_worker_start(app: &mut DesktopApp, context: &egui::Context) {

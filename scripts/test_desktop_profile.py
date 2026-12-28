@@ -1,0 +1,114 @@
+"""Check the desktop profiler's worker joins and native frame attribution."""
+
+import importlib.util
+from pathlib import Path
+import unittest
+
+
+spec = importlib.util.spec_from_file_location("profiler", Path(__file__).with_name("profile-desktop.py"))
+profiler = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(profiler)
+
+
+def scenario():
+    rows = []
+
+    def emit(phase, start, elapsed=0, request=0, value=0, peer=0):
+        rows.append(dict(phase=phase, start_us=start, elapsed_us=elapsed,
+                         request=request, value=value, peer=peer))
+
+    def submission(t, *markers, ui=22, swap=300):
+        # Two layout passes. The outer span is published last.
+        emit("gui_frame_cpu", t + 40, 8)
+        emit("gui_frame_cpu", t + 55, ui)
+        for marker in markers:
+            emit("desktop_" + marker, t + 100)
+        emit("render_tessellate", t + 150, 10)
+        emit("render_paint", t + 190, 100)
+        emit("render_swap", t + 400, swap)
+        emit("render_frame", t, 900)
+
+    def reply(n, start):
+        emit("reply_preflight_scan", start, 5, value=n, peer=7)
+        emit("reply_parse", start + 10, 15, n, peer=7)
+        emit("reply_reader_validation", start + 30, 20, n, peer=7)
+        emit("gui_reply_adoption", start + 100, 10, n)
+
+    emit("worker_start", 100, 10, value=7)
+    emit("open", 150, request=1)
+    submission(100, "first")
+    reply(1, 1000)
+    emit("graph", 1250, request=2)
+    reply(2, 1300)
+    submission(2100, "listing", "code")
+    submission(3100, "cached_end")
+    submission(4100, "active")
+    submission(5100, "active", ui=32, swap=400)
+    submission(6100, "active")
+    # A new worker reuses the Open ID after the measured launch.
+    emit("worker_start", 8000, 10, value=9)
+    emit("open", 8100, request=1)
+    emit("reply_preflight_scan", 9000, 5, value=1, peer=9)
+    emit("gui_reply_adoption", 9100, 10, request=1)
+    return rows, dict(startup_ms=0.7, listing_ms=2.7, first_code_ms=2.7,
+                      cached_ms=1.0, frames_us=[[1000, 40], [1000, 30]])
+
+
+class DesktopProfileTests(unittest.TestCase):
+    def test_worker_can_send_open_before_the_first_pass_and_reuse_ids_on_reopen(self):
+        rows, measured = scenario()
+        result = profiler.profile(rows, measured)
+        self.assertEqual(result["open_during_first_render_us"], 600)
+        parts = result["listing_parts_us"]
+        self.assertEqual(parts, {
+            "before_worker": 600, "worker_start": 10, "open_dispatch": 40,
+            "open_round_trip": 850, "open_reader": 50, "open_wait": 50, "open_adopt": 10,
+            "graph_dispatch": 140, "graph_round_trip": 50, "graph_reader": 50, "graph_wait": 50,
+            "graph_adopt": 10, "after_graph": 790,
+        })
+        self.assertEqual(sum(parts.values()), 2700)
+        next(r for r in rows if r["phase"] == "open")["start_us"] = 950
+        self.assertEqual(profiler.profile(rows, measured)["open_during_first_render_us"], 0)
+
+    def test_interval_includes_previous_swap_and_next_pair_of_passes(self):
+        rows, measured = scenario()
+        result = profiler.profile(rows, measured)
+        self.assertEqual(result["frame_parts_us"], [[10, 100, 300, 100, 40, 450],
+                                                     [10, 100, 400, 100, 30, 360]])
+        self.assertEqual(result["to_swap_return_us"]["listing"], 600)
+        summary = profiler.summarize([{**measured, **result}])
+        self.assertAlmostEqual(summary["milestones"]["cached_end"]["swap_return_ms"], 1.6)
+        self.assertEqual(summary["frame_parts"]["swap"]["share_percent"], 35)
+        self.assertIsNone(summary["frame_parts"]["swap"]["over_budget_share_percent"])
+        result["frame_parts_us"][0][2] += 19_000
+        summary = profiler.summarize([{**measured, **result}])
+        self.assertEqual(summary["over_budget"], 1)
+        self.assertAlmostEqual(summary["frame_parts"]["swap"]["over_budget_share_percent"], 96.5)
+
+    def test_incomplete_wrong_worker_or_impossible_timeline_fails(self):
+        for phase, occurrence, field, value in (
+            ("open", 0, "request", 0), ("graph", 0, "request", 1),
+            ("reply_parse", 0, "peer", 9), ("reply_preflight_scan", 1, "value", 4),
+            ("reply_reader_validation", 0, "elapsed_us", 100),
+            ("gui_reply_adoption", 1, "start_us", 1305),
+            ("render_frame", 4, "elapsed_us", 1100), ("render_paint", 0, "phase", "absent"),
+            ("render_swap", 1, "phase", "absent"), ("render_tessellate", 4, "phase", "absent"),
+            ("render_swap", 4, "elapsed_us", 600), ("render_paint", 3, "elapsed_us", 400),
+            ("gui_frame_cpu", 8, "elapsed_us", 1), ("desktop_active", 1, "start_us", 4101),
+        ):
+            rows, measured = scenario()
+            with self.subTest(phase=phase, field=field), self.assertRaises(ValueError):
+                [r for r in rows if r["phase"] == phase][occurrence][field] = value
+                profiler.profile(rows, measured)
+
+    def test_hidden_window_or_extra_render_invalidates_active_intervals(self):
+        rows, measured = scenario()
+        rows.append(dict(phase="render_hidden", start_us=850, elapsed_us=50, request=0, value=0))
+        profiler.profile(rows, measured)  # Initial window setup is allowed.
+        for phase, start in (("render_hidden", 4850), ("render_frame", 5020), ("render_swap", 4850)):
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                profiler.profile(rows + [dict(phase=phase, start_us=start, elapsed_us=20)], measured)
+
+
+if __name__ == "__main__":
+    unittest.main()

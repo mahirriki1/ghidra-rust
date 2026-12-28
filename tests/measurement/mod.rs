@@ -3,12 +3,13 @@
 #![allow(dead_code)]
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::time::{Duration, Instant};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_PROCESSES: usize = 64;
+const MAX_PROC_ENTRIES: usize = 65_536;
 // A JVM and its native helpers have far more threads than the Rust client.
 const MAX_THREADS: usize = 4096;
 
@@ -21,6 +22,7 @@ pub struct Memory {
 
 pub struct Sampler {
     root: u32,
+    pub source: TreeSource,
     pub last: Instant,
     pub samples: usize,
     pub peak_rss_kib: u64,
@@ -41,41 +43,99 @@ fn exited(error: &std::io::Error) -> bool {
 }
 
 pub fn birth(pid: u32) -> Option<u64> {
-    process_state(pid).map(|state| state.0)
+    process_state(pid).map(|state| state.birth)
 }
 
-fn process_state(pid: u32) -> Option<(u64, char)> {
-    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+struct ProcessState {
+    birth: u64,
+    status: char,
+    parent: u32,
+}
+
+fn process_state(pid: u32) -> Option<ProcessState> {
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if exited(&error) => return None,
         Err(error) => panic!("Cannot inspect process {pid}: {error}"),
     };
-    // comm can contain spaces and ')'; fields after the final ')' start at3.
-    let mut fields = stat
-        .rsplit_once(')')
-        .expect("Kernel process comm")
-        .1
-        .split_whitespace();
-    let state = fields.next().unwrap().chars().next().unwrap();
-    let ticks = fields
-        .nth(18)
+    // comm can contain spaces, ')' and non-UTF-8 bytes. Numeric fields and
+    // the state letter begin after the final ')' at field 3.
+    let tail = stat.rsplit(|&b| b == b')').next().unwrap();
+    let mut fields = std::str::from_utf8(tail).unwrap().split_whitespace();
+    let status = fields.next().unwrap().chars().next().unwrap();
+    let parent = fields.next().unwrap().parse().expect("Kernel parent PID");
+    let birth = fields
+        .nth(17) // field 22
         .unwrap()
         .parse()
         .expect("Kernel process birth ticks");
-    Some((ticks, state))
+    Some(ProcessState {
+        birth,
+        status,
+        parent,
+    })
 }
 
-fn process_tree(root: u32) -> Vec<u32> {
-    let mut pending = VecDeque::from([root]);
-    let mut processes = BTreeSet::new();
-    while let Some(pid) = pending.pop_front() {
-        if !processes.insert(pid) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeSource {
+    TaskChildren,
+    ParentIds,
+}
+
+impl TreeSource {
+    pub fn detect() -> Self {
+        // Probe a live thread. ENOENT on a measured thread is ambiguous
+        // because it can also mean the thread exited between reads.
+        if std::path::Path::new("/proc/thread-self/children")
+            .try_exists()
+            .expect("Cannot check kernel support for per-thread children")
+        {
+            Self::TaskChildren
+        } else {
+            Self::ParentIds
+        }
+    }
+}
+
+// Kernels without CONFIG_PROC_CHILDREN still expose the parent process ID
+// for each thread group. Index only PID relationships and birth ticks here.
+// Memory accounting below stays confined to descendants of the measured root.
+fn parent_index() -> BTreeMap<u32, Vec<(u32, u64)>> {
+    let mut index = BTreeMap::<_, Vec<_>>::new();
+    for (n, entry) in fs::read_dir("/proc").unwrap().enumerate() {
+        assert!(n < MAX_PROC_ENTRIES, "Too many /proc entries to sample");
+        let name = entry.unwrap().file_name();
+        if let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok())
+            && let Some(state) = process_state(pid)
+        {
+            index
+                .entry(state.parent)
+                .or_default()
+                .push((pid, state.birth));
+        }
+    }
+    index
+}
+
+fn process_tree(root: u32, source: TreeSource) -> BTreeMap<u32, Option<u64>> {
+    let parents = (source == TreeSource::ParentIds).then(parent_index);
+    let mut pending = VecDeque::from([(root, None)]);
+    let mut processes = BTreeMap::new();
+    while let Some((pid, birth)) = pending.pop_front() {
+        if processes.insert(pid, birth).is_some() {
             continue;
         }
         assert!(
             processes.len() <= MAX_PROCESSES,
             "Unexpected process count in measured tree"
         );
+        if let Some(index) = &parents {
+            if let Some(children) = index.get(&pid) {
+                pending.extend(children.iter().map(|&(child, start)| (child, Some(start))));
+            }
+            continue;
+        }
         let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
             Ok(tasks) => tasks,
             Err(error) if exited(&error) => continue,
@@ -99,11 +159,11 @@ fn process_tree(root: u32) -> Vec<u32> {
                 Err(error) => panic!("Cannot enumerate measured children: {error}"),
             };
             for child in children.split_whitespace() {
-                pending.push_back(child.parse().expect("Kernel child PID"));
+                pending.push_back((child.parse().expect("Kernel child PID"), None));
             }
         }
     }
-    processes.into_iter().collect()
+    processes
 }
 
 fn kib(text: &str, key: &str) -> u64 {
@@ -123,6 +183,7 @@ impl Sampler {
     pub fn new(root: u32) -> Self {
         Self {
             root,
+            source: TreeSource::detect(),
             last: Instant::now(),
             samples: 0,
             peak_rss_kib: 0,
@@ -142,14 +203,18 @@ impl Sampler {
             self.max_gap = self.max_gap.max(started - self.last);
         }
         let mut memory = Memory::default();
-        for pid in process_tree(self.root) {
-            let Some((start, state)) = process_state(pid) else {
+        for (pid, indexed_birth) in process_tree(self.root, self.source) {
+            let Some(state) = process_state(pid) else {
                 continue;
             };
+            let start = state.birth;
+            if indexed_birth.is_some_and(|previous| previous != start) {
+                continue;
+            }
             if pid != self.root {
                 self.children.insert(pid, start);
             }
-            if matches!(state, 'Z' | 'X') {
+            if matches!(state.status, 'Z' | 'X') {
                 continue;
             }
             let maps = match fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
@@ -160,7 +225,7 @@ impl Sampler {
                 Err(error)
                     if exited(&error)
                         || process_state(pid)
-                            .is_none_or(|(_, state)| matches!(state, 'Z' | 'X')) =>
+                            .is_none_or(|state| matches!(state.status, 'Z' | 'X')) =>
                 {
                     continue;
                 }

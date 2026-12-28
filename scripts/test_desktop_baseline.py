@@ -1,0 +1,397 @@
+"""Exercise desktop trace attribution, evidence checks and the offline CLI."""
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name("benchmark-desktop.py")
+spec = importlib.util.spec_from_file_location("desktop", SCRIPT)
+desktop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop)
+resources = desktop.resources
+
+
+def report():
+    doc = {
+        "document_type": "linux_desktop_baseline", "schema_version": 1, "repeats": 3,
+        "platform": "x86_64", "kernel": "6.18", "cpu_model": "CPU", "logical_cpus_available": 4,
+        "gcc": "gcc 14", "rustc": "rustc 1.98.1", "engine_fingerprint": "engine",
+        "worktree_dirty": False, "git_commit": "1" * 40, "executable_sha256": "a" * 64,
+        "harness_sha256": "b" * 64, "build_flags_sha256": "c" * 64,
+        "display": {"renderer": "renderer", "version": "GL", "width": 1440, "height": 920, "scale": 1},
+        "inputs": {}, "runs": [],
+    }
+    for index, case in enumerate(("sample", "expanded")):
+        doc["inputs"][case] = {
+            "input_sha256": str(index) * 64, "input_bytes": 20000 + index * 2100000,
+            "branch": 1234, "marker": 5678,
+        }
+    for repeat in range(1, 4):
+        for name in ("sample", "expanded"):
+            doc["runs"].append({
+                "fixture": name, "repeat": repeat,
+                "startup_ms": 150, "listing_ms": 350, "first_code_ms": 410, "text_ms": 30,
+                "memory_ms": 45, "save_ms": 55, "reopen_ms": 300, "project_bytes": 3200000,
+                "initial_open_ms": 100, "reopen_open_ms": 210, "analysis_ms": 130,
+                "cached_ms": 14, "cached_adoption_ms": 0.007,
+                "reopen_before_open_ms": 60, "reopen_after_open_ms": 30,
+                "frames_us": [[15000, 3000] for _ in range(60)], "analysis_frames": 9,
+                "evidence": {
+                    "functions": 16 if name == "sample" else 1040,
+                    "analysis_sha256": "f" * 64, "main_sha256": "d" * 64, "analysis_partial": True,
+                    "selected": 1238, "function": 1234, "memory_hits": [[5679, 6], [5686, 6]],
+                    "memory_bytes": 2200000 if name == "expanded" else 3000, "name_bytes": 1000,
+                },
+            })
+    return doc
+
+
+def records():
+    rows = []
+
+    def emit(phase, value=1, elapsed=0):
+        rows.append({"phase": phase, "pid": 17, "request": 1, "start_us": 1000 * len(rows),
+                     "elapsed_us": elapsed, "value": value, "panicking": False, "dropped": 0})
+
+    emit("trace_started")
+    emit("desktop_first", 1_200_000_000)
+    emit("worker_start")
+    emit("open")
+    emit("gui_reply_adoption", elapsed=500)
+    emit("desktop_listing")
+    emit("desktop_code")
+    emit("desktop_cached_begin", 1234)
+    emit("function_result_lookup", 2)
+    emit("function_result_lookup_adoption", elapsed=7)
+    emit("desktop_cached_end", 1234)
+    emit("desktop_active", 90)
+    emit("desktop_analyzing", 0)
+    for frame in range(1, 61):
+        if frame == 1:
+            emit("strings")
+            emit("discovery_action_begin")
+        if frame == 8:
+            emit("discovery_action_adopted")
+        emit("gui_frame_cpu", elapsed=230)
+        emit("gui_frame_cpu", elapsed=350)
+        emit("desktop_active", frame + 90)
+        if frame < 8:
+            emit("desktop_analyzing", frame)
+    emit("desktop_text_begin")
+    emit("desktop_text_end")
+    emit("desktop_memory_begin")
+    emit("desktop_memory_end", 2)
+    emit("desktop_save_begin")
+    emit("desktop_save_end")
+    emit("desktop_project_bytes", 102400)
+    emit("desktop_reopen_begin")
+    emit("worker_start")
+    emit("open")
+    emit("gui_reply_adoption", elapsed=300)
+    emit("desktop_reopen_end")
+    emit("desktop_verified")
+    emit("trace_health", len(rows))
+    return rows
+
+
+class DesktopTraceTests(unittest.TestCase):
+    def measure(self, rows):
+        return desktop.measure_trace(rows, 17, 1_000_000_000, 2_000_000_000)
+
+    def test_clock_anchor_multiple_passes_and_analysis_overlap(self):
+        row = self.measure(records())
+        self.assertEqual((row["startup_ms"], row["listing_ms"], row["first_code_ms"]), (200, 204, 205))
+        self.assertEqual(row["analysis_frames"], 8)
+        self.assertEqual((row["cached_ms"], row["cached_adoption_ms"]), (3, 0.007))
+        self.assertEqual(row["frames_us"], [[6000, 580]] + [[4000, 580]] * 6
+                         + [[5000, 580]] + [[3000, 580]] * 52)
+        self.assertEqual(row["analysis_ms"], 32)
+        self.assertEqual(row["reopen_ms"], 4)
+        self.assertEqual(row["initial_open_ms"], 1.5)
+        self.assertEqual(row["reopen_open_ms"], 1.3)
+        self.assertEqual(row["reopen_before_open_ms"], 2)
+        self.assertEqual(row["reopen_after_open_ms"], 0.7)
+        self.assertEqual(row["project_bytes"], 102400)
+
+    def test_missing_duplicate_disordered_or_unhealthy_trace_fails(self):
+        for phase, key, bad in [
+            ("desktop_first", "value", 99), ("desktop_code", "start_us", 1),
+            ("desktop_active", "value", 199), ("desktop_analyzing", "value", 3),
+            ("desktop_cached_end", "value", 5555), ("function_result_lookup", "value", 1),
+            ("function_result_lookup_adoption", "elapsed_us", 9999),
+            ("discovery_action_adopted", "phase", "discovery_action_interrupted"),
+            ("discovery_action_adopted", "value", 2),
+            ("desktop_save_end", "phase", "desktop_save_begin"), ("desktop_verified", "phase", "other"),
+            ("desktop_memory_end", "value", 1), ("desktop_text_end", "value", 0),
+            ("worker_start", "phase", "other"), ("open", "request", 2),
+            ("gui_reply_adoption", "elapsed_us", 3000),
+            ("gui_frame_cpu", "pid", 18), ("desktop_save_end", "panicking", True),
+            ("trace_health", "value", 0), ("trace_health", "dropped", 1),
+        ]:
+            rows = records()
+            next(r for r in rows if r["phase"] == phase)[key] = bad
+            with self.subTest(phase=phase, key=key), self.assertRaises(ValueError):
+                self.measure(rows)
+        with self.assertRaises(ValueError):
+            self.measure(records()[:-1])
+
+    def test_reopen_requires_one_new_open_and_no_recomputation(self):
+        for phase in ("graph", "decompile", "prepare_decompile", "open"):
+            rows = records()
+            index = next(i for i, r in enumerate(rows) if r["phase"] == "desktop_reopen_end")
+            rows.insert(index, dict(rows[index - 1], phase=phase))
+            rows[-1]["value"] += 1
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                self.measure(rows)
+
+    def test_cache_hit_must_not_send_new_graph_or_decompilation_requests(self):
+        for phase in ("graph", "decompile", "prepare_decompile"):
+            rows = records()
+            index = next(i for i, r in enumerate(rows) if r["phase"] == "desktop_cached_end")
+            rows.insert(index, dict(rows[index - 1], phase=phase))
+            rows[-1]["value"] += 1
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                self.measure(rows)
+
+    def test_nearest_rank_frame_tail_and_invalid_samples(self):
+        samples = [[10000, 1000]] * 56 + [[30000, 2000]] * 4
+        self.assertEqual(desktop.frame_metrics(samples),
+                         {"frame_ui_p95_ms": 2, "frame_interval_p95_ms": 30})
+        for bad in (samples[:-1], samples + [[4, 1]], [[5, 6]] * 60, [[True, 1]] * 60, [[0, 0]] * 60):
+            with self.assertRaises(ValueError):
+                desktop.frame_metrics(bad)
+
+
+class DesktopResourceTests(unittest.TestCase):
+    def test_process_names_and_reaped_child_cpu(self):
+        # The last ')' ends comm even with whitespace or non-UTF-8 bytes.
+        fields = [b"S", b"17"] + [b"0"] * 9 + [b"10", b"3", b"8", b"1"] + [b"0"] * 4 + [b"400"]
+        with patch.object(Path, "read_bytes", return_value=b"23 (x) \xff (y)) " + b" ".join(fields)):
+            self.assertEqual(resources.stat(23), (17, 400, 22))
+        with patch.object(Path, "read_bytes", return_value=b"23 (gone) Z 1"):
+            self.assertIsNone(resources.stat(23))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc sampling")
+    def test_samples_include_live_descendants_and_stop_at_root(self):
+        script = ("import subprocess, sys\n"
+                  "with subprocess.Popen([sys.executable, '-I', '-B', '-c', 'input()'],"
+                  " stdin=subprocess.PIPE) as p:\n"
+                  " print(p.pid, flush=True)\n"
+                  " sys.stdin.readline()\n"
+                  " p.communicate(b'\\n', timeout=5)")
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", script], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            try:
+                descendant = int(child.stdout.readline())
+                data = resources.sample(child.pid, "active")
+                self.assertEqual({pid for pid, birth in data.ticks}, {child.pid, descendant})
+                self.assertGreater(data.pss, 0)
+                self.assertGreaterEqual(data.rss, data.pss)
+            finally:
+                child.communicate(b"\n", timeout=10)
+        self.assertEqual(child.returncode, 0)
+
+    def test_idle_must_be_between_verification_and_close_with_same_worker(self):
+        # The first event's wall-clock anchor is 1 s after trace origin.
+        events = [{"phase": "desktop_first", "value": 2 * 10**9, "start_us": 10**6},
+                  {"phase": "desktop_verified", "start_us": 2 * 10**6},
+                  {"phase": "resource_idle_end", "start_us": 9 * 10**6},
+                  {"phase": "resource_closed", "start_us": 9_100_000}]
+
+        def snap(phase, ms, ticks):
+            return resources.Sample(phase, ms * 10**6, (ms + 5) * 10**6, ticks, 13000, 2000 * len(ticks))
+
+        opened = {(17, 10): 230, (21, 12): 120}
+        samples = [snap("active", 2200, opened), snap("active", 2400, opened),
+                   snap("start", 4010, opened), snap("end", 9020, {(17, 10): 231, (21, 12): 122}),
+                   snap("closing", 10680, {(17, 10): 239})]
+        samples[0] = samples[0]._replace(ticks={**opened, (30, 13): 1}, rss=18000, pss=3500)
+        data = resources.summarize(samples, events, 17)
+        self.assertEqual((data["idle_ticks"], data["idle_ns"]), (3, 5_010_000_000))
+        self.assertEqual((data["loaded_pss_kib"], data["closed_pss_kib"]), (4000, 2000))
+        self.assertEqual((data["processes_at_peak_rss"], data["peak_rss_kib"], data["pss_at_peak_rss_kib"]),
+                         (3, 18000, 3500))
+        self.assertEqual((data["processes_at_peak_pss"], data["peak_pss_kib"], data["rss_at_peak_pss_kib"]),
+                         (2, 4000, 13000))
+        self.assertAlmostEqual(desktop.resource_metrics(data, {"ticks_per_second": 100})["idle_cpu_percent"],
+                               3 / 5.01)
+        for index, change in [
+                (2, snap("start", 3200, opened)), (3, snap("end", 10200, opened)),
+                (3, snap("end", 9010, opened)), (3, snap("end", 9020, {(17, 10): 236, (21, 99): 123})),
+                (3, snap("end", 9020, {(17, 10): 229, (21, 12): 122})),
+                (4, snap("closing", 10680, opened)), (4, snap("closing", 10300, {(17, 10): 239}))]:
+            modified = samples.copy()
+            modified[index] = change
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                resources.summarize(modified, events, 17)
+
+
+class DesktopComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.base = report()
+        self.new = copy.deepcopy(self.base)
+        self.new.update(git_commit="2" * 40, executable_sha256="e" * 64)
+
+    def compare(self, expected, output="json", raw=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"report{i}.json" for i in range(2)]
+            contents = [json.dumps(self.base).encode(), raw if raw is not None else json.dumps(self.new).encode()]
+            for path, data in zip(paths, contents):
+                path.write_bytes(data)
+            run = subprocess.run([sys.executable, "-I", "-B", SCRIPT, "--compare", *paths, "--format", output],
+                                 capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(run.returncode, expected, run.stderr or run.stdout)
+            self.assertNotIn("Traceback", run.stderr)
+            for path, data in zip(paths, contents):
+                self.assertEqual(path.read_bytes(), data)
+            if expected == 2:
+                self.assertFalse(run.stdout)
+                self.assertIn("Cannot benchmark", run.stderr)
+                return run.stderr
+            self.assertFalse(run.stderr)
+            return json.loads(run.stdout) if output == "json" else run.stdout
+
+    def test_stable_slow_baseline_passes_but_misses_target(self):
+        case = self.compare(0)["fixtures"]["sample"]
+        self.assertTrue(case["analysis_partial"])
+        self.assertFalse(case["metrics"]["listing_ms"]["meets_target"])
+        self.assertTrue(case["metrics"]["startup_ms"]["meets_target"])
+        self.assertEqual(case["analysis_frames"], 27)
+        self.assertIn("above target", self.compare(0, "table"))
+
+    def add_resources(self, doc):
+        doc["sampler"] = {"period_ms": 50, "ticks_per_second": 100}
+        for row in doc["runs"]:
+            row["resources"] = {"peak_rss_kib": 99000, "peak_pss_kib": 84000, "loaded_pss_kib": 80000,
+                                "closed_pss_kib": 40000, "samples": 35, "active_samples": 19,
+                                "idle_processes": 3, "idle_ticks": 0, "idle_ns": 5_000_000_000,
+                                "collection_ns": 350_000_000}
+
+    def test_resource_mode_isolates_timing_and_gates_cpu_and_memory(self):
+        self.add_resources(self.base)
+        self.assertIn("incompatible sampler", self.compare(2))
+        self.add_resources(self.new)
+        for row in self.new["runs"]:
+            row["text_ms"] *= 10
+        case = self.compare(0)["fixtures"]["sample"]
+        self.assertTrue(case["metrics"]["idle_cpu_percent"]["meets_target"])
+        self.assertNotIn("text_ms", case["metrics"])
+        self.assertEqual(case["median_sample_ms"], 10)
+        for row in self.new["runs"][::2]:
+            row["resources"].update(idle_ticks=6, loaded_pss_kib=110000, closed_pss_kib=50000,
+                                    peak_pss_kib=120000, peak_rss_kib=135000)
+        case = self.compare(1)["fixtures"]["sample"]
+        self.assertTrue(all(m["regression"] for m in case["metrics"].values()))
+        self.assertIsNone(case["metrics"]["idle_cpu_percent"]["change_percent"])
+        self.assertFalse(case["metrics"]["idle_cpu_percent"]["meets_target"])
+        self.assertIn("process-tree sample", self.compare(1, "table"))
+
+    def test_resource_samples_must_be_complete(self):
+        self.add_resources(self.base)
+        for key, bad in (("peak_pss_kib", 70000), ("idle_ticks", -1), ("idle_ns", 4000000000),
+                         ("idle_processes", 1), ("closed_pss_kib", 0), ("active_samples", 0)):
+            self.new = copy.deepcopy(self.base)
+            self.new["runs"][0]["resources"][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
+        self.new = copy.deepcopy(self.base)
+        self.new["sampler"]["ticks_per_second"] = 250
+        self.assertIn("incompatible sampler", self.compare(2))
+        self.new["runs"][0].pop("resources")
+        self.assertIn("mode mismatch", self.compare(2))
+
+    def test_memory_peak_groups_are_diagnostic_and_keep_contemporaneous_values(self):
+        self.add_resources(self.base)
+        self.base["sampler"]["peak_details"] = True
+        for row in self.base["runs"]:
+            row["resources"].update(processes_at_peak_rss=3, pss_at_peak_rss_kib=73000,
+                                    processes_at_peak_pss=3, rss_at_peak_pss_kib=97000)
+        self.new = copy.deepcopy(self.base)
+        self.new["runs"][0]["resources"].update(
+            processes_at_peak_rss=4, peak_rss_kib=148000, pss_at_peak_rss_kib=76000)
+        result = self.compare(0)["fixtures"]["sample"]
+        self.assertEqual(result["baseline_rss_groups"],
+                         [{"processes": 3, "runs": 3, "rss_kib": 99000, "pss_kib": 73000}])
+        self.assertEqual(result["candidate_rss_groups"], [
+            {"processes": 3, "runs": 2, "rss_kib": 99000, "pss_kib": 73000},
+            {"processes": 4, "runs": 1, "rss_kib": 148000, "pss_kib": 76000}])
+        self.assertIn("processes at peak RSS 4", self.compare(0, "table"))
+        for key, bad in (("processes_at_peak_rss", 0), ("pss_at_peak_rss_kib", 91000),
+                         ("rss_at_peak_pss_kib", 10000), ("processes_at_peak_pss", 99)):
+            self.new = copy.deepcopy(self.base)
+            self.new["runs"][0]["resources"][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
+
+    def test_sustained_startup_search_project_and_frame_regressions(self):
+        for row in self.new["runs"][1::2]:
+            row.update(startup_ms=250, listing_ms=600, first_code_ms=700, text_ms=80, memory_ms=75,
+                       cached_ms=22,
+                       save_ms=150, reopen_ms=400, project_bytes=4000000,
+                       initial_open_ms=160, reopen_open_ms=310, analysis_ms=250, analysis_frames=17)
+            row["frames_us"][-5:] = [[33000, 8500]] * 5
+        result = self.compare(1)
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(all(m["regression"] for m in result["fixtures"]["expanded"]["metrics"].values()))
+        self.assertFalse(any(m["regression"] for m in result["fixtures"]["sample"]["metrics"].values()))
+        self.assertEqual(result["fixtures"]["expanded"]["over_budget"], 15)
+
+    def test_noise_and_output_changes_are_distinct(self):
+        for row, duration in zip(self.new["runs"][::2], (110, 125, 15)):
+            row["text_ms"] = duration
+        self.assertTrue(self.compare(0)["fixtures"]["sample"]["metrics"]["text_ms"]["noisy_increase"])
+        self.new["runs"][2]["evidence"]["analysis_sha256"] = "5" * 64
+        self.assertEqual(self.compare(1)["fixtures"]["sample"]["output_changes"], [2])
+        self.base["runs"][2]["evidence"]["analysis_partial"] = False
+        self.assertIn("unstable reference", self.compare(2))
+
+    def test_mismatched_renderer_inputs_and_environment_are_incomparable(self):
+        for key, value in (("display", dict(self.base["display"], renderer="other")),
+                           ("gcc", "different"), ("harness_sha256", "6" * 64),
+                           ("build_flags_sha256", "9" * 64), ("kernel", "different")):
+            self.new = report()
+            self.new[key] = value
+            with self.subTest(key=key):
+                self.assertIn("incompatible", self.compare(2))
+        self.new = report()
+        self.new["inputs"]["sample"]["input_sha256"] = "4" * 64
+        self.assertIn("incompatible inputs", self.compare(2))
+
+    def test_incomplete_results_or_shortcuts_cannot_pass(self):
+        for key, bad in (("repeat", True), ("fixture", "expanded"), ("frames_us", []),
+                         ("startup_ms", -1), ("reopen_ms", 0), ("first_code_ms", 10),
+                         ("reopen_open_ms", 600), ("initial_open_ms", 360),
+                         ("analysis_frames", 0), ("analysis_frames", 3), ("project_bytes", "50"),
+                         ("cached_adoption_ms", 15), ("memory_ms", 100000)):
+            self.new = report()
+            self.new["runs"][0][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
+        for key, bad in (("memory_hits", [[5679, 6]]), ("memory_bytes", 1024),
+                         ("function", 6000), ("analysis_sha256", "bad")):
+            self.new = report()
+            self.new["runs"][1]["evidence"][key] = bad
+            with self.subTest(key=key):
+                self.compare(2)
+        self.new = report()
+        self.new["runs"].pop()
+        self.compare(2)
+
+    def test_corrupt_or_wrong_report_is_rejected(self):
+        for bad in [b"{}", b"[]", b'{"k": 1, "k": 2}', b'{"k":NaN}', b"[" * 2000,
+                    b" " * (4 * 1024 * 1024 + 1)]:
+            self.compare(2, raw=bad)
+        self.new["repeats"] = 1
+        self.new["runs"] = self.new["runs"][:2]
+        self.compare(2)
+
+
+if __name__ == "__main__":
+    unittest.main()
