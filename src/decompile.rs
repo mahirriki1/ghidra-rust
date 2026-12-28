@@ -1,10 +1,12 @@
 //! Capture machine locations from the engine's semantic print marks.
 //!
-//! An action decorator reads analyzed p-code immediately before printing. The
+//! An action decorator refines proven call effects before SSA construction
+//! and reads analyzed p-code immediately before printing. The
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
 mod globals;
+mod preserved;
 #[cfg(target_os = "linux")]
 mod probe_process;
 mod typed;
@@ -118,7 +120,12 @@ impl Action for CaptureAction {
     }
     fn perform(&mut self, data: &mut Funcdata, architecture: &mut Architecture) -> Result<i32> {
         let engine = crate::performance::span("engine_action");
-        let result = self.inner_mut().perform(data, architecture)?;
+        let mut analysis = preserved::Analysis::new(
+            self.inner.as_deref_mut().expect("Installed action"),
+            &self.executable,
+            &self.abi,
+        );
+        let result = analysis.perform(data, architecture)?;
         engine.finish(0);
         let _capture = crate::performance::span("semantic_capture");
         let mut capture = self
@@ -153,7 +160,7 @@ impl Action for CaptureAction {
             types.apply(
                 data,
                 architecture,
-                self.inner.as_deref_mut().expect("Installed action"),
+                &mut analysis,
                 &mut locals,
                 &mut capture.type_locks,
                 &self.signature_context,

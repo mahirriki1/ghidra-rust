@@ -2122,12 +2122,17 @@ impl DesktopApp {
     }
 
     /// Sends `queued` now, or defers it with its intent while the program
-    /// context is still being prepared or replayed. A recovery also waits
-    /// for an inventory replay to be acknowledged.
+    /// context is still being prepared or replayed. A restored graph can
+    /// need fresh pseudocode even without signatures or types to replay.
+    /// The worker needs the saved callee names before it renders the caller.
     fn schedule_action(&mut self, queued: Queued) {
         if self.signature_replay.is_some()
             || self.results.preparing()
-            || matches!(queued.intent, ScheduledAction::Recover(_)) && self.discovery_sync.is_some()
+            || matches!(queued.request, Request::Decompile { .. })
+                && self
+                    .discovery_sync
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty())
         {
             if self.queue.len() < HISTORY_LIMIT {
                 self.queue.push_back(queued);
@@ -20765,7 +20770,7 @@ mod tests {
                 .unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             body["engine"] = crate::project::ENGINE_FINGERPRINT
-                .replace("-macho-sections-v1", "")
+                .replace("-macho-sections-v1-preserved-rax-v1", "")
                 .into();
             db.execute(
                 "UPDATE project_data SET value=?1 WHERE key='body'",
@@ -20866,6 +20871,11 @@ mod tests {
         let settle = |app: &mut DesktopApp| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
+                // The displayed decompilation settles after its baseline frame.
+                context
+                    .run_ui(egui::RawInput::default(), |_| {})
+                    .textures_delta
+                    .clear();
                 app.poll_graph_preparation(&context);
                 app.poll_worker(&context);
                 if app.linkage.status() == Status::Ready
@@ -20874,6 +20884,8 @@ mod tests {
                     && app.queue.is_empty()
                     && !app.results.preparing()
                     && app.deferred_restore.is_none()
+                    && app.preparing_baseline.is_none()
+                    && app.upgrade.is_none()
                     && !app.graph_preparation.awaits(|_| true)
                 {
                     break;
@@ -20969,6 +20981,37 @@ mod tests {
             settle(app);
         };
         let code_entry = app.view().unwrap().address;
+        #[cfg(target_os = "linux")]
+        {
+            // An x64 project whose old pseudocode has been discarded still
+            // has a saved graph. Recomputing its caller needs the callee's
+            // analyst label, even without a type or signature to replay.
+            let mut renamed = ProjectData::load(&project_path).unwrap().data;
+            let callee = renamed
+                .info
+                .functions
+                .iter()
+                .find(|function| function.name == "branch_loop")
+                .unwrap()
+                .address;
+            renamed.info.source_identity = app.info.as_ref().unwrap().source_identity;
+            renamed.session.annotations.entry(callee).or_default().label = "analyst_loop".into();
+            renamed.decompiled = None;
+            renamed.mappings.clear();
+            renamed.semantics = Default::default();
+            let path = directory.path().join("renamed-callee.grproj");
+            renamed
+                .save(&path, app.binary_protection.as_ref().unwrap(), true)
+                .unwrap();
+            reopen(&mut app, path);
+            assert!(
+                app.decompiled().contains("analyst_loop("),
+                "{} at {:?}: {}",
+                app.status,
+                app.view().map(|view| view.address),
+                app.decompiled()
+            );
+        }
         let paths = [project_path, legacy_path, entry_path];
         for (path, expected_pc) in paths.iter().cloned().zip([code_pc, code_pc, opening_pc]) {
             reopen(&mut app, path);

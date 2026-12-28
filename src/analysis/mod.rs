@@ -4265,7 +4265,9 @@ pub(crate) mod tests {
                 .insert(
                     name.clone(),
                     Box::new(Failure {
-                        base: ActionBase::new(0, "injected", "base"),
+                        // Exercise the x64 call-effect hook's breakpoint
+                        // restoration on both an analysis error and a panic.
+                        base: ActionBase::new(0, "fullloop", "base"),
                         panic,
                     }),
                 )
@@ -4280,7 +4282,8 @@ pub(crate) mod tests {
                 .actionmap
                 .insert(name, original)
                 .unwrap();
-            assert_eq!(returned.base().name, "injected");
+            assert_eq!(returned.base().name, "fullloop");
+            assert_eq!(returned.base().breakpoint, 0);
             let rendered =
                 crate::decompile::render(&mut loaded.program, 0x1000, &loaded.info.sections)
                     .unwrap();

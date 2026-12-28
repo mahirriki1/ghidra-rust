@@ -38,7 +38,8 @@ const VERSION: i64 = ASSIGNMENTS_VERSION;
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = 128 * 1024 * 1024;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -247,14 +248,7 @@ pub struct LoadedProject {
 impl LoadedProject {
     pub fn accept_debug(&mut self, state: &str) {
         if self.data.debug_state != state {
-            self.data.decompiled = None;
-            self.data.mappings.clear();
-            self.data.semantics = Default::default();
-            for result in &mut self.data.function_results {
-                result.decompiled = None;
-                result.mappings.clear();
-                result.semantics = Default::default();
-            }
+            self.data.clear_decompiled_results();
             self.data.debug_state = state.into();
         }
     }
@@ -366,12 +360,12 @@ impl ProjectData {
             next.store()
                 .validate_assignments(&self.info.architecture, &self.info.sections)?;
             self.types = next;
-            self.clear_type_dependent_results();
+            self.clear_decompiled_results();
         }
         Ok(result)
     }
 
-    fn clear_type_dependent_results(&mut self) {
+    fn clear_decompiled_results(&mut self) {
         self.decompiled = None;
         self.mappings.clear();
         self.semantics = Default::default();
@@ -661,12 +655,13 @@ impl ProjectData {
         } else {
             crate::signatures::state_digest(&session.signatures)
         };
-        // The narrowly scoped pre-Mach-O exception predates typed renders.
-        // An old engine cannot have generated a cache with applied types.
-        let engine_compatible = body.engine == ENGINE_FINGERPRINT
+        // The previous engine differs only in x86-64 call effects. The
+        // earlier pre-Mach-O exception still excludes projects with applied types.
+        let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
+        let engine_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
         let compatible =
             version >= 4
                 && engine_compatible
@@ -710,6 +705,11 @@ impl ProjectData {
             data.crypto_truncated = false;
         }
         data.validate()?;
+        // Keep validated graphs, inventory and analyst edits. Only cached
+        // renders and their marks may still contain a spurious call output.
+        if compatible && previous_engine && data.info.architecture == "x86-64" {
+            data.clear_decompiled_results();
+        }
         // A different engine or discovery format discards only saved discovery.
         if let Some(discovery) = discovery
             && compatible
@@ -1998,6 +1998,21 @@ mod tests {
         }
         let db = Connection::open(&path).unwrap();
         rewrite_json(&db, "body", |value| {
+            value["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
+        });
+        drop(db);
+        let loaded = ProjectData::load(&path).unwrap();
+        assert!(loaded.cache_compatible && loaded.data.view.is_some());
+        assert!(
+            loaded.data.decompiled.is_none()
+                && loaded.data.function_results[0].decompiled.is_none()
+        );
+        assert_eq!(
+            loaded.data.types.assignment_digest(),
+            data.types.assignment_digest()
+        );
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |value| {
             value["engine"] = LEGACY_ENGINE_FINGERPRINT.into()
         });
         drop(db);
@@ -3257,34 +3272,58 @@ mod tests {
     }
 
     #[test]
-    fn legacy_engine_exception_is_pinned_to_the_reviewed_macho_only_bump() {
-        // A later engine bump MUST revisit/remove this narrowly scoped exception.
+    fn cache_exceptions_are_pinned_to_the_reviewed_engine_versions() {
+        // Revisit both exceptions on the next engine change.
         assert_eq!(
             ENGINE_FINGERPRINT,
-            "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27"
+            "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27"
         );
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
+            ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
+            PREVIOUS_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            PREVIOUS_ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
             LEGACY_ENGINE_FINGERPRINT
         );
     }
 
     #[test]
-    fn previous_engine_fingerprint_keeps_elf_and_pe_caches() {
+    fn previous_engines_keep_graphs_and_only_refresh_x64_decompilation() {
         let directory = tempfile::tempdir().unwrap();
-        for format in ["ELF", "PE"] {
+        let path = directory.path().join("previous.grproj");
+        for (format, architecture) in [
+            ("ELF", "x86-64"),
+            ("PE", "x86-64"),
+            ("ELF", "x86"),
+            ("PE", "x86"),
+        ] {
             let (mut data, protection) = sample(directory.path());
             data.info.format = format.into();
-            let path = directory.path().join("previous.grproj");
+            data.info.architecture = architecture.into();
+            data.function_results.push(additional_function());
+            data.discovery = Some(Arc::new(discovered(&data)));
             data.save(&path, &protection, true).unwrap();
-            let db = Connection::open(&path).unwrap();
-            rewrite_json(&db, "body", |body| {
-                body["engine"] = LEGACY_ENGINE_FINGERPRINT.into()
-            });
-            drop(db);
-            let loaded = ProjectData::load(&path).unwrap();
-            assert!(loaded.cache_compatible);
-            assert!(loaded.data.view.is_some() && loaded.data.decompiled.is_some());
+            for engine in [PREVIOUS_ENGINE_FINGERPRINT, LEGACY_ENGINE_FINGERPRINT] {
+                let db = Connection::open(&path).unwrap();
+                rewrite_json(&db, "body", |body| body["engine"] = engine.into());
+                drop(db);
+                let loaded = ProjectData::load(&path).unwrap();
+                assert!(loaded.cache_compatible);
+                assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+                assert_eq!(
+                    loaded.data.session.annotations[&0x1000].comment,
+                    "saved note"
+                );
+                assert_eq!(loaded.data.selected_address, Some(0x1000));
+                let other = &loaded.data.function_results[0];
+                assert_eq!(other.view.address, 0x1008);
+                let refresh = architecture == "x86-64";
+                assert_eq!(loaded.data.decompiled.is_none(), refresh);
+                assert_eq!(loaded.data.mappings.is_empty(), refresh);
+                assert_eq!(other.decompiled.is_none(), refresh);
+                assert_eq!(other.mappings.is_empty(), refresh);
+            }
         }
     }
 

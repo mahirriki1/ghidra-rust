@@ -9,7 +9,6 @@ use crate::{
     type_store::{Abi, TypeStore},
 };
 use ghidra_decompiler::{
-    action::Action,
     address::Address,
     architecture::Architecture,
     database::{Database, ScopeId, Symbol, SymbolId},
@@ -216,7 +215,7 @@ impl AppliedTypes {
         &self,
         data: &mut Funcdata,
         arch: &mut Architecture,
-        action: &mut dyn Action,
+        analysis: &mut super::preserved::Analysis<'_>,
         locals: &mut Locals,
         saved: &mut LocalLocks,
         signature_context: &str,
@@ -298,8 +297,7 @@ impl AppliedTypes {
             // Only the second pass can supply marks to the printer.
             locals.global_members.clear();
             arch.clear_analysis(data);
-            action.reset(data, arch);
-            action.perform(data, arch)?;
+            analysis.repeat(data, arch)?;
             let typed =
                 crate::local_symbols::capture(data, arch, signature_context, signature_owned)?;
             let reference = std::mem::replace(locals, typed);

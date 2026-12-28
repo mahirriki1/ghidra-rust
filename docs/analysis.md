@@ -199,6 +199,28 @@ inactive, unpinned entries first. If a pinned result prevents admission,
 the current view can still display uncached. Worker allocations, image copies,
 temporary preparation, and uncached results also contribute to memory use.
 
+### Values kept across direct calls
+
+On x86-64 a compiler can load a return value into EAX before calling a
+small helper. For example, a helper might update a status flag through a
+pointer while leaving EAX untouched. When the caller returns that value,
+the decompiler can now show the original constant and keep the helper call
+as a separate, navigable operation.
+
+The worker checks the direct call target against the instruction bytes.
+It looks for a full RAX definition in the same basic block, then checks
+every path through the helper for writes to RAX or any part of it,
+including AL and AH. It accepts simple forward conditional branches and
+ordinary returns. An explicit non-void return type takes precedence.
+Indirect calls, nested calls, loops, unrecognized effects and incomplete
+code keep the usual calling convention. The analysis assumes the original
+code bytes remain in place at runtime.
+
+Each pass considers at most 128 calls, 64 preceding p-code operations per
+call and 64 instructions per helper. A shared budget limits call checks
+and helper instruction decodes to 256 per pass. The same checks apply
+when the worker repeats analysis for a custom local type.
+
 ## Annotations and signatures
 
 - **L** renames functions, address labels, and supported locals. A local needs
@@ -626,6 +648,9 @@ After clearing all assignments, saves use version 7 if the project has ever
 issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.
+When you open an otherwise compatible x86-64 project from before the
+direct-call fix, the app recomputes pseudocode and its instruction links
+on demand. Validated function graphs and discovery results stay available.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
 back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
