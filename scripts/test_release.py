@@ -445,6 +445,33 @@ packager = importlib.util.module_from_spec(package_spec)
 package_spec.loader.exec_module(packager)
 
 
+class DependencyNoticeTests(unittest.TestCase):
+    def test_iced_workspace_notice_is_specific_to_the_published_decoder(self):
+        with tempfile.TemporaryDirectory() as base:
+            crate = Path(base) / "crate"
+            crate.mkdir()
+            bundle = Path(base) / "bundle"
+            iced = {"id": "decoder", "name": "iced-x86", "version": "1.22.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "repository": "https://github.com/icedland/iced", "license": "MIT",
+                    "manifest_path": str(crate / "Cargo.toml")}
+
+            def collect(package):
+                metadata = {"packages": [package], "resolve": {"nodes": [{"id": package["id"]}]}}
+                packager.collect_notices(metadata, {"id": "app"}, bundle)
+
+            collect(iced)
+            catalog = json.loads((bundle / "THIRD-PARTY.json").read_text(encoding="utf-8"))
+            entry, = catalog["packages"]
+            notice = bundle / entry["notice_directory"] / entry["fallback_license"]["file"]
+            self.assertIn("iced project and contributors", notice.read_text(encoding="utf-8"))
+            self.assertIn("cae65b1e90451f22c65f580d4acc752c8a486754", entry["fallback_license"]["source"])
+            for key, value in (("name", "other"), ("version", "1.23.0"), ("source", None),
+                               ("repository", "https://example.invalid"), ("license", "MIT AND OFL-1.1")):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "No code license text"):
+                    collect({**iced, key: value})
+
+
 class LinuxPackagingSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

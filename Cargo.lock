@@ -1002,6 +1002,7 @@ dependencies = [
  "cpp_demangle",
  "ed25519-dalek",
  "eframe",
+ "flate2",
  "ghidra-decompiler",
  "ghidra-rust-msvc-demangler",
  "gimli",

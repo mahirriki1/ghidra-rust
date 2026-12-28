@@ -40,7 +40,7 @@ pub(super) struct Views {
     error: Option<String>,
 }
 
-fn address(s: &str) -> Option<u64> {
+pub(super) fn address(s: &str) -> Option<u64> {
     let s = s.trim();
     u64::from_str_radix(
         s.strip_prefix("0x")

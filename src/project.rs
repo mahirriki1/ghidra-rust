@@ -916,17 +916,12 @@ fn validate_function(
     Ok(())
 }
 
-/// An embedded project's live guard protects its private extracted image. Also
-/// reject the original pathname and any chosen destination containing the same
-/// binary bytes; this never follows or automatically opens the saved source hint.
-pub(crate) fn protect_binary_destination(
-    destination: &Path,
-    info: &BinaryInfo,
-) -> Result<(), String> {
+/// An embedded project's guard protects the extracted image. Also reserve the
+/// original pathname, without following or opening that saved hint.
+pub(crate) fn protect_original_path(destination: &Path, hint: &Path) -> Result<(), String> {
     #[cfg(windows)]
     crate::windows::validate_local_path(destination)
-        .map_err(|e| format!("Cannot save project: {e}"))?;
-    let hint = Path::new(&info.path);
+        .map_err(|e| format!("Cannot save file: {e}"))?;
     #[cfg(not(windows))]
     let same_hint = hint.is_absolute() && hint == destination;
     #[cfg(windows)]
@@ -936,8 +931,17 @@ pub(crate) fn protect_binary_destination(
             .trim_start_matches(r"\\?\")
             .eq_ignore_ascii_case(destination.to_string_lossy().trim_start_matches(r"\\?\"));
     if same_hint {
-        return Err("Cannot save a project over the original input binary pathname".into());
+        return Err("Cannot save over the original input binary pathname".into());
     }
+    Ok(())
+}
+
+/// Replace-capable saves also check the contents of a chosen destination.
+pub(crate) fn protect_binary_destination(
+    destination: &Path,
+    info: &BinaryInfo,
+) -> Result<(), String> {
+    protect_original_path(destination, Path::new(&info.path))?;
     match fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.is_file() && metadata.len() == info.file_len => {
             let file = session::open_regular_file(destination, MAX_BINARY as u64)?;
@@ -1368,7 +1372,7 @@ fn sql_error(error: rusqlite::Error) -> String {
     format!("Invalid project database: {error}")
 }
 
-fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
+pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sql_error)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
@@ -1442,7 +1446,7 @@ fn read_blob(db: &Connection, key: &str, maximum: usize) -> Result<Option<Vec<u8
     .map_err(sql_error)
 }
 
-fn immutable_uri(path: &Path) -> Result<String, String> {
+pub(crate) fn immutable_uri(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("Private snapshot path is not UTF-8")?;
     #[cfg(windows)]
     let path = path

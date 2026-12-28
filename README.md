@@ -44,6 +44,12 @@ binary or project. Open the same executable and enable
 Targets run with your permissions. Linux uses GDB and Windows uses the native debug API.
 [Linux debugger](docs/linux.md#local-debugging) · [Windows debugger](docs/windows.md#local-debugging)
 
+While paused on frame 0, choose **Record…** to capture stops. The read-only
+**Timeline** compares registers, selected memory, call stacks and modules.
+Verify coverage against an open binary to see sampled instructions and blocks.
+Export to a new `.grtrace` file to compare runs later. These files can contain
+sensitive data and are unencrypted. [Recording and comparing stops](docs/tracing.md)
+
 ## What you can open
 
 Linked executables and shared libraries need file-backed executable sections.
