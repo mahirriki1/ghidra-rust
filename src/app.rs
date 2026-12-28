@@ -104,6 +104,8 @@ const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 mod context_menu;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+mod debug_trace;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
 mod listing_cursor;
@@ -824,6 +826,11 @@ enum Intent {
 }
 
 enum FileEvent {
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    Trace {
+        binding: crate::debugger::live_panel::timeline::Binding,
+        result: Result<Option<crate::debugger::live_panel::timeline::FileResult>, String>,
+    },
     WorkerStarted {
         epoch: u64,
         result: Result<Box<(WorkerClient, Pending)>, String>,
@@ -5287,6 +5294,14 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            FileEvent::Trace { binding, result } => {
+                if binding == self.trace_binding() {
+                    self.live_debugger.history.finish_file(result);
+                } else {
+                    self.status = "Desktop selection changed during the trace operation".into();
+                }
+            }
             FileEvent::WorkerStarted { epoch, result } => {
                 if epoch != self.worker_epoch || self.opening.is_none() {
                     return;
@@ -9550,10 +9565,19 @@ impl DesktopApp {
                             xref_menu_items(ui, &targets, Some(view.address), &mut xrefs);
                         };
                         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-                        canvas.set_debug_stops(
-                            self.debug_follow.active,
-                            self.debug_follow.blocks.clone(),
-                        );
+                        if self.live_debugger.history.open {
+                            let counts = if self.cached_graph {
+                                None
+                            } else {
+                                self.live_debugger.history.recorded_blocks(self.generation)
+                            };
+                            canvas.set_recorded_stops(counts);
+                        } else {
+                            canvas.set_debug_stops(
+                                self.debug_follow.active,
+                                self.debug_follow.blocks.clone(),
+                            );
+                        }
                         if let Some(action) = canvas.show_selected(
                             ui,
                             view,
@@ -10453,6 +10477,8 @@ impl DesktopApp {
                 .filter(|_| self.project_binary.is_none())
                 .map(BinaryProtection::path),
         );
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.trace_actions(&context);
         self.release_menu(&context);
         self.handle_shortcuts(&context);
         // After every click, window and shortcut of this frame: one that

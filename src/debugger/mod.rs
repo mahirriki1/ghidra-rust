@@ -17,6 +17,8 @@ pub(crate) use panel::Panel;
 
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 pub mod live;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+pub mod trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use live as linux;
 #[cfg(all(windows, target_arch = "x86_64"))]

@@ -170,6 +170,13 @@ does not import runtime code into the static image.
 in up to 4,096 blocks for the current session and image. They do not count
 instructions executed between stops or imply a complete trace.
 
+Choose **Record…** at frame 0 to keep a longer history. Linux records the
+process ID and GDB thread number, which may differ from the kernel thread
+ID. Its module list shows file-backed executable mappings with their start
+addresses. Coverage verifies stops in the main ELF image using file offsets.
+See [Recording and comparing stops](tracing.md) for capture limits,
+the read-only timeline and offline `.grtrace` files.
+
 After a launched program ends, **Relaunch with breakpoints** starts it with
 the previous settings and resets hit counts. It resolves symbols again and
 translates executable breakpoints through unique file offsets. Relaunch is

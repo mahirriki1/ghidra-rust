@@ -108,7 +108,7 @@ pub(super) struct Follow {
     pending: Option<(u64, u64, Cursor)>,
     counted: Option<u64>,
     pub(super) active: Option<(u64, u64)>,
-    pub(super) blocks: Arc<BTreeMap<(u64, u64), u32>>,
+    pub(super) blocks: crate::graph::BlockCounts,
 }
 
 impl DesktopApp {
@@ -132,6 +132,17 @@ impl DesktopApp {
     }
 
     pub(super) fn follow_debug_stop(&mut self, ctx: &egui::Context) {
+        if self.live_debugger.history.open {
+            // A recorded stop never moves the live cursor or contributes to
+            // the live session's graph overlay. Recheck the paused address
+            // once on return, keeping counted intact to avoid a second hit.
+            self.debug_follow.browse = None;
+            self.debug_follow.pending = None;
+            self.debug_follow.active = None;
+            self.debug_follow.handled = None;
+            self.debug_follow.check = None;
+            return;
+        }
         let binding = (self.generation, self.live_debugger.session_epoch);
         if self.debug_follow.binding != binding {
             self.live_debugger.recent.clear();
@@ -257,7 +268,12 @@ impl DesktopApp {
         };
         if let Some(check) = &self.debug_follow.check {
             let result = match check.receiver.try_recv() {
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => {
+                    // A worker wake can coincide with the frame that polls
+                    // this channel. Retry only while verification is pending.
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                    return;
+                }
                 Err(TryRecvError::Disconnected) => Err("Image check interrupted"),
                 Ok(result) => result,
             };
@@ -308,6 +324,8 @@ impl DesktopApp {
                 receiver,
             });
             self.live_debugger.mapping = "Checking image…".into();
+            // A cached check often finishes during this same frame.
+            ctx.request_repaint();
             return;
         }
         // A symbol displacement is only a candidate for loading a graph.
@@ -413,8 +431,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn explicit_listing_navigation_verifies_once_without_recording_execution() {
+    fn bound_image() -> (tempfile::TempDir, DesktopApp, RuntimePc) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("image");
         let bytes = [0x90; 256];
@@ -432,6 +449,57 @@ mod tests {
         info.source_identity = Some(live.identity);
         info.sha256 = format!("{:x}", Sha256::digest(bytes));
         app.binary_protection = Some(file.bind_snapshot(info).unwrap());
+        (temp, app, live)
+    }
+
+    #[test]
+    fn a_delayed_instruction_check_completes_on_an_idle_desktop() {
+        let (_temp, mut app, live) = bound_image();
+        app.select_instruction(0x1000);
+        let view = StopView {
+            stop_number: 1,
+            runtime: Some(Arc::new(live)),
+            ..Default::default()
+        };
+        // Hold the real result across a frame, as when a worker wake is
+        // coalesced with the frame that first sees the new stop.
+        app.follow_paused(&egui::Context::default(), &view, 1);
+        let check = app.debug_follow.check.as_mut().unwrap();
+        let result = check.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        check.receiver = rx;
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            ctx.run_ui(Default::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        let frame = |app: &mut DesktopApp| {
+            ctx.run_ui(Default::default(), |_| app.follow_paused(&ctx, &view, 1))
+                .textures_delta
+                .clear();
+        };
+        frame(&mut app);
+        assert_eq!(app.selected, Some(0x1000), "wait for verified bytes");
+        assert!(
+            ctx.has_requested_repaint(),
+            "no frame to receive the result"
+        );
+        tx.send(result).unwrap();
+        frame(&mut app);
+        assert_eq!(app.selected, Some(0x1004), "{}", app.live_debugger.mapping);
+        assert_eq!(app.live_debugger.recent.len(), 1);
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        assert!(!ctx.has_requested_repaint(), "idle stop still polling");
+        assert_eq!(app.live_debugger.recent.len(), 1);
+    }
+
+    #[test]
+    fn explicit_listing_navigation_verifies_once_without_recording_execution() {
+        let (_temp, mut app, live) = bound_image();
         let address = live.address;
         let mut view = StopView {
             stop_number: 1,

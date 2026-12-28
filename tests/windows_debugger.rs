@@ -159,6 +159,7 @@ fn detach_fixture(running: bool) {
     assert_eq!(line.trim(), "ready");
     let s = LiveSession::start(Target::Attach(child.id())).unwrap();
     assert_eq!(wait(&s).message, "Attached");
+    trace_session::record_attached(&s, child.id());
     if running {
         // The child calls inspect_here after detach. A leftover INT3 would
         // raise an unhandled exception instead of letting it exit normally.
@@ -175,6 +176,8 @@ fn detach_fixture(running: bool) {
         }
     }
     assert_eq!(request(&s, Command::Detach).message, "Detached");
+    assert!(!s.recording().active);
+    assert_eq!(s.recording().trace.unwrap().stops.len(), 1);
     child.stdin.take().unwrap().write_all(b"q\n").unwrap();
     assert!(child.wait().unwrap().success());
 }
@@ -211,6 +214,20 @@ fn relaunch_rejects_in_place_changes() {
 
 #[path = "support/live_tools.rs"]
 mod live_tools;
+#[path = "support/trace_session.rs"]
+mod trace_session;
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn record_export_and_verify_stops() {
+    trace_session::record(&launch(None), &fixture());
+}
+
+#[test]
+#[ignore = "requires native MSVC fixture and local Windows debugging permission"]
+fn recording_stops_without_resuming() {
+    trace_session::stop(&launch(None));
+}
 #[test]
 #[ignore = "requires local debugger fixture"]
 fn preview_and_watch_live_edits() {
@@ -281,6 +298,8 @@ fn skip_and_one_shot_logpoints() {
     for log in [false, true] {
         let s = launch(None);
         let address = fixture_point(&s);
+        request(&s, Command::StartRecording(Default::default()));
+        assert!(s.recording().active);
         request(
             &s,
             Command::Inspect(Inspect::Advanced {
@@ -305,8 +324,14 @@ fn skip_and_one_shot_logpoints() {
             "Exited with status 42"
         );
         assert_eq!(s.output().matches("Logpoint #").count(), usize::from(log));
+        let ended = s.recording();
+        assert!(!ended.active);
+        let trace = ended.trace.unwrap();
+        assert_eq!(trace.stops.len(), if log { 1 } else { 2 });
+        assert!(trace.stops.iter().all(|stop| !stop.stepped_from_previous));
         let next = s.relaunch().unwrap();
         assert!(wait(&next).view.unwrap().breakpoints.is_empty());
+        assert!(next.recording().trace.is_none());
         assert_eq!(request(&next, Command::Terminate).message, "Terminated");
     }
 }

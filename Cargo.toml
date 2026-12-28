@@ -19,6 +19,7 @@ base64 = "0.22"
 cpp_demangle = "=0.5.1"
 ed25519-dalek = "2.2"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
+flate2 = "1.1"
 ghidra-decompiler.workspace = true
 ghidra-rust-msvc-demangler = { path = "third_party/msvc-demangler" }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
@@ -58,6 +59,11 @@ desktop-profile = ["capture", "performance", "dep:profiling"]
 test-hooks = []
 
 [profile.dev.package.ghidra-decompiler]
+opt-level = 2
+
+# Worker opens and trace recording fingerprint the entire executable.
+# Keep that cost within the same deadlines in development and test builds.
+[profile.dev.package.sha2]
 opt-level = 2
 
 [profile.release]

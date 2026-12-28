@@ -401,6 +401,7 @@ pub(super) fn run(
     }
     shared.check_active()?;
     let mut d = Debugger::start(target)?;
+    let mut recorder = Recorder::default();
     let mut initial = true;
     let mut interrupt = false;
     let mut detach = false;
@@ -425,6 +426,7 @@ pub(super) fn run(
             if revision != shared.state.lock().unwrap().revision {
                 continue;
             }
+            recorder.command(&cmd);
             match cmd {
                 Command::Detach | Command::Terminate => {
                     d.close()?;
@@ -433,11 +435,19 @@ pub(super) fn run(
                 Command::Inspect(action) => {
                     let message = shared.state.lock().unwrap().message.clone();
                     let error = d.inspect(action).err();
-                    d.publish(&shared, message, error)?;
+                    d.publish(&shared, message, error, None)?;
+                }
+                Command::StartRecording(_) | Command::StopRecording => {
+                    d.tools.preview = None;
+                    recorder.control(&mut d, &shared, cmd);
                 }
                 _ => {
+                    if d.disposition != DBG_CONTINUE {
+                        recorder.interrupt();
+                    }
                     if let Some(e) = d.try_run(cmd)? {
-                        d.publish(&shared, "Paused".into(), Some(e))?;
+                        recorder.interrupt();
+                        d.publish(&shared, "Paused".into(), Some(e), None)?;
                         continue;
                     }
                     shared.publish(Status::Running, Some(d.pid), "Running".into(), None);
@@ -448,6 +458,7 @@ pub(super) fn run(
         if let Ok((revision, cmd)) = rx.try_recv()
             && revision == shared.state.lock().unwrap().revision
         {
+            recorder.interrupt();
             match cmd {
                 Command::Terminate => {
                     d.close()?;
@@ -516,6 +527,7 @@ pub(super) fn run(
                 EXIT_THREAD_DEBUG_EVENT => {
                     d.threads.remove(&tid);
                     if d.stepping.is_some_and(|s| s.0 == tid) {
+                        recorder.interrupt();
                         d.finish_step()?;
                         d.arm()?;
                     }
@@ -529,6 +541,22 @@ pub(super) fn run(
                 EXIT_PROCESS_DEBUG_EVENT => {
                     d.finished = true;
                     d.resume_event()?;
+                    // Windows completes process teardown after ContinueDebugEvent.
+                    // Wait before advertising exit and allowing a relaunch.
+                    // SAFETY: Child owns an independent, synchronizable process
+                    // handle that remains live after the event handles close.
+                    if let Process::Launched(child) = &d.process {
+                        match WaitForSingleObject(child.as_raw_handle(), 5_000) {
+                            WAIT_OBJECT_0 => {}
+                            WAIT_TIMEOUT => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "Timed out waiting for Windows to finish process exit",
+                                ));
+                            }
+                            _ => return Err(io::Error::last_os_error()),
+                        }
+                    }
                     return Ok(format!("Exited with status {}", e.u.ExitProcess.dwExitCode));
                 }
                 EXCEPTION_DEBUG_EVENT => {
@@ -553,6 +581,7 @@ pub(super) fn run(
                     d.finish_step()?;
                     d.restore()?;
                     if hide {
+                        recorder.interrupt();
                         d.arm()?;
                         d.resume_event()?;
                         continue;
@@ -570,6 +599,7 @@ pub(super) fn run(
                         if let Some(message) = reason {
                             message
                         } else {
+                            recorder.interrupt();
                             d.selected = tid;
                             if !detach {
                                 error = d.try_run(Command::Resume)?;
@@ -611,7 +641,7 @@ pub(super) fn run(
                     d.tools.regions = regions.into();
                     d.tools.regions_truncated = truncated;
                     d.stop += 1;
-                    d.publish(&shared, message, error)?;
+                    d.publish(&shared, message, error, Some((&mut recorder, step)))?;
                     continue;
                 }
                 _ => {}

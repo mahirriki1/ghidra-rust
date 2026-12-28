@@ -1,5 +1,8 @@
 //! Shared debugger protocol and bounded session lifecycle.
-use super::X64Registers;
+use super::{X64Registers, trace::TraceConfig};
+mod capture;
+use capture::Recorder;
+pub use capture::Recording;
 #[path = "tools.rs"]
 mod tools;
 pub(crate) use tools::REGS;
@@ -192,6 +195,8 @@ impl Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Inspect(Inspect),
+    StartRecording(TraceConfig),
+    StopRecording,
     RunTo(u64),
     Resume,
     Pause,
@@ -225,7 +230,15 @@ impl Snapshot {
         !self.pending
             && match cmd {
                 Command::Pause => self.status == Status::Running,
+                Command::StartRecording(_) => {
+                    matches!(self.status, Status::Paused(_))
+                        && self
+                            .view
+                            .as_ref()
+                            .is_some_and(|v| v.frame == 0 && v.thread != 0)
+                }
                 Command::Inspect(_)
+                | Command::StopRecording
                 | Command::RunTo(_)
                 | Command::Resume
                 | Command::Step
@@ -241,14 +254,37 @@ impl Snapshot {
     }
 }
 
+type StateListener = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 struct Shared {
     restart: Arc<Mutex<Option<Plan>>>,
     cancelled: Arc<AtomicBool>,
     state: Arc<Mutex<Snapshot>>,
+    recording: Arc<Mutex<Recording>>,
     console: Arc<Mutex<VecDeque<u8>>>,
+    on_state: Option<StateListener>,
 }
 impl Shared {
+    fn new(attached: bool, on_state: Option<StateListener>) -> Self {
+        Self {
+            restart: Default::default(),
+            cancelled: Default::default(),
+            recording: Default::default(),
+            state: Arc::new(Mutex::new(Snapshot {
+                status: Status::Starting,
+                pid: None,
+                attached,
+                message: "Starting debugger…".into(),
+                pending: true,
+                revision: 0,
+                view: None,
+            })),
+            console: Default::default(),
+            on_state,
+        }
+    }
+
     fn check_active(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::other("Session closed"));
@@ -269,6 +305,12 @@ impl Shared {
         state.pid = pid;
         state.message = message;
         state.pending = false;
+        // An exit can be the last event while the inspector is collapsed.
+        // Publish the complete snapshot before waking the desktop to read it.
+        drop(state);
+        if let Some(notify) = &self.on_state {
+            notify();
+        }
     }
     fn output(&self, bytes: &[u8]) {
         let mut console = self.console.lock().unwrap();
@@ -301,7 +343,14 @@ impl LiveSession {
         }
     }
     pub fn start(target: Target) -> io::Result<Self> {
-        Self::start_with(target, None)
+        Self::start_with(target, None, None)
+    }
+
+    pub(crate) fn start_notifying(
+        target: Target,
+        on_state: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with(target, None, Some(Arc::new(on_state)))
     }
 
     pub fn can_relaunch(&self) -> bool {
@@ -315,25 +364,17 @@ impl LiveSession {
         Self::start_with(
             self.target.clone(),
             self.shared.restart.lock().unwrap().clone(),
+            self.shared.on_state.clone(),
         )
     }
 
-    fn start_with(target: Target, plan: Option<Plan>) -> io::Result<Self> {
+    fn start_with(
+        target: Target,
+        plan: Option<Plan>,
+        on_state: Option<StateListener>,
+    ) -> io::Result<Self> {
         target.validate()?;
-        let shared = Shared {
-            restart: Default::default(),
-            cancelled: Default::default(),
-            state: Arc::new(Mutex::new(Snapshot {
-                status: Status::Starting,
-                pid: None,
-                attached: matches!(target, Target::Attach(_)),
-                message: "Starting debugger…".into(),
-                pending: true,
-                revision: 0,
-                view: None,
-            })),
-            console: Default::default(),
-        };
+        let shared = Shared::new(matches!(target, Target::Attach(_)), on_state);
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = shared.clone();
         let launch = target.clone();
@@ -342,6 +383,7 @@ impl LiveSession {
             .spawn(move || {
                 let message = backend::run(launch, rx, worker.clone(), plan)
                     .unwrap_or_else(|e| format!("Debugger error: {e}"));
+                worker.recording.lock().unwrap().finish();
                 worker.publish(Status::Ended, None, message, None);
             })?;
         Ok(Self {
@@ -354,6 +396,10 @@ impl LiveSession {
     pub fn snapshot(&self) -> Snapshot {
         self.shared.state.lock().unwrap().clone()
     }
+    /// A read-only snapshot of any recording, retained even after the process exits.
+    pub fn recording(&self) -> Recording {
+        self.shared.recording.lock().unwrap().clone()
+    }
     pub fn output(&self) -> String {
         String::from_utf8_lossy(self.shared.console.lock().unwrap().make_contiguous()).into_owned()
     }
@@ -365,6 +411,15 @@ impl LiveSession {
         let mut state = self.shared.state.lock().unwrap();
         if revision != state.revision || !state.allows(&cmd) {
             return Err(io::Error::other("Debugger command unavailable"));
+        }
+        if let Command::StartRecording(config) = &cmd {
+            config.validate().map_err(io::Error::other)?;
+            if self.shared.recording.lock().unwrap().trace.is_some() {
+                return Err(io::Error::other("This session already has a recording"));
+            }
+        }
+        if cmd == Command::StopRecording && !self.shared.recording.lock().unwrap().active {
+            return Err(io::Error::other("Recording is not active"));
         }
         self.tx
             .try_send((state.revision, cmd))
@@ -382,4 +437,36 @@ pub enum BreakKind {
     Write,
     Read,
     Access,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_listener_can_read_the_final_state_without_polling() {
+        let mut shared = Shared::new(false, None);
+        let state = shared.state.clone();
+        let (tx, rx) = mpsc::channel();
+        shared.on_state = Some(Arc::new(move || {
+            let s = state
+                .try_lock()
+                .expect("notification held the snapshot lock");
+            tx.send((s.status, s.pid, s.pending, s.message.clone()))
+                .unwrap();
+        }));
+        thread::spawn(move || {
+            shared.publish(Status::Running, Some(23), "Running".into(), None);
+            shared.publish(Status::Ended, None, "Exited with status 0".into(), None);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                (Status::Running, Some(23), false, "Running".into()),
+                (Status::Ended, None, false, "Exited with status 0".into()),
+            ]
+        );
+    }
 }

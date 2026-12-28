@@ -15,7 +15,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 REQUIRED = ("README.md", "LICENSE", "NOTICE", "THIRD-PARTY.json",
-            "docs/releases.md", "docs/linux.md", "docs/windows.md", "docs/headless.md")
+            "docs/releases.md", "docs/linux.md", "docs/windows.md", "docs/headless.md",
+            "docs/analysis.md", "docs/tracing.md")
 
 
 def require(condition, message):
