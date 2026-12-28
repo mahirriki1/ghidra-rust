@@ -142,6 +142,16 @@ fixtures and exact import-veneer recognizer use the pinned engine's public APIs.
 
 ----
 
+Windows debugger disassembly
+
+The native Windows debugger uses iced-x86 1.22.0 from the iced project.
+Copyright (C) 2018-present iced project and contributors
+The MIT license and copyright notice in scripts/licenses/iced-x86-1.22.0-MIT.txt
+come from the upstream revision recorded by the published crate.
+https://github.com/icedland/iced/blob/cae65b1e90451f22c65f580d4acc752c8a486754/LICENSE.txt
+
+----
+
 Native demangling dependencies
 
 The worker-only symbol-name table in src/symbol_names.rs uses public APIs from

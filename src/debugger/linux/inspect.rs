@@ -631,6 +631,29 @@ fn check_edit_context(gdb: &mut Gdb, view: &StopView) -> io::Result<()> {
     Ok(())
 }
 
+impl capture::Source for Gdb {
+    fn trace_binary(&self) -> Result<crate::session::BinaryProtection, String> {
+        let pid = self.pid.ok_or("Missing target PID")?;
+        let path = format!("/proc/{pid}/exe");
+        // Opening the procfs magic link pins the running executable inode,
+        // even if its original pathname was unlinked or replaced. The name
+        // from read_link is only a protected destination, never read as input.
+        let file = File::open(&path).map_err(|e| e.to_string())?;
+        let name = std::fs::read_link(path).map_err(|e| e.to_string())?;
+        crate::session::BinaryProtection::from_open_file(&name, file)
+    }
+
+    fn trace_identity(&self) -> Option<(u32, crate::model::FileIdentity)> {
+        let pid = self.pid?;
+        let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        Some((pid, crate::model::FileIdentity::from_metadata(&metadata)?))
+    }
+
+    fn trace_instruction(&mut self, rip: u64) -> Option<Instruction> {
+        listing(self, rip).ok()?.into_iter().next()
+    }
+}
+
 impl Access for Gdb {
     fn read_register(&mut self, name: &str) -> io::Result<u64> {
         let id = register_id(self, name)?;
@@ -660,7 +683,9 @@ impl Access for Gdb {
             changed: [false; PAGE],
         };
         decode_memory(&mut page, &reply)?;
-        page.bytes[..n]
+        page.bytes
+            .get(..n)
+            .ok_or_else(bad)?
             .iter()
             .copied()
             .collect::<Option<_>>()

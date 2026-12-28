@@ -93,6 +93,12 @@ crash the target or change its future behavior.** There is no undo. A partial
 or unverified write may already have changed the process. Check its state
 before continuing. These edits never update the executable or project.
 
+Choose **Record…** at frame 0 to keep a read-only history. Windows records
+the process and thread IDs and the reported bases of the main module and
+loaded DLLs. Coverage maps the main PE image relative to its entry point.
+See [Recording and comparing stops](tracing.md) for capture limits,
+session comparison and handling sensitive `.grtrace` files.
+
 ### Exercise the Windows debugger fixture
 
 From an x64 MSVC developer PowerShell in the checkout, build the cooperative

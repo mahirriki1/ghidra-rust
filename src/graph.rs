@@ -177,9 +177,12 @@ enum Reveal {
     Entry,
 }
 
+pub(crate) type BlockCounts = Arc<BTreeMap<(u64, u64), u64>>;
+
 pub struct GraphCanvas {
     live_pc: Option<u64>,
-    stop_counts: Arc<BTreeMap<(u64, u64), u32>>,
+    stop_counts: Option<BlockCounts>,
+    recorded: bool,
     function: u64,
     /// Geometry without comment rows, reused while the function has none.
     base: Arc<GraphGeometry>,
@@ -237,15 +240,20 @@ impl GraphCanvas {
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-    pub(crate) fn set_debug_stops(
-        &mut self,
-        pc: Option<(u64, u64)>,
-        counts: Arc<BTreeMap<(u64, u64), u32>>,
-    ) {
+    pub(crate) fn set_debug_stops(&mut self, pc: Option<(u64, u64)>, counts: BlockCounts) {
         self.live_pc = pc
             .filter(|(owner, _)| *owner == self.function)
             .map(|(_, pc)| pc);
+        self.stop_counts = Some(counts);
+        self.recorded = false;
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    pub(crate) fn set_recorded_stops(&mut self, counts: Option<BlockCounts>) {
+        // Never mark a historical instruction as the live execution point.
+        self.live_pc = None;
         self.stop_counts = counts;
+        self.recorded = true;
     }
 
     pub fn new(view: &FunctionView) -> Self {
@@ -257,7 +265,8 @@ impl GraphCanvas {
         Self {
             function: view.address,
             live_pc: None,
-            stop_counts: Default::default(),
+            stop_counts: None,
+            recorded: false,
             layout: geometry.clone(),
             base: geometry,
             zoom: 1.0,
@@ -639,12 +648,20 @@ impl GraphCanvas {
                 );
             }
             if zoom >= HEADER_TEXT_ZOOM
-                && let Some(count) = self.stop_counts.get(&(view.address, node.address))
+                && let Some(counts) = &self.stop_counts
+                && let Some(count) = counts.get(&(view.address, node.address))
             {
+                let unit = if self.recorded {
+                    "recorded"
+                } else if *count == 1 {
+                    "stop"
+                } else {
+                    "stops"
+                };
                 node_painter.text(
                     header.right_center() - vec2(8. * zoom, 0.),
                     Align2::RIGHT_CENTER,
-                    format!("{count} stop{}", if *count == 1 { "" } else { "s" }),
+                    format!("{count} {unit}"),
                     FontId::monospace(12. * zoom),
                     theme::ACCENT,
                 );

@@ -582,6 +582,7 @@ autosave or Ghidra/IDA project import.
 | Operation | Main limit |
 | --- | --- |
 | Binary / project / annotation JSON | 128 MiB / 224 MiB / 8 MiB |
+| Debugger trace | 4,096 stops / 32 MiB expanded records / 64 MiB on disk |
 | Function inventory | 262,144 entries, with a separate name budget |
 | Single function walk / graph | 2,048 instruction attempts / 128 displayed blocks |
 | Discovery batch | 128 seeds / 16,384 decode attempts |
@@ -595,9 +596,11 @@ autosave or Ghidra/IDA project import.
 
 Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs
 limit resources and leave filesystem and network access available. Use
-trusted Windows inputs. SQLite parses projects in the desktop process on
-both platforms. Use trusted projects even when the embedded binary's hash
-matches. [Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md)
+trusted Windows inputs. SQLite parses projects and debugger traces in the
+desktop process on both platforms. Use trusted files even when a binary
+hash matches. The debugger runs programs with your permissions.
+[Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md) ·
+[Trace files](tracing.md#format-and-limits)
 
 The implementation defines the authoritative bounds and compatibility rules.
 [Worker limits](../src/model.rs) · [Project validation](../src/project.rs) ·

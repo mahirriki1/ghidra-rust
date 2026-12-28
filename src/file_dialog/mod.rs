@@ -27,11 +27,17 @@ pub enum FileDialogKind {
     SaveProject,
     OpenAnnotations,
     SaveAnnotations,
+    OpenTrace,
+    CompareTrace,
+    ExportTrace,
 }
 
 impl FileDialogKind {
     fn is_save(self) -> bool {
-        matches!(self, Self::SaveAnnotations | Self::SaveProject)
+        matches!(
+            self,
+            Self::SaveAnnotations | Self::SaveProject | Self::ExportTrace
+        )
     }
 
     fn title(self) -> &'static str {
@@ -43,6 +49,9 @@ impl FileDialogKind {
             Self::SaveProject => "Save project (.grproj)",
             Self::OpenAnnotations => "Open annotations",
             Self::SaveAnnotations => "Save annotations",
+            Self::OpenTrace => "Open stop history (.grtrace)",
+            Self::CompareTrace => "Compare with a trace of the same binary (.grtrace)",
+            Self::ExportTrace => "Export to a new trace file (.grtrace)",
         }
     }
 
@@ -50,12 +59,17 @@ impl FileDialogKind {
         match self {
             Self::SaveAnnotations => "annotations.json",
             Self::SaveProject => "analysis.grproj",
+            Self::ExportTrace => "session.grtrace",
             _ => "",
         }
     }
 
     fn default_extension(self) -> Option<&'static str> {
-        (self == Self::SaveProject).then_some("grproj")
+        match self {
+            Self::SaveProject => Some("grproj"),
+            Self::ExportTrace => Some("grtrace"),
+            _ => None,
+        }
     }
 }
 
@@ -607,6 +621,12 @@ impl Picker {
                             self.filename = self.kind.default_name().into();
                         }
                         self.navigate(io, path, Intent::New, None);
+                        None
+                    }
+                    Verdict::Existing(_) if self.kind == FileDialogKind::ExportTrace => {
+                        self.error = Some(
+                            "Choose a new filename. Traces cannot replace existing files.".into(),
+                        );
                         None
                     }
                     Verdict::Existing(path) if self.kind.is_save() => {
@@ -2411,6 +2431,24 @@ mod tests {
             result.try_recv(),
             Ok(Some(root.join("other.grproj").join("fresh.grproj")))
         );
+    }
+
+    #[test]
+    fn trace_export_adds_an_extension_and_never_offers_replace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("session.grtrace"), b"original").unwrap();
+        let mut dialogs = FileDialogs::default();
+        let result = open(&mut dialogs, FileDialogKind::ExportTrace, Some(root));
+        settle(&mut dialogs);
+        assert_eq!(picker(&dialogs).filename, "session.grtrace");
+        assert!(submit(&mut dialogs, "session").is_none());
+        assert!(matches!(picker(&dialogs).confirmation, Confirmation::Idle));
+        assert!(picker(&dialogs).error.is_some());
+        assert!(result.try_recv().is_err());
+        let expected = Some(root.join("new.grtrace"));
+        assert_eq!(submit(&mut dialogs, "new"), expected);
+        assert_eq!(result.try_recv(), Ok(expected));
     }
 
     #[test]

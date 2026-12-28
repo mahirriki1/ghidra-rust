@@ -40,7 +40,20 @@ pub(super) struct Views {
     error: Option<String>,
 }
 
-fn address(s: &str) -> Option<u64> {
+// Leave room for whitespace around a full-width hex address. Keep one extra
+// character so a clipped paste is rejected before trimming can hide it.
+const MAX_ADDRESS_INPUT: usize = 32;
+
+pub(super) fn address_field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .char_limit(MAX_ADDRESS_INPUT + 1)
+        .hint_text("Hex address")
+}
+
+pub(super) fn address(s: &str) -> Option<u64> {
+    if s.len() > MAX_ADDRESS_INPUT {
+        return None;
+    }
     let s = s.trim();
     u64::from_str_radix(
         s.strip_prefix("0x")
@@ -327,10 +340,9 @@ impl Views {
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.destination)
+                            address_field(&mut self.destination)
                                 .hint_text("rax, eflags or 0x…")
-                                .desired_width(145.)
-                                .char_limit(18),
+                                .desired_width(145.),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.value)
@@ -471,12 +483,7 @@ impl Views {
             }
             Tab::Memory => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.address)
-                            .desired_width(160.)
-                            .hint_text("Hex address")
-                            .char_limit(18),
-                    );
+                    ui.add(address_field(&mut self.address).desired_width(160.));
                     if ui.button("Go").clicked() {
                         if let Some(a) = address(&self.address) {
                             action = Some(Inspect::Memory(Some(a)));
@@ -621,6 +628,9 @@ fn display(edit: &Edit) -> String {
     }
 }
 fn parse_edit(dest: &str, value: &str) -> Option<Edit> {
+    if dest.len() > MAX_ADDRESS_INPUT {
+        return None;
+    }
     let name = dest.trim().to_ascii_lowercase();
     if name.starts_with("0x") {
         let b = value.split_ascii_whitespace().collect::<String>();
@@ -760,5 +770,6 @@ mod tests {
             assert!(parse_edit("0x123", input).is_none());
         }
         assert!(parse_edit("RIP", "0").is_none());
+        assert!(parse_edit(&format!("0x40100{}", " ".repeat(30)), "ff").is_none());
     }
 }

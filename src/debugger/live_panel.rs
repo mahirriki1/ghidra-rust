@@ -1,3 +1,5 @@
+mod record;
+pub(crate) mod timeline;
 mod views;
 use super::live::{Command, LiveSession, Snapshot, Status, Target};
 use crate::theme;
@@ -22,7 +24,37 @@ pub(crate) struct LivePanel {
     directory: String,
     env: String,
     session: Option<LiveSession>,
+    #[cfg(target_os = "linux")]
+    wsl_redraw: Option<WslRedraw>,
     error: Option<String>,
+    setup_recording: Option<record::Setup>,
+    pub(crate) history: timeline::Timeline,
+}
+
+// WSLg can leave the penultimate frame visible when a burst of repaints
+// ends. Keep a delayed redraw scheduled through that burst, then go idle.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WslRedraw {
+    revision: u64,
+    mapping: String,
+    until: f64,
+}
+
+#[cfg(target_os = "linux")]
+impl WslRedraw {
+    fn observe(&mut self, ctx: &egui::Context, revision: u64, mapping: &str) {
+        let now = ctx.input(|input| input.time);
+        // Static verification can finish after the stop has been displayed.
+        if revision != self.revision || mapping != self.mapping {
+            self.revision = revision;
+            mapping.clone_into(&mut self.mapping);
+            self.until = now + 0.14;
+        }
+        if now < self.until {
+            ctx.request_repaint_after_secs(((self.until - now) as f32).max(0.04));
+        }
+    }
 }
 
 impl Drop for LivePanel {
@@ -51,7 +83,8 @@ impl LivePanel {
         }
     }
     pub fn show(&mut self, ctx: &egui::Context, enabled: bool, source: Option<&std::path::Path>) {
-        if !self.open || self.session.is_some() {
+        self.recording_dialog(ctx, enabled);
+        if !self.open || self.session.is_some() || self.history.open {
             return;
         }
         let mut open = true;
@@ -73,17 +106,38 @@ impl LivePanel {
     }
 
     pub fn expanded(&self) -> bool {
-        self.open && self.session.is_some() && !self.collapsed
+        // Only the live inspector has a collapse toggle. A trace opened from
+        // New session can inherit a collapsed inspector from the last run.
+        self.history.open || (self.open && self.session.is_some() && !self.collapsed)
     }
 
     pub fn toolbar(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        let Some(s) = self.snapshot() else {
+        let snapshot = self.snapshot();
+        #[cfg(target_os = "linux")]
+        if let (Some(redraw), Some(s)) = (&mut self.wsl_redraw, &snapshot) {
+            redraw.observe(ui.ctx(), s.revision, &self.mapping);
+        }
+        let recording = self
+            .session
+            .as_ref()
+            .map(LiveSession::recording)
+            .unwrap_or_default();
+        self.history.observe(self.session_epoch, &recording);
+        if self.history.open {
+            egui::Panel::top("debug-controls")
+                .frame(theme::toolbar_frame(ui.style()))
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if self.history.toolbar(ui, snapshot.as_ref()) {
+                            self.open = self.session.is_some();
+                        }
+                    });
+                });
+            return;
+        }
+        let Some(s) = snapshot else {
             return;
         };
-        if s.status != Status::Ended {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(if self.open { 60 } else { 300 }));
-        }
         if !self.open {
             return;
         }
@@ -108,6 +162,7 @@ impl LivePanel {
                         }
                         ui.separator();
                         if s.status == Status::Ended {
+                            self.record_controls(ui, &s, &recording);
                             if let Some(session) = &self.session
                                 && session.can_relaunch()
                                 && ui.button("Relaunch with breakpoints").clicked()
@@ -155,6 +210,7 @@ impl LivePanel {
                             if ui.checkbox(&mut follow, "Follow RIP").changed() {
                                 self.manual = !follow;
                             }
+                            self.record_controls(ui, &s, &recording);
                             if s.pending {
                                 ui.spinner();
                             }
@@ -182,6 +238,11 @@ impl LivePanel {
 
     fn started(&mut self, session: LiveSession, ctx: &egui::Context) {
         self.session_epoch = self.session_epoch.wrapping_add(1);
+        #[cfg(target_os = "linux")]
+        {
+            self.wsl_redraw = std::env::var_os("WSL_DISTRO_NAME").map(|_| WslRedraw::default());
+        }
+        self.setup_recording = None;
         self.views = views::Views::default();
         self.mapping.clear();
         self.static_request = None;
@@ -193,9 +254,6 @@ impl LivePanel {
     }
 
     pub fn dock(&mut self, ui: &mut egui::Ui, enabled: bool) {
-        let Some(s) = self.snapshot() else {
-            return;
-        };
         let max = (ui.available_height() * 0.62).max(150.);
         egui::Panel::bottom("debug-inspection")
             .default_size(254.)
@@ -206,6 +264,11 @@ impl LivePanel {
                 // Keep the chosen height across short output and empty tabs.
                 ui.set_min_height(ui.available_height());
                 ui.add_enabled_ui(enabled, |ui| {
+                    if self.history.open {
+                        self.history.show(ui);
+                        return;
+                    }
+                    let Some(s) = self.snapshot() else { return };
                     if let (Status::Paused(r), Some(v)) = (s.status, &s.view) {
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(theme::ACCENT, &s.message);
@@ -251,6 +314,11 @@ impl LivePanel {
                         }
                     }
                     if !s.attached || cfg!(windows) || self.output || s.status == Status::Ended {
+                        // Console text can arrive without a change of state.
+                        // Refresh it at a bounded rate only while it is visible.
+                        if s.status != Status::Ended {
+                            ui.ctx().request_repaint_after(Duration::from_millis(60));
+                        }
                         ui.weak(if cfg!(windows) {
                             "Debug strings and logpoints · last 32 KiB"
                         } else if s.attached {
@@ -279,7 +347,10 @@ impl LivePanel {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.attach, false, "Launch");
             ui.selectable_value(&mut self.attach, true, "Attach");
+            ui.separator();
+            self.history.offline_controls(ui);
         });
+        self.history.offline_notice(ui);
         ui.separator();
         if self.attach {
             ui.label("Local PID · only attach to a process you control");
@@ -347,7 +418,8 @@ impl LivePanel {
                         .collect(),
                 }
             };
-            match LiveSession::start(target) {
+            let wake = ui.ctx().clone();
+            match LiveSession::start_notifying(target, move || wake.request_repaint()) {
                 Ok(session) => self.started(session, ui.ctx()),
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -368,7 +440,7 @@ impl LivePanel {
         }
     }
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.open {
+        if !self.open || self.history.open || self.setup_recording.is_some() {
             return;
         }
         let Some(state) = self.session.as_ref().map(LiveSession::snapshot) else {
@@ -469,4 +541,34 @@ fn control(ui: &mut egui::Ui, cmd: &Command, label: &str, key: &str, enabled: bo
         }
     }
     response.clicked()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn delayed_redraw_survives_busy_frames_and_stops_after_each_change() {
+    let ctx = egui::Context::default();
+    let mut redraw = WslRedraw::default();
+    let mut frame = |time, revision, mapping, busy| {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            if busy {
+                ui.ctx().request_repaint();
+            }
+            redraw.observe(ui.ctx(), revision, mapping);
+        });
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let delayed = |delay: Duration| !delay.is_zero() && delay < Duration::from_millis(250);
+    frame(0.0, 1, "Checking image", true);
+    frame(0.02, 1, "Checking image", false);
+    assert!(delayed(frame(0.04, 1, "Checking image", false)));
+    assert_eq!(frame(0.3, 1, "Checking image", false), Duration::MAX);
+    assert!(delayed(frame(0.5, 1, "Static 0x1054", false)));
+    assert_eq!(frame(0.8, 1, "Static 0x1054", false), Duration::MAX);
+    assert!(delayed(frame(1.0, 2, "Static 0x1054", false)));
+    assert_eq!(frame(1.3, 2, "Static 0x1054", false), Duration::MAX);
 }
