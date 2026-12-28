@@ -340,3 +340,116 @@ After close, the desktop still owns its UI, graphics and allocator state.
 No worker remained in the measured process tree. All 40 idle readings
 showed no tick increase. At 100 ticks per second over five seconds, one
 tick would register about 0.2% of one logical CPU.
+
+## Compare engine image loading
+
+Build each revision on the same Linux x86-64 host with the command below.
+Keep the reference executable outside the build directory before building
+the candidate. Use the desktop binary, which initializes worker tracing.
+The comparison does not need a display.
+
+```sh
+cargo +1.98.1 build --release --locked --features performance --bin ghidra-rust
+python3 -I -B scripts/profile-engine.py /path/to/reference /path/to/candidate --repeats 20
+```
+
+Use only trusted builds. Each launch runs a fresh worker in bubblewrap with
+a generated fixture bound read-only and a disposable trace directory. The
+profiling command uses bubblewrap's `--as-pid-1` so the worker's CPU time
+is included when the launcher waits for it. The production launcher keeps
+its own PID namespace reaper. The benchmark sends Open, Graph and Decompile for the same input and function.
+The first pair warms the OS caches. The remaining pairs alternate launch
+order. The script rejects incomplete traces, unsuccessful replies and any
+byte difference in the three replies within a fixture. JSON includes hashes,
+individual timings and medians in reference then candidate order.
+
+Compare the inclusive `open` times. They include file reads, validation,
+hashing, engine setup and symbol processing. The `open_engine_image` span
+covers the engine call. The candidate also measures `open_language_registry`
+inside Open. Neither worker timing includes GUI startup, process creation,
+transport or rendering. The separate `process_tree_cpu` metric sums user and
+system CPU time for the whole child run, including bubblewrap, all three
+requests, tracing and exit. It uses Linux child resource accounting and
+excludes the Python host. Use the desktop runner to check the visible result.
+
+### Linux processor descriptions
+
+Native Linux builds use the pinned engine's public API to expand the x86,
+x86-64, AArch64 and Apple Silicon SLEIGH descriptions once during the
+build. The build writes zlib versions to Cargo's output directory, checks
+that the engine decodes each one to exactly the original bytes, and embeds
+them alongside the original XZ versions. An engine update must pass these
+checks again. The instruction definitions, ABI specifications, engine
+revision and project cache format are unchanged.
+
+On the first Open in a bound Linux worker, the worker creates a mode 0700
+directory in its existing private tmpfs. It writes only build-supplied files,
+checks their contents and language IDs through the engine's directory API,
+and installs the registry for that worker. The trace value for
+`open_language_registry` is the total file payload in bytes. Zero indicates
+a fallback to the original registry. The directory must remain available for
+lazy reads. It disappears with the sandbox, including on abrupt worker exit.
+No path from a project or analyzed image is used to select language files.
+
+This trades additional build work, executable size and per-worker tmpfs
+space for less CPU work on cold opens. The data is private to each worker.
+There is no persistent cache or new host mount. Windows, unbound workers
+and direct in-process analysis keep the engine's embedded registry.
+
+### Cold worker measurements
+
+These measurements compare the performance branch at `0e23d61` with the
+repacked registry, on a shared Linux x86-64 host with Rust 1.98.1. Both builds
+included `performance`. The runner above used 30 measured pairs per fixture.
+The table shows medians in milliseconds. The CPU column covers the entire
+child run. Each pair produced identical Open, Graph and Decompile replies.
+
+| Fixture | Build | Worker Open | Engine call | Registry setup | Child CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Sample | Reference | 261.06 | 259.67 | — | 307.30 |
+| Sample | Repacked | 174.41 | 163.17 | 11.65 | 200.06 |
+| Expanded | Reference | 167.60 | 159.70 | — | 198.41 |
+| Expanded | Repacked | 117.18 | 102.90 | 5.49 | 137.74 |
+
+Open finished sooner in 21 of 30 sample pairs and 26 of 30 expanded pairs.
+The median paired reductions were 42.8 and 55.8 ms. An earlier 20-pair
+series using the ordinary bubblewrap reaper had mixed results. Sample
+Open fell from 266.55 to 158.87 ms and expanded Open rose from 197.57 to
+225.45 ms. Individual opens on this host sometimes exceeded one second.
+Compare the builds within each fixture and series. The absolute values
+are sensitive to scheduling and should not serve as portable thresholds.
+
+In a separate 10-pair run, the median proportional set size of the worker
+process tree just after Open increased by 2,548 KiB on the sample and
+2,532 KiB on the expanded fixture. The private tmpfs also held 2,338,301
+bytes of files per worker, excluding filesystem overhead. After removing
+debug information with GNU strip, the profiling executable grew from
+40,026,624 to 42,022,112 bytes.
+
+Two additional series of 16 paired native launches per input used Xvfb
+and software rendering with two llvmpipe threads. These times start at
+trace initialization and end at the first listing or pseudocode UI pass.
+They exclude process launch before tracing and physical display time.
+Each series warmed both builds and alternated launch order.
+
+| Fixture | Series | Listing reference → repacked (ms) | Pseudocode reference → repacked (ms) |
+| --- | --- | ---: | ---: |
+| Sample | 1 | 550.79 → 697.55 | 640.85 → 810.53 |
+| Sample | 2 | 541.83 → 411.66 | 667.81 → 548.48 |
+| Expanded | 1 | 659.65 → 576.26 | 757.13 → 718.54 |
+| Expanded | 2 | 466.15 → 477.06 | 536.58 → 592.99 |
+
+The first listing arrived sooner in 16 of 32 sample pairs and 12 of 32
+expanded pairs. These desktop runs do not demonstrate a consistent
+improvement in visible latency. Recheck on a quiet machine with hardware
+rendering before drawing conclusions about interactive startup.
+
+### Large snapshots in development builds
+
+Private main already optimizes the existing `sha2` dependency in debug builds. In three local
+checks using the debug artifacts and the same 64 MiB buffer, computing the
+image digest alone took 2.82–3.86 seconds with the default debug settings
+and 46–68 ms with the override. This isolates the digest cost from the
+worker's three-second deadline in the large DWARF fixture tests. Release
+builds already optimize hashing. The digest, snapshot checks and time
+limits are unchanged.
