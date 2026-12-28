@@ -1,6 +1,10 @@
 //! Calls to functions that never return, recognized by exact import or symbol
 //! identity against Ghidra's named lists (see `data/no-return/README.md`).
-//! A recognized call ends its block: the bytes after it are not its successor.
+//! A recognized call has no normal fallthrough. A language-specific landing
+//! pad may still be reachable on unwinding.
+mod elf_slots;
+mod wrappers;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -101,8 +105,18 @@ impl Container {
 pub(crate) struct NoReturnIndex {
     /// Executable entries of named functions and ELF/Mach-O import stubs.
     targets: BTreeSet<u64>,
-    /// Named PE import address table slots and verified glibc startup slots.
+    /// Narrow subset of ELF imports that support one-hop inference.
+    terminal_imports: BTreeSet<u64>,
+    /// Exact straight-line wrapper entry -> verified terminal import or slot.
+    wrappers: BTreeMap<u64, NoReturnEvidence>,
+    /// Local exception transfers can follow an otherwise terminal call.
+    pub(crate) exceptions: crate::elf_function_metadata::Exceptions,
+    /// Named PE import address table slots and verified ELF import slots.
     slots: BTreeSet<u64>,
+    /// RELRO slots checked against x86-64 ELF dynamic symbols.
+    elf_slots: BTreeSet<u64>,
+    /// Stable, function-local call-site overrides in this worker's Program.
+    marked_calls: Mutex<BTreeSet<(u64, u64)>>,
     pointer_bytes: u32,
     /// Import-thunk checks of direct call targets, decoded once per worker.
     thunks: Mutex<BTreeMap<u64, Option<u64>>>,
@@ -145,6 +159,16 @@ impl NoReturnIndex {
                     && container.normalize(identity, true) == "libc_start_main")
             {
                 index.insert_target(function.address);
+                if container == Container::Elf
+                    && function.source == FunctionSource::ImportStub
+                    && index.targets.contains(&function.address)
+                    && matches!(
+                        container.normalize(identity, true),
+                        "exit" | "abort" | "stack_chk_fail" | "assert_fail" | "fortify_fail"
+                    )
+                {
+                    index.terminal_imports.insert(function.address);
+                }
             }
         }
         if container == Container::Pe {
@@ -169,7 +193,7 @@ impl NoReturnIndex {
         }
     }
 
-    pub(crate) fn add_startup_slots(&mut self, slots: impl IntoIterator<Item = u64>) {
+    pub(crate) fn add_slots(&mut self, slots: impl IntoIterator<Item = u64>) {
         for slot in slots {
             if self.slots.len() + self.targets.len() >= MAX_ENTRIES {
                 self.incomplete = true;
@@ -188,9 +212,9 @@ impl NoReturnIndex {
         self.targets.is_empty() && self.slots.is_empty()
     }
 
-    /// Whether the call at `operation` in `code` never returns. Direct calls
-    /// must target a named entry, or an exact x86 `JMP [slot]` import thunk;
-    /// indirect calls must read exactly one named PE import slot.
+    /// Whether this call lacks a normal return. Use original targets, exact
+    /// import thunks or a validated one-hop wrapper. Indirect calls must
+    /// read a known import slot.
     pub(crate) fn call(
         &self,
         program: &Program,
@@ -208,6 +232,9 @@ impl NoReturnIndex {
             OpCode::Call if target.space == "ram" => {
                 if self.targets.contains(&target.offset) {
                     return Some(NoReturnEvidence::NamedTarget);
+                }
+                if let Some(&evidence) = self.wrappers.get(&target.offset) {
+                    return Some(evidence);
                 }
                 let slot = self.thunk_slot(program, target.offset, sections, remaining)?;
                 self.slots

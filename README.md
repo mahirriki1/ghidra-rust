@@ -98,6 +98,7 @@ Browse the full guide set online if you are reading from a portable archive.
 | --- | --- |
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
+| Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |
 | Interpret C++, Rust, or MSVC names | [Demangled display names](docs/demangling.md) |
 | Decode bytes or identify crypto constants | [Decode and FindCrypt](docs/crypto-signatures.md) |
 | Check performance or compare results with Ghidra | [Analysis measurements](docs/analysis-performance.md) |

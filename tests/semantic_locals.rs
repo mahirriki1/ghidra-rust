@@ -99,22 +99,42 @@ fn local_storage_identity_renames_all_and_only_its_tokens_across_reanalysis() {
         .expect("Recovered local with declaration and uses");
     let rename = LocalRename {
         identity: local.identity.clone(),
-        name: "verified_local_value".into(),
+        // Keep the width fixed: a longer name can legitimately reflow a
+        // for-loop header, obscuring this byte-for-byte token comparison.
+        name: "v".repeat(local.name.len()),
     };
     let (renamed, second) = decompile(&mut program, branch, vec![rename.clone()]);
     assert!(second.warnings.is_empty(), "{:?}", second.warnings);
     // Compare the entire printed output after replacing precisely the captured
     // variable spans. No identifier matching or edits to strings/comments.
-    let mut expected = original.clone();
-    for token in first
-        .tokens
-        .iter()
-        .rev()
-        .filter(|t| matches!(t.kind, TokenKind::Local { local: Some(i) } if i == index))
-    {
-        expected.replace_range(token.start..token.end, &rename.name);
-    }
-    assert_eq!(renamed, expected);
+    let expected = |name: &str| {
+        let mut output = original.clone();
+        for token in first
+            .tokens
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.kind, TokenKind::Local { local: Some(i) } if i == index))
+        {
+            output.replace_range(token.start..token.end, name);
+        }
+        output
+    };
+    assert_eq!(renamed, expected(&rename.name));
+    // Exercise reflow too. Every token other than those of this identity
+    // must survive a long rename, even if a space becomes a line break.
+    let long = LocalRename {
+        name: "verified_local_value".into(),
+        ..rename.clone()
+    };
+    let (wrapped, after) = decompile(&mut program, branch, vec![long.clone()]);
+    assert!(after.warnings.is_empty(), "{:?}", after.warnings);
+    assert!(
+        wrapped
+            .split_whitespace()
+            .eq(expected(&long.name).split_whitespace()),
+        "long rename changed tokens: {wrapped}"
+    );
+    assert_eq!(after.tokens.len(), first.tokens.len());
     decompile(&mut program, main, vec![]);
     assert_eq!(
         decompile(&mut program, branch, vec![rename.clone()]).0,
