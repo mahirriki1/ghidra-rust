@@ -139,8 +139,8 @@ fn toggle(view: &StopView, pc: u64) -> Inspect {
         .map_or(Inspect::BreakAt(pc), |bp| Inspect::Remove(bp.id))
 }
 
-// Retain only the visible values, never another process snapshot. A skipped
-// stop or a change of frame/thread breaks the comparison chain.
+// Retain only the last displayed register and watch values for each of
+// two consecutive stops, never another process snapshot.
 #[derive(Default)]
 struct Values {
     stop: u64,
@@ -151,8 +151,15 @@ struct Values {
 }
 
 impl Values {
-    fn matches(&self, view: &StopView) -> bool {
-        self.thread != 0 && self.thread == view.thread && self.frame == view.frame
+    fn precedes(&self, view: &StopView) -> bool {
+        self.stop.checked_add(1) == Some(view.stop_number)
+    }
+
+    fn comparable(&self, view: &StopView) -> bool {
+        self.precedes(view)
+            && self.thread != 0
+            && self.thread == view.thread
+            && self.frame == view.frame
     }
 }
 
@@ -188,13 +195,12 @@ impl Views {
         }
         self.revision = Some(revision);
         if self.latest.stop != view.stop_number {
-            self.previous = if self.latest.matches(view)
-                && self.latest.stop.checked_add(1) == Some(view.stop_number)
-            {
-                Some(std::mem::take(&mut self.latest))
-            } else {
-                None
-            };
+            // Stepping initially publishes frame 0. The matching caller
+            // or thread can be selected later during this same stop.
+            self.previous = self
+                .latest
+                .precedes(view)
+                .then(|| std::mem::take(&mut self.latest));
         }
         self.latest = Values {
             stop: view.stop_number,
@@ -350,7 +356,7 @@ impl Views {
                 action = Some(Inspect::Watch(self.watch.trim().into()))
             }
         });
-        let previous = self.previous.as_ref().filter(|p| p.matches(view));
+        let previous = self.previous.as_ref().filter(|p| p.comparable(view));
         rows(ui, Tab::Watches, view.tools.watches.len(), |ui, i| {
             let (name, value) = &view.tools.watches[i];
             if Icon::Remove
@@ -693,13 +699,13 @@ impl Views {
                         }
                     }
                 });
-                let previous = self.previous.as_ref().filter(|p| p.matches(view));
+                let previous = self.previous.as_ref().filter(|p| p.comparable(view));
                 let mut entries = Vec::with_capacity(view.registers.len());
                 for r in &view.registers {
                     let old = previous
                         .and_then(|p| p.registers.iter().find(|(name, _)| *name == r.name))
                         .map(|(_, v)| v.as_str());
-                    let changed = old.map_or(r.changed, |value| value != r.value);
+                    let changed = old.is_some_and(|value| value != r.value);
                     if !self.changes || changed {
                         entries.push((r, old, changed));
                     }
@@ -1017,34 +1023,90 @@ impl Views {
 mod tests {
     use super::*;
 
-    #[test]
-    fn previous_values_follow_adjacent_stops_on_the_same_thread_and_frame() {
-        let mut views = Views::default();
-        let mut v = StopView {
-            thread: 7,
-            stop_number: 1,
+    fn comparison_view(stop: u64, thread: u32, frame: u32, value: u64) -> StopView {
+        let mut view = StopView {
+            stop_number: stop,
+            thread,
+            frame,
+            registers: vec![crate::debugger::live::Register {
+                name: "rax".into(),
+                value: format!("{value:#x}"),
+                // A backend may compare publications within the same stop.
+                changed: true,
+            }],
             ..Default::default()
         };
-        v.tools.watches.push(("rax".into(), Some(1)));
-        views.observe(1, &v);
-        v.tools.watches[0].1 = Some(2);
-        views.observe(2, &v);
-        assert!(views.previous.is_none());
-        v.stop_number = 2;
-        views.observe(3, &v);
-        let old = views.previous.as_ref().unwrap();
-        assert_eq!(old.watches[0].1, Some(2));
-        v.frame = 1;
-        assert!(!old.matches(&v));
-        v.frame = 0;
-        v.thread = 9;
-        assert!(!old.matches(&v));
-        v.stop_number = 3;
-        views.observe(4, &v);
-        assert!(views.previous.is_none());
-        v.stop_number = 5;
-        views.observe(5, &v);
-        assert!(views.previous.is_none());
+        view.tools.watches.push(("rax".into(), Some(value)));
+        view
+    }
+
+    fn changed_inspector(views: &mut Views, revision: u64, view: &StopView) -> Vec<String> {
+        views.observe(revision, view);
+        views.changes = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 320.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            views.show(ui, view, 0);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stop_comparison_recovers_the_prior_frame_after_the_initial_publication() {
+        let mut views = Views::default();
+        views.observe(1, &comparison_view(8, 7, 1, 0x10));
+        // The last refresh at stop 8 is the baseline, even though stepping
+        // initially presents the innermost frame at stop 9.
+        views.observe(2, &comparison_view(8, 7, 1, 0x11));
+        let inner = changed_inspector(&mut views, 3, &comparison_view(9, 7, 0, 0x20));
+        assert!(
+            inner.iter().any(|s| s == "No changed registers"),
+            "{inner:?}"
+        );
+        assert!(!inner.iter().any(|s| s == "+0xf"));
+        let mut caller = comparison_view(9, 7, 1, 0x15);
+        caller.registers[0].changed = false;
+        let shown = changed_inspector(&mut views, 4, &caller);
+        for label in ["RAX", "0x11", "+0x4"] {
+            assert!(
+                shown.iter().any(|s| s == label),
+                "{label} missing from {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_comparison_ignores_publication_changes_without_a_matching_baseline() {
+        let mut views = Views::default();
+        for (revision, view) in [
+            (1, comparison_view(1, 7, 0, 0x10)),
+            (2, comparison_view(1, 7, 0, 0x11)),
+            (3, comparison_view(2, 8, 0, 0x12)),
+            (4, comparison_view(4, 8, 0, 0x13)),
+            (5, comparison_view(5, 8, 0, 0x13)),
+        ] {
+            let shown = changed_inspector(&mut views, revision, &view);
+            assert!(
+                shown.iter().any(|s| s == "No changed registers"),
+                "{revision}: {shown:?}"
+            );
+            assert!(!shown.iter().any(|s| s == "RAX" || s == "+0x1"));
+        }
     }
 
     #[test]
