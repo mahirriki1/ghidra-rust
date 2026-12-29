@@ -251,6 +251,20 @@ fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_his
     assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
 
+// Version 8 allows assignments in ordinary data. Defining a typed word
+// inside executable padding requires a version 9 listing record instead.
+fn legacy_word(info: &BinaryInfo) -> u64 {
+    let section = info.sections.iter().find(|s| s.name == ".rdata").unwrap();
+    let address = section
+        .address
+        .checked_add(section.file_size)
+        .unwrap()
+        .checked_sub(4)
+        .unwrap();
+    assert!(!section.executable && section.backs(address, 4));
+    address
+}
+
 // Produce cache-free legacy inputs from a real worker snapshot using only
 // fields and record names supported by each version. These are generated
 // fixtures, not a collection of project files obtained from older releases.
@@ -265,7 +279,7 @@ fn legacy_fixture(
     data.info.source_identity = Some(guard.file_identity());
     guard.verify_sha256(&data.info.sha256).unwrap();
     let guard = guard.clone().bind_snapshot(&data.info).unwrap();
-    let address = data.info.entry + 40;
+    let address = legacy_word(&data.info);
     data.session.version = 1;
     data.session.annotations.insert(
         data.info.entry,
@@ -351,9 +365,9 @@ fn project_version(db: &rusqlite::Connection) -> i64 {
 #[test]
 fn legacy_desktop_checkpoints_keep_notes_types_and_storage_mode_after_a_keyboard_save() {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("legacy.elf");
+    let binary = dir.path().join("legacy.exe");
     let seed = dir.path().join("seed.grproj");
-    let (bytes, base) = crate::architecture::fixtures::elf(true);
+    let (bytes, base) = crate::architecture::fixtures::pe();
     fs::write(&binary, &bytes).unwrap();
     let guard = BinaryProtection::open(&binary).unwrap();
     prepare_seed(&binary, &seed);
@@ -410,7 +424,17 @@ fn legacy_desktop_checkpoints_keep_notes_types_and_storage_mode_after_a_keyboard
                 store.find(CategoryId::ROOT, "OldCount").is_some(),
                 version >= 7
             );
-            assert_eq!(store.memory_at(base + 40).is_some(), version == 8);
+            let word = legacy_word(&saved.data.info);
+            if version == 8 {
+                let (start, ty, len) = store.memory_at(word + 3).unwrap();
+                assert_eq!((start, len), (word, 4));
+                assert_eq!(
+                    ty,
+                    &Ty::user(store.find(CategoryId::ROOT, "OldCount").unwrap().id)
+                );
+            } else {
+                assert!(store.memory_at(word).is_none());
+            }
             assert_eq!(
                 project_version(&rusqlite::Connection::open(&path).unwrap()),
                 version.max(6)
