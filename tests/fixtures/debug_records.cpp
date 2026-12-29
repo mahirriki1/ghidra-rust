@@ -86,6 +86,11 @@ struct NativeLayout {
 #endif
 static_assert(OFFSET(Packet, value) == 4, "value");
 static_assert(OFFSET(Packet, head) == 16, "pointer");
+static_assert(OFFSET(Packet, bytes) == 16 + sizeof(void *), "payload offset");
+static_assert(sizeof(Packet) == (sizeof(void *) == 8 ? 40 : 36), "packet size");
+static_assert(alignof(Packet) == sizeof(void *), "packet alignment");
+static_assert(sizeof(Link) == 3 * sizeof(void *), "recursive link size");
+static_assert(sizeof(Envelope) == 2 * sizeof(void *), "base subobject");
 static_assert(OFFSET(Dispatcher, clear) == sizeof(void *), "callback");
 static_assert(sizeof(Dispatcher) == 2 * sizeof(void *), "callback table");
 static_assert(sizeof(Packed) == 5, "packing");

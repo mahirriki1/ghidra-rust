@@ -127,7 +127,9 @@ fn structure<'a>(catalog: &'a Catalog, name: &str) -> &'a Composite {
 
 fn check_layout(catalog: &Catalog) {
     let packet = structure(catalog, "Packet");
-    assert_eq!(packet.size, 40);
+    let pointer = catalog.abi().organization().pointer_size();
+    let size = if pointer == 4 { 36 } else { 40 };
+    assert_eq!(packet.size, size);
     assert_eq!(
         packet
             .fields
@@ -141,7 +143,7 @@ fn check_layout(catalog: &Catalog) {
             ("point", 8),
             ("flags", 12),
             ("head", 16),
-            ("bytes", 24)
+            ("bytes", 16 + pointer)
         ]
     );
     assert_eq!(
@@ -153,6 +155,7 @@ fn check_layout(catalog: &Catalog) {
     };
     assert!(matches!(**element, Ty::Array { count: 5, .. }));
     let link = structure(catalog, "Link");
+    assert_eq!(link.size, 3 * pointer);
     assert_eq!(link.fields[1].ty, packet.fields[5].ty);
     assert_eq!(
         link.fields[2].ty,
@@ -187,14 +190,14 @@ fn check_layout(catalog: &Catalog) {
     assert_eq!(packed.fields[1].offset, 1);
     let envelope = structure(catalog, "Envelope");
     assert_eq!(envelope.fields[0].ty, Ty::user(row(catalog, "Header").id));
-    assert_eq!(envelope.fields[1].offset, 8);
+    assert_eq!(envelope.fields[1].offset, pointer);
     let layout = catalog
         .store()
         .layouts(catalog.abi())
         .record(TypeRef::User(row(catalog, "Packet").id))
         .unwrap();
-    assert_eq!(layout.layout.size, 40);
-    assert_eq!(layout.layout.align, 8);
+    assert_eq!(layout.layout.size, size);
+    assert_eq!(layout.layout.align, pointer);
 }
 
 fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
@@ -211,11 +214,19 @@ fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
 
     let dispatcher = row(catalog, "Dispatcher");
     let callbacks = structure(catalog, "Dispatcher");
-    assert_eq!(callbacks.size, 16);
+    let pointer = catalog.abi().organization().pointer_size();
+    assert_eq!(callbacks.size, 2 * pointer);
     assert_eq!(callbacks.fields.len(), 2);
-    assert_eq!(callbacks.fields[1].offset, 8);
+    assert_eq!(callbacks.fields[1].offset, pointer);
     let apply = signature(&callbacks.fields[0]);
-    assert_eq!(apply.convention, Convention::Default);
+    assert_eq!(
+        apply.convention,
+        if catalog.abi() == Abi::X86Windows {
+            Convention::Cdecl
+        } else {
+            Convention::Default
+        }
+    );
     assert!(!apply.varargs);
     assert_eq!(apply.params.len(), 3);
     assert_eq!(apply.params[0].ty, Ty::pointer(Ty::user(dispatcher.id)));
@@ -254,6 +265,29 @@ fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
         data.types.store().get(table).unwrap().kind,
         Kind::Struct(expected)
     );
+}
+
+#[test]
+fn clang_pdb_records_use_the_pe_machine_for_pointer_width_and_callback_storage() {
+    for (variable, abi) in [
+        ("GHIDRA_RUST_TEST_RECORDS_X86", Abi::X86Windows),
+        ("GHIDRA_RUST_TEST_RECORDS_ARM64", Abi::Aarch64Windows),
+    ] {
+        let Some(path) = fixture(variable) else {
+            continue;
+        };
+        let pdb = path.with_extension("pdb");
+        let (mut client, info, debug) = open(&path, Some(&pdb));
+        let summary = debug.unwrap_or_else(|| panic!("{abi:?}: {:?}", info.warnings));
+        assert_eq!(summary.format, DebugFormat::Pdb);
+        assert!(
+            summary.names.iter().any(|n| n.name == "plus_weight"),
+            "{summary:?}"
+        );
+        let catalog = recover(&mut client, &info, &summary, Source::Companion, abi);
+        check_layout(&catalog);
+        check_callbacks(&catalog, project(info, summary));
+    }
 }
 
 #[test]

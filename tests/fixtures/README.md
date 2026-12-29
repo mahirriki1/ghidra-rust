@@ -65,6 +65,8 @@ script supplies the following paths to [debug_records.rs](../debug_records.rs).
 | `GHIDRA_RUST_TEST_RECORDS` | MSVC x64 DLL built with `/Z7` and linked with `/debug:full` |
 | `GHIDRA_RUST_TEST_RECORDS_PDB` | Matching MSF 7 PDB |
 | `GHIDRA_RUST_TEST_RECORDS_DWARF` | Clang DWARF 4 x64 PE DLL |
+| `GHIDRA_RUST_TEST_RECORDS_X86` | Clang x86 PE DLL and matching same-stem PDB |
+| `GHIDRA_RUST_TEST_RECORDS_ARM64` | Clang ARM64 PE DLL and matching same-stem PDB |
 | `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
 | `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
 

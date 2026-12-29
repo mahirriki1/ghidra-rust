@@ -20,6 +20,8 @@ $previousCppFixture = $env:GHIDRA_RUST_TEST_PE_CPP
 $previousRecords = $env:GHIDRA_RUST_TEST_RECORDS
 $previousRecordsPdb = $env:GHIDRA_RUST_TEST_RECORDS_PDB
 $previousRecordsDwarf = $env:GHIDRA_RUST_TEST_RECORDS_DWARF
+$previousRecordsX86 = $env:GHIDRA_RUST_TEST_RECORDS_X86
+$previousRecordsArm64 = $env:GHIDRA_RUST_TEST_RECORDS_ARM64
 $previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
 $previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
 $previousPrototypeClang = $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG
@@ -136,6 +138,15 @@ try {
         $darwin = Join-Path $fixtureDir 'darwin'
         $elf = Join-Path $fixtureDir 'records.elf'
         $flags = @('-ffreestanding', '-fno-stack-protector', '-fno-exceptions', '-fno-rtti', '-g', '-O0', '-c')
+        foreach ($machine in @('i686', 'aarch64')) {
+            $base = Join-Path $fixtureDir "records-$machine"
+            & $clang "--target=$machine-pc-windows-msvc" @flags -gcodeview -fstandalone-debug -fno-eliminate-unused-debug-types $declarations -o "$base.obj"
+            if ($LASTEXITCODE -ne 0) { throw "Compiling the $machine CodeView fixture failed." }
+            & $lld /dll /noentry /nodefaultlib /debug:full /incremental:no /opt:noref "/pdb:$base.pdb" "/out:$base.dll" "/implib:$base.lib" "$base.obj"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$base.pdb")) { throw "Linking the $machine PDB fixture failed." }
+        }
+        $env:GHIDRA_RUST_TEST_RECORDS_X86 = Join-Path $fixtureDir 'records-i686.dll'
+        $env:GHIDRA_RUST_TEST_RECORDS_ARM64 = Join-Path $fixtureDir 'records-aarch64.dll'
         & $clang --target=x86_64-apple-darwin @flags -gdwarf-4 $declarations -o "$darwin.o"
         if ($LASTEXITCODE -ne 0) { throw 'Compiling the x86-64 Darwin fixture failed.' }
         & $rustLld -flavor darwin -arch x86_64 -platform_version macos 11.0 11.0 -e _plus_weight -o $darwin "$darwin.o"
@@ -203,6 +214,8 @@ try {
     $env:GHIDRA_RUST_TEST_RECORDS = $previousRecords
     $env:GHIDRA_RUST_TEST_RECORDS_PDB = $previousRecordsPdb
     $env:GHIDRA_RUST_TEST_RECORDS_DWARF = $previousRecordsDwarf
+    $env:GHIDRA_RUST_TEST_RECORDS_X86 = $previousRecordsX86
+    $env:GHIDRA_RUST_TEST_RECORDS_ARM64 = $previousRecordsArm64
     $env:GHIDRA_RUST_TEST_X64_MACHO = $previousDarwin
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
