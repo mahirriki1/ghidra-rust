@@ -70,6 +70,79 @@ fn settle(ctx: &egui::Context, app: &mut DesktopApp) {
 }
 
 #[test]
+fn recovered_layout_is_a_reviewed_draft_with_no_automatic_assignment() {
+    use crate::semantic::{
+        AccessKind, LocalIdentity, LocalStorage, LocalVariable, RecoveryFact, SemanticInfo,
+    };
+    let ctx = context();
+    let mut app = semantic_app();
+    app.auto_decompile = true;
+    let original = app.revision;
+    let facts =
+        [(0, 1, 0x1000), (4, 4, 0x1004), (8, 8, 0x1008)].map(|(offset, bytes, pc)| RecoveryFact {
+            local: 0,
+            offset,
+            bytes,
+            pc,
+            kind: AccessKind::FieldRead,
+        });
+    let semantics = SemanticInfo {
+        recovery: facts.into(),
+        locals: vec![LocalVariable {
+            identity: LocalIdentity {
+                function: 0x1000,
+                engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+                storage: LocalStorage::Register,
+                offset: 8,
+                size: 8,
+                verification: "a".repeat(64),
+            },
+            name: "reading".into(),
+            signature_parameter: None,
+        }],
+        ..Default::default()
+    };
+    crate::app::tests::show_code(&mut app, "void sample() {}", vec![], semantics);
+    let revision = app.code_text_revision;
+    app.begin_recovered_structure(0, revision.wrapping_add(1));
+    assert!(app.type_manager.is_none());
+    app.saved_analysis = true;
+    app.begin_recovered_structure(0, revision);
+    assert!(app.type_manager.is_none());
+    app.saved_analysis = false;
+    app.begin_recovered_structure(0, revision);
+    settle(&ctx, &mut app);
+    let manager = app.type_manager.as_ref().unwrap();
+    let ready = manager
+        .checks
+        .ready
+        .as_ref()
+        .expect("valid candidate draft");
+    assert_eq!(ready.preview.as_ref().unwrap().layout.layout.size, 16);
+    assert!(app.types.pristine() && app.revision == original);
+    assert!(app.code.is_some());
+    click(&ctx, &mut app, "Apply");
+    settle(&ctx, &mut app);
+    assert_eq!(app.revision, original + 1);
+    assert!(app.types.store().local_types().is_empty());
+    assert!(
+        app.types
+            .store()
+            .find(CategoryId::ROOT, "NewStructure")
+            .is_some()
+    );
+    assert!(app.code.is_none());
+    click(&ctx, &mut app, "Undo");
+    settle(&ctx, &mut app);
+    assert!(
+        app.types
+            .store()
+            .find(CategoryId::ROOT, "NewStructure")
+            .is_none()
+    );
+}
+
+#[test]
 fn desktop_apply_is_atomic_and_type_history_preserves_listing_and_annotations() {
     let ctx = context();
     let mut app = semantic_app();

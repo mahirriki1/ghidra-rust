@@ -33,6 +33,8 @@ enum Action {
     Method(u64),
     Slot(u64, u64),
     Site(u64),
+    Local(usize),
+    Draft(usize, u64),
 }
 
 impl DesktopApp {
@@ -59,38 +61,7 @@ impl DesktopApp {
             if self.decompiler_evidence.classes {
                 action = self.class_browser(ui, height);
             } else if let Some(view) = self.view() {
-                egui::ScrollArea::vertical()
-                    .id_salt(("function-evidence", view.address))
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        if self.cached_graph || self.saved_analysis {
-                            ui.weak("Saved analysis · Refresh to recompute");
-                        }
-                        let mut indirect =
-                            view.calls.iter().filter(|c| c.target.is_none()).peekable();
-                        if indirect.peek().is_none() {
-                            ui.weak("No indirect calls in this graph");
-                        }
-                        for call in indirect.take(64) {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .link(format!("{:#x}", call.address))
-                                    .on_hover_text("Select the exact call instruction")
-                                    .clicked()
-                                {
-                                    action = Some(Action::Site(call.address));
-                                }
-                                if let Some(hint) = call.inferred {
-                                    let label = hint.label(self.reference_name(hint.target));
-                                    if ui.link(label).on_hover_text(hint.description()).clicked() {
-                                        action = Some(Action::Method(hint.target));
-                                    }
-                                } else {
-                                    ui.weak("Unresolved indirect call");
-                                }
-                            });
-                        }
-                    });
+                action = self.function_evidence(ui, height, view);
             } else {
                 ui.weak("Select a function to inspect its evidence");
             }
@@ -110,6 +81,8 @@ impl DesktopApp {
                 self.navigate(target, true, &context)
             }
             Some(Action::Slot(slot, width)) => self.show_in_listing(slot, width, &context),
+            Some(Action::Local(local)) => self.select_evidence_local(local),
+            Some(Action::Draft(local, revision)) => self.begin_recovered_structure(local, revision),
             Some(Action::Site(pc)) if self.listing().contains(pc) => {
                 self.select_instruction(pc);
                 self.pending_listing_scroll = self.listing().position(pc);
@@ -120,6 +93,134 @@ impl DesktopApp {
             }
             _ => (),
         }
+    }
+
+    fn select_evidence_local(&mut self, local: usize) {
+        let Some(byte) = self.semantics().tokens.iter().find_map(|token| {
+            (token.kind == TokenKind::Local { local: Some(local) }).then_some(token.start)
+        }) else {
+            self.status = "The current render has no verified token for this variable".into();
+            return;
+        };
+        self.select_decompiled_byte(byte);
+        self.pending_code_scroll =
+            Some(code_lines(&self.code).partition_point(|&(_, end)| end <= byte));
+    }
+
+    fn function_evidence(
+        &self,
+        ui: &mut egui::Ui,
+        height: f32,
+        view: &FunctionView,
+    ) -> Option<Action> {
+        use crate::semantic::AccessKind::*;
+        let semantics = self.semantics();
+        let width = crate::architecture::properties(&self.info.as_ref()?.architecture)?.0;
+        let indirect: Vec<_> = view.calls.iter().filter(|c| c.target.is_none()).collect();
+        let facts = &semantics.recovery;
+        if self.cached_graph || self.saved_analysis {
+            ui.weak("Saved analysis · Refresh to recompute");
+        }
+        if indirect.is_empty() && facts.is_empty() {
+            ui.weak("No recovered accesses or indirect calls");
+            return None;
+        }
+        ui.weak("Candidate evidence · select an address or variable")
+            .on_hover_text("One engine operation per access kind and offset. Layout candidates do not change types. Table slots do not establish dynamic targets.");
+        let mut action = None;
+        let row = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.spacing().interact_size.y);
+        let count = indirect.len() + facts.len();
+        egui::ScrollArea::vertical()
+            .id_salt((
+                "function-evidence",
+                self.generation,
+                view.address,
+                self.code_text_revision,
+            ))
+            .max_height(height)
+            .show_rows(ui, row, count, |ui, rows| {
+                for index in rows {
+                    ui.horizontal(|ui| {
+                        let call = indirect.get(index).copied();
+                        let pc =
+                            call.map_or_else(|| facts[index - indirect.len()].pc, |c| c.address);
+                        let available = self.listing().contains(pc);
+                        if ui
+                            .add_enabled(available, egui::Button::new(format!("{pc:#x}")))
+                            .on_hover_text("Select the exact instruction")
+                            .on_disabled_hover_text(
+                                "This operation is outside the displayed instruction set",
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Site(pc));
+                        }
+                        if let Some(call) = call {
+                            if let Some(hint) = call.inferred {
+                                let label = hint.label(self.reference_name(hint.target));
+                                if ui
+                                    .add(egui::Button::new(label).truncate())
+                                    .on_hover_text(hint.description())
+                                    .clicked()
+                                {
+                                    action = Some(Action::Method(hint.target));
+                                }
+                            } else {
+                                ui.add(egui::Label::new("Unresolved indirect call").truncate());
+                            }
+                            return;
+                        }
+                        let fact = facts[index - indirect.len()];
+                        let Some(local) = semantics.locals.get(fact.local) else {
+                            return;
+                        };
+                        let storage = local.identity.storage_description(width as u32);
+                        if fact.kind.field()
+                            && fact.offset == 0
+                            && (index == indirect.len() || {
+                                let last = facts[index - indirect.len() - 1];
+                                last.local != fact.local || !last.kind.field()
+                            })
+                            && ui
+                                .add_enabled(!self.saved_analysis, egui::Button::new("Draft…"))
+                                .on_hover_text(
+                                    "Review this candidate layout in the Data Type Manager",
+                                )
+                                .on_disabled_hover_text(
+                                    "Refresh saved pseudocode before creating a draft",
+                                )
+                                .clicked()
+                        {
+                            action = Some(Action::Draft(fact.local, self.code_text_revision));
+                        }
+                        let detail = match fact.kind {
+                            StackDefinition => format!("{storage} · defined"),
+                            StackUse => format!("{storage} · used"),
+                            StackAddress => format!("{storage} · address taken"),
+                            FieldRead => format!("field +{:#x}? · read", fact.offset),
+                            FieldWrite => format!("field +{:#x}? · write", fact.offset),
+                            TableCall => format!(
+                                "possible table slot {} · dynamic target unknown",
+                                fact.offset / fact.bytes
+                            ),
+                        };
+                        let label =
+                            format!("{} · {detail} · {} B", crop(&local.name, 48), fact.bytes);
+                        if ui
+                            .add(egui::Button::new(&label).truncate())
+                            .on_hover_text(format!(
+                                "{label}\nHighlight verified variable occurrences"
+                            ))
+                            .clicked()
+                        {
+                            action = Some(Action::Local(fact.local));
+                        }
+                    });
+                }
+            });
+        action
     }
 
     fn can_request_tables(&self) -> bool {
