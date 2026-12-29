@@ -130,8 +130,9 @@ fn a_linked_call_reveals_its_exact_slot_even_when_all_methods_share_the_same_tar
 fn completion_of_a_decompiler_capture_cannot_close_a_changed_project() {
     let context = egui::Context::default();
     let mut app = semantic_app();
-    let event = |binding| FileEvent::DecompilerCaptured {
-        binding,
+    let key = app.fixture_key(crate::capture::Fixture::Decompiler);
+    let event = |view| FileEvent::FixtureCaptured {
+        key: crate::capture::FixtureKey { view, ..key },
         result: Ok(()),
     };
     let checked = app.capture_binding();

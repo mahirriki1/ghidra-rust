@@ -17,6 +17,10 @@
 //! save an external project and explicitly answer the Locate Binary dialog.
 //! Use `GHIDRA_RUST_CAPTURE_DECOMPILER=<new.grproj>` with the decompiler
 //! fixture to check pseudocode navigation, evidence, edits and project reopen.
+//! For the original debug_records.cpp fixture, set GHIDRA_RUST_CAPTURE_PDB_CHECK
+//! to its matching PDB and GHIDRA_RUST_CAPTURE_PROJECT to a new project.
+//! Listing, PDB and decompiler checks publish a new PPM only after reaping
+//! their worker, then close normally to release the reopened project.
 use eframe::egui;
 use std::io::Write;
 use std::sync::{Arc, OnceLock};
@@ -27,7 +31,7 @@ pub struct Capture {
     pub cache_check: Option<CacheCheck>,
     pub listing_check: Option<ListingCheck>,
     pub decompiler_check: Option<DecompilerCheck>,
-    decompiler_frame: Option<DecompilerFrame>,
+    fixture_frame: Option<PendingFrame>,
     delay: Duration,
     pub goto: Option<u64>,
     pub select: Option<u64>,
@@ -69,7 +73,7 @@ impl Capture {
                     step: 0,
                 }
             }),
-            decompiler_frame: None,
+            fixture_frame: None,
             decompiler_check: std::env::var_os("GHIDRA_RUST_CAPTURE_DECOMPILER").map(|project| {
                 DecompilerCheck {
                     project: project.into(),
@@ -113,23 +117,29 @@ impl Capture {
         })
     }
 
-    pub(crate) fn decompiler_checked(&mut self, binding: ViewBinding) {
-        self.decompiler_check = None;
-        self.decompiler_frame = Some(DecompilerFrame {
-            binding,
+    pub(crate) fn checked(&mut self, key: FixtureKey) {
+        match key.fixture {
+            Fixture::Listing => self.listing_check = None,
+            Fixture::Pdb => self.pdb_check = None,
+            Fixture::Decompiler => self.decompiler_check = None,
+        }
+        self.fixture_frame = Some(PendingFrame {
+            key,
             image: Arc::default(),
         });
     }
 
-    pub(crate) fn decompiler_frame(
-        &self,
-    ) -> Option<(ViewBinding, std::path::PathBuf, Arc<egui::ColorImage>)> {
-        let frame = self.decompiler_frame.as_ref()?;
-        Some((frame.binding, self.path.clone(), frame.image.get()?.clone()))
+    pub(crate) fn ready_frame(&self) -> Option<ReadyFrame> {
+        let frame = self.fixture_frame.as_ref()?;
+        Some(ReadyFrame {
+            key: frame.key,
+            path: self.path.clone(),
+            image: frame.image.get()?.clone(),
+        })
     }
 
-    /// Hand a reopened decompiler fixture back to the desktop for normal
-    /// shutdown. A direct process exit skips the extracted image's destructor.
+    /// Hand reopened fixtures back to the desktop for normal shutdown.
+    /// A process exit would skip the extracted image's destructor.
     pub fn tick(&mut self, context: &egui::Context, idle: bool) {
         context.request_repaint_after(Duration::from_millis(100));
         if !idle {
@@ -140,10 +150,7 @@ impl Capture {
         if !self.requested && since.elapsed() >= self.delay {
             self.requested = true;
             let path = self.path.clone();
-            let frame = self
-                .decompiler_frame
-                .as_ref()
-                .map(|frame| frame.image.clone());
+            let frame = self.fixture_frame.as_ref().map(|frame| frame.image.clone());
             let repaint = context.clone();
             context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                 egui::ScreenshotCallback::new(move |image| {
@@ -180,22 +187,56 @@ pub(crate) struct ViewBinding {
     pub(crate) result_revision: u64,
 }
 
-struct DecompilerFrame {
-    binding: ViewBinding,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fixture {
+    Listing,
+    Pdb,
+    Decompiler,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FixtureKey {
+    pub fixture: Fixture,
+    pub program: u64,
+    pub view: ViewBinding,
+}
+
+struct PendingFrame {
+    key: FixtureKey,
     image: Arc<OnceLock<Arc<egui::ColorImage>>>,
 }
 
-pub(crate) fn save_decompiler_frame(
+pub(crate) struct ReadyFrame {
+    pub key: FixtureKey,
+    pub path: std::path::PathBuf,
+    pub image: Arc<egui::ColorImage>,
+}
+
+pub(crate) fn save_fixture_frame(
     path: &std::path::Path,
     image: &egui::ColorImage,
+    guards: &crate::save_guards::Guards,
 ) -> std::io::Result<()> {
+    #[cfg(windows)]
+    crate::windows::validate_local_path(path)?;
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .canonicalize()?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("Missing frame name"))?;
+    let destination = directory.join(name);
+    #[cfg(windows)]
+    crate::windows::validate_local_path(&destination)?;
+    let check = || guards.check(&destination).map_err(std::io::Error::other);
+    check()?;
     let mut output = tempfile::NamedTempFile::new_in(directory)?;
     write_ppm(output.as_file_mut(), image)?;
-    output.persist_noclobber(path)?;
+    output.as_file().sync_all()?;
+    check()?;
+    output.persist_noclobber(&destination)?;
     Ok(())
 }
 
@@ -254,7 +295,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decompiler_capture_never_replaces_an_existing_destination_or_its_alias() {
+    fn fixture_capture_never_replaces_an_existing_destination_or_its_alias() {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("fixture");
         let alias = dir.path().join("alias");
@@ -262,11 +303,11 @@ mod tests {
         std::fs::hard_link(&existing, &alias).unwrap();
         let pixel = egui::ColorImage::filled([1, 1], egui::Color32::from_rgb(1, 2, 3));
         for path in [&existing, &alias] {
-            assert!(save_decompiler_frame(path, &pixel).is_err());
+            assert!(save_fixture_frame(path, &pixel, &Default::default()).is_err());
             assert_eq!(std::fs::read(path).unwrap(), b"original");
         }
         let fresh = dir.path().join("frame.ppm");
-        save_decompiler_frame(&fresh, &pixel).unwrap();
+        save_fixture_frame(&fresh, &pixel, &Default::default()).unwrap();
         assert_eq!(std::fs::read(fresh).unwrap(), b"P6\n1 1\n255\n\x01\x02\x03");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }

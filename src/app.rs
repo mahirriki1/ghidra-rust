@@ -105,6 +105,8 @@ mod constant_display;
 mod context_menu;
 mod docks;
 mod extensions;
+#[cfg(feature = "capture")]
+mod fixture_capture;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -811,8 +813,8 @@ enum FileEvent {
     ),
     TypeTransfer(Box<type_manager::TransferReply>),
     #[cfg(feature = "capture")]
-    DecompilerCaptured {
-        binding: crate::capture::ViewBinding,
+    FixtureCaptured {
+        key: crate::capture::FixtureKey,
         result: Result<(), String>,
     },
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -5722,17 +5724,8 @@ impl DesktopApp {
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
             #[cfg(feature = "capture")]
-            FileEvent::DecompilerCaptured { binding, result } => {
-                if binding == self.capture_binding()
-                    && self.revision == self.saved_revision
-                    && self.client.is_none()
-                {
-                    self.clear_binary();
-                    result.expect("save the decompiler frame and reap its worker");
-                    eprintln!("native decompiler check passed");
-                    crate::performance::event("capture_exit", 0);
-                    self.execute_intent(Intent::Quit, context);
-                }
+            FileEvent::FixtureCaptured { key, result } => {
+                self.finish_fixture_frame(key, result, context);
             }
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
@@ -11185,31 +11178,19 @@ impl DesktopApp {
             || self.info.is_none();
         if let Some(check) = &mut capture.listing_check {
             if self.capture_listing_check(check, context, busy) {
-                capture.listing_check = None;
+                capture.checked(self.fixture_key(crate::capture::Fixture::Listing));
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;
         }
-        if !busy && let Some((binding, path, image)) = capture.decompiler_frame() {
+        if !busy && let Some(frame) = capture.ready_frame() {
             *guard = None;
-            if binding == self.capture_binding() && self.revision == self.saved_revision {
-                let worker = self.client.take();
-                self.file_task(context, move || {
-                    let result =
-                        worker
-                            .map_or(Ok(()), WorkerClient::stop_and_wait)
-                            .and_then(|()| {
-                                crate::capture::save_decompiler_frame(&path, &image)
-                                    .map_err(|e| e.to_string())
-                            });
-                    FileEvent::DecompilerCaptured { binding, result }
-                });
-            }
+            self.queue_fixture_frame(frame, context);
             return;
         }
         if !busy && let Some(check) = &mut capture.decompiler_check {
             if self.capture_decompiler_check(check, context) {
-                capture.decompiler_checked(self.capture_binding());
+                capture.checked(self.fixture_key(crate::capture::Fixture::Decompiler));
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;
@@ -11223,7 +11204,7 @@ impl DesktopApp {
         }
         if let Some(check) = &mut capture.pdb_check {
             if self.capture_pdb_check(check, context, busy) {
-                capture.pdb_check = None;
+                capture.checked(self.fixture_key(crate::capture::Fixture::Pdb));
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;

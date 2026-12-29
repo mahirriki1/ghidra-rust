@@ -205,7 +205,6 @@ impl DesktopApp {
                         .any(|range| range.contains(&byte))
                 );
                 self.open_listing_dialog(Target::function(first), Action::Body);
-                eprintln!("native listing check passed");
                 return true;
             }
             _ => unreachable!(),

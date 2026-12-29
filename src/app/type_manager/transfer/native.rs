@@ -123,7 +123,6 @@ impl DesktopApp {
                 self.assert_capture_pdb_types(check);
                 assert!(!self.decompiled().contains("quantity"));
                 self.begin_type_manager();
-                eprintln!("native debug import check passed");
                 return true;
             }
             _ => unreachable!(),
