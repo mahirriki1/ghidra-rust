@@ -62,6 +62,16 @@ unknown writes and an exhausted entry-block scan can prevent that link.
 This supplies an instruction to inspect in the evidence
 panel. It never adds an address to an unmapped line of pseudocode.
 
+On AArch64, a scratch value in `x8` may resemble a pointer to a large
+return value. For untyped direct calls, the worker checks the original
+`BL` and the start of the callee. If the callee unconditionally replaces
+all eight bytes before reading any incoming byte, the engine can drop
+that candidate argument. A branch, an opaque operation, an early read
+or an incomplete instruction stops the check. It examines at most 16
+instructions per callee prefix. Explicit signatures keep their storage.
+Opening an older AArch64 project drops its cached pseudocode and mappings
+while keeping compatible graphs and annotations.
+
 An indexed access traced to the same input can suppress a proposed
 layout, even when the input also has mixed-width accesses at fixed offsets.
 If a branch chooses between two such inputs, the check considers both.
@@ -183,6 +193,9 @@ following Ghidra 12.2 sources informed the evidence rules and interactions.
   identity, display choices and independent function views.
 - SoftwareModeling's `HighVariable`, `HighLocal` and `EquateSymbol`
   distinguish storage and value identity from printed text.
+- The AArch64 compiler specifications, `ParamListStandard` and
+  `HiddenReturnAssign` distinguish the dedicated return pointer register
+  from ordinary input registers.
 - `FillOutStructureHelper` and `NewFunctionStackAnalysisCmd` illustrate
   offset evidence and protection of existing storage definitions.
 - Base's `DelayImportDescriptor` and `ImportAddressTableDataDirectory`

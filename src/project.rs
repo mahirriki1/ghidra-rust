@@ -46,7 +46,8 @@ const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const RAX_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -880,10 +881,11 @@ impl ProjectData {
         } else {
             crate::signatures::state_digest(&session.signatures)
         };
-        // Only the immediately preceding engine has the same graph, symbol
-        // and discovery rules. Earlier flow versions may reuse image scans only.
+        // Changes to inferred call inputs or outputs do not alter the graph,
+        // symbol or discovery rules. Earlier flow versions may reuse scans only.
         let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
+        let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || before_arm64_args;
         let scans_compatible = graph_compatible
             || body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
@@ -942,8 +944,11 @@ impl ProjectData {
         }
         data.validate()?;
         // Keep validated graphs, inventory and analyst edits. Only cached
-        // renders and their marks may still contain a spurious call output.
-        if compatible && previous_engine && data.info.architecture == "x86-64" {
+        // renders and their marks may contain a spurious RAX output or x8 input.
+        if compatible
+            && (previous_engine && data.info.architecture == "x86-64"
+                || before_arm64_args && data.info.architecture == "AArch64")
+        {
             data.clear_decompiled_results();
         }
         // Discovery also has its own format version.
@@ -3827,7 +3832,11 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
+            ENGINE_FINGERPRINT.replace("-arm64-args-v1", ""),
+            RAX_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            RAX_ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
             PREVIOUS_ENGINE_FINGERPRINT
         );
         assert_eq!(
@@ -3882,48 +3891,57 @@ mod tests {
     }
 
     #[test]
-    fn previous_engine_keeps_graphs_and_only_refresh_x64_decompilation() {
+    fn previous_engines_keep_graphs_and_refresh_only_affected_call_renders() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("previous.grproj");
-        for (format, architecture) in [
-            ("ELF", "x86-64"),
-            ("PE", "x86-64"),
-            ("ELF", "x86"),
-            ("PE", "x86"),
+        for (format, architecture, engine, refresh) in [
+            ("ELF", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("PE", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("ELF", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),
+            ("PE", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),
+            ("PE", "x86-64", RAX_ENGINE_FINGERPRINT, false),
+            ("ELF", "AArch64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("PE", "AArch64", RAX_ENGINE_FINGERPRINT, true),
+            ("PE", "AArch64", ENGINE_FINGERPRINT, false),
         ] {
             let (mut data, protection) = sample(directory.path());
             data.info.format = format.into();
             data.info.architecture = architecture.into();
             data.function_results.push(additional_function());
+            if architecture == "AArch64" {
+                data.function_results[0].view.blocks[0].instructions[0].bytes =
+                    0xd65f03c0u32.to_le_bytes().to_vec();
+            }
             data.semantics.warnings.push("old output".into());
             data.function_results[0]
                 .semantics
                 .warnings
                 .push("also old".into());
             data.discovery = Some(Arc::new(discovered(&data)));
-            data.save(&path, &protection, true).unwrap();
-            let db = Connection::open(&path).unwrap();
-            rewrite_json(&db, "body", |body| {
-                body["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
-            });
-            drop(db);
-            let loaded = ProjectData::load(&path).unwrap();
-            assert!(loaded.cache_compatible);
-            assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
-            assert_eq!(
-                loaded.data.session.annotations[&0x1000].comment,
-                "saved note"
-            );
-            assert_eq!(loaded.data.selected_address, Some(0x1000));
-            let other = &loaded.data.function_results[0];
-            assert_eq!(other.view.address, 0x1008);
-            let refresh = architecture == "x86-64";
-            assert_eq!(loaded.data.decompiled.is_none(), refresh);
-            assert_eq!(loaded.data.mappings.is_empty(), refresh);
-            assert_eq!(other.decompiled.is_none(), refresh);
-            assert_eq!(other.mappings.is_empty(), refresh);
-            assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
-            assert_eq!(other.semantics.warnings.is_empty(), refresh);
+            for embed in [false, true] {
+                data.save(&path, &protection, embed).unwrap();
+                let db = Connection::open(&path).unwrap();
+                rewrite_json(&db, "body", |body| body["engine"] = engine.into());
+                drop(db);
+                let mut loaded = ProjectData::load(&path).unwrap();
+                assert_eq!(loaded.binary.is_some(), embed);
+                loaded.accept_opened(&data.info, None).unwrap();
+                assert!(loaded.cache_compatible);
+                assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+                assert_eq!(
+                    loaded.data.session.annotations[&0x1000].comment,
+                    "saved note"
+                );
+                assert_eq!(loaded.data.selected_address, Some(0x1000));
+                let other = &loaded.data.function_results[0];
+                assert_eq!(other.view.address, 0x1008);
+                assert_eq!(loaded.data.decompiled.is_none(), refresh);
+                assert_eq!(loaded.data.mappings.is_empty(), refresh);
+                assert_eq!(other.decompiled.is_none(), refresh);
+                assert_eq!(other.mappings.is_empty(), refresh);
+                assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
+                assert_eq!(other.semantics.warnings.is_empty(), refresh);
+            }
         }
     }
 

@@ -23,3 +23,7 @@
 - Jump from a call to the exact row of a scanned table when both the
   pointer slot and method address match. Shared method names alone do
   not identify a virtual call.
+- On AArch64, suppress a spurious argument on an untyped direct call when
+  the callee provably overwrites the return-buffer register before use.
+  Reopening an older project clears affected AArch64 pseudocode and its
+  mappings while preserving compatible graphs and analyst edits.
