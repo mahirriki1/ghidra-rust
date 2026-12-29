@@ -157,6 +157,20 @@ each payload's `add` and `check` fixture to `FIXTURES` along with the reader's
 `SUPPORTED_EXTENSIONS` entry. Run `cargo test --locked --features test-hooks project::`
 before merging, including the legacy version and type-assignment tests.
 
+For a desktop check, also run
+`cargo test --locked --features test-hooks app::workspace::tests::projects::`.
+The tests build two independent version 9 projects from one original AArch64
+image. Both use the same function entry and local type IDs. The projects
+differ in their imported type names and four-byte listing definitions.
+The tests switch tabs, undo, redo and save with keyboard events, then
+reopen both files and verify the source declarations, prototypes and notes.
+A second test generates cache-free snapshots for versions 1–8, opens each
+with and without an embedded input, edits it through the desktop and
+checks the saved project. These generated inputs exercise legacy format
+shapes. They do not cover every historical producer or cache fingerprint.
+See the [Windows native project checks](../../docs/windows.md#native-project-checks)
+for the listing, type import and pseudocode workflows.
+
 ```powershell
 $env:GHIDRA_RUST_TEST_PE = (Resolve-Path target/windows-fixture/sample.exe).Path
 cargo test --locked --target x86_64-pc-windows-msvc --test windows_worker

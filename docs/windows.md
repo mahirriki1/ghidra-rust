@@ -36,6 +36,27 @@ a reviewed extension search, image and open-function comparison, and on-disk
 desktop settings. It does not send OS-level input.
 Never distribute a test-hooks build.
 
+### Native project checks
+
+Use a dedicated Windows x64 desktop. Build with
+`cargo build --locked --features capture`. Run one scenario per process,
+starting from a clean set of `GHIDRA_RUST_CAPTURE_*` variables. Set
+`GHIDRA_RUST_CAPTURE_TO` to a new absolute `.ppm` path, and choose new
+absolute paths for each `.grproj` file. Launch the debug build of
+`ghidra-rust.exe` with the indicated original fixture as its only argument.
+
+| Fixture | Additional variables | Expected message on standard error |
+| --- | --- | --- |
+| [listing-edits.exe](../tests/fixtures/README.md#worker-integration) | Set `GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new project. Add `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL` with the absolute fixture path for a separate external run. | `native listing check passed` |
+| [records.dll](../tests/fixtures/README.md#debug-records) | Set `GHIDRA_RUST_CAPTURE_PDB_CHECK` to the matching PDB and `GHIDRA_RUST_CAPTURE_PROJECT` to a new project. | `native debug import check passed` |
+| [decompiler-Od.dll](decompiler.md) | Set `GHIDRA_RUST_CAPTURE_DECOMPILER` to a new project. | `native decompiler check passed` |
+
+Each check reopens the project through the desktop, waits for the worker to
+exit, writes the frame without replacing an existing file and closes the
+window normally. Require a successful process exit, the message and both
+output files. Inspect the frame and remove the generated files after use.
+Do not distribute a capture build.
+
 ## Local debugging
 
 **Debug** opens the native Windows x64 debugger. Choose a trusted local
