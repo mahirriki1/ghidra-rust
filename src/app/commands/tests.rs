@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::tests::{key_event, keyboard_app};
+use crate::app::tests::{key_event, keyboard_app, pointer_events, rendered_text};
 use egui::Modifiers;
 
 fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
@@ -11,8 +11,8 @@ fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
     vec![down, up]
 }
 
-fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
-    let out = ctx.run_ui(
+fn draw(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -22,14 +22,72 @@ fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) ->
             ..Default::default()
         },
         |ui| app.draw(ui),
-    );
-    out.shapes
+    )
+}
+
+fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    rendered_text(&draw(app, ctx, events))
+}
+
+fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
+    let out = draw(app, ctx, vec![]);
+    let point = out
+        .shapes
         .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.pos + 0.5 * text.galley.size();
+                shape.clip_rect.contains(center).then_some(center)
+            }
             _ => None,
         })
-        .collect()
+        .unwrap_or_else(|| panic!("Missing button {label:?} in {:?}", rendered_text(&out)));
+    frame(app, ctx, pointer_events(point));
+}
+
+#[test]
+fn configure_dialog_captures_only_the_next_key_and_applies_the_valid_draft() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    app.run_action(Action::ConfigureKeys, &ctx);
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::Text("go to".into())]);
+
+    click(&mut app, &ctx, "G");
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    assert!(app.commands.open(), "Escape cancels a capture first");
+    click(&mut app, &ctx, "G");
+    let labels = frame(&mut app, &ctx, tap(Key::S, Modifiers::CTRL));
+    assert!(
+        labels
+            .iter()
+            .any(|s| s.contains("is assigned to Save project"))
+    );
+    assert!(app.file_job.is_none());
+    // Hold the key before capture. Egui derives repeat from its keys-down set.
+    frame(&mut app, &ctx, vec![key_event(Key::J, Modifiers::CTRL)]);
+    click(&mut app, &ctx, "G");
+    let labels = frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert!(labels.iter().any(|s| s == "Press a key…"));
+    frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert!(app.browser_dialog.is_none());
+    assert_eq!(app.commands.bindings.label(Action::GoTo), "G");
+    click(&mut app, &ctx, "Apply");
+    assert!(!app.commands.open());
+    assert_eq!(app.commands.bindings.label(Action::GoTo), "Ctrl+J");
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, tap(Key::G, Modifiers::NONE));
+    assert!(app.browser_dialog.is_none());
+    frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert!(matches!(
+        app.browser_dialog.unwrap().kind,
+        BrowserDialogKind::GoTo
+    ));
 }
 
 #[test]
