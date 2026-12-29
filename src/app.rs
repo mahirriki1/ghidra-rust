@@ -11354,6 +11354,13 @@ impl DesktopApp {
             || self.results.preparing()
             || self.deferred_restore.is_some()
             || self.info.is_none();
+        if !busy && let Some(check) = &mut capture.decompiler_check {
+            if self.capture_decompiler_check(check, context) {
+                capture.decompiler_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
         if !busy && let Some(check) = &mut capture.cache_check {
             if self.capture_cache_check(check, context) {
                 capture.cache_check = None;

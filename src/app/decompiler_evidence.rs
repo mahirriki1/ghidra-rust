@@ -3,6 +3,9 @@
 use super::*;
 use crate::class_tables::{ClassReport, TableAbi};
 
+#[cfg(feature = "capture")]
+mod capture;
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) open: bool,

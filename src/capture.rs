@@ -6,6 +6,8 @@
 //! `GHIDRA_RUST_CAPTURE_TAB=<graph|strings|crypto|decode|hex|references>`
 //! `GHIDRA_RUST_CAPTURE_CACHE_CHECK=A,B` exercises cache/history/selection/Refresh;
 //! `GHIDRA_RUST_CAPTURE_PROJECT=<new.grproj>` also saves and reopens a project.
+//! `GHIDRA_RUST_CAPTURE_DECOMPILER=<new.grproj>` exercises the original
+//! decompiler fixture, including session-only state across save and reopen.
 //! The cache check uses hexadecimal function entries and asserts its results.
 //! shows that view, and `GHIDRA_RUST_CAPTURE_SELECT=<hex>` then selects one of
 //! its instructions. `GHIDRA_RUST_CAPTURE_ANALYZE=1` runs every automatic
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 pub struct Capture {
     path: std::path::PathBuf,
     pub cache_check: Option<CacheCheck>,
+    pub decompiler_check: Option<DecompilerCheck>,
     delay: Duration,
     pub goto: Option<u64>,
     pub select: Option<u64>,
@@ -50,6 +53,13 @@ impl Capture {
             });
         Some(Self {
             path,
+            decompiler_check: std::env::var_os("GHIDRA_RUST_CAPTURE_DECOMPILER").map(|project| {
+                DecompilerCheck {
+                    project: project.into(),
+                    step: 0,
+                    pc: 0,
+                }
+            }),
             cache_check: std::env::var("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
                 .ok()
                 .map(|value| {
@@ -129,4 +139,10 @@ pub struct CacheCheck {
     pub code:
         Option<crate::result_store::Shared<crate::function_presentation::PreparedDecompilation>>,
     pub project: Option<std::path::PathBuf>,
+}
+
+pub struct DecompilerCheck {
+    pub project: std::path::PathBuf,
+    pub step: u8,
+    pub pc: u64,
 }
