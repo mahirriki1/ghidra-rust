@@ -113,11 +113,10 @@ fn admit(role: Role, request: &Request, peer: &mut PeerState) -> Result<(), Stri
             peer.opened = true;
             Ok(())
         }
-        (Role::Peer, Request::SyncFunctions { .. } | Request::Rename { .. })
-            if peer.opened && !peer.signatures =>
-        {
-            Ok(())
-        }
+        (
+            Role::Peer,
+            Request::SyncFunctions { .. } | Request::SyncTypes { .. } | Request::Rename { .. },
+        ) if peer.opened && !peer.signatures => Ok(()),
         (Role::Peer, Request::SyncSignatures { .. }) if peer.opened && !peer.signatures => {
             peer.signatures = true;
             Ok(())
@@ -224,7 +223,10 @@ fn protocol<R: Read>(
             crate::limits::begin_request()?;
         }
         let request_id = request.id;
-        let signature_sync = matches!(request.request, Request::SyncSignatures { .. });
+        let installs_types = matches!(
+            request.request,
+            Request::SyncSignatures { .. } | Request::SyncTypes { .. }
+        );
         let render_once = matches!(request.request, Request::RenderDebugOnce { .. });
         let _trace_context = crate::performance::context(request_id);
         let execution = crate::performance::span(crate::performance::operation(&request.request));
@@ -315,9 +317,9 @@ fn protocol<R: Read>(
                 }
             }
         };
-        // A rejected prototype installation may have mutated engine type locks.
+        // A rejected type or prototype installation may have mutated engine locks.
         // No request may observe that worker's partial state.
-        if signature_sync && matches!(response, Response::Error { .. }) {
+        if installs_types && matches!(response, Response::Error { .. }) {
             loaded = None;
         }
         let failed = matches!(response, Response::Error { .. });

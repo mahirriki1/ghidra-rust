@@ -181,6 +181,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
                 + crate::semantic::MAX_FUNCTION_RENAMES
         }
         "signatures_synced" => 5 * crate::signatures::MAX_SIGNATURES,
+        "types_synced" => crate::semantic::MAX_FUNCTION_RENAMES + 8,
         "memory_search" => 7 * MAX_SEARCH_PAGE_RESULTS + 96,
         "bytes" => MAX_BYTE_READ,
         "strings" => 9 * MAX_STRING_RESULTS,
@@ -265,6 +266,8 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "types_synced" {
+                    256
                 } else if kind == "symbol_names" {
                     MAX_SYMBOL_RAW_BYTES
                 } else if kind == "linkage" {

@@ -1,15 +1,13 @@
-//! The Program-scope Listing cursor. Every Program row is a stop: section
-//! and function headers, instructions, `??` gaps, zero-filled tails and
-//! pending bodies, and the byte rows of expanded gaps. Up/Down and
-//! PageUp/PageDown cross functions and gaps; Home/End stay within the
-//! cursor's function, expanded byte run or (on a header or gap without
-//! one) section; Ctrl+Home/End reach the program's first and last rows.
+//! Every Program row is a cursor stop, including headers, typed data,
+//! gaps, zero-filled tails, pending bodies and individual bytes. Up/Down
+//! and PageUp/PageDown cross functions and gaps. Home/End stay within the
+//! cursor's function, expanded object, byte run or enclosing section.
+//! Ctrl+Home/End reach the program's first and last rows.
 //! Enter follows an instruction's target, expands a `??` row, collapses a
 //! byte row's run, or opens the function a pointer-table witness row points
-//! at; on import slot and string rows it does nothing. Data rows are stops
-//! without an owner: they never follow, and Home/End reach their section's
-//! bounds. `DesktopApp.selected` stays the cursor's address; the row's rank
-//! only tells rows sharing that address apart.
+//! at. On a typed structure or array it toggles members. Data rows have
+//! no function owner and never trigger a follow. `DesktopApp.selected`
+//! stays the cursor's address. The rank distinguishes rows at that address.
 //!
 //! Once the cursor rests in a function other than the displayed one, the
 //! Decompiler and Function Graph follow it: [`FOLLOW_REST`] after the last
@@ -46,6 +44,7 @@ impl DesktopApp {
         Some(
             rows.layout(&self.info.as_ref()?.functions, &self.program.expanded)
                 .with_evidence(&self.program.evidence.index)
+                .with_types(self.types.store(), &self.program.members)
                 .with_anchor(self.program.anchor),
         )
     }
@@ -60,6 +59,19 @@ impl DesktopApp {
             .filter(|position| position.address == address)
             .map(|position| position.rank);
         layout.cursor(address, rank)
+    }
+
+    /// The exact data row the user selected. Keep an interior address for
+    /// the assignment editor, which resolves it to the enclosing object.
+    pub(super) fn program_memory_address(&self) -> Option<u64> {
+        if self.tab != Tab::Listing || !self.program_scope() || self.data_location.is_some() {
+            return None;
+        }
+        let layout = self.program_layout()?;
+        let row = self.program_cursor(&layout)?;
+        let address = self.selected?;
+        (row.span().is_some() && row.function().is_none() && layout.is_data(address))
+            .then_some(address)
     }
 
     /// Applies this batch's Program-scope listing keys and returns the held
@@ -89,7 +101,9 @@ impl DesktopApp {
                                 .row_follow_target(owner, start)
                                 .map(|target| (owner, target));
                         }
-                        Some(row @ (Row::Undefined { .. } | Row::Byte { .. })) => {
+                        Some(
+                            row @ (Row::Undefined { .. } | Row::Byte { .. } | Row::Typed { .. }),
+                        ) => {
                             toggle = Some(row);
                         }
                         Some(Row::Data {
@@ -112,7 +126,7 @@ impl DesktopApp {
             context.request_repaint();
         }
         if let Some(row) = toggle {
-            self.toggle_bytes(row);
+            self.toggle_program_row(row);
             context.request_repaint();
         }
         if let Some((owner, target)) = follow {
@@ -180,7 +194,7 @@ impl DesktopApp {
 
     /// The rows Home and End reach from `row`: its function's first and
     /// last decoded instructions; an expanded run's first and last bytes
-    /// from a byte row; a section's first and last rows from a section
+    /// or a typed object's first and last members; a section's bounds from a section
     /// header, gap, data row or zero-filled tail.
     fn row_extent(&self, layout: &Layout<'_>, row: Row) -> Option<(Row, Row)> {
         match row {
@@ -188,12 +202,22 @@ impl DesktopApp {
                 let (start, end) = layout.byte_run(address)?;
                 Some((Row::Byte { address: start }, Row::Byte { address: end - 1 }))
             }
+            Row::Typed { base, .. }
+                if self.program.members.contains(&base) && self.expandable_type(base) =>
+            {
+                let (_, _, size) = self.types.store().memory_at(base)?;
+                Some((
+                    layout.exact(Position::new(base, Rank::Body))?,
+                    layout.resolve(Position::new(base + u64::from(size - 1), Rank::Body))?,
+                ))
+            }
             Row::Function { entry }
             | Row::Pending { entry, .. }
             | Row::Instruction { owner: entry, .. } => self.function_extent(layout, entry),
             Row::Section { start, .. }
             | Row::Undefined { start, .. }
             | Row::Data { start, .. }
+            | Row::Typed { start, .. }
             | Row::ZeroFill { start, .. } => layout.section_bounds(start),
         }
     }
@@ -238,13 +262,20 @@ impl DesktopApp {
             })
             .map(|owner| (owner, address));
         if owner.is_some() && owner == self.view().map(|view| view.address) {
-            if self.selected != Some(address) || !self.semantic.addresses.contains(&address) {
+            if self.selected != Some(address)
+                || !self.semantic.addresses.contains(&address)
+                || self.decompiler_rename_context
+            {
                 self.select_instruction(address);
             }
             if let Some(canvas) = &mut self.canvas {
                 canvas.reveal_instruction(address);
             }
-        } else if self.selected != Some(address) || !self.semantic.addresses.is_empty() {
+        } else if self.selected != Some(address)
+            || self.data_location.is_some()
+            || !self.semantic.addresses.is_empty()
+            || self.decompiler_rename_context
+        {
             self.data_location = None;
             self.set_selected_address(address);
             self.semantic.addresses.clear();
@@ -548,6 +579,7 @@ mod tests {
                             .request_focus();
                     }
                     app.main_panel(ui);
+                    app.type_manager_window(ui.ctx());
                     *remaining = ui.input(|input| input.events.clone());
                     // As `draw` ends a frame.
                     app.release_menu(ui.ctx());
@@ -1496,6 +1528,129 @@ mod tests {
 
     fn at(h: &Harness, address: u64) -> Option<Row> {
         h.app.program_layout()?.cursor(address, None)
+    }
+
+    #[test]
+    fn moving_to_the_same_address_header_leaves_decompiler_focus() {
+        let mut h = Harness::new(program_app());
+        h.click(0x1000);
+        h.app.decompiler_rename_context = true;
+        h.app.semantic.addresses.insert(0x1000);
+        h.tap(egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(h.cursor(), Some(Row::Function { entry: 0x1000 }));
+        assert!(!h.app.decompiler_rename_context);
+    }
+
+    #[test]
+    fn type_shortcut_on_an_array_element_edits_the_enclosing_object() {
+        use crate::type_store::{Abi, BuiltinId, Ty};
+        let mut app = program_app();
+        app.types
+            .commit(Abi::X64Gcc, |edit| {
+                edit.set_memory_type(0x2000, Some(Ty::array(Ty::builtin(BuiltinId::UInt16), 3)))
+            })
+            .unwrap();
+        app.program.members.insert(0x2000);
+        let mut h = Harness::new(app);
+        h.click(0x2002);
+        // Re-selecting the same address must move input away from the
+        // decompiler, even when the Listing cursor did not move.
+        h.app.decompiler_rename_context = true;
+        h.click(0x2002);
+        h.tap(egui::Key::T, egui::Modifiers::NONE);
+        assert!(h.app.type_manager.is_some(), "{}", h.app.status);
+        h.frame(vec![]);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(text.iter().any(|t| t == "Data at 0x2000"), "{text:?}");
+        assert!(text.iter().any(|t| t.contains("0x2002")), "{text:?}");
+        assert_eq!(h.app.selected, Some(0x2002));
+    }
+
+    #[test]
+    fn typed_rows_expand_decode_and_stay_bound_to_the_selected_object() {
+        use crate::type_store::{Abi, BuiltinId, Composite, Field, Kind, Ty, TypeRecord};
+        let mut h = Harness::new(program_app());
+        h.click(0x1010);
+        assert_eq!(h.app.program_memory_address(), None, "a gap in code");
+        h.click(0x2000);
+        assert_eq!(h.app.program_memory_address(), Some(0x2000));
+        let history = h.app.history.clone();
+        // The viewport and its rows already exist when an edit lands.
+        h.app
+            .types
+            .commit(Abi::X64Gcc, |edit| {
+                let fields = vec![
+                    Field::new("tag", Ty::builtin(BuiltinId::UInt8)),
+                    Field::new("num", Ty::builtin(BuiltinId::Int32)),
+                ];
+                let packet = edit.insert(TypeRecord::new(
+                    "Packet",
+                    Kind::Struct(Composite::packed(fields)),
+                ))?;
+                edit.set_memory_type(0x2000, Some(Ty::user(packet)))?;
+                edit.set_memory_type(0x2010, Some(Ty::array(Ty::builtin(BuiltinId::UInt16), 3)))
+            })
+            .unwrap();
+        h.app.revision += 1;
+        let mut bytes = vec![0; 0x40];
+        bytes[0] = 0x1c;
+        bytes[4..8].copy_from_slice(&(-42i32).to_le_bytes());
+        bytes[0x12..0x14].copy_from_slice(&314u16.to_le_bytes());
+        h.app.receive_listing_page(0x2000, bytes.len(), bytes);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(text.iter().any(|t| t == "Packet  8 B"), "{text:?}");
+        assert!(text.iter().any(|t| t == "uint16_t[3]  6 B"), "{text:?}");
+        let none = egui::Modifiers::NONE;
+        h.tap(egui::Key::Enter, none);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        for expected in ["tag = 28  uint8_t", "padding  3 B", "num = -42  int32_t"] {
+            assert!(
+                text.iter().any(|t| t.contains(expected)),
+                "{expected} in {text:?}"
+            );
+        }
+        h.tap(egui::Key::End, none);
+        assert_eq!(h.app.program_memory_address(), Some(0x2004));
+        assert_eq!(
+            h.cursor(),
+            Some(Row::Typed {
+                start: 0x2004,
+                end: 0x2008,
+                base: 0x2000
+            })
+        );
+        h.tap(egui::Key::ArrowUp, none);
+        assert_eq!(h.app.program_memory_address(), Some(0x2001));
+        h.tap(egui::Key::Enter, none);
+        assert_eq!(h.app.program_memory_address(), Some(0x2000));
+        assert!(!h.app.program.members.contains(&0x2000));
+        let point = h.point(0x2010);
+        h.double_click(point);
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(text.iter().any(|t| t == "[1] = 314  uint16_t"), "{text:?}");
+        h.tap(egui::Key::ArrowDown, none);
+        assert_eq!(h.app.program_memory_address(), Some(0x2012));
+        assert_eq!(h.app.history, history);
+        assert!(h.app.program.follow.is_none());
+        assert_eq!(h.graph_requests(), 0);
+
+        h.app.types.undo(Abi::X64Gcc).unwrap();
+        h.app.revision += 1;
+        let text = fixture::rendered_text(&h.frame(vec![]));
+        assert!(
+            !text
+                .iter()
+                .any(|t| t.contains("Packet") || t.contains("uint16_t"))
+        );
+        // An interior byte which is no longer a row must not silently target
+        // the start of the covering gap.
+        assert_eq!(h.app.program_memory_address(), None);
+        h.app.types.redo(Abi::X64Gcc).unwrap();
+        h.app.revision += 1;
+        h.frame(vec![]);
+        assert_eq!(h.app.program_memory_address(), Some(0x2012));
+        h.app.set_listing_scope(ListingScope::Function);
+        assert_eq!(h.app.program_memory_address(), None);
     }
 
     #[test]

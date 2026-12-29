@@ -14,7 +14,7 @@ use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
 use crate::model::{BinaryInfo, Instruction, StringEntry, function_at};
 use crate::program_listing::CachedBody;
 use crate::result_store::Stored;
-use crate::semantic::{SemanticToken, TokenKind};
+use crate::semantic::{GlobalToken, SemanticToken, TokenKind};
 use crate::table_sort::{bounded_text, tsv_row};
 use crate::theme;
 use crate::xrefs::{TargetKind, TargetSet, XrefTarget};
@@ -61,6 +61,7 @@ pub(super) enum MenuCommand {
     ShowGraph,
     ShowHex,
     Rename,
+    SetType,
     Comment,
     Xrefs(XrefTarget),
     CopyAddress,
@@ -481,9 +482,22 @@ impl DesktopApp {
             },
             MenuCommand::Expand | MenuCommand::Collapse => {
                 if let Some(row) = self.span_row(source) {
-                    self.toggle_bytes(row);
+                    self.toggle_program_row(row);
                 }
             }
+            MenuCommand::SetType => match source {
+                MenuSource::Span { address, .. } => self.begin_memory_type(address),
+                MenuSource::Code { .. } => {
+                    if let Some(TokenKind::Local { local: Some(index) }) =
+                        self.menu_token(source).map(|token| &token.kind)
+                    {
+                        self.begin_local_type(*index);
+                    } else if let Some(global) = self.menu_global(source) {
+                        self.begin_global_type(global);
+                    }
+                }
+                _ => {}
+            },
             MenuCommand::Rename => self.menu_rename(source),
             MenuCommand::Comment => match source {
                 MenuSource::Instruction { pc, .. } => self.open_comment(pc),
@@ -579,7 +593,11 @@ impl DesktopApp {
             .exact(Position::new(address, Rank::Body))?;
         (matches!(
             row,
-            Row::Undefined { .. } | Row::ZeroFill { .. } | Row::Byte { .. } | Row::Data { .. }
+            Row::Undefined { .. }
+                | Row::ZeroFill { .. }
+                | Row::Byte { .. }
+                | Row::Data { .. }
+                | Row::Typed { .. }
         ) && row.span() == address.checked_add(length).map(|end| (address, end)))
         .then_some(row)
     }
@@ -637,6 +655,29 @@ impl DesktopApp {
             return None;
         };
         semantics_of(&self.code).token_at(byte)
+    }
+
+    fn menu_global(&self, source: MenuSource) -> Option<GlobalToken> {
+        let MenuSource::Code {
+            line,
+            byte: Some(byte),
+            ..
+        } = source
+        else {
+            return None;
+        };
+        let &(start, end) = code_lines(&self.code).get(line)?;
+        if !(start..end).contains(&byte) {
+            return None;
+        }
+        self.semantics().global_at(byte).copied()
+    }
+
+    fn memory_type_item(&self, address: u64) -> MenuItem {
+        let reason = self.memory_type_available(address).err();
+        MenuItem::new(MenuCommand::SetType, "Set memory type…")
+            .hover(format!("Data at {address:#x}"))
+            .enabled(reason.is_none(), reason.as_deref().unwrap_or_default())
     }
 
     /// The captured pseudocode line, without its line break.
@@ -744,10 +785,17 @@ impl DesktopApp {
                             None => MenuItem::new(MenuCommand::Rename, "Rename…")
                                 .enabled(false, "No storage identity"),
                         });
+                        edit.push(
+                            MenuItem::new(MenuCommand::SetType, "Set variable type…")
+                                .enabled(local.is_some(), "No verified storage identity"),
+                        );
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyToken, "Copy token"));
                     }
                     None => {
+                        if let Some(global) = self.menu_global(source) {
+                            edit.push(self.memory_type_item(global.address));
+                        }
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyLine, "Copy line"));
                     }
@@ -815,8 +863,16 @@ impl DesktopApp {
                     Row::Byte { .. } => {
                         navigation.push(MenuItem::new(MenuCommand::Collapse, "Collapse"));
                     }
+                    Row::Typed { base, .. } if self.expandable_type(base) => {
+                        navigation.push(if self.program.members.contains(&base) {
+                            MenuItem::new(MenuCommand::Collapse, "Collapse fields")
+                        } else {
+                            MenuItem::new(MenuCommand::Expand, "Expand fields")
+                        });
+                    }
                     _ => {}
                 }
+                edit.push(self.memory_type_item(address));
                 let targets = TargetSet::single(XrefTarget {
                     address,
                     kind: TargetKind::Address,
@@ -1116,6 +1172,19 @@ mod tests {
             self.frame(pane, fixture::pointer_events(point))
         }
 
+        fn type_editor_labels(&mut self) -> Vec<String> {
+            assert!(self.app.type_manager.is_some(), "{}", self.app.status);
+            let mut draw = || {
+                let mut output = self.context.run_ui(Default::default(), |ui| {
+                    self.app.type_manager_window(ui.ctx());
+                });
+                output.textures_delta.clear();
+                fixture::rendered_text(&output)
+            };
+            let _ = draw();
+            draw()
+        }
+
         /// Runs a command of `source` directly, as a stale popup would.
         fn dispatch(&mut self, source: MenuSource, command: MenuCommand) -> egui::FullOutput {
             let app = &mut self.app;
@@ -1377,6 +1446,95 @@ mod tests {
     }
 
     #[test]
+    fn type_command_targets_the_clicked_local_even_if_another_is_selected() {
+        let mut desk = Desk::new(code_app());
+        desk.app.select_decompiled_byte(at("a ="));
+        assert_eq!(desk.app.selected_local, Some(0));
+        let menu = desk.open(Pane::Decompiler, "a = b", 6);
+        desk.choose(Pane::Decompiler, &menu, "Set variable type…");
+        let labels = desk.type_editor_labels();
+        assert!(
+            labels.iter().any(|s| s.contains("register 0x8")),
+            "{labels:?}"
+        );
+        assert_eq!(desk.app.selected_local, Some(0));
+        assert!(desk.app.types.store().local_types().is_empty());
+    }
+
+    #[test]
+    fn global_type_menu_uses_the_captured_name_and_render_not_the_selected_instruction() {
+        let mut app = menu_app();
+        app.info
+            .as_mut()
+            .unwrap()
+            .sections
+            .push(crate::model::SectionInfo {
+                name: ".bss".into(),
+                address: 0x2000,
+                file_offset: 256,
+                file_size: 0,
+                size: 16,
+                executable: false,
+            });
+        let show = |app: &mut DesktopApp| {
+            fixture::show_code(
+                app,
+                "  same + same;\n",
+                vec![
+                    CodeMapping {
+                        start: 2,
+                        end: 6,
+                        addresses: vec![0x1000],
+                    },
+                    CodeMapping {
+                        start: 9,
+                        end: 13,
+                        addresses: vec![0x1007],
+                    },
+                ],
+                SemanticInfo {
+                    globals: vec![
+                        GlobalToken {
+                            start: 2,
+                            end: 6,
+                            address: 0x2000,
+                        },
+                        GlobalToken {
+                            start: 9,
+                            end: 13,
+                            address: 0x2008,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            app.select_decompiled_byte(3);
+        };
+        show(&mut app);
+        let mut desk = Desk::new(app);
+        let plain = desk.open(Pane::Decompiler, "same + same", 7);
+        assert!(!shows(&plain, "Set memory type…"));
+        let menu = desk.open(Pane::Decompiler, "same + same", 10);
+        assert!(shows(&menu, "Set memory type…"));
+        let source = desk.app.menus.active.as_ref().unwrap().source;
+        show(&mut desk.app);
+        desk.dispatch(source, MenuCommand::SetType);
+        assert!(
+            desk.app.type_manager.is_none(),
+            "a stale capture must expire"
+        );
+
+        let before = position(&desk.app);
+        let menu = desk.open(Pane::Decompiler, "same + same", 10);
+        desk.choose(Pane::Decompiler, &menu, "Set memory type…");
+        let labels = desk.type_editor_labels();
+        assert!(labels.iter().any(|s| s == "Data at 0x2008"), "{labels:?}");
+        assert_eq!(position(&desk.app), before);
+        assert_eq!(desk.app.selected_global.unwrap().address, 0x2000);
+        assert!(desk.app.types.store().memory_types().is_empty());
+    }
+
+    #[test]
     fn decompiler_menus_use_only_semantic_identities() {
         let mut desk = Desk::new(code_app());
         let before = position(&desk.app);
@@ -1442,6 +1600,15 @@ mod tests {
         );
         desk.dispatch(source, MenuCommand::Rename);
         assert!(desk.app.browser_dialog.is_none());
+        assert!(
+            desk.app
+                .menu_items(source)
+                .iter()
+                .flatten()
+                .any(|item| item.command == MenuCommand::SetType && !item.enabled)
+        );
+        desk.dispatch(source, MenuCommand::SetType);
+        assert!(desk.app.type_manager.is_none());
 
         let menu = desk.open(Pane::Decompiler, "void entry(int p)", 15);
         assert!(shows(&menu, "Edit signature…") && !shows(&menu, "Rename…"));

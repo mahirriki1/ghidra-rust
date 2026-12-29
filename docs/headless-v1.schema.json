@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v1.schema.json",
   "title": "ghidra-rust headless API v1",
-  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. This file describes the current release exactly; later releases may add fields within v1, so clients must ignore unknown reply fields. Results that predate the read-only queries are described at their top level only. Constraints the schema cannot express are enforced by the server and named in the description of each affected property: equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte bounds on text, which session and result a continuation belongs to, and the spelling of request integers: every integer in a request (api_version, id, addresses, lengths, limits, array elements) must be plain decimal digits within its bounds. The schema compares numbers by value and accepts 1.0 or 1e0 wherever it accepts 1; the server rejects them with invalid_request, and an ID spelled that way gives a reply with a null id.",
+  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. Later releases may add fields within v1, so clients must ignore unknown reply fields. For results that predate the read-only queries, this schema covers top-level fields and global symbol ranges in function replies. Property descriptions identify runtime checks for equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte limits, continuation ownership, combined token counts and mapped symbol ranges. Every integer in a request (api_version, id, addresses, lengths, limits, array elements) must use plain decimal digits within its bounds. The schema compares numbers by value and accepts 1.0 or 1e0 wherever it accepts 1. The server rejects them with invalid_request, and an ID spelled that way gives a reply with a null id.",
   "anyOf": [{ "$ref": "#/$defs/request" }, { "$ref": "#/$defs/reply" }],
   "$defs": {
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
@@ -298,16 +298,49 @@
         "use_debug_info": { "type": "boolean" },
         "debug_status": { "type": "string" },
         "debug_skipped_functions": { "type": "array", "items": { "$ref": "#/$defs/u64" } },
-        "unapplied_signatures": { "type": "array", "items": { "type": "object" } }
+        "unapplied_signatures": { "type": "array", "items": { "type": "object" } },
+        "type_warnings": {
+          "description": "Warnings about saved memory types the decompiler could not install during the last successful replay. Omitted when empty. Each message is limited to 256 UTF-8 bytes.",
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": { "type": "string", "maxLength": 256 }
+        }
       }
     },
     "result_annotations": {
       "type": "object", "required": ["kind", "session"],
       "properties": { "kind": { "const": "annotations" }, "session": { "type": "object" } }
     },
+    "global_token": {
+      "description": "The server checks that [start, end) spans a nonempty global name of at most 256 UTF-8 bytes in analysis.text, excluding any member expression. The address is the base of the unique symbol in mapped data.",
+      "type": "object", "required": ["start", "end", "address"], "additionalProperties": false,
+      "properties": {
+        "start": { "type": "integer", "minimum": 0, "maximum": 2097151 },
+        "end": { "type": "integer", "minimum": 1, "maximum": 2097152 },
+        "address": { "$ref": "#/$defs/u64" }
+      }
+    },
     "result_function": {
       "type": "object", "required": ["kind", "analysis"],
-      "properties": { "kind": { "const": "function" }, "analysis": { "type": "object" } }
+      "properties": {
+        "kind": { "const": "function" },
+        "analysis": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "string" },
+            "semantics": {
+              "type": "object",
+              "properties": {
+                "tokens": { "type": "array", "maxItems": 32768 },
+                "globals": {
+                  "description": "Omitted when empty. The server checks that ranges are ordered and disjoint from each other and from local and call tokens. The combined count of tokens and globals is at most 32768.",
+                  "type": "array", "minItems": 1, "maxItems": 4096,
+                  "items": { "$ref": "#/$defs/global_token" }
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "result_discovery": {
       "type": "object", "required": ["kind", "snapshot", "complete"],
@@ -583,6 +616,15 @@
         }
       ]
     },
+    "data_definition": {
+      "description": "The entire memory object saved in the project, even when a listing row covers only part of it. Its nonempty span fits in one mapped non-executable section and cannot overlap another definition.",
+      "type": "object", "required": ["base", "size", "name"], "additionalProperties": false,
+      "properties": {
+        "base": { "$ref": "#/$defs/u64" },
+        "size": { "description": "Object size in bytes for the image ABI.", "type": "integer", "minimum": 1, "maximum": 16777216 },
+        "name": { "description": "Type spelling with the category path for user-defined types.", "type": "string", "minLength": 1 }
+      }
+    },
     "span_row": {
       "type": "object", "required": ["kind", "address", "end"], "additionalProperties": false,
       "properties": {
@@ -643,6 +685,16 @@
             "end": { "$ref": "#/$defs/u64" },
             "evidence": { "$ref": "#/$defs/data_evidence" }
           }
+        },
+        {
+          "description": "A body row with an exclusive end. Labels, reference marks and the start of zero fill can split one object across rows sharing its definition.",
+          "type": "object", "required": ["kind", "address", "end", "definition"], "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "typed" },
+            "address": { "$ref": "#/$defs/u64" },
+            "end": { "$ref": "#/$defs/u64" },
+            "definition": { "$ref": "#/$defs/data_definition" }
+          }
         }
       ]
     },
@@ -671,13 +723,14 @@
       }
     },
     "result_data": {
-      "description": "One address: no cursor in the request and no next in the result.",
+      "description": "One address without paging. The optional definition covers the requested byte, including padding. The item independently describes any overlapping candidate from analysis.",
       "type": "object",
       "required": ["kind", "address", "section", "item", "function", "references", "evidence"],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "data" },
         "address": { "$ref": "#/$defs/u64" },
+        "definition": { "$ref": "#/$defs/data_definition" },
         "section": {
           "type": "object", "required": ["index", "name", "executable", "file_backed"], "additionalProperties": false,
           "properties": {

@@ -12,7 +12,7 @@ use crate::model::{
 use crate::selection::{MappedRanges, validate_mappings};
 use crate::session::{self, BinaryProtection, Session};
 use crate::type_store::{
-    Abi, MAX_STORE_BYTES, TypeStore,
+    Abi, MAX_STORE_BYTES,
     history::{ProjectTypes, TypeEdit},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
@@ -30,14 +30,17 @@ fn default_use_debug_info() -> bool {
 }
 
 const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
-/// Keep untouched projects readable by version 6 desktops.
+/// Use the oldest format that can represent the saved type state.
 const UNTYPED_VERSION: i64 = 6;
-const VERSION: i64 = 7;
+const DEFINITIONS_VERSION: i64 = 7;
+const ASSIGNMENTS_VERSION: i64 = 8;
+const VERSION: i64 = ASSIGNMENTS_VERSION;
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = 128 * 1024 * 1024;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -246,14 +249,7 @@ pub struct LoadedProject {
 impl LoadedProject {
     pub fn accept_debug(&mut self, state: &str) {
         if self.data.debug_state != state {
-            self.data.decompiled = None;
-            self.data.mappings.clear();
-            self.data.semantics = Default::default();
-            for result in &mut self.data.function_results {
-                result.decompiled = None;
-                result.mappings.clear();
-                result.semantics = Default::default();
-            }
+            self.data.clear_decompiled_results();
             self.data.debug_state = state.into();
         }
     }
@@ -325,7 +321,7 @@ pub(crate) fn validate_macho_legacy(
     Ok(())
 }
 
-fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
+pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     let format = match info.format.as_str() {
         "ELF" => object::BinaryFormat::Elf,
         "PE" => object::BinaryFormat::Pe,
@@ -342,22 +338,35 @@ impl ProjectData {
         &mut self,
         edit: impl FnOnce(&mut TypeEdit<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (result, changed) = self.types.commit(type_abi(&self.info)?, edit)?;
-        if changed {
-            self.clear_type_dependent_results();
+        self.change_types(|next, abi| next.commit(abi, edit).map(|(result, _)| result))
+    }
+
+    pub fn undo_types(&mut self) -> Result<bool, String> {
+        self.change_types(ProjectTypes::undo)
+    }
+
+    pub fn redo_types(&mut self) -> Result<bool, String> {
+        self.change_types(ProjectTypes::redo)
+    }
+
+    fn change_types<T>(
+        &mut self,
+        change: impl FnOnce(&mut ProjectTypes, Abi) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Hold history as well as the active store until the complete edit,
+        // including indirect changes in applied record sizes, fits this image.
+        let mut next = self.types.clone();
+        let result = change(&mut next, type_abi(&self.info)?)?;
+        if !self.types.same_snapshot(&next) {
+            next.store()
+                .validate_assignments(&self.info.architecture, &self.info.sections)?;
+            self.types = next;
+            self.clear_decompiled_results();
         }
         Ok(result)
     }
 
-    pub fn undo_types(&mut self) -> Result<bool, String> {
-        if !self.types.undo(type_abi(&self.info)?)? {
-            return Ok(false);
-        }
-        self.clear_type_dependent_results();
-        Ok(true)
-    }
-
-    fn clear_type_dependent_results(&mut self) {
+    fn clear_decompiled_results(&mut self) {
         self.decompiled = None;
         self.mappings.clear();
         self.semantics = Default::default();
@@ -391,10 +400,12 @@ impl ProjectData {
         let types = if self.types.pristine() {
             None
         } else {
-            Some(self.types.store().encode(type_abi(&self.info)?)?)
+            Some(self.types.encoded(type_abi(&self.info)?)?)
         };
-        let version = if types.is_some() {
-            VERSION
+        let version = if self.types.store().has_assignments() {
+            ASSIGNMENTS_VERSION
+        } else if types.is_some() {
+            DEFINITIONS_VERSION
         } else {
             UNTYPED_VERSION
         };
@@ -469,7 +480,7 @@ impl ProjectData {
                 transaction
                     .execute(
                         "INSERT INTO project_data (key,value) VALUES ('types',?1)",
-                        params![bytes],
+                        params![bytes.as_ref()],
                     )
                     .map_err(sql_error)?;
             }
@@ -578,13 +589,17 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
-        let types = if version >= 7 {
+        let types = if version >= DEFINITIONS_VERSION {
             let bytes =
                 read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
             if body.type_context != Some(Sha256::digest(&bytes).into()) {
                 return Err("Project type context does not match the type store".into());
             }
-            ProjectTypes::loaded(TypeStore::decode(&bytes, type_abi(&body.info)?)?)
+            let types = ProjectTypes::loaded(&bytes, type_abi(&body.info)?)?;
+            if types.store().has_assignments() != (version >= ASSIGNMENTS_VERSION) {
+                return Err("Applied types require project version 8".into());
+            }
+            types
         } else {
             if body.type_context.is_some() {
                 return Err("Project types require version 7".into());
@@ -641,14 +656,18 @@ impl ProjectData {
         } else {
             crate::signatures::state_digest(&session.signatures)
         };
-        // Flow and symbol changes invalidate prior views on all architectures.
-        // Compatible image scans can survive these analysis-only changes.
-        let prior = body.engine == PREVIOUS_ENGINE_FINGERPRINT
-            || body.info.format != "Mach-O" && body.engine == LEGACY_ENGINE_FINGERPRINT;
-        let engine_compatible = body.engine == ENGINE_FINGERPRINT || prior;
+        // Only the immediately preceding engine has the same graph, symbol
+        // and discovery rules. Earlier flow versions may reuse image scans only.
+        let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
+        let scans_compatible = graph_compatible
+            || body.engine == FLOW_V1_ENGINE_FINGERPRINT
+            || version < ASSIGNMENTS_VERSION
+                && body.info.format != "Mach-O"
+                && body.engine == LEGACY_ENGINE_FINGERPRINT;
         let compatible =
             version >= 4
-                && body.engine == ENGINE_FINGERPRINT
+                && graph_compatible
                 && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
                 && body.semantics.locals.iter().all(|v| {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
@@ -682,14 +701,19 @@ impl ProjectData {
             data.mappings.clear();
             data.semantics = Default::default();
         }
-        if !engine_compatible {
+        if !scans_compatible {
             data.strings.clear();
             data.crypto.clear();
             data.strings_truncated = false;
             data.crypto_truncated = false;
         }
         data.validate()?;
-        // A different engine or discovery format discards only saved discovery.
+        // Keep validated graphs, inventory and analyst edits. Only cached
+        // renders and their marks may still contain a spurious call output.
+        if compatible && previous_engine && data.info.architecture == "x86-64" {
+            data.clear_decompiled_results();
+        }
+        // Discovery also has its own format version.
         if let Some(discovery) = discovery
             && compatible
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
@@ -770,6 +794,9 @@ impl ProjectData {
 
         // Legacy projects allowed 4 KiB names and no aggregate name budget.
         let ranges = validate_info(&self.info, 4096, false)?;
+        self.types
+            .store()
+            .validate_assignments(&self.info.architecture, &self.info.sections)?;
         self.session.validate_ranges_with(&ranges)?;
         if self
             .session
@@ -893,6 +920,7 @@ fn validate_function(
         )?;
     } else if !mappings.is_empty()
         || !semantics.tokens.is_empty()
+        || !semantics.globals.is_empty()
         || !semantics.locals.is_empty()
         || !semantics.warnings.is_empty()
         || semantics.prototype.is_some()
@@ -1021,7 +1049,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     // Read at most one key beyond the version's record limit. Check their type
     // and length inside SQL before any Rust String allocation or
     // DISTINCT/ordering over attacker-sized keys.
-    let records = if version >= 7 {
+    let records = if version >= DEFINITIONS_VERSION {
         7
     } else if version >= 5 {
         6
@@ -1050,7 +1078,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
             "body" | "annotations" | "decompiled" | "binary"
         ) && !(version >= 2 && key == "discovery")
             && !(version >= 5 && key == "functions")
-            && !(version >= 7 && key == "types")
+            && !(version >= DEFINITIONS_VERSION && key == "types")
         {
             return Err("Project contains unsupported records".into());
         }
@@ -1058,7 +1086,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
             return Err("Project contains duplicate records".into());
         }
     }
-    if version >= 7 && !keys.contains("types") {
+    if version >= DEFINITIONS_VERSION && !keys.contains("types") {
         return Err("Project types are missing".into());
     }
     if !keys.contains("body") || !keys.contains("annotations") {
@@ -1850,6 +1878,7 @@ mod tests {
                 data.types.store().content_hashes().unwrap()
             );
             assert!(!loaded.data.undo_types().unwrap());
+            assert!(!loaded.data.redo_types().unwrap());
             assert_eq!(
                 loaded.data.session.annotations[&0x1000].comment,
                 "saved note"
@@ -1857,6 +1886,11 @@ mod tests {
         }
         assert!(data.undo_types().unwrap());
         assert_eq!(data.types.store().get(id).unwrap().name, "Coord");
+        data.decompiled = snapshot.decompiled.clone();
+        assert!(data.redo_types().unwrap());
+        assert_eq!(data.types.store().get(id).unwrap().name, "Position");
+        assert!(data.decompiled.is_none() && data.view.is_some());
+        assert!(data.undo_types().unwrap());
         assert!(data.undo_types().unwrap());
         assert!(data.types.store().is_empty());
         data.save(&path, &protection, true).unwrap();
@@ -1899,11 +1933,244 @@ mod tests {
             "UPDATE project_data SET value=x'7b7d' WHERE key='types'",
             "UPDATE project_data SET value=zeroblob(8388609) WHERE key='types'",
             "PRAGMA user_version=6",
+            "PRAGMA user_version=8",
             "DELETE FROM project_data WHERE key='types'; PRAGMA user_version=6",
         ] {
             data.save(&path, &protection, true).unwrap();
             Connection::open(&path).unwrap().execute_batch(sql).unwrap();
             assert!(ProjectData::load(&path).is_err(), "{sql}");
+        }
+    }
+
+    fn sample_with_data(directory: &Path) -> (ProjectData, BinaryProtection) {
+        let (mut data, protection) = sample(directory);
+        data.info.sections.push(SectionInfo {
+            name: ".bss".into(),
+            address: 0x2000,
+            size: 16,
+            file_offset: 14,
+            file_size: 0,
+            executable: false,
+        });
+        (data, protection)
+    }
+
+    fn typed_local() -> crate::semantic::LocalIdentity {
+        crate::semantic::LocalIdentity {
+            function: 0x1000,
+            engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+            storage: crate::semantic::LocalStorage::Register,
+            offset: 0,
+            size: 8,
+            verification: "1".repeat(64),
+        }
+    }
+
+    #[test]
+    fn applied_types_round_trip_and_select_the_oldest_lossless_project_version() {
+        use crate::type_store::{BuiltinId, Kind, Ty, TypeRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample_with_data(dir.path());
+        let path = dir.path().join("applied.grproj");
+        let version = || verify_database(&Connection::open(&path).unwrap()).unwrap();
+        let variable = typed_local();
+        // Built-ins need no named records, but these are real project edits.
+        data.edit_types(|edit| {
+            edit.set_local_type(variable.clone(), Some(Ty::builtin(BuiltinId::UInt64)))
+        })
+        .unwrap();
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(version(), 8);
+        assert_eq!(
+            ProjectData::load(&path)
+                .unwrap()
+                .data
+                .types
+                .store()
+                .local_types(),
+            data.types.store().local_types()
+        );
+        data.edit_types(|edit| edit.set_local_type(variable.clone(), None))
+            .unwrap();
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(version(), 6);
+        let id = data
+            .edit_types(|edit| {
+                edit.insert(TypeRecord::new(
+                    "Counter",
+                    Kind::typedef(Ty::builtin(BuiltinId::UInt32)),
+                ))
+            })
+            .unwrap();
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(version(), 7);
+        data.edit_types(|edit| {
+            edit.set_local_type(variable.clone(), Some(Ty::pointer(Ty::user(id))))?;
+            edit.set_memory_type(0x2000, Some(Ty::array(Ty::user(id), 4)))
+        })
+        .unwrap();
+        data.decompiled = Some("Counter *p;".into());
+        data.function_results.push(additional_function());
+        for embed in [false, true] {
+            data.save(&path, &protection, embed).unwrap();
+            assert_eq!(version(), 8);
+            let mut loaded = ProjectData::load(&path).unwrap();
+            assert!(loaded.cache_compatible);
+            assert_eq!(loaded.binary.is_some(), embed);
+            loaded.accept_opened(&data.info, None).unwrap();
+            let saved = &loaded.data;
+            assert_eq!(saved.decompiled, data.decompiled);
+            assert_eq!(saved.function_results.len(), 1);
+            assert_eq!(
+                saved.types.store().local_types()[&variable],
+                Ty::pointer(Ty::user(id))
+            );
+            assert_eq!(
+                saved.types.store().memory_at(0x200f),
+                Some((0x2000, &Ty::array(Ty::user(id), 4), 16))
+            );
+            assert_eq!(
+                saved.types.assignment_digest(),
+                data.types.assignment_digest()
+            );
+            assert_eq!(
+                saved.types.assignment_bytes(),
+                data.types.assignment_bytes()
+            );
+            assert!(!saved.types.can_undo() && !saved.types.can_redo());
+        }
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |value| {
+            value["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
+        });
+        drop(db);
+        let loaded = ProjectData::load(&path).unwrap();
+        assert!(loaded.cache_compatible && loaded.data.view.is_some());
+        assert!(
+            loaded.data.decompiled.is_none()
+                && loaded.data.function_results[0].decompiled.is_none()
+        );
+        assert_eq!(
+            loaded.data.types.assignment_digest(),
+            data.types.assignment_digest()
+        );
+        for engine in [FLOW_V1_ENGINE_FINGERPRINT, LEGACY_ENGINE_FINGERPRINT] {
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |value| value["engine"] = engine.into());
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap();
+            assert!(!loaded.cache_compatible && loaded.data.view.is_none());
+            assert!(loaded.data.decompiled.is_none() && loaded.data.function_results.is_empty());
+            assert_eq!(
+                loaded.data.types.assignment_digest(),
+                data.types.assignment_digest()
+            );
+        }
+        data.edit_types(|edit| {
+            edit.set_local_type(variable.clone(), None)?;
+            edit.set_memory_type(0x2000, None)
+        })
+        .unwrap();
+        assert!(data.decompiled.is_none() && data.function_results[0].decompiled.is_none());
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(version(), 7);
+    }
+
+    #[test]
+    fn rejected_assignment_and_indirect_resize_keep_caches_history_and_saved_project() {
+        use crate::type_store::{BuiltinId, Kind, Ty, TypeRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample_with_data(dir.path());
+        let path = dir.path().join("bounded.grproj");
+        let word = Ty::builtin(BuiltinId::UInt32);
+        let counter = data
+            .edit_types(|edit| {
+                let id = edit.insert(TypeRecord::new("Counter", Kind::typedef(word.clone())))?;
+                edit.set_memory_type(0x200c, Some(Ty::user(id)))?;
+                Ok(id)
+            })
+            .unwrap();
+        data.edit_types(|edit| edit.set_memory_type(0x2000, Some(word.clone())))
+            .unwrap();
+        assert!(data.undo_types().unwrap());
+        data.decompiled = Some("int value;".into());
+        data.function_results.push(additional_function());
+        data.save(&path, &protection, true).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let original = data.clone();
+        assert!(
+            data.edit_types(|edit| edit.set_memory_type(0x1000, Some(word.clone())))
+                .is_err()
+        );
+        assert!(
+            data.edit_types(|edit| {
+                let mut variable = typed_local();
+                variable.function = 0x2000;
+                edit.set_local_type(variable, Some(Ty::pointer(Ty::user(counter))))
+            })
+            .is_err()
+        );
+        assert!(
+            data.edit_types(|edit| {
+                let mut record = edit.store().get(counter).unwrap().clone();
+                record.kind = Kind::typedef(Ty::builtin(BuiltinId::UInt64));
+                edit.replace(record)
+            })
+            .unwrap_err()
+            .contains("section")
+        );
+        assert!(data.types.same_snapshot(&original.types));
+        assert_eq!(data.decompiled, original.decompiled);
+        assert_eq!(
+            data.function_results[0].decompiled,
+            original.function_results[0].decompiled
+        );
+        // Changing the associated image cannot bypass the save-time guard.
+        data.info.sections[1].size = 12;
+        assert!(data.save(&path, &protection, true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        data.info.sections[1].size = 16;
+        assert!(data.redo_types().unwrap());
+        assert!(data.decompiled.is_none());
+        assert_eq!(data.types.store().memory_at(0x2000).unwrap().1, &word);
+    }
+
+    #[test]
+    fn assigned_project_rejects_version_mismatch_unmapped_keys_and_changed_type_context() {
+        use crate::type_store::{BuiltinId, Ty};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample_with_data(dir.path());
+        let path = dir.path().join("tampered.grproj");
+        data.edit_types(|edit| {
+            edit.set_local_type(typed_local(), Some(Ty::builtin(BuiltinId::UInt64)))?;
+            edit.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt64)))
+        })
+        .unwrap();
+        for mode in 0..4 {
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            match mode {
+                0 => db.execute_batch("PRAGMA user_version=7").unwrap(),
+                1 => rewrite_json(&db, "types", |v| {
+                    v["assignments"]["memory"][0][0] = 0x2008.into()
+                }),
+                _ => {
+                    rewrite_json(&db, "types", |v| {
+                        let assignments = &mut v["assignments"];
+                        if mode == 2 {
+                            assignments["memory"][0][0] = 0x1000.into();
+                        } else {
+                            assignments["locals"][0][0]["function"] = 0x2000.into();
+                        }
+                    });
+                    // Matching bytes and digest still cannot authorize bad targets.
+                    let raw = read_blob(&db, "types", MAX_STORE_BYTES).unwrap().unwrap();
+                    let hash: [u8; 32] = Sha256::digest(raw).into();
+                    rewrite_json(&db, "body", |v| v["type_context"] = serde_json::json!(hash));
+                }
+            }
+            drop(db);
+            assert!(ProjectData::load(&path).is_err(), "tamper mode {mode}");
         }
     }
 
@@ -2678,7 +2945,7 @@ mod tests {
         let path = directory.path().join("test.grproj");
         for mutation in [
             "PRAGMA user_version=0",
-            "PRAGMA user_version=8",
+            "PRAGMA user_version=9",
             // Version 1 never had discovery records.
             "DELETE FROM project_data WHERE key='functions'; PRAGMA user_version=1; INSERT INTO project_data VALUES ('discovery',x'7b7d')",
             "INSERT INTO project_data VALUES ('discovery',x'7b7d')",
@@ -3125,25 +3392,39 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT
-                .replace("switch-v2-noreturn-v2", "switch-v1-noreturn-v1")
-                .replace("-symbols-v2", ""),
+            ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
             PREVIOUS_ENGINE_FINGERPRINT
         );
         assert_eq!(
-            PREVIOUS_ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
+            PREVIOUS_ENGINE_FINGERPRINT
+                .replace("switch-v2-noreturn-v2", "switch-v1-noreturn-v1")
+                .replace("-symbols-v2", ""),
+            FLOW_V1_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            FLOW_V1_ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
             LEGACY_ENGINE_FINGERPRINT
         );
         let directory = tempfile::tempdir().unwrap();
-        for (engine, format) in [
-            (LEGACY_ENGINE_FINGERPRINT, "ELF"),
-            (PREVIOUS_ENGINE_FINGERPRINT, "ELF"),
-            (LEGACY_ENGINE_FINGERPRINT, "PE"),
-            (PREVIOUS_ENGINE_FINGERPRINT, "Mach-O"),
-            (LEGACY_ENGINE_FINGERPRINT, "Mach-O"),
+        for (engine, format, architecture) in [
+            (LEGACY_ENGINE_FINGERPRINT, "ELF", "x86-64"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "ELF", "x86-64"),
+            (LEGACY_ENGINE_FINGERPRINT, "PE", "x86"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "PE", "x86"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "Mach-O", "x86-64"),
+            (LEGACY_ENGINE_FINGERPRINT, "Mach-O", "x86-64"),
         ] {
             let (mut data, protection) = sample(directory.path());
             data.info.format = format.into();
+            data.info.architecture = architecture.into();
+            data.function_results.push(additional_function());
+            data.discovery = Some(Arc::new(discovered(&data)));
+            data.crypto.push(CryptoMatch {
+                address: 0x1000,
+                algorithm: "sample".into(),
+                signature: "cached".into(),
+                length: 4,
+            });
             let path = directory.path().join("previous.grproj");
             data.save(&path, &protection, true).unwrap();
             let db = Connection::open(&path).unwrap();
@@ -3152,11 +3433,62 @@ mod tests {
             let loaded = ProjectData::load(&path).unwrap();
             assert!(!loaded.cache_compatible);
             assert!(loaded.data.view.is_none());
-            assert!(loaded.data.decompiled.is_none());
+            assert!(loaded.data.decompiled.is_none() && loaded.data.mappings.is_empty());
+            assert!(loaded.data.function_results.is_empty() && loaded.data.discovery.is_none());
+            assert_eq!(
+                loaded.data.crypto.is_empty(),
+                engine == LEGACY_ENGINE_FINGERPRINT && format == "Mach-O"
+            );
             assert_eq!(
                 loaded.data.session.annotations[&0x1000].comment,
                 "saved note"
             );
+        }
+    }
+
+    #[test]
+    fn previous_engine_keeps_graphs_and_only_refresh_x64_decompilation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("previous.grproj");
+        for (format, architecture) in [
+            ("ELF", "x86-64"),
+            ("PE", "x86-64"),
+            ("ELF", "x86"),
+            ("PE", "x86"),
+        ] {
+            let (mut data, protection) = sample(directory.path());
+            data.info.format = format.into();
+            data.info.architecture = architecture.into();
+            data.function_results.push(additional_function());
+            data.semantics.warnings.push("old output".into());
+            data.function_results[0]
+                .semantics
+                .warnings
+                .push("also old".into());
+            data.discovery = Some(Arc::new(discovered(&data)));
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |body| {
+                body["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
+            });
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap();
+            assert!(loaded.cache_compatible);
+            assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+            assert_eq!(
+                loaded.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+            assert_eq!(loaded.data.selected_address, Some(0x1000));
+            let other = &loaded.data.function_results[0];
+            assert_eq!(other.view.address, 0x1008);
+            let refresh = architecture == "x86-64";
+            assert_eq!(loaded.data.decompiled.is_none(), refresh);
+            assert_eq!(loaded.data.mappings.is_empty(), refresh);
+            assert_eq!(other.decompiled.is_none(), refresh);
+            assert_eq!(other.mappings.is_empty(), refresh);
+            assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
+            assert_eq!(other.semantics.warnings.is_empty(), refresh);
         }
     }
 

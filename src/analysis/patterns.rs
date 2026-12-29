@@ -258,6 +258,7 @@ mod tests {
             applied_signatures: BTreeSet::new(),
             signature_state: None,
             analysis_started: false,
+            types: Default::default(),
             debug: Default::default(),
             debug_calls: std::collections::VecDeque::new(),
             debug_large: BTreeSet::new(),

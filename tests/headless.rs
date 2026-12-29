@@ -833,3 +833,304 @@ fn console_use_debug_info_reenables_a_saved_project_and_clears_skips() {
         .unwrap();
     assert!(!conflict.status.success());
 }
+
+#[test]
+fn applied_local_type_survives_multi_part_replay_rename_refresh_and_project_reopen() {
+    use ghidra_rust::{
+        semantic::{LocalRename, TokenKind},
+        type_store::{BuiltinId, Kind, Ty, TypeRecord},
+    };
+    let Some(f) = fixture() else { return };
+    let original_bytes = std::fs::read(&f.path).unwrap();
+    let path = f._directory.path().join("typed.grproj");
+    let saved = f._directory.path().join("reanalyzed.grproj");
+    let mut api = Analyzer::open(
+        Input::Binary(f.path.clone()),
+        executable(),
+        Options {
+            output_project: Some(path.clone()),
+            use_debug_info: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inferred = analyze(&mut api, f.a, false);
+    let id = inferred
+        .semantics
+        .locals
+        .iter()
+        .filter(|v| v.identity.size == 4)
+        .find(|v| v.identity.storage == ghidra_rust::semantic::LocalStorage::Stack)
+        .or_else(|| {
+            inferred
+                .semantics
+                .locals
+                .iter()
+                .find(|v| v.identity.size == 4)
+        })
+        .expect("unoptimized loop has a recovered 32-bit variable")
+        .identity
+        .clone();
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+
+    let mut data = editable_project(&f, &path);
+    data.session.local_renames.push(LocalRename {
+        identity: id.clone(),
+        name: "sample_count".into(),
+    });
+    data.session.upgrade_version();
+    let alias = data
+        .edit_types(|edit| {
+            // Force several worker frames without changing the worker's request cap.
+            for n in 0..90 {
+                let mut record = TypeRecord::new(
+                    &format!("Info{n}"),
+                    Kind::typedef(Ty::builtin(BuiltinId::UInt16)),
+                );
+                record.comment = "sample annotation\n".repeat(50);
+                edit.insert(record)?;
+            }
+            let alias = edit.insert(TypeRecord::new(
+                "SampleCount",
+                Kind::typedef(Ty::builtin(BuiltinId::UInt32)),
+            ))?;
+            edit.set_local_type(id.clone(), Some(Ty::user(alias)))?;
+            Ok(alias)
+        })
+        .unwrap();
+    assert!(data.types.assignment_bytes().unwrap().len() > 64 * 1024);
+    write_project(&f, &path, &data);
+    let open = |path: &Path, output_project| {
+        Analyzer::open(
+            Input::Project {
+                path: path.into(),
+                external_binary: None,
+            },
+            executable(),
+            Options {
+                output_project,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut api = open(&path, Some(saved.clone()));
+    let check = |typed: &ghidra_rust::headless::FunctionAnalysis| {
+        assert!(
+            typed.semantics.warnings.is_empty(),
+            "{:?}",
+            typed.semantics.warnings
+        );
+        assert!(typed.text.contains("SampleCount"), "{}", typed.text);
+        let index = typed
+            .semantics
+            .locals
+            .iter()
+            .position(|v| v.identity == id)
+            .unwrap();
+        let mut count = 0;
+        for token in &typed.semantics.tokens {
+            if matches!(token.kind, TokenKind::Local {local: Some(i)} if i == index) {
+                count += 1;
+                assert_eq!(&typed.text[token.start..token.end], "sample_count");
+            }
+        }
+        assert!(count > 1);
+        ghidra_rust::selection::validate_mappings(
+            &typed.text,
+            &typed.mappings,
+            &data.info.sections,
+        )
+        .unwrap();
+    };
+    check(&analyze(&mut api, f.a, false));
+    check(&analyze(&mut api, f.a, true));
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+    let mut api = open(&saved, None);
+    let cached = analyze(&mut api, f.a, false);
+    assert_eq!(cached.decompiled_origin, Origin::Saved);
+    check(&cached);
+    check(&analyze(&mut api, f.a, true));
+    drop(api);
+    let mut restored = editable_project(&f, &saved);
+    assert_eq!(
+        restored.types.store().local_types().get(&id),
+        Some(&Ty::user(alias))
+    );
+    restored
+        .edit_types(|edit| edit.set_local_type(id.clone(), None))
+        .unwrap();
+    write_project(&f, &saved, &restored);
+    let mut api = open(&saved, None);
+    let cleared = analyze(&mut api, f.a, true);
+    assert!(!cleared.text.contains("SampleCount"));
+    assert!(cleared.text.contains("sample_count"));
+    assert_eq!(std::fs::read(&f.path).unwrap(), original_bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn typed_debug_peer_replays_global_fields_and_parameter_types() {
+    use ghidra_rust::{
+        client::managed_stats,
+        semantic::PrototypeSource,
+        type_store::{BuiltinId, Composite, Field, Kind, Ty, TypeRecord},
+    };
+
+    let f = fixture().unwrap();
+    let bytes = std::fs::read(&f.path).unwrap();
+    let image = object::File::parse(bytes.as_slice()).unwrap();
+    let address = |name| {
+        image
+            .symbols()
+            .find(|s| s.name().ok() == Some(name))
+            .unwrap()
+            .address()
+    };
+    let function = address("read_write_word");
+    let word = address("reference_word");
+    let project = f._directory.path().join("typed-debug.grproj");
+    let saved = f._directory.path().join("typed-debug-saved.grproj");
+    // Exercise a fresh, single-use debug peer on Linux. It must reproduce
+    // the primary's typed baseline before it can publish a DWARF prototype.
+    let open = |input, output_project| {
+        Analyzer::open(
+            input,
+            executable(),
+            Options {
+                output_project,
+                use_debug_info: Some(true),
+                worker_arguments: vec![ghidra_rust::worker::NO_FORK_ARGUMENT.into()],
+                optional_floor: Some(Duration::from_secs(10)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let reopen = |path: &Path, output| {
+        open(
+            Input::Project {
+                path: path.to_owned(),
+                external_binary: None,
+            },
+            output,
+        )
+    };
+    let mut api = open(Input::Binary(f.path.clone()), Some(project.clone()));
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+
+    let mut data = editable_project(&f, &project);
+    let scalar = Ty::builtin(BuiltinId::UInt32);
+    data.edit_types(|edit| {
+        let cell = Kind::Struct(Composite::packed(vec![Field::new(
+            "payload",
+            scalar.clone(),
+        )]));
+        let id = edit.insert(TypeRecord::new("WordCell", cell))?;
+        edit.set_memory_type(word, Some(Ty::user(id)))
+    })
+    .unwrap();
+    write_project(&f, &project, &data);
+    let original = analyze(&mut reopen(&project, None), function, true);
+    assert_eq!(
+        original.semantics.prototype_source,
+        PrototypeSource::DebugInfo
+    );
+    assert!(
+        original.text.contains("reference_word.payload"),
+        "{}",
+        original.text
+    );
+    let parameter = original
+        .semantics
+        .locals
+        .iter()
+        .find(|v| v.name == "value" && v.identity.size == 4)
+        .expect("DWARF parameter with verified storage")
+        .identity
+        .clone();
+    data.edit_types(|edit| {
+        let id = edit.insert(TypeRecord::new("WordMask", Kind::typedef(scalar)))?;
+        edit.set_local_type(parameter.clone(), Some(Ty::user(id)))
+    })
+    .unwrap();
+    write_project(&f, &project, &data);
+
+    let render = |api: &mut Analyzer, refresh| {
+        let peers = managed_stats().peer_finished;
+        let typed = analyze(api, function, refresh);
+        assert!(
+            managed_stats().peer_finished > peers,
+            "{:?}",
+            managed_stats()
+        );
+        assert_eq!(typed.semantics.prototype_source, PrototypeSource::DebugInfo);
+        assert!(
+            typed.semantics.warnings.is_empty(),
+            "{:?}",
+            typed.semantics.warnings
+        );
+        assert!(
+            typed.text.contains("WordMask value") && typed.text.contains("reference_word.payload"),
+            "{}",
+            typed.text
+        );
+        assert!(
+            typed
+                .semantics
+                .locals
+                .iter()
+                .any(|v| v.identity == parameter)
+        );
+        // Each read and write names the same object. Only the identifier
+        // should link to its ELF address, leaving the field suffix separate.
+        let expected = typed
+            .text
+            .match_indices("reference_word")
+            .map(|(start, name)| {
+                serde_json::json!({"start": start, "end": start + name.len(), "address": word})
+            })
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap()["semantics"]["globals"],
+            serde_json::Value::Array(expected),
+            "{}",
+            typed.text
+        );
+        typed
+    };
+    let mut api = reopen(&project, Some(saved.clone()));
+    let computed = render(&mut api, false);
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+
+    let mut api = reopen(&saved, None);
+    let cached = analyze(&mut api, function, false);
+    assert_eq!(cached.decompiled_origin, Origin::Saved);
+    assert_eq!(cached.text, computed.text);
+    assert_eq!(cached.semantics.globals, computed.semantics.globals);
+    let start = cached.text.find("reference_word.payload").unwrap();
+    let token = cached.semantics.global_at(start).unwrap();
+    assert!(cached.semantics.global_at(token.end).is_none());
+    let Output::Data(data) = api
+        .execute(ApiCommand::Data {
+            address: token.address,
+        })
+        .unwrap()
+    else {
+        panic!("expected data at the global symbol");
+    };
+    let definition = data.definition.unwrap();
+    assert_eq!(definition.base, word);
+    assert_eq!(definition.name, "/WordCell");
+
+    let refreshed = render(&mut api, true);
+    assert_eq!(refreshed.semantics.globals, computed.semantics.globals);
+}

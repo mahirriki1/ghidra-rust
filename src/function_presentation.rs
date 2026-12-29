@@ -405,6 +405,7 @@ impl Retained for PreparedDecompilation {
 pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
     let mut bytes = Bytes::of::<()>()
         .slots::<crate::semantic::SemanticToken>(semantics.tokens.capacity())
+        .slots::<crate::semantic::GlobalToken>(semantics.globals.capacity())
         .slots::<crate::semantic::LocalVariable>(semantics.locals.capacity())
         .slots::<String>(semantics.warnings.capacity());
     for local in &semantics.locals {

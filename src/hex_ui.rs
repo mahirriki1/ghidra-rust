@@ -21,6 +21,7 @@ const ROW_BYTES: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HexAction {
+    ApplyType(u64),
     Read {
         token: u64,
         address: u64,
@@ -145,6 +146,23 @@ impl HexPanel {
                 && let Some((address, bytes)) = self.selected_bytes()
             {
                 action = Some(HexAction::Decode { address, bytes });
+            }
+            let data = self.focused_span().map(|(address, _)| address).filter(|_| {
+                self.section
+                    .and_then(|i| sections.get(i))
+                    .is_some_and(|s| !s.executable)
+            });
+            if ui
+                .add_enabled(
+                    action.is_none() && data.is_some(),
+                    egui::Button::new("Set type…"),
+                )
+                .on_hover_text("Apply a project type at the first selected byte (T)")
+                .on_disabled_hover_text("Select bytes in a data section.")
+                .clicked()
+                && let Some(address) = data
+            {
+                action = Some(HexAction::ApplyType(address));
             }
             let location = self.location();
             if ui

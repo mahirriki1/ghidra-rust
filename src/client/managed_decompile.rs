@@ -850,6 +850,7 @@ pub(crate) struct PeerLaunch {
 /// signatures with their acknowledged unapplied statuses.
 pub(crate) struct PeerContext {
     pub(crate) launch: PeerLaunch,
+    pub(crate) types: Option<crate::type_replay::Replay>,
     pub(crate) enabled: bool,
     pub(crate) skip: Vec<u64>,
     pub(crate) info: Arc<BinaryInfo>,
@@ -1191,6 +1192,16 @@ fn run_peer(
             _ => return Err("Debug peer name replay differs".into()),
         }
         acknowledged += 1;
+    }
+    if let Some(mut replay) = context.types.clone() {
+        loop {
+            check()?;
+            let reply = exchange(worker, replay.request(), timing, cancel)?;
+            acknowledged += 1;
+            if replay.accept(reply)?.is_some() {
+                break;
+            }
+        }
     }
     if !context.signatures.is_empty() {
         check()?;

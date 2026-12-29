@@ -51,6 +51,15 @@ impl ExecutableRanges {
                 .is_some_and(|end| address >= self.0[index - 1].0 && end <= self.0[index - 1].1)
     }
 
+    /// A known write must lie entirely outside file-backed code.
+    pub(crate) fn outside_code(&self, address: u64, length: u64) -> bool {
+        let index = self.0.partition_point(|(_, end)| *end <= address);
+        length != 0
+            && address
+                .checked_add(length)
+                .is_some_and(|end| self.0.get(index).is_none_or(|(start, _)| end <= *start))
+    }
+
     fn contains_with(&self, address: u64, mut probe: impl FnMut()) -> bool {
         let index = self.0.partition_point(|(start, _)| {
             probe();
@@ -354,6 +363,17 @@ mod tests {
             executable: true,
         }]
     }
+    #[test]
+    fn known_writes_must_miss_every_byte_of_code() {
+        let ranges = ExecutableRanges::new(&sections()).unwrap();
+        assert!(ranges.outside_code(0xff8, 8));
+        assert!(ranges.outside_code(0x1020, 4));
+        assert!(!ranges.outside_code(0xfff, 2));
+        assert!(!ranges.outside_code(0xfff, 0x30));
+        assert!(!ranges.outside_code(0x101f, 4));
+        assert!(!ranges.outside_code(u64::MAX, 8));
+    }
+
     #[test]
     fn exact_many_to_many_mapping_keeps_unmapped_text_unmapped() {
         let mut selection = SemanticSelection {

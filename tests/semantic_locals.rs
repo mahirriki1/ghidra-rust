@@ -135,6 +135,22 @@ fn local_storage_identity_renames_all_and_only_its_tokens_across_reanalysis() {
         "long rename changed tokens: {wrapped}"
     );
     assert_eq!(after.tokens.len(), first.tokens.len());
+    // Reflow must also preserve the original storage identity at every use.
+    let uses = |text: &str, info: &SemanticInfo, name: &str| {
+        let mut count = 0;
+        for token in &info.tokens {
+            if let TokenKind::Local { local: Some(i) } = token.kind
+                && info.locals[i].identity == rename.identity
+            {
+                assert_eq!(&text[token.start..token.end], name);
+                count += 1;
+            }
+        }
+        count
+    };
+    let expected_uses = uses(&original, &first, &local.name);
+    assert_eq!(uses(&renamed, &second, &rename.name), expected_uses);
+    assert_eq!(uses(&wrapped, &after, &long.name), expected_uses);
     decompile(&mut program, main, vec![]);
     assert_eq!(
         decompile(&mut program, branch, vec![rename.clone()]).0,

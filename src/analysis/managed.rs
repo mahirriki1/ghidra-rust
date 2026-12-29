@@ -401,6 +401,7 @@ pub(crate) fn program_digest(
     signature_context: &str,
     applied: &std::collections::BTreeSet<u64>,
     long_names: &std::collections::BTreeMap<u64, String>,
+    type_context: &str,
 ) -> String {
     let mut hasher = Hasher::new("ghidra-rust/managed-program/v1");
     hasher.bytes(info.sha256.as_bytes());
@@ -427,6 +428,7 @@ pub(crate) fn program_digest(
     hasher.bytes(signature_context.as_bytes());
     hasher.json(applied);
     hasher.json(long_names);
+    hasher.bytes(type_context.as_bytes());
     hasher.finish()
 }
 

@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_MEMBERS: usize = 131_072;
 const MAX_VARIABLE_MEMBERS: usize = 2048;
+// Several storage instances can collapse to one printed global. Bound
+// the temporary index independently from the local identity budget.
+const MAX_GLOBAL_MEMBERS: usize = MAX_GLOBAL_TOKENS * 4;
 
 #[derive(Default)]
 pub(crate) struct Locals {
@@ -20,12 +23,53 @@ pub(crate) struct Locals {
     pub nodes: BTreeMap<VarnodeId, usize>,
     pub symbols: BTreeMap<SymbolId, usize>,
     pub warnings: Vec<String>,
+    /// Reuse this pass's bounded high-variable walk for global print marks.
+    pub global_members: BTreeMap<SymbolId, BTreeSet<VarnodeId>>,
+}
+
+impl Locals {
+    /// An override must match on the next reference pass, before temporary
+    /// types are installed. Do not offer edits on locals introduced by type
+    /// propagation, or on identities that became ambiguous after restoring
+    /// the locked symbols' original fingerprints. The printer will emit
+    /// ordinary unsupported local tokens for their declarations and uses.
+    pub(crate) fn retain_verified(&mut self, reference: &Self) {
+        let mut counts: BTreeMap<_, usize> = reference
+            .variables
+            .iter()
+            .map(|v| (&v.identity, 0))
+            .collect();
+        for v in &self.variables {
+            if let Some(n) = counts.get_mut(&v.identity) {
+                *n += 1;
+            }
+        }
+        let mut remap = Vec::with_capacity(self.variables.len());
+        let mut next = 0;
+        self.variables.retain(|v| {
+            let keep = counts.get(&v.identity) == Some(&1);
+            remap.push(keep.then_some(next));
+            next += usize::from(keep);
+            keep
+        });
+        if next == remap.len() {
+            return;
+        }
+        let update = |index: &mut usize| {
+            let Some(new) = remap[*index] else {
+                return false;
+            };
+            *index = new;
+            true
+        };
+        self.nodes.retain(|_, index| update(index));
+        self.symbols.retain(|_, index| update(index));
+    }
 }
 
 pub(crate) fn capture(
     data: &mut Funcdata,
     arch: &mut Architecture,
-    renames: &[LocalRename],
     signature_context: &str,
     signature_owned: bool,
 ) -> ghidra_decompiler::error::Result<Locals> {
@@ -37,8 +81,11 @@ pub(crate) fn capture(
         return Ok(result);
     }
     let highs: Vec<_> = data.highs.iter().map(|(id, _)| id).collect();
+    let db = arch.symboltab_ref()?;
+    let global = db.get_global_scope();
     let mut members: BTreeMap<SymbolId, BTreeSet<VarnodeId>> = BTreeMap::new();
     let mut charged = 0;
+    let mut global_members = 0;
     for high in highs {
         let Some(symbol) = data.high_get_symbol(high, arch) else {
             continue;
@@ -48,12 +95,19 @@ pub(crate) fn capture(
         if charged > MAX_MEMBERS {
             return Ok(Locals::default());
         }
-        let set = members.entry(symbol).or_default();
+        let set = if Some(db.symbol(symbol).scope) == global {
+            global_members += count;
+            if count == 0 || global_members > MAX_GLOBAL_MEMBERS {
+                continue;
+            }
+            result.global_members.entry(symbol).or_default()
+        } else {
+            members.entry(symbol).or_default()
+        };
         for i in 0..count {
             set.insert(data.high(high).get_instance(i as i32));
         }
     }
-    let db = arch.symboltab_ref()?;
     let symbols: Vec<_> = db
         .scope(scope)
         .nametree
@@ -138,9 +192,25 @@ pub(crate) fn capture(
             },
         });
     }
-    // Verify each override before applying it. Stale overrides stay saved and
-    // visibly unapplied. Collisions include unsupported locals in this scope.
+    Ok(result)
+}
+
+/// Apply renames after any type-dependent analysis has established which
+/// symbol identities are still present. Include unsupported locals in
+/// collision checks and report stale overrides without discarding them.
+pub(crate) fn rename(
+    result: &mut Locals,
+    arch: &mut Architecture,
+    renames: &[LocalRename],
+) -> ghidra_decompiler::error::Result<()> {
     for rename in renames {
+        if result.variables.is_empty() {
+            result.warnings.push(format!(
+                "Local rename '{}' not applied: no supported recovered identity",
+                rename.name
+            ));
+            continue;
+        }
         let matching: Vec<_> = result
             .variables
             .iter()
@@ -169,6 +239,7 @@ pub(crate) fn capture(
             .expect("Captured local")
             .0;
         let db = arch.symboltab_ref()?;
+        let scope = db.symbol(symbol).scope;
         let collision = db.scope(scope).nametree.values().any(|&id| {
             id != symbol
                 && (db.symbol(id).name == rename.name || db.symbol(id).display_name == rename.name)
@@ -187,7 +258,7 @@ pub(crate) fn capture(
             .scope_rename_symbol(scope, symbol, &rename.name)?;
         result.variables[index].name.clone_from(&rename.name);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn verify(

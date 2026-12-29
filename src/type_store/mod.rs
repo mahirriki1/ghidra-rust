@@ -15,9 +15,11 @@
 //! members) need the records a type reaches and run in [`Layouts`], which
 //! validates every reachable record, local or archive, before it uses it.
 
+mod assignments;
 pub mod builtin;
 mod codec;
 pub mod conflict;
+pub(crate) mod display;
 mod eval;
 mod hash;
 pub mod history;
@@ -25,6 +27,7 @@ pub mod layout;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub use assignments::{MAX_FUNCTION_LOCAL_TYPES, MAX_LOCAL_TYPES, MAX_MEMORY_TYPES};
 pub use builtin::BuiltinId;
 pub use codec::MAX_STORE_BYTES;
 pub use eval::{ArchiveSource, Layouts, NoArchives, RecordLayout, Resolver};
@@ -397,6 +400,16 @@ impl TypeRecord {
         }
     }
 
+    /// Does this validated record refer directly to a user type, including
+    /// through field pointers, arrays and nested function signatures?
+    pub(crate) fn refers_to(&self, id: TypeId) -> bool {
+        let mut found = false;
+        for_each_ref(&self.kind, &mut |reference| {
+            found |= reference == TypeRef::User(id)
+        });
+        found
+    }
+
     /// The name conflict handling compares: the original name of a
     /// generated alias, otherwise the displayed name.
     pub fn logical_name(&self) -> &str {
@@ -421,6 +434,7 @@ pub struct TypeStore {
     names: HashMap<(CategoryId, String), TypeId>,
     /// Archive types replaced by a user record; at most one each.
     overrides: HashMap<ArchiveRef, TypeId>,
+    assignments: assignments::Assignments,
 }
 
 impl Default for TypeStore {
@@ -468,6 +482,7 @@ impl TypeStore {
             categories: BTreeMap::new(),
             names: HashMap::new(),
             overrides: HashMap::new(),
+            assignments: Default::default(),
         }
     }
 
@@ -483,8 +498,19 @@ impl TypeStore {
         self.records.get(&id)
     }
 
+    /// The identity a successful insert would receive on this snapshot.
+    /// A draft may refer to it through a pointer before inserting itself.
+    pub fn next_type_id(&self) -> TypeId {
+        TypeId(self.next_id)
+    }
+
     pub fn records(&self) -> impl Iterator<Item = &TypeRecord> {
         self.records.values()
+    }
+
+    /// The root is implicit and has no category record.
+    pub fn category(&self, id: CategoryId) -> Option<&Category> {
+        self.categories.get(&id)
     }
 
     pub fn categories(&self) -> impl Iterator<Item = &Category> {
@@ -507,21 +533,8 @@ impl TypeStore {
                 "A program can have at most {MAX_CATEGORIES} categories"
             ));
         }
-        check_category_name(name)?;
-        if self
-            .category_depth(parent)
-            .is_none_or(|d| d >= MAX_CATEGORY_DEPTH)
-        {
-            return Err("Unknown parent category or categories nested too deeply".into());
-        }
-        if self
-            .categories
-            .values()
-            .any(|c| c.parent == parent && c.name == name)
-        {
-            return Err(format!("Category {name} already exists"));
-        }
         let id = CategoryId(self.next_category);
+        self.check_category_placement(id, parent, name)?;
         self.next_category = self
             .next_category
             .checked_add(1)
@@ -535,6 +548,28 @@ impl TypeStore {
             },
         );
         Ok(id)
+    }
+
+    fn check_category_placement(
+        &self,
+        id: CategoryId,
+        parent: CategoryId,
+        name: &str,
+    ) -> Result<(), String> {
+        check_category_name(name)?;
+        if self
+            .category_depth(parent)
+            .is_none_or(|d| d >= MAX_CATEGORY_DEPTH)
+        {
+            return Err("Unknown parent category or categories nested too deeply".into());
+        }
+        if self
+            .categories()
+            .any(|c| c.id != id && c.parent == parent && c.name == name)
+        {
+            return Err(format!("Category {name} already exists"));
+        }
+        Ok(())
     }
 
     /// Depth of a category below the root (root = 0); `None` if unknown or
@@ -623,6 +658,7 @@ impl TypeStore {
     }
 
     fn index(&mut self, record: &TypeRecord) {
+        self.assignments.invalidate();
         self.names
             .insert((record.category, record.name.clone()), record.id);
         if let Some(a) = record.overrides {
@@ -631,6 +667,7 @@ impl TypeStore {
     }
 
     fn unindex(&mut self, record: &TypeRecord) {
+        self.assignments.invalidate();
         self.names.remove(&(record.category, record.name.clone()));
         if let Some(a) = record.overrides {
             self.overrides.remove(&a);
@@ -678,7 +715,8 @@ impl TypeStore {
         Resolver::new(self, &NoArchives)
     }
 
-    /// Validates every record against `abi`.
+    /// Validates every record and applied type against `abi`. Project
+    /// addresses are checked separately by [`TypeStore::validate_assignments`].
     pub fn validate(&self, abi: Abi) -> Result<(), String> {
         self.validate_with(&NoArchives, abi)
     }
@@ -730,7 +768,7 @@ impl TypeStore {
                 .check(TypeRef::User(record.id))
                 .map_err(|e| format!("{}: {e}", record.name))?;
         }
-        Ok(())
+        self.check_assignments(&mut layouts)
     }
 
     /// Canonical content hashes of every record (see [`hash`]).
@@ -961,23 +999,24 @@ pub(crate) fn check_record_metered(record: &TypeRecord, meter: &mut Meter) -> Re
 /// expressions: children are moved out of their boxes onto a heap stack
 /// before each box is freed.
 fn dispose(record: TypeRecord) {
-    let mut stack: Vec<Ty> = Vec::new();
-    let push_shape = |shape: FunctionShape, stack: &mut Vec<Ty>| {
-        stack.push(shape.ret);
-        stack.extend(shape.params.into_iter().map(|p| p.ty));
-    };
-    match record.kind {
-        Kind::Struct(c) | Kind::Union(c) => stack.extend(c.fields.into_iter().map(|f| f.ty)),
-        Kind::Typedef(td) => stack.push(td.ty),
-        Kind::FunctionDef(shape) => push_shape(shape, &mut stack),
-        Kind::Enum { .. } | Kind::Opaque(_) => {}
-    }
+    dispose_types(match record.kind {
+        Kind::Struct(c) | Kind::Union(c) => c.fields.into_iter().map(|f| f.ty).collect(),
+        Kind::Typedef(td) => vec![td.ty],
+        Kind::FunctionDef(shape) => vec![Ty::Function(Box::new(shape))],
+        Kind::Enum { .. } | Kind::Opaque(_) => return,
+    });
+}
+
+fn dispose_types(mut stack: Vec<Ty>) {
     while let Some(ty) = stack.pop() {
         match ty {
             Ty::Ref(_) => {}
             Ty::Pointer { to, .. } => stack.push(*to),
             Ty::Array { element, .. } => stack.push(*element),
-            Ty::Function(shape) => push_shape(*shape, &mut stack),
+            Ty::Function(shape) => {
+                stack.push(shape.ret);
+                stack.extend(shape.params.into_iter().map(|p| p.ty));
+            }
         }
     }
 }
@@ -1108,7 +1147,7 @@ fn walk_ty(ty: &Ty, f: &mut dyn FnMut(&Ty)) {
 
 /// Every record reference a record holds, in field order: every type edge,
 /// including pointers, aliases and nested function shapes.
-fn for_each_ref(kind: &Kind, f: &mut dyn FnMut(TypeRef)) {
+pub(crate) fn for_each_ref(kind: &Kind, f: &mut dyn FnMut(TypeRef)) {
     for_each_ty(kind, &mut |ty| {
         walk_ty(ty, &mut |t| {
             if let Ty::Ref(r) = t {

@@ -992,6 +992,58 @@ fn write_project(
 }
 
 #[test]
+fn typed_listing_and_interior_data_keep_the_saved_definition_and_scanned_evidence() {
+    use ghidra_rust::type_store::{BuiltinId, CategoryId, Kind, Ty, TypeRecord};
+    let Some(f) = fixture() else { return };
+    let project = f.folder.join("typed queries.grproj");
+    let mut console = Console::binary(
+        &f,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    console.ok(json!({"kind":"save_project"}));
+    console.finish();
+
+    // Define only the first eight bytes of a longer string candidate.
+    let mut data = editable_project(&f.path, &project);
+    data.edit_types(|edit| {
+        let mut sample = TypeRecord::new("Sample", Kind::typedef(Ty::builtin(BuiltinId::UInt16)));
+        sample.category = edit.add_category(CategoryId::ROOT, "demo")?;
+        let id = edit.insert(sample)?;
+        edit.set_memory_type(f.message, Some(Ty::array(Ty::user(id), 4)))
+    })
+    .unwrap();
+    write_project(&f.path, &project, &data);
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    console.ok(json!({"kind":"strings","minimum_length":4}));
+    let expected = json!({"base":f.message,"size":8,"name":"/demo/Sample[4]"});
+    // Listing ranges constrain starts. A row can extend past the page,
+    // and a page beginning inside it does not repeat it.
+    let page = console.ok(json!({"kind":"listing","address":f.message,"rank":"body","length":1}));
+    assert_eq!(
+        page["rows"],
+        json!([{
+            "kind":"typed","address":f.message,"end":f.message + 8,"definition":expected,
+        }])
+    );
+    assert!(page["next"].is_null());
+    let interior = console.ok(json!({"kind":"listing","address":f.message + 1,"length":1}));
+    assert_eq!(interior["rows"], json!([]));
+    let mut inside = console.ok(json!({"kind":"data","address":f.message + 7}));
+    assert_eq!(inside["definition"], expected);
+    assert_eq!(inside["item"]["evidence"]["kind"], "string");
+    assert_eq!(inside["item"]["start"], f.message);
+    let outside = console.ok(json!({"kind":"data","address":f.message + 8}));
+    assert!(outside.get("definition").is_none());
+    assert_eq!(outside["item"], inside["item"]);
+    inside["definition"]["size"] = json!(0);
+    assert!(console.schema.check("result_data", &inside).is_err());
+    console.finish();
+}
+
+#[test]
 fn reopened_projects_report_saved_queries_until_recomputed() {
     let Some(f) = fixture() else {
         return;

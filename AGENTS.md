@@ -171,18 +171,6 @@ env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 cargo run --release --locked
 Software rendering is a compatibility workaround, not a speed improvement.
 Report which checks actually ran and any platform validation that remains pending.
 
-## Private integration
-
-- In `mahirriki1/ghidra-rust-private`, start new work on a dedicated branch
-  from the latest `main`. Other sessions may be working on separate branches.
-- Unless the user asks to keep the work separate, merge completed changes
-  into the private `main` once the relevant checks pass. Fetch first, preserve
-  concurrent changes, and retest the combined result when it differs from
-  what was tested. Push without force and verify the remote commit.
-- If a check fails or a conflict remains unresolved, keep the work on its
-  branch and report the blocker. Publishing to the public repository requires
-  a separate request.
-
 ## Repository hygiene
 
 - Create or switch to a dedicated feature/fix branch before implementation edits;

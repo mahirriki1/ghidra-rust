@@ -1144,6 +1144,18 @@ pub enum Request {
         )]
         functions: Vec<FunctionInfo>,
     },
+    /// One contiguous part of the project type snapshot, before any analysis.
+    #[doc(hidden)]
+    SyncTypes {
+        binary_sha256: String,
+        context: String,
+        offset: usize,
+        total: usize,
+        #[serde(
+            deserialize_with = "crate::bounded::string::<_, { crate::type_replay::WIRE_MAX }>"
+        )]
+        contents: String,
+    },
     /// Complete prototype state, accepted only before this worker analyzes code.
     SyncSignatures {
         binary_sha256: String,
@@ -1200,6 +1212,7 @@ impl Request {
                 | Self::Discover
                 | Self::DiscoverBatch { .. }
                 | Self::SyncFunctions { .. }
+                | Self::SyncTypes { .. }
                 | Self::SyncSignatures { .. }
                 | Self::Rename { .. }
         )
@@ -1280,6 +1293,18 @@ pub enum Response {
         outcome: crate::analysis::managed::PeerOutcome,
     },
     FunctionsSynced,
+    #[doc(hidden)]
+    TypesSynced {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        received: usize,
+        #[serde(
+            deserialize_with = "crate::bounded::vec::<_, _, { crate::semantic::MAX_FUNCTION_RENAMES }>"
+        )]
+        warnings: Vec<String>,
+    },
     SignaturesSynced {
         binary_sha256: String,
         context: String,

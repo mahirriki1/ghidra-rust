@@ -96,6 +96,7 @@ pub struct LoadedProgram {
     signatures: Vec<crate::signatures::FunctionSignature>,
     applied_signatures: BTreeSet<u64>,
     signature_state: Option<String>,
+    types: crate::type_replay::Receiver,
     analysis_started: bool,
     debug: crate::debug_info::DebugIndex,
     /// Recent graphs' call hints.
@@ -319,6 +320,7 @@ fn clip(
         text.truncate(end);
         mappings.retain(|mapping| mapping.end <= end);
         semantics.tokens.retain(|token| token.end <= end);
+        semantics.globals.retain(|token| token.end <= end);
         text.push_str(crate::decompile::TRUNCATION_TRAILER);
     }
 }
@@ -1232,6 +1234,7 @@ impl LoadedProgram {
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: None,
+            types: Default::default(),
             analysis_started: false,
             debug,
             debug_calls: VecDeque::new(),
@@ -1395,6 +1398,7 @@ impl LoadedProgram {
             owned,
             Some(Arc::clone(&self.symbol_names)),
             maybe_work || capture,
+            self.types.applied(),
         )
         .map_err(engine_error)?;
         let reference_end = std::time::Instant::now();
@@ -1827,6 +1831,12 @@ impl LoadedProgram {
         job: managed::PeerJob,
         started: &mut dyn FnMut(managed::Ticket, bool) -> Result<(), String>,
     ) -> Result<Response, String> {
+        // Peer workers call this directly to report the start event. They
+        // must obey the same transfer gate as ordinary request dispatch.
+        if self.types.pending() {
+            return Err("Complete the pending project type transfer before analysis".into());
+        }
+        self.analysis_started = true;
         let ticket = job.ticket;
         let unavailable = |reason| Ok(managed::unavailable(ticket, reason));
         job.check()?;
@@ -1948,6 +1958,7 @@ impl LoadedProgram {
                     &job.context,
                     &self.applied_signatures,
                     &self.debug_long_names,
+                    self.types.digest(),
                 )
             })
             .clone();
@@ -2351,6 +2362,7 @@ impl LoadedProgram {
                 job.owned,
                 Some(Arc::clone(&self.symbol_names)),
                 compare,
+                self.types.applied(),
             );
             let Ok(render) = rendered else {
                 // A definitive engine failure: a provisional target is
@@ -2799,6 +2811,9 @@ impl LoadedProgram {
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
     ) -> Result<Response, String> {
+        if self.types.pending() && !matches!(request, Request::SyncTypes { .. }) {
+            return Err("Complete the pending project type transfer before analysis".into());
+        }
         if matches!(
             request,
             Request::Graph { .. }
@@ -3054,6 +3069,12 @@ impl LoadedProgram {
                         recovery_records,
                     },
                 })
+            }
+            request @ Request::SyncTypes { .. } => {
+                if self.analysis_started || self.signature_state.is_some() {
+                    return Err("Type replacement requires a fresh worker before analysis".into());
+                }
+                self.types.receive(request, &self.info, &mut self.program)
             }
             Request::SyncSignatures {
                 binary_sha256,
@@ -4072,6 +4093,30 @@ pub(crate) mod tests {
     use ghidra_decompiler::program::InstructionPcode;
 
     #[test]
+    fn clipping_preserves_only_complete_global_names_before_the_trailer() {
+        use crate::semantic::{GlobalToken, SemanticInfo};
+        let end = MAX_DECOMPILED_BYTES - 100;
+        let mut text = "a".repeat(MAX_DECOMPILED_BYTES + 1);
+        let keep = GlobalToken {
+            start: end - 8,
+            end: end - 4,
+            address: 0x2000,
+        };
+        let partial = GlobalToken {
+            start: end - 1,
+            end: end + 3,
+            address: 0x2010,
+        };
+        let mut info = SemanticInfo {
+            globals: vec![keep, partial],
+            ..Default::default()
+        };
+        clip(&mut text, &mut vec![], &mut info);
+        assert_eq!(info.globals, [keep]);
+        assert!(text.ends_with(crate::decompile::TRUNCATION_TRAILER));
+    }
+
+    #[test]
     fn many_macho_segments_and_sections_use_bounded_indexed_containment() {
         fn image(count: usize) -> Vec<u8> {
             let offset = 32 + count * 152;
@@ -4157,6 +4202,7 @@ pub(crate) mod tests {
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: None,
+            types: Default::default(),
             analysis_started: false,
             debug: Default::default(),
             debug_calls: VecDeque::new(),
@@ -4242,7 +4288,9 @@ pub(crate) mod tests {
                 .insert(
                     name.clone(),
                     Box::new(Failure {
-                        base: ActionBase::new(0, "injected", "base"),
+                        // Exercise the x64 call-effect hook's breakpoint
+                        // restoration on both an analysis error and a panic.
+                        base: ActionBase::new(0, "fullloop", "base"),
                         panic,
                     }),
                 )
@@ -4257,7 +4305,8 @@ pub(crate) mod tests {
                 .actionmap
                 .insert(name, original)
                 .unwrap();
-            assert_eq!(returned.base().name, "injected");
+            assert_eq!(returned.base().name, "fullloop");
+            assert_eq!(returned.base().breakpoint, 0);
             let rendered =
                 crate::decompile::render(&mut loaded.program, 0x1000, &loaded.info.sections)
                     .unwrap();
@@ -5195,6 +5244,7 @@ pub(crate) mod tests {
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: None,
+            types: Default::default(),
             analysis_started: false,
             debug: Default::default(),
             debug_calls: VecDeque::new(),
@@ -6233,6 +6283,27 @@ pub(crate) mod tests {
         let cutoff = || std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut book = DecisionBook::default();
         let tx = book.begin(&prepared, Vec::new(), cutoff()).unwrap();
+        // The peer protocol dispatches renders directly. Neither route can
+        // analyze a partial snapshot, even with a complete debug offer.
+        let mut partial = open(true);
+        partial
+            .handle(Request::SyncTypes {
+                binary_sha256: partial.info.sha256.clone(),
+                context: "a".repeat(64),
+                offset: 0,
+                total: 64 * 1024,
+                contents: "A".repeat(crate::type_replay::WIRE_MAX),
+            })
+            .unwrap();
+        assert!(partial.handle(Request::Decompile { address }).is_err());
+        assert!(
+            partial
+                .render_debug_once(tx.job.clone(), &mut |_, _| {
+                    panic!("the peer started rendering a partial type store")
+                })
+                .is_err()
+        );
+        drop(partial);
         let peer = |job| {
             let mut sibling = open(true);
             let mut started = 0;

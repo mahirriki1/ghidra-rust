@@ -1,16 +1,29 @@
 //! Project-local transactions. Only validated states are shared with save jobs.
-use super::{Abi, CategoryId, MAX_STORE_BYTES, TypeId, TypeRecord, TypeStore};
+use super::{Abi, Category, CategoryId, MAX_STORE_BYTES, Ty, TypeId, TypeRecord, TypeStore};
+use crate::semantic::LocalIdentity;
+use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc};
 
-const MAX_UNDO: usize = 32;
-const UNDO_BYTES: usize = 2 * MAX_STORE_BYTES;
+const MAX_HISTORY: usize = 32;
+const HISTORY_BYTES: usize = 2 * MAX_STORE_BYTES;
 
 #[derive(Clone, Debug, Default)]
 pub struct ProjectTypes {
     current: Arc<TypeStore>,
+    // Only assigned projects need an encoded snapshot for worker replay.
+    // Compute both payload and digest here, never while rendering the UI.
+    payload: Option<Arc<AssignmentPayload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
     undo: VecDeque<Arc<[u8]>>,
+    redo: VecDeque<Arc<[u8]>>,
+}
+
+#[derive(Debug)]
+struct AssignmentPayload {
+    abi: Abi,
+    bytes: Arc<[u8]>,
+    digest: String,
 }
 
 /// A transaction can change records but cannot replace the ID allocator.
@@ -22,6 +35,50 @@ impl TypeEdit<'_> {
     }
     pub fn add_category(&mut self, parent: CategoryId, name: &str) -> Result<CategoryId, String> {
         self.0.add_category(parent, name)
+    }
+    /// Rename and move atomically. Either change alone could collide with a sibling.
+    pub fn update_category(
+        &mut self,
+        id: CategoryId,
+        parent: CategoryId,
+        name: &str,
+    ) -> Result<(), String> {
+        let old = self.0.category(id).ok_or("Unknown category")?;
+        self.0.check_category_placement(id, parent, name)?;
+        let moved = old.parent != parent;
+        let updated = Category {
+            id,
+            parent,
+            name: name.to_owned(),
+        };
+        let previous = self
+            .0
+            .categories
+            .insert(id, updated)
+            .expect("checked category");
+        // A whole subtree can push a descendant past the nesting limit.
+        // Restore the original link even if the caller handles the error.
+        if moved
+            && self
+                .0
+                .categories()
+                .any(|c| self.0.category_depth(c.id).is_none())
+        {
+            self.0.categories.insert(id, previous);
+            return Err(
+                "Moving this category would create a cycle or exceed the nesting limit".into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn remove_category(&mut self, id: CategoryId) -> Result<(), String> {
+        self.0.category(id).ok_or("Unknown category")?;
+        if self.0.categories().any(|c| c.parent == id) || self.0.records().any(|r| r.category == id)
+        {
+            return Err("Only empty categories can be deleted".into());
+        }
+        self.0.categories.remove(&id);
+        Ok(())
     }
     pub fn insert(&mut self, record: TypeRecord) -> Result<TypeId, String> {
         self.0.insert(record)
@@ -35,6 +92,22 @@ impl TypeEdit<'_> {
     pub fn remove(&mut self, id: TypeId) -> Result<TypeRecord, String> {
         self.0.remove(id).ok_or_else(|| "Unknown type".into())
     }
+
+    /// Assign or replace the type of this exact semantic identity. Pass
+    /// `None` to clear it. Storage width is checked after all edits.
+    pub fn set_local_type(
+        &mut self,
+        identity: LocalIdentity,
+        ty: Option<Ty>,
+    ) -> Result<(), String> {
+        self.0.assignments.set_local(identity, ty)
+    }
+
+    /// Set or clear the object starting at this address. A replacement can
+    /// resize it if the resulting span fits and overlaps no other object.
+    pub fn set_memory_type(&mut self, address: u64, ty: Option<Ty>) -> Result<(), String> {
+        self.0.assignments.set_memory(address, ty)
+    }
 }
 
 impl ProjectTypes {
@@ -42,15 +115,64 @@ impl ProjectTypes {
         &self.current
     }
 
-    pub(crate) fn pristine(&self) -> bool {
-        self.current.next_id == 1 && self.current.next_category == 1
+    pub fn assignment_bytes(&self) -> Option<Arc<[u8]>> {
+        self.payload.as_ref().map(|p| p.bytes.clone())
     }
 
-    pub(crate) fn loaded(store: TypeStore) -> Self {
-        Self {
-            current: Arc::new(store),
-            undo: VecDeque::new(),
+    pub fn assignment_digest(&self) -> &str {
+        self.payload.as_ref().map_or("", |p| &p.digest)
+    }
+
+    pub(crate) fn encoded(&self, abi: Abi) -> Result<Arc<[u8]>, String> {
+        match &self.payload {
+            Some(p) if p.abi == abi => Ok(p.bytes.clone()),
+            Some(_) => Err("Applied types belong to a different ABI".into()),
+            None => Ok(self.current.encode(abi)?.into()),
         }
+    }
+
+    /// A stale job must be rejected even after an undo to identical content.
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn pristine(&self) -> bool {
+        self.current.next_id == 1
+            && self.current.next_category == 1
+            && !self.current.has_assignments()
+    }
+
+    pub(crate) fn loaded(bytes: &[u8], abi: Abi) -> Result<Self, String> {
+        let store = TypeStore::decode(bytes, abi)?;
+        // A valid external document need not have canonical ordering or
+        // spacing. Never forward unnormalized project bytes to a worker.
+        let encoded = if store.has_assignments() {
+            store.encode(abi)?
+        } else {
+            Vec::new()
+        };
+        let mut types = Self::default();
+        types.publish(store, abi, encoded);
+        Ok(types)
+    }
+
+    fn publish(&mut self, store: TypeStore, abi: Abi, bytes: Vec<u8>) {
+        self.payload = store.has_assignments().then(|| {
+            Arc::new(AssignmentPayload {
+                abi,
+                digest: format!("{:x}", Sha256::digest(&bytes)),
+                bytes: bytes.into(),
+            })
+        });
+        self.current = Arc::new(store);
     }
 
     pub(crate) fn commit<T>(
@@ -61,22 +183,28 @@ impl ProjectTypes {
         let mut next = (*self.current).clone();
         let result = edit(&mut TypeEdit(&mut next))?;
         let after = next.encode(abi)?;
-        let before = self.current.encode(abi)?;
-        if before == after {
+        let before = self.encoded(abi)?;
+        if before.as_ref() == after {
             return Ok((result, false));
         }
-        self.undo.push_back(before.into());
-        while self.undo.len() > MAX_UNDO
-            || self.undo.iter().map(|v| v.len()).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
-        self.current = Arc::new(next);
+        self.redo.clear();
+        self.undo.push_back(before);
+        self.trim_history();
+        self.publish(next, abi, after);
         Ok((result, true))
     }
 
     pub(crate) fn undo(&mut self, abi: Abi) -> Result<bool, String> {
-        let Some(bytes) = self.undo.back() else {
+        self.restore(abi, false)
+    }
+
+    pub(crate) fn redo(&mut self, abi: Abi) -> Result<bool, String> {
+        self.restore(abi, true)
+    }
+
+    fn restore(&mut self, abi: Abi, redo: bool) -> Result<bool, String> {
+        let source = if redo { &self.redo } else { &self.undo };
+        let Some(bytes) = source.back() else {
             return Ok(false);
         };
         let mut restored = TypeStore::decode(bytes, abi)?;
@@ -84,9 +212,193 @@ impl ProjectTypes {
         restored.next_id = self.current.next_id;
         restored.next_category = self.current.next_category;
         // The larger counters can push a near-limit store over its byte cap.
-        restored.encode(abi)?;
-        self.current = Arc::new(restored);
-        self.undo.pop_back();
+        let after = restored.encode(abi)?;
+        let before = self.encoded(abi)?;
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        from.pop_back();
+        to.push_back(before);
+        self.trim_history();
+        self.publish(restored, abi, after);
         Ok(true)
+    }
+
+    fn trim_history(&mut self) {
+        // A history step can replace a small snapshot with a much larger one.
+        // Evict the most distant state first, preserving the immediate reverse.
+        while self.undo.len() + self.redo.len() > MAX_HISTORY
+            || self
+                .undo
+                .iter()
+                .chain(&self.redo)
+                .map(|v| v.len())
+                .sum::<usize>()
+                > HISTORY_BYTES
+        {
+            if self.undo.len() > self.redo.len() {
+                self.undo.pop_front();
+            } else {
+                self.redo.pop_front();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::type_store::{BuiltinId, Composite, Field, Kind, MAX_CATEGORY_DEPTH, Ty};
+
+    const ABI: Abi = Abi::X64Gcc;
+    const ROOT: CategoryId = CategoryId::ROOT;
+
+    fn insert_node(edit: &mut TypeEdit<'_>) -> Result<(CategoryId, TypeId), String> {
+        let category = edit.add_category(ROOT, "list")?;
+        let link = Ty::pointer(Ty::user(edit.store().next_type_id()));
+        let mut node = TypeRecord::new(
+            "Node",
+            Kind::Struct(Composite::packed(vec![Field::new("next", link)])),
+        );
+        node.category = category;
+        Ok((category, edit.insert(node)?))
+    }
+
+    #[test]
+    fn undo_redo_preserve_identity_and_a_new_branch_cannot_reuse_deleted_ids() {
+        let mut types = ProjectTypes::default();
+        assert!(!types.undo(ABI).unwrap());
+        let ((category, node), _) = types.commit(ABI, insert_node).unwrap();
+        let saved = types.clone();
+        assert!(types.undo(ABI).unwrap());
+        assert!(!types.pristine());
+        assert!(!types.can_undo());
+        assert!(types.can_redo());
+        assert!(types.store().category(category).is_none());
+        assert!(types.store().get(node).is_none());
+        assert!(types.redo(ABI).unwrap());
+        assert!(!types.redo(ABI).unwrap());
+        assert_eq!(
+            types.store().encode(ABI).unwrap(),
+            saved.store().encode(ABI).unwrap()
+        );
+        assert!(!types.same_snapshot(&saved));
+        let restored = types.store().find(category, "Node").unwrap();
+        assert!(restored.refers_to(node));
+        assert!(!restored.refers_to(types.store().next_type_id()));
+
+        types.undo(ABI).unwrap();
+        let ((new_category, new_node), _) = types.commit(ABI, insert_node).unwrap();
+        assert!(new_category > category && new_node > node);
+        assert!(!types.can_redo());
+    }
+
+    #[test]
+    fn failed_and_unchanged_edits_leave_redo_and_active_snapshot_intact() {
+        let mut types = ProjectTypes::default();
+        let ((category, node), _) = types.commit(ABI, insert_node).unwrap();
+        types
+            .commit(ABI, |edit| edit.rename(node, "Entry"))
+            .unwrap();
+        types.undo(ABI).unwrap();
+        let saved = types.clone();
+        let (_, changed) = types
+            .commit(ABI, |edit| edit.update_category(category, ROOT, "list"))
+            .unwrap();
+        assert!(!changed);
+        assert!(
+            types
+                .commit(ABI, |edit| {
+                    edit.update_category(category, ROOT, "changed")?;
+                    edit.insert(TypeRecord::new(
+                        "Invalid",
+                        Kind::typedef(Ty::user(TypeId(999))),
+                    ))
+                })
+                .is_err()
+        );
+        assert!(types.same_snapshot(&saved));
+        assert!(types.redo(ABI).unwrap());
+        assert_eq!(types.store().find(category, "Entry").unwrap().id, node);
+        assert_eq!(types.store().category(category).unwrap().name, "list");
+    }
+
+    #[test]
+    fn category_operations_keep_references_and_reject_cycles_collisions_and_nonempty_removal() {
+        let mut types = ProjectTypes::default();
+        let ((folder, leaf, dest, ty), _) = types
+            .commit(ABI, |edit| {
+                let folder = edit.add_category(ROOT, "src")?;
+                let leaf = edit.add_category(folder, "item")?;
+                let dest = edit.add_category(ROOT, "dest")?;
+                edit.add_category(dest, "src")?;
+                edit.add_category(ROOT, "nested")?;
+                let mut record =
+                    TypeRecord::new("Value", Kind::typedef(Ty::builtin(BuiltinId::Int)));
+                record.category = leaf;
+                Ok((folder, leaf, dest, edit.insert(record)?))
+            })
+            .unwrap();
+        types
+            .commit(ABI, |edit| {
+                assert!(edit.remove_category(ROOT).is_err());
+                assert!(edit.remove_category(folder).is_err());
+                assert!(edit.remove_category(leaf).is_err());
+                assert!(edit.update_category(folder, ROOT, "dest").is_err());
+                assert!(edit.update_category(folder, ROOT, "bad/path").is_err());
+                assert!(edit.update_category(folder, leaf, "changed").is_err());
+                assert!(edit.update_category(folder, dest, "src").is_err());
+                let mut deep = dest;
+                for _ in 1..MAX_CATEGORY_DEPTH - 1 {
+                    deep = edit.add_category(deep, "sub")?;
+                }
+                assert!(edit.update_category(folder, deep, "changed").is_err());
+                assert_eq!(edit.store().category(folder).unwrap().parent, ROOT);
+                assert_eq!(edit.store().category(folder).unwrap().name, "src");
+                // Two separate edits would each hit a sibling name conflict.
+                edit.update_category(folder, dest, "nested")
+            })
+            .unwrap();
+        assert_eq!(types.store().find(leaf, "Value").unwrap().id, ty);
+        assert_eq!(types.store().category(folder).unwrap().parent, dest);
+        types
+            .commit(ABI, |edit| {
+                edit.remove(ty)?;
+                edit.remove_category(leaf)?;
+                edit.remove_category(folder)
+            })
+            .unwrap();
+        assert!(types.store().category(folder).is_none());
+        types.undo(ABI).unwrap();
+        assert_eq!(types.store().category(folder).unwrap().name, "nested");
+        assert_eq!(types.store().find(leaf, "Value").unwrap().id, ty);
+    }
+
+    #[test]
+    fn history_keeps_the_nearest_states_in_both_directions_within_one_budget() {
+        let mut types = ProjectTypes::default();
+        for i in 0..=MAX_HISTORY {
+            types
+                .commit(ABI, |edit| edit.add_category(ROOT, &format!("c{i}")))
+                .unwrap();
+        }
+        for _ in 0..MAX_HISTORY {
+            assert!(types.undo(ABI).unwrap());
+        }
+        assert!(!types.can_undo());
+        assert_eq!(types.store().categories().count(), 1);
+        for _ in 0..MAX_HISTORY {
+            assert!(types.redo(ABI).unwrap());
+        }
+        assert!(!types.can_redo());
+
+        // Two near-cap states fit, but no extra states in either direction.
+        let large: Arc<[u8]> = vec![0; MAX_STORE_BYTES].into();
+        types.undo.push_back(large.clone());
+        types.redo.push_back(large);
+        types.trim_history();
+        assert_eq!((types.undo.len(), types.redo.len()), (1, 1));
     }
 }

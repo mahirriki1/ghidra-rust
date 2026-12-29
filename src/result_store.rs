@@ -716,6 +716,15 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         }
     }
 
+    pub(crate) fn invalidate_decompilations(&mut self) {
+        self.records.retain(|_, record| {
+            if record.decompiled.take().is_some() {
+                self.counters.invalidated += 1;
+            }
+            !record.is_empty()
+        });
+    }
+
     pub fn counters(&self) -> StoreCounters {
         self.counters
     }
@@ -1127,6 +1136,35 @@ mod tests {
         assert!(store.retain_publication(&new, &new_index, &[]));
         assert_eq!(store.usage().charged, store.usage().budget);
     }
+    #[test]
+    fn a_type_edit_keeps_saved_and_computed_graphs_but_forgets_all_pseudocode() {
+        let mut store = Store::new(RESULT_STORE_BUDGET);
+        let current = context("");
+        store.set_context(current.clone());
+        for (address, origin) in [(1, ResultOrigin::Saved), (2, ResultOrigin::Computed)] {
+            store.admit_graph(&key(&current, address), Blob(UNIT), origin, None);
+            store.admit_decompilation(&code_key(&current, address, ""), Blob(UNIT), origin, None);
+        }
+        store.admit_decompilation(
+            &code_key(&current, 3, ""),
+            Blob(UNIT),
+            ResultOrigin::Saved,
+            None,
+        );
+        let pinned = store.lookup(&key(&current, 2), "");
+        store.invalidate_decompilations();
+        assert_eq!(store.counters().invalidated, 3);
+        for address in 1..=3 {
+            let hit = store.lookup(&key(&current, address), "");
+            assert!(hit.decompiled.is_none());
+            assert_eq!(hit.graph.is_some(), address != 3);
+        }
+        assert!(pinned.decompiled.is_some());
+        let charged = store.usage().charged;
+        drop(pinned);
+        assert!(store.usage().charged < charged);
+    }
+
     #[test]
     fn a_debug_context_change_makes_prior_pseudocode_unreachable() {
         let mut store = Store::new(unit() * 4);

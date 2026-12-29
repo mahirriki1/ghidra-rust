@@ -271,6 +271,10 @@ pub fn macho() -> (Vec<u8>, u64) {
 }
 
 /// The baseline linked arm64 Mach-O plus an instruction-marked symbol-stub section.
+// Actual pre-section-migration project version, independent of today's engine.
+#[allow(dead_code)]
+pub const LEGACY_MACHO_ENGINE: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+
 #[allow(dead_code)] // Shared fixture module is also included by non-Mach-O test targets.
 pub fn macho_with_stubs() -> (Vec<u8>, u64) {
     let (mut bytes, base) = macho();

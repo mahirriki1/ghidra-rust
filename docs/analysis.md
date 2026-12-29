@@ -10,12 +10,13 @@ resolve code. Use the status-bar warning indicator for details.
 ### Listing and graph
 
 - **Listing → Program** shows sections, known functions, decoded instructions,
-  and undefined bytes in address order. Bodies near the viewport load in the
+  typed data and undefined bytes in address order. Bodies near the viewport load in the
   background. Switch to **Function** to see only the current function.
 - Click the Listing to use arrows and Page Up/Down. Home/End jump to the ends
-  of the current function, section, or expanded byte run. Ctrl+Home/End jump to
-  the ends of the Program listing. Pausing the cursor on a function row updates
-  the Graph and Decompiler. Cursor movement adds no history.
+  of the current function, section, expanded byte run or expanded typed object.
+  Ctrl+Home/End jump to the ends of the Program listing. Enter expands or
+  collapses byte runs and typed objects that have members. Pausing the cursor
+  on a function row updates the Graph and Decompiler. Cursor movement adds no history.
 - In the graph, pan and zoom or select **Fit** for an overview and **Entry**
   for readable entry code. The minimap recenters the view. **Legend** explains
   edge labels, and the warning menu explains incomplete graphs.
@@ -256,6 +257,28 @@ inactive, unpinned entries first. If a pinned result prevents admission,
 the current view can still display uncached. Worker allocations, image copies,
 temporary preparation, and uncached results also contribute to memory use.
 
+### Values kept across direct calls
+
+On x86-64 a compiler can load a return value into EAX before calling a
+small helper. For example, a helper might update a status flag through a
+pointer while leaving EAX untouched. When the caller returns that value,
+the decompiler can now show the original constant and keep the helper call
+as a separate, navigable operation.
+
+The worker checks the direct call target against the instruction bytes.
+It looks for a full RAX definition in the same basic block, then checks
+every path through the helper for writes to RAX or any part of it,
+including AL and AH. It accepts simple forward conditional branches and
+ordinary returns. An explicit non-void return type takes precedence.
+Indirect calls, nested calls, loops, unrecognized effects and incomplete
+code keep the usual calling convention. The analysis assumes the original
+code bytes remain in place at runtime.
+
+Each pass considers at most 128 calls, 64 preceding p-code operations per
+call and 64 instructions per helper. A shared budget limits call checks
+and helper instruction decodes to 256 per pass. The same checks apply
+when the worker repeats analysis for a custom local type.
+
 ## Annotations and signatures
 
 - **L** renames functions, address labels, and supported locals. A local needs
@@ -356,9 +379,9 @@ must match the binary's LC_UUID and baseline arm64 slice and be at most
 A single-threaded Linux worker runs optional work in a disposable fork.
 Windows and threaded workers use a fresh, single-use sibling worker started by
 the desktop or headless controller. The sibling verifies the image and debug
-state, replays names and signatures, and checks that its own ordinary render
-and caller evidence match the primary's before applying any prototype. If they
-differ, the primary's render stays.
+state, then replays names, applied project types and signatures. Before
+applying any prototype, it checks that its ordinary render and caller
+evidence match the primary's. If they differ, the primary's render stays.
 
 | Budget | Limit |
 | --- | --- |
@@ -504,7 +527,8 @@ this view. Zero-fill has no file offset. [Decode and FindCrypt](crypto-signature
 
 Program scope shows each undefined gap as a `??` row. Enter or double-click
 expands up to 64 KiB into byte rows. Repeat on a byte row to collapse its run.
-Zero-filled rows do not expand.
+Undefined zero-filled rows do not expand. [Applied types](#apply-a-type)
+can describe both file-backed and zero-filled data.
 
 Import slots, recovered absolute pointer entries, and scanned strings can
 appear on undefined rows. Check the hover text for their evidence. A pointer
@@ -536,6 +560,138 @@ Double-click a result or press Enter to open its location. Results can be
 **Partial** if a source is unavailable, loading, or over budget. Program-text
 results go **Stale** when the underlying text changes. Search again to refresh.
 
+## Data Type Manager
+
+With a binary or project open, choose **View → Data Type Manager** or press
+`Ctrl+T`. On macOS, use Command in place of Ctrl for the manager shortcuts.
+Filter the tree by name or kind. **Built-ins** shows the C spelling, size
+and alignment for the open binary. Select a category before using **New**
+to create a definition inside it. Change a category's parent to move its
+contents together.
+
+### Build a structure
+
+1. Click **+ Structure** and name it `Node`. Rename the first field to `tag`.
+   Click its type and select `uint8_t`.
+2. Click **+ Field**, name the field `next`, and use **+ Pointer**. In the type
+   picker, search for `self` and select `Node`. A structure can point to itself.
+   Embedding itself by value would make its size unbounded.
+3. Check the memory strip. On x86-64 ELF with natural packing, `next` starts at
+   `0x08`. Seven padding bytes separate it from `tag`, for a total of 16 bytes.
+   Change **Packing** to **Pack 1** and the pointer moves to `0x01`, for a
+   total of 9 bytes. Click a segment to select its field. On a union, repeated
+   clicks cycle through members covering that position.
+4. Choose **Apply** or press `Ctrl+Enter`. Close the manager and save the project
+   with `Ctrl+S` to keep the definition across sessions.
+
+**Natural** uses the program's ABI. **Pack** limits member alignment and
+**GNU packed** is available on supported ABIs. **Manual** copies a valid
+layout's offsets, bit positions, size and alignment. Edit **Size** and
+**Offset** by entering decimal or `0x` hexadecimal values. The same formats
+work for array counts, bit widths and starting bits.
+**Sort offsets** orders manual structure fields by byte and bit position.
+Switching back to a computed layout recalculates offsets and size. **Bits**
+sets an integer bitfield's width. The bit position counts from the least
+significant bit. Only an unnamed computed bitfield may have width zero.
+
+### Connect types and review changes
+
+- Use the type picker for built-ins, nested project types and forward
+  declarations. Each **+ Pointer** or **+ Array** wraps the current type.
+  An array count of zero denotes a flexible member at the end of a structure.
+  Select a layer to edit its count or pointer width, or remove it.
+- **New** also creates unions, enums, typedefs, function signatures, opaque
+  types and categories. Define an opaque structure or union in place to
+  preserve references to its ID. **Uses** and **Used by** link directly
+  related project definitions, including pointers and function parameters.
+- Enter enum values in decimal or `0x`-prefixed hexadecimal. Inputs longer
+  than 64 characters block **Apply** until you correct or reset the value.
+- **Apply** validates the draft and its dependents together. An invalid
+  layout leaves the project untouched. **Revert** discards a draft after
+  confirmation. Before deleting a type, remove assignments and references
+  from other definitions that use it. Delete a category only when it is empty.
+- **Undo** and **Redo** in the manager affect applied type changes across
+  the project. Annotation undo remains separate. Save the project as a
+  `.grproj` file. Exporting annotations as JSON does not save types.
+
+### Apply a type
+
+1. Select a variable in the **Decompiler**, a data row in **Listing → Program**,
+   or a byte range in **Hex / Memory Map**. Press **T** or choose
+   **Edit → Set data type…**. You can also right-click a variable or data
+   row, or use **Set type…** in Hex.
+2. Click the type name and search for a built-in or project definition.
+   Press Enter for a single result or a unique exact name. If several
+   categories contain the same name, click the row in the desired category.
+   Use **+ Pointer** or **+ Array** to wrap the type.
+   Check the resulting size and destination, then choose **Apply** or
+   press **Ctrl+Enter**.
+3. Save with **Ctrl+S**. To change or remove an assignment, select the name
+   or address again, press **T** and choose another type or **Clear type**. The
+   definition stays in the manager. **Undo** and **Redo** cover assignments
+   and definition edits together.
+
+**Variables.** Select a declaration or use with a verified stack or register
+identity. The type must match the storage size. For example, create a
+structure `Pair` with two `uint32_t` fields named `left` and `right`. For an
+eight-byte pointer on x86-64, select `Pair` and click **+ Pointer**. When the
+function reads the two fields, the engine can now print `p->left + p->right`.
+A parameter assignment applies inside this function. To change what callers
+see, use the separate signature editor.
+
+The worker checks the function, storage and original analysis on each fresh
+render. It skips assignments that no longer match a unique variable and
+reports a warning. If a variable disappears during reanalysis with its new
+type, the decompiler shows that result with a warning about the lost identity.
+Open **Data Type Manager → Project → Applied types** to review, edit or clear
+the assignment even if the original variable has disappeared.
+
+**Globals.** In an expression like `record.right`, select `record` and
+press **T** to edit the memory object at its base. The decompiler must
+provide an unambiguous mapping to that data symbol. If the name has no
+verified mapping, use the address in the Program Listing or Hex instead.
+Refresh a saved result from an older release to recover these links.
+If background analysis replaces the displayed code, click the global name
+again before pressing **T**. A previous Hex selection stays in that pane.
+
+**Memory.** The selected address, or the first selected byte in Hex, is the
+base. The type determines the size. The entire object must fit inside one
+non-executable mapped section and cannot overlap another typed object. A
+selection inside an existing object edits the whole object. An assignment
+changes project analysis only. The original file and live memory stay
+unchanged.
+
+In the Program Listing, press Enter or double-click to expand the top level
+of a structure or array. Hover over a union for its alternatives. Scalar
+previews need all bytes of the value available. Reference and string
+evidence stays available even where a definition takes precedence in the
+Listing. When a layout changes, the manager checks all affected assignments
+before publishing it.
+
+**Engine limits.** Some layouts can appear in the Listing even when the
+decompiler cannot use them. Examples include union bitfields, unsupported
+calling conventions and conflicts with existing global symbols. The importer
+also limits the work needed to compare nested types or assign storage to
+callback arguments. A small union with many nested alternatives can exceed
+that limit even if it fits in memory. The engine
+treats standalone `undefined1`, `undefined2`, `undefined4`, `undefined8` and
+their aliases as size hints, so it skips those assignments. You can still
+use them for fields, array elements and pointer targets. Check the decompiler
+warnings and the manager's **Applied types** section. Flexible array tails
+add no fixed bytes.
+
+### Check the Windows x64 desktop
+
+With the [Windows test fixture](windows.md#desktop-check) open, use
+`Ctrl+T` and check the built-in table. For x64 PE, pointers are 8 bytes,
+`long` is 4 bytes and `wchar_t` is 2 bytes. Follow the `Node` example
+above. Apply the 16-byte natural layout, then apply **Pack 1** and confirm
+the size is 9 bytes. Use **Undo** and **Redo** to check both offsets.
+Reopen the packing menu and switch to **Manual**. Setting `next` to offset
+`0` should flag an overlap and disable **Apply**. Revert the draft, close
+the manager and save. Reopen the project and check that the packed
+`Node*` field is still at `0x01` and the listing selection still works.
+
 ## Project formats and saved analysis
 
 A `.grproj` file stores annotations, the known function inventory, selection,
@@ -546,25 +702,31 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–7. Saves use
-version 6 until a project issues a type or category ID. Such projects use
-version 7 thereafter, including after undo or deletion, so old IDs cannot be
-reassigned. Older releases may reject these projects. Incompatible analysis
-caches are dropped while annotations and type definitions are retained.
-With the updated switch, no-return and symbol rules, earlier graphs,
-pseudocode and discovery results need recomputation. Inferred wrappers
-and exception paths use optional fields so earlier readers can skip them.
+source paths are display hints. The desktop reads versions 1–8. Projects
+with assignments save as version 8, including assignments of built-ins.
+After clearing all assignments, saves use version 7 if the project has ever
+issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
+Older releases may reject newer formats. Incompatible analysis caches are
+dropped while annotations, type definitions and assignments are retained.
+Projects saved before the switch, no-return and symbol updates need new
+graphs, pseudocode and discovery results on all architectures. Inferred
+wrappers and exception paths use optional fields so earlier readers can
+skip them. For projects with those updates but without the x86-64 direct-call
+fix, the app refreshes only x86-64 pseudocode and its instruction links on
+demand. Validated graphs and discovery results stay available.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
-back a failed edit. `undo_types` restores the preceding definitions. History
-is session-local and limited to 32 edits or 16 MiB of encoded snapshots.
+back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
+`set_memory_type` with the base address inside the edit. Pass `Some(ty)`
+to assign a type and `None` to clear it. `undo_types` and `redo_types` use the same
+session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
 Changes clear saved pseudocode, mappings and semantic information while
-preserving graphs and discovery. A project can store up to 8 MiB of type
-definitions and categories. Layout validation uses the binary's architecture
+preserving graphs and discovery. A project can store up to 4,096 typed
+variables (64 per function) and 4,096 typed memory objects. Definitions,
+categories and assignments share an 8 MiB limit. Layout validation uses the binary's architecture
 and container. x86-64 Mach-O lacks a supported type layout and can still be
 analyzed without custom types. Definitions stay in the project and are
-excluded from JSON annotation exports. The desktop preserves them but does
-not yet offer a type editor or apply them to decompilation.
+excluded from JSON annotation exports.
 
 The saved Listing address reopens in its known function or lands on its
 Program row when possible. Reopening labels results **Saved analysis**.
