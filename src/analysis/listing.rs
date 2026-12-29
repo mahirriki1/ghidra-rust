@@ -174,6 +174,16 @@ impl LoadedProgram {
         })
     }
 
+    /// Formatting is replayed before the matching type snapshot. Inventory
+    /// and name synchronization may intervene, but starting analysis or
+    /// installing signatures would permanently close the type transfer.
+    pub(super) fn require_listing_types(&self) -> Result<(), String> {
+        if !self.definitions.formats().is_empty() && self.types.applied().is_none() {
+            return Err("Replay the exact storage types for the formatted listing first".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn check_active_entry(&self, entry: u64) -> Result<(), String> {
         if !self.definitions.allows_entry(entry) {
             return Err(format!(

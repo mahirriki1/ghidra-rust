@@ -1888,6 +1888,7 @@ impl LoadedProgram {
         if self.types.pending() {
             return Err("Complete the pending project type transfer before analysis".into());
         }
+        self.require_listing_types()?;
         self.analysis_started = true;
         self.types.definitions = None;
         let ticket = job.ticket;
@@ -2903,6 +2904,7 @@ impl LoadedProgram {
                 | Request::Discover
                 | Request::DiscoverBatch { .. }
         ) {
+            self.require_listing_types()?;
             self.analysis_started = true;
             self.types.definitions = None;
         }
@@ -3186,6 +3188,7 @@ impl LoadedProgram {
                 context,
                 signatures,
             } => {
+                self.require_listing_types()?;
                 crate::signatures::validate_signatures(&signatures)?;
                 if binary_sha256 != self.info.sha256
                     || context != crate::signatures::state_digest(&signatures)

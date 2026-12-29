@@ -101,6 +101,85 @@ fn a_saved_instruction_must_redecode_to_the_same_boundaries_on_a_fresh_worker() 
 }
 
 #[test]
+fn listing_formats_require_their_own_type_replay_before_analysis_or_signatures() {
+    use crate::listing_edits::data::{Encoding, Format, Formatted};
+    use crate::type_replay::Replay;
+    use crate::type_store::BuiltinId;
+
+    let fresh = || raw_x86(vec![0xc3, 0x90, 0x90, 0x90, b'A', 0]);
+    let mut worker = fresh();
+    let info = worker.info.clone();
+    let span = Span {
+        start: 0x1004,
+        end: 0x1006,
+    };
+    let prepare = |change| {
+        Definitions::default()
+            .prepare(
+                info.clone(),
+                Default::default(),
+                change,
+                &[],
+                std::iter::empty(),
+                None,
+            )
+            .unwrap()
+    };
+    let text = prepare(Change::Formatted(Formatted {
+        span,
+        format: Format::String {
+            encoding: Encoding::Utf8,
+            terminated: true,
+        },
+    }));
+    let signatures = || Request::SyncSignatures {
+        binary_sha256: info.sha256.clone(),
+        context: crate::signatures::state_digest(&[]),
+        signatures: Vec::new(),
+    };
+    install(&mut worker, &text.definitions).unwrap();
+    let graph = || Request::Graph { address: 0x1000 };
+    for request in [graph(), signatures()] {
+        assert!(
+            worker
+                .handle(request)
+                .unwrap_err()
+                .contains("storage types")
+        );
+    }
+    let mut replay = Replay::new(&text.types, &info.sha256, &[]).unwrap();
+    let reply = worker.handle(replay.request()).unwrap();
+    assert!(replay.accept(reply).unwrap().is_some());
+    worker.handle(signatures()).unwrap();
+    assert!(matches!(worker.handle(graph()), Ok(Response::Graph { .. })));
+
+    let mut mismatch = fresh();
+    install(&mut mismatch, &text.definitions).unwrap();
+    let integer = prepare(Change::Data {
+        span,
+        element: BuiltinId::UInt16,
+    });
+    let wrong = Replay::new(&integer.types, &info.sha256, &[]).unwrap();
+    assert!(
+        mismatch
+            .handle(wrong.request())
+            .unwrap_err()
+            .contains("exact storage type")
+    );
+    assert!(
+        mismatch
+            .handle(graph())
+            .unwrap_err()
+            .contains("pending project type transfer")
+    );
+
+    let mut late = fresh();
+    late.handle(signatures()).unwrap();
+    assert!(install(&mut late, &text.definitions).is_err());
+    assert!(late.definitions.is_empty());
+}
+
+#[test]
 fn explicit_body_clips_flow_in_graph_discovery_and_pseudocode_without_fabricating_edges() {
     // mov eax,1 / add eax,2 / ret / ret / mov eax,7 / ret
     let bytes = vec![
