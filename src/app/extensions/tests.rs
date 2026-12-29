@@ -7,6 +7,32 @@ fn example() -> Manifest {
     serde_json::from_str(EXAMPLE).unwrap()
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl DesktopApp {
+    /// Only the native test's own example can pass this confirmation.
+    pub(in crate::app) fn accept_fixture_extension(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let manifest = self
+            .extensions
+            .preview
+            .as_ref()
+            .ok_or("No extension preview")?;
+        if serde_json::to_value(manifest).unwrap() != serde_json::to_value(example()).unwrap() {
+            return Err("Wrong manifest in the extension preview".into());
+        }
+        let catalog = self
+            .preferences
+            .catalog()
+            .ok_or("No preferences")?
+            .with(manifest.clone())?;
+        self.extensions = Default::default();
+        self.save_extensions(catalog, ctx);
+        Ok(())
+    }
+}
+
 #[test]
 fn reviewed_commands_follow_active_search_guards_and_never_auto_run() {
     let ctx = egui::Context::default();

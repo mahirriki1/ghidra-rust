@@ -3,6 +3,63 @@ use crate::app::tests::keyboard_app;
 use sha2::{Digest, Sha256};
 use std::fs;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl DesktopApp {
+    pub(in crate::app) fn start_fixture_comparison(&mut self) -> Result<(), String> {
+        self.open_comparison();
+        let mut dialog = std::mem::take(&mut self.workspace.comparison);
+        let result = dialog.start(self);
+        self.workspace.comparison = dialog;
+        result
+    }
+
+    pub(in crate::app) fn fixture_comparison_ready(
+        &self,
+        entry: u64,
+        tail: &[u8],
+    ) -> Result<bool, String> {
+        let dialog = &self.workspace.comparison;
+        if !dialog.open || dialog.bound != dialog.versions(self) {
+            return Err("Comparison detached from the active programs".into());
+        }
+        let Stage::Ready(report) = &dialog.stage else {
+            return if dialog.busy() {
+                Ok(false)
+            } else {
+                Err(dialog
+                    .message
+                    .clone()
+                    .unwrap_or("Comparison did not run".into()))
+            };
+        };
+        let size = self.info.as_ref().ok_or("No second program")?.file_len;
+        if report.changed != tail.len() as u64
+            || report.runs != 1
+            || !report.deltas.first().is_some_and(|run| {
+                run.offset + run.len == size
+                    && run.len == report.changed
+                    && !run.left.is_empty()
+                    && tail.starts_with(&run.left)
+                    && run.right.is_empty()
+            })
+        {
+            return Err("Comparison did not isolate the second build's appended bytes".into());
+        }
+        if !report.names.iter().any(|pair| {
+            pair.name.ends_with("branch_loop")
+                && pair.left.as_ref().is_some_and(|site| site.address == entry)
+                && pair
+                    .right
+                    .as_ref()
+                    .is_some_and(|site| site.address == entry)
+                && pair.description() == "Same entry prefix"
+        }) {
+            return Err("Comparison lost the shared branch_loop entry".into());
+        }
+        Ok(true)
+    }
+}
+
 fn fixture(path: &Path, bytes: &[u8], functions: &[(u64, &str)]) -> DesktopApp {
     let mut app = keyboard_app();
     fs::write(path, bytes).unwrap();

@@ -5,12 +5,19 @@ use crate::app::tests::key_event;
 use egui::{Event, Key, Modifiers};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+const TAIL: &[u8] = b"second test build";
+
 #[derive(Debug, Clone, Copy)]
 enum Step {
     SaveLayout,
+    LoadExtension,
     OpenLeft,
     SelectLeft,
     CheckLinks,
+    MarkerPalette,
+    MarkerFilter,
+    MarkerEnter,
+    MarkerHits,
     Palette,
     Filter,
     Enter,
@@ -23,6 +30,7 @@ enum Step {
     ConfirmClose,
     CancelClose,
     SaveRight,
+    Compare,
     SwitchLeft,
     CheckLeft,
     CloseLeft,
@@ -89,6 +97,7 @@ impl Run {
     fn choose(&mut self) -> Result<(), String> {
         use FileDialogKind::*;
         let (kind, name) = match self.step {
+            Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
             Step::SaveRight => (SaveProject, "external.grproj"),
             Step::OpenRight => (OpenBinary, "right.exe"),
@@ -129,6 +138,7 @@ impl Run {
         if ctx.memory(|m| m.top_modal_layer().is_some())
             && !self.app.commands.open()
             && self.app.intent.is_none()
+            && !matches!(self.step, LoadExtension | Compare)
         {
             return Ok(());
         }
@@ -136,11 +146,28 @@ impl Run {
         self.step = match self.step {
             SaveLayout => {
                 self.app.save_layouts(layouts(), ctx);
+                LoadExtension
+            }
+            LoadExtension => {
+                if !self.app.extensions.open {
+                    self.app.choose_extension(ctx);
+                    return Ok(());
+                }
+                self.app.accept_fixture_extension(ctx)?;
                 OpenLeft
             }
             OpenLeft => {
                 if !self.app.docks.sidebar_hidden() {
                     return Err("Layout was not applied".into());
+                }
+                if self
+                    .app
+                    .preferences
+                    .catalog()
+                    .is_none_or(|c| c.actions().count() != 3)
+                    || self.app.searches.current.is_some()
+                {
+                    return Err("Installing an extension must only register its searches".into());
                 }
                 self.app
                     .open_program(self.root.join("left.exe"), false, ctx);
@@ -162,6 +189,7 @@ impl Run {
                 } else if self.entry != entry
                     || info.sha256 == self.hash
                     || self.comment().is_some()
+                    || self.app.searches.current.is_some()
                 {
                     return Err("Second program inherited the first program's state".into());
                 }
@@ -212,7 +240,7 @@ impl Run {
                     }
                     self.edit("left comment");
                     self.tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
-                    Palette
+                    MarkerPalette
                 } else {
                     if self.app.can_unpin_decompiler() {
                         return Err("Pin leaked".into());
@@ -222,11 +250,49 @@ impl Run {
                     ConfirmClose
                 }
             }
-            Palette => {
+            MarkerPalette | Palette => {
                 if !self.app.commands.open() {
                     return Err("Palette shortcut did not open".into());
                 }
-                Filter
+                if matches!(self.step, MarkerPalette) {
+                    MarkerFilter
+                } else {
+                    Filter
+                }
+            }
+            MarkerFilter => {
+                self.events
+                    .push(Event::Text("fixture wildcard marker".into()));
+                MarkerEnter
+            }
+            MarkerEnter => {
+                self.tap(Key::Enter, Modifiers::NONE);
+                MarkerHits
+            }
+            MarkerHits => {
+                let view = self
+                    .app
+                    .searches
+                    .current
+                    .as_ref()
+                    .ok_or("No extension search")?;
+                if view.active() {
+                    return Ok(());
+                }
+                let SearchKind::Memory(memory) = &view.kind else {
+                    return Err("Wrong search kind".into());
+                };
+                let hits = memory.hits();
+                if self.app.tab != Tab::Search
+                    || view.state() != SearchState::Complete
+                    || hits.len() != 2
+                    || hits[0].address.checked_add(7) != Some(hits[1].address)
+                    || hits.iter().any(|hit| hit.length != 6)
+                {
+                    return Err("Did not find both wildcard markers at the expected spacing".into());
+                }
+                self.tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+                Palette
             }
             Filter => {
                 self.events.push(Event::Text("function graph".into()));
@@ -285,6 +351,14 @@ impl Run {
                 {
                     return Err("External save failed".into());
                 }
+                self.app.start_fixture_comparison()?;
+                Compare
+            }
+            Compare => {
+                if !self.app.fixture_comparison_ready(self.entry, TAIL)? {
+                    return Ok(());
+                }
+                self.tap(Key::Escape, Modifiers::NONE);
                 SwitchLeft
             }
             SwitchLeft => {
@@ -292,8 +366,16 @@ impl Run {
                 CheckLeft
             }
             CheckLeft => {
-                if self.comment() != Some("left comment") || !self.app.can_unpin_decompiler() {
-                    return Err("Tab switch lost annotations or pin".into());
+                if self.comment() != Some("left comment")
+                    || !self.app.can_unpin_decompiler()
+                    || self
+                        .app
+                        .searches
+                        .current
+                        .as_ref()
+                        .is_none_or(|v| v.count() != 2)
+                {
+                    return Err("Tab switch lost annotations, pin or search hits".into());
                 }
                 self.tap(Key::W, Modifiers::CTRL);
                 CloseLeft
@@ -399,8 +481,13 @@ fn native_windows_palette_selection_projects_and_layouts() {
     let raw = fs::read(fixture).unwrap();
     fs::write(root.join("left.exe"), &raw).unwrap();
     let mut second = raw.clone();
-    second.extend_from_slice(b"second test build");
+    second.extend_from_slice(TAIL);
     fs::write(root.join("right.exe"), &second).unwrap();
+    fs::write(
+        root.join("fixture.grext"),
+        include_bytes!("../../../examples/extensions/fixture-inspection.grext"),
+    )
+    .unwrap();
     let settings = root.join("desktop.json");
     let preferences = Snapshot::load(settings.clone()).unwrap();
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -442,7 +529,9 @@ fn native_windows_palette_selection_projects_and_layouts() {
         .try_recv()
         .expect("Native viewport closed before completion")
         .unwrap();
-    assert_eq!(Snapshot::load(settings).unwrap().layouts, layouts());
+    let restored = Snapshot::load(settings).unwrap();
+    assert_eq!(restored.layouts, layouts());
+    assert_eq!(restored.extensions.actions().count(), 3);
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
     assert_eq!(fs::read(root.join("right.exe")).unwrap(), second);
     for (name, embedded, expected) in [
