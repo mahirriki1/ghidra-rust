@@ -7,11 +7,11 @@ use ghidra_rust::{
     client::{WorkerClient, WorkerEvent},
     model::{BinaryInfo, FunctionView, ListingBinding, Request, Response, function_at},
     selection::validate_mappings,
-    semantic::SemanticInfo,
+    semantic::{AccessKind, LocalRename, LocalStorage, SemanticInfo, TokenKind},
 };
 use object::{Object, ObjectSymbol};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -120,26 +120,143 @@ impl Sample {
 
     fn decompile(&mut self, symbol: &str) -> (String, SemanticInfo) {
         let address = self.entry(symbol);
+        self.render(address, Request::Decompile { address })
+    }
+
+    fn render(&mut self, address: u64, command: Request) -> (String, SemanticInfo) {
         let Response::Decompiled {
             text,
             mappings,
             semantics,
             address: result,
-        } = request(&mut self.worker, Request::Decompile { address })
+        } = request(&mut self.worker, command)
         else {
-            panic!("expected pseudocode for {symbol}")
+            panic!("expected pseudocode for {address:#x}")
         };
         assert_eq!(address, result);
-        assert!(!mappings.is_empty(), "{symbol} has no engine mappings");
+        assert!(!mappings.is_empty(), "{address:#x} has no engine mappings");
         validate_mappings(&text, &mappings, &self.info.sections).unwrap();
         semantics
             .validate(&text, address, &self.info.sections)
             .unwrap();
         (text, semantics)
     }
+
+    fn check_layout(&mut self) {
+        let (text, code) = self.decompile("update_reading");
+        let view = self.graph("update_reading");
+        let pcs: BTreeSet<_> = view
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .map(|i| i.address)
+            .collect();
+        let mut fields = BTreeSet::new();
+        let mut bases = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for fact in &code.recovery {
+            if matches!(fact.kind, AccessKind::FieldRead | AccessKind::FieldWrite) {
+                assert!(
+                    pcs.contains(&fact.pc),
+                    "invention of a field site at {fact:x?}"
+                );
+                fields.insert((fact.offset, fact.bytes));
+                bases.insert(fact.local);
+                if fact.kind == AccessKind::FieldWrite {
+                    writes.insert(fact.offset);
+                }
+            }
+        }
+        assert_eq!(
+            fields,
+            BTreeSet::from([(0, 1), (4, 4), (8, 8)]),
+            "{text}\n{code:#x?}"
+        );
+        assert_eq!(writes, BTreeSet::from([4, 8]));
+        assert_eq!(bases.len(), 1);
+        for name in ["sum_words", "indexed_word"] {
+            let (text, code) = self.decompile(name);
+            assert!(
+                !code
+                    .recovery
+                    .iter()
+                    .any(|f| matches!(f.kind, AccessKind::FieldRead | AccessKind::FieldWrite)),
+                "{name} was treated as a structure: {text}\n{code:#x?}"
+            );
+        }
+    }
+
+    fn check_recursive_stack(&mut self) {
+        let address = self.entry("recursive_samples");
+        let (original, code) = self.decompile("recursive_samples");
+        let mut slots = BTreeMap::new();
+        for fact in code
+            .recovery
+            .iter()
+            .filter(|f| f.kind == AccessKind::StackAddress)
+        {
+            let id = &code.locals[fact.local].identity;
+            assert_eq!(id.storage, LocalStorage::Stack);
+            assert_eq!(id.size, 4);
+            slots.insert(id.offset, id.clone());
+        }
+        assert_eq!(slots.len(), 2, "{original}\n{code:#x?}");
+        let edited = slots.into_values().next().unwrap();
+        let renames = vec![LocalRename {
+            identity: edited.clone(),
+            name: "sample_count".into(),
+        }];
+        let (renamed, next) = self.render(address, Request::RefreshDecompile { address, renames });
+        let local = next
+            .locals
+            .iter()
+            .position(|l| l.identity == edited && l.name == "sample_count")
+            .unwrap();
+        assert!(renamed.contains("&sample_count"), "{renamed}\n{next:#x?}");
+        for token in &next.tokens {
+            if &renamed[token.start..token.end] == "sample_count" {
+                assert_eq!(token.kind, TokenKind::Local { local: Some(local) });
+            }
+        }
+        assert!(
+            next.tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Local { local: Some(local) }
+                    && renamed[..t.start].ends_with('&'))
+        );
+        let (restored, restored_code) = self.render(
+            address,
+            Request::RefreshDecompile {
+                address,
+                renames: Vec::new(),
+            },
+        );
+        assert_eq!(restored, original);
+        assert_eq!(restored_code.recovery, code.recovery);
+    }
+
+    fn check_virtual_calls(&mut self) {
+        let view = self.graph("dispatch_sample");
+        let (text, code) = self.decompile("dispatch_sample");
+        let mut offsets = BTreeSet::new();
+        for fact in code
+            .recovery
+            .iter()
+            .filter(|f| f.kind == AccessKind::TableCall)
+        {
+            assert!(
+                view.calls
+                    .iter()
+                    .any(|call| call.address == fact.pc && call.navigation_target().is_none())
+            );
+            offsets.insert(fact.offset);
+        }
+        assert_eq!(offsets, BTreeSet::from([0, 8]), "{text}\n{code:#x?}");
+    }
 }
 
 fn inspect(path: &Path, abi: TableAbi) {
+    eprintln!("Inspecting {}", path.display());
     let bytes = std::fs::read(path).unwrap();
     let mut sample = Sample::open(path);
     let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables) else {
@@ -205,15 +322,9 @@ fn inspect(path: &Path, abi: TableAbi) {
         integers.integers.iter().any(|i| i.value == 0x1234),
         "missing verified immediate in {integers:?}"
     );
-    for name in [
-        "update_reading",
-        "sum_words",
-        "indexed_word",
-        "recursive_samples",
-        "dispatch_sample",
-    ] {
-        let _ = sample.decompile(name);
-    }
+    sample.check_layout();
+    sample.check_recursive_stack();
+    sample.check_virtual_calls();
     sample.worker.stop_and_wait().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
@@ -249,11 +360,11 @@ fn gcc_debug_and_optimized_elfs() {
     let directory = tempfile::tempdir().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for optimization in ["-O0", "-O2"] {
-        let output = directory.path().join("application");
+        let output = directory.path().join("application.so");
         let layout = directory.path().join("layout.o");
         assert!(
             Command::new("gcc")
-                .args([optimization, "-fno-inline", "-fno-pie", "-c"])
+                .args([optimization, "-fno-inline", "-fPIC", "-c"])
                 .arg(fixtures.join("decompiler_layout.c"))
                 .arg("-o")
                 .arg(&layout)
@@ -267,9 +378,9 @@ fn gcc_debug_and_optimized_elfs() {
                     optimization,
                     "-fno-inline",
                     "-fno-devirtualize",
-                    "-fno-pie",
-                    "-no-pie",
-                    "-Wl,-z,relro"
+                    "-fPIC",
+                    "-shared",
+                    "-Wl,-Bsymbolic,-z,relro,-e,dispatch_sample"
                 ])
                 .arg(fixtures.join("decompiler_classes.cpp"))
                 .arg(&layout)
