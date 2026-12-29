@@ -163,6 +163,18 @@ impl Manifest {
         Ok(manifest)
     }
 
+    fn show_commands(&self, ui: &mut egui::Ui) {
+        for command in &self.commands {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&command.title);
+                ui.weak(format!("{}/{}", self.id, command.id));
+            });
+            let parameters = egui::RichText::new(command.search.review()).monospace();
+            ui.add(egui::Label::new(parameters).wrap());
+            ui.add_space(4.);
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.api_version != API {
             return Err(format!(
@@ -281,6 +293,85 @@ pub(super) struct Manager {
     error: Option<String>,
 }
 
+enum Decision {
+    Close,
+    Load,
+    Update(Catalog),
+}
+
+impl Manager {
+    fn show(&mut self, ui: &mut egui::Ui, catalog: &Catalog) -> Option<Decision> {
+        let mut decision = None;
+        ui.set_width((ui.ctx().content_rect().width() - 48.).clamp(310., 565.));
+        ui.heading("Search extensions");
+        ui.weak("API v1 · Run enabled commands from the palette to replace the current search.");
+        ui.separator();
+        let scroll = ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.45);
+        if let Some(manifest) = &self.preview {
+            let replaces = catalog.entries.iter().any(|e| e.manifest.id == manifest.id);
+            ui.strong(format!("{}  ({})", manifest.name, manifest.id));
+            scroll
+                .id_salt("preview")
+                .show(ui, |ui| manifest.show_commands(ui));
+            ui.horizontal(|ui| {
+                let action = if replaces {
+                    "Replace and enable"
+                } else {
+                    "Install and enable"
+                };
+                if ui.button(action).clicked() {
+                    match catalog.with(manifest.clone()) {
+                        Ok(updated) => decision = Some(Decision::Update(updated)),
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    decision = Some(Decision::Close);
+                }
+            });
+        } else {
+            if catalog.entries.is_empty() {
+                ui.label("No search extensions installed.");
+            }
+            scroll.id_salt("installed").show(ui, |ui| {
+                for (i, entry) in catalog.entries.iter().enumerate() {
+                    let manifest = &entry.manifest;
+                    ui.push_id(&manifest.id, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut enabled = entry.enabled;
+                            if ui.checkbox(&mut enabled, &manifest.name).changed() {
+                                let mut updated = catalog.clone();
+                                updated.entries[i].enabled = enabled;
+                                decision = Some(Decision::Update(updated));
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                let mut updated = catalog.clone();
+                                updated.entries.remove(i);
+                                decision = Some(Decision::Update(updated));
+                            }
+                        });
+                        let caption =
+                            format!("{} · {} commands", manifest.id, manifest.commands.len());
+                        ui.collapsing(caption, |ui| manifest.show_commands(ui));
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Load extension…").clicked() {
+                    decision = Some(Decision::Load);
+                }
+                if ui.button("Close").clicked() {
+                    decision = Some(Decision::Close);
+                }
+            });
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(theme::WARNING, error);
+        }
+        decision
+    }
+}
+
 impl DesktopApp {
     pub(super) fn choose_extension(&mut self, ctx: &egui::Context) {
         let sender = self.file_dialogs.sender();
@@ -329,68 +420,17 @@ impl DesktopApp {
         let Some(catalog) = self.preferences.catalog() else {
             return;
         };
-        let mut load = false;
-        let mut close = false;
-        let mut next = None;
-        let modal = egui::Modal::new(egui::Id::unique("desktop-extensions")).show(context, |ui| {
-            ui.set_width((context.content_rect().width() - 48.).clamp(310., 565.));
-            ui.heading("Search extensions");
-            ui.weak("API v1 · Enabled commands run from the command palette and replace the current search.");
-            ui.separator();
-            if let Some(manifest) = &self.extensions.preview {
-                let replaces = catalog.entries.iter().any(|e| e.manifest.id == manifest.id);
-                ui.strong(format!("{}  ({})", manifest.name, manifest.id));
-                ScrollArea::vertical().max_height(context.content_rect().height() * 0.45).show(ui, |ui| {
-                    for command in &manifest.commands {
-                        ui.label(&command.title);
-                        ui.add(egui::Label::new(egui::RichText::new(command.search.review()).monospace()).wrap());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button(if replaces { "Replace and enable" } else { "Install and enable" }).clicked() {
-                        match catalog.with(manifest.clone()) {
-                            Ok(updated) => next = Some(updated),
-                            Err(error) => self.extensions.error = Some(error),
-                        }
-                    }
-                    close = ui.button("Cancel").clicked();
-                });
-            } else {
-                if catalog.entries.is_empty() { ui.label("No search extensions installed."); }
-                ScrollArea::vertical().max_height(context.content_rect().height() * 0.45).show(ui, |ui| {
-                    for (i, entry) in catalog.entries.iter().enumerate() {
-                        ui.push_id(i, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let mut enabled = entry.enabled;
-                                if ui.checkbox(&mut enabled, &entry.manifest.name).changed() {
-                                    let mut changed = catalog.clone();
-                                    changed.entries[i].enabled = enabled;
-                                    next = Some(changed);
-                                }
-                                if ui.small_button("Remove").clicked() {
-                                    let mut changed = catalog.clone();
-                                    changed.entries.remove(i);
-                                    next = Some(changed);
-                                }
-                            });
-                            ui.weak(format!("{} · {} commands", entry.manifest.id, entry.manifest.commands.len()));
-                        });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    load = ui.button("Load extension…").clicked();
-                    close = ui.button("Close").clicked();
-                });
+        let modal = egui::Modal::new(egui::Id::unique("desktop-extensions"))
+            .show(context, |ui| self.extensions.show(ui, catalog));
+        if modal.should_close() {
+            self.extensions = Default::default();
+        } else if let Some(decision) = modal.inner {
+            self.extensions = Default::default();
+            match decision {
+                Decision::Update(next) => self.save_extensions(next, context),
+                Decision::Load => self.choose_extension(context),
+                Decision::Close => {}
             }
-            if let Some(error) = &self.extensions.error { ui.colored_label(theme::WARNING, error); }
-        });
-        if close || modal.should_close() {
-            self.extensions = Default::default();
-        } else if let Some(catalog) = next {
-            self.extensions = Default::default();
-            self.save_extensions(catalog, context);
-        } else if load {
-            self.choose_extension(context);
         }
     }
 }

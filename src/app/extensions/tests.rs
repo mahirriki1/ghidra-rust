@@ -51,6 +51,48 @@ impl DesktopApp {
 }
 
 #[test]
+fn the_manager_can_review_and_disable_an_installed_package_without_running_it() {
+    use crate::app::tests::{pointer_events, rendered_text, text_position};
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    let frame = |app: &mut DesktopApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000., 640.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_| app.extension_dialog(&ctx),
+        )
+    };
+    let click = |app: &mut DesktopApp, text: &str| {
+        frame(app, vec![]);
+        frame(app, vec![]);
+        let out = frame(app, vec![]);
+        let pos = text_position(&out, text, 1);
+        frame(app, pointer_events(pos));
+    };
+    let mut app = keyboard_app();
+    app.review_extension(Ok(Some(example())));
+    click(&mut app, "Install and enable");
+    assert_eq!(app.preferences.catalog().unwrap().actions().count(), 3);
+    assert!(!app.extensions.open);
+    app.extensions.open = true;
+    click(&mut app, "fixture.tools · 3 commands");
+    frame(&mut app, vec![]);
+    let text = rendered_text(&frame(&mut app, vec![]));
+    assert!(text.iter().any(|s| s == "fixture.tools/marker"));
+    assert!(text.iter().any(|s| s.contains("D9 6E A5 ?? B7 C8")));
+    click(&mut app, "Fixture tools");
+    assert_eq!(app.preferences.catalog().unwrap().actions().count(), 0);
+    assert!(app.searches.current.is_none());
+}
+
+#[test]
 fn reviewed_commands_follow_active_search_guards_and_never_auto_run() {
     let ctx = egui::Context::default();
     let mut app = keyboard_app();

@@ -18,6 +18,8 @@ mutation or startup hook. You can author a manifest with a text editor.
    markers. The name search depends on `branch_loop` being in the loaded
    name inventory.
 4. Return to **Search extensions…** to disable, enable or remove a package.
+   Expand its ID and command count to review the installed definitions and
+   command IDs, including for disabled packages.
    The desktop copies the definitions into your local preferences. It does
    not watch the source file or follow paths from it. Treat search literals
    as local plaintext settings. Sharing a project does not share extensions.
