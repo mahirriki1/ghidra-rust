@@ -271,6 +271,7 @@ impl DesktopApp {
             }
             MenuSource::Code { entry, .. } => {
                 let code = self.code.as_ref().filter(|c| c.address() == entry)?;
+                binding.rows = (self.code_text_revision, 0);
                 binding.code = Some(Arc::downgrade(code));
                 binding.graph = self.graph.as_ref().map(Arc::downgrade);
             }

@@ -115,6 +115,7 @@ mod managed_upgrade;
 mod program_cursor;
 mod program_listing;
 mod project_restore;
+mod pseudocode_folds;
 mod type_manager;
 mod variable_uses;
 pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
@@ -1044,6 +1045,7 @@ pub struct DesktopApp {
     semantic: SemanticSelection,
     decompiler_tabs: decompiler_tabs::Tabs,
     variable_uses: variable_uses::Uses,
+    pseudocode_folds: pseudocode_folds::Folds,
     selected_local: Option<usize>,
     /// A verified data symbol in this exact render. The instruction
     /// selection still follows the code mapping under the clicked byte.
@@ -1260,6 +1262,7 @@ impl DesktopApp {
             semantic: SemanticSelection::default(),
             decompiler_tabs: Default::default(),
             variable_uses: Default::default(),
+            pseudocode_folds: Default::default(),
             selected_local: None,
             selected_global: None,
             decompiler_rename_context: false,
@@ -1467,6 +1470,7 @@ impl DesktopApp {
 
     fn clear_views(&mut self) {
         self.decompiler_tabs = Default::default();
+        self.pseudocode_folds = Default::default();
         self.variable_uses = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
@@ -7892,6 +7896,7 @@ impl DesktopApp {
         if self.comment_rows_key == Some(key) {
             return;
         }
+        self.pseudocode_folds.invalidate();
         let listing = listing_of(&self.graph);
         let lines = code_lines(&self.code);
         self.comment_rows = if let Some(session) = &self.session {
@@ -8224,6 +8229,7 @@ impl DesktopApp {
             Auto,
             Signature,
             Pin,
+            ExpandAll,
             Warnings,
         }
         let warnings = &semantics_of(&self.code).warnings;
@@ -8273,6 +8279,20 @@ impl DesktopApp {
                 kind: theme::DockActionKind::Toggle(self.auto_decompile),
             },
         ];
+        if self
+            .code
+            .as_ref()
+            .is_some_and(|code| self.pseudocode_folds.any(code))
+        {
+            actions.push(theme::DockAction {
+                id: Action::ExpandAll,
+                label: "Expand all",
+                tooltip: "Expand this function's collapsed pseudocode blocks",
+                enabled: true,
+                priority: 6,
+                kind: theme::DockActionKind::Button,
+            });
+        }
         if !warnings.is_empty() {
             actions.push(theme::DockAction {
                 id: Action::Warnings,
@@ -8296,6 +8316,12 @@ impl DesktopApp {
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
             Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
             Some(Action::Pin) => self.pin_decompiler(),
+            Some(Action::ExpandAll) => {
+                if let Some(code) = &self.code {
+                    self.pseudocode_folds.expand_all(code);
+                    self.code_text_revision = self.code_text_revision.wrapping_add(1);
+                }
+            }
             Some(Action::Signature) => self.begin_signature_editor(),
             Some(Action::Warnings) | None => {}
         }
@@ -8402,18 +8428,30 @@ impl DesktopApp {
             .pending_comment_scroll
             .take()
             .and_then(|address| self.comment_rows.comment_rows.get(&address).copied());
+        let mut reveal = comment_target.or(code_target);
+        let mut toggle = None;
+        let mut gutter = 0.0;
+        if let Some(code) = self.code.as_deref() {
+            reveal = self
+                .pseudocode_folds
+                .prepare(code, &self.comment_rows, reveal);
+            if !code.folds().is_empty() {
+                gutter = pseudocode_folds::GUTTER;
+            }
+        }
         let glyph = theme::glyph_width(ui);
         theme::rows::<()>(
             ui,
             ("decompiler-text", self.view().map(|view| view.address)),
-            self.comment_rows.rows.len(),
+            self.pseudocode_folds.count(&self.comment_rows),
             CODE_ROW_HEIGHT,
-            self.code_chars as f32 * glyph + 12.0,
-            comment_target.or(code_target),
+            self.code_chars as f32 * glyph + gutter + 12.0,
+            reveal,
             |ui, display_row, rect| {
+                let display_row = self.pseudocode_folds.row(display_row);
                 let builder = egui::UiBuilder::new()
                     .id_salt(("code-row", display_row, self.code_text_revision))
-                    .max_rect(rect.with_min_x(rect.left() + 6.0))
+                    .max_rect(rect.with_min_x(rect.left() + gutter + 6.0))
                     .layout(egui::Layout::left_to_right(egui::Align::Center));
                 ui.scope_builder(builder, |ui| {
                     let index = match self.comment_rows.rows[display_row] {
@@ -8454,6 +8492,9 @@ impl DesktopApp {
                     let Some(code) = self.code.as_deref() else {
                         return;
                     };
+                    let hidden = self
+                        .pseudocode_folds
+                        .control(ui, rect, code, index, &mut toggle);
                     let (start, end) = code.lines()[index];
                     let line = code.text()[start..end].trim_end_matches(['\n', '\r']);
                     let visible = line
@@ -8478,6 +8519,17 @@ impl DesktopApp {
                             egui::TextFormat {
                                 font_id: egui::FontId::monospace(13.0),
                                 color: theme::TEXT,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    if let Some(count) = hidden {
+                        job.append(
+                            &format!("  … {count} hidden"),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(13.0),
+                                color: theme::MUTED,
                                 ..Default::default()
                             },
                         );
@@ -8548,7 +8600,15 @@ impl DesktopApp {
             },
         );
         self.finish_menu(menu_opened, menu_chosen, &context);
-        if let Some(target) = navigate {
+        if let Some(index) = toggle
+            && let Some(code) = &self.code
+        {
+            if self.pseudocode_folds.toggle(code, index) {
+                self.code_text_revision = self.code_text_revision.wrapping_add(1);
+            } else {
+                self.status = "Collapse limit reached. Expand a block first.".into();
+            }
+        } else if let Some(target) = navigate {
             self.navigate(target, true, &context);
         } else if let Some(address) = edit_comment {
             self.open_comment(address);
