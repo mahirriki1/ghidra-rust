@@ -5690,7 +5690,7 @@ impl DesktopApp {
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
             ui.heading("Unsaved project changes");
-            ui.label(format!("Save {} before continuing?", self.program_label()));
+            self.save_prompt(ui);
             ui.horizontal(|ui| {
                 if ui.button("Save and continue").clicked() {
                     choice = Some(0);

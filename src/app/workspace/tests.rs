@@ -51,6 +51,34 @@ fn tab_and_unsaved_prompt_labels_cannot_reorder_the_file_suffix() {
 }
 
 #[test]
+fn quit_disambiguates_equal_project_names_and_equal_binary_hashes() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let make = |directory: &str| {
+        let mut tab = program("same.exe", directory);
+        tab.project_path = Some(Path::new(directory).join("same.grproj"));
+        tab
+    };
+    let mut app = make("first");
+    app.exchange(Parked::new(1, make("second")), false, &ctx);
+    app.request_intent(Intent::Quit, &ctx);
+    for (number, directory) in [(2, "second"), (1, "first")] {
+        let render = |app: &mut DesktopApp| {
+            ctx.run_ui(egui::RawInput::default(), |_| app.unsaved_window(&ctx))
+        };
+        render(&mut app);
+        render(&mut app);
+        let text = crate::app::tests::rendered_text(&render(&mut app));
+        let prompt = format!("Save program {number} (same.grproj)");
+        assert!(text.iter().any(|s| s.contains(&prompt)), "{text:?}");
+        assert!(text.iter().any(|s| s.contains(directory)), "{text:?}");
+        let intent = app.intent.take().unwrap();
+        app.execute_intent(intent, &ctx);
+    }
+    assert!(app.quit_confirmed);
+}
+
+#[test]
 fn keyboard_switch_preserves_annotations_history_undo_and_widget_memory_at_identical_addresses() {
     let ctx = egui::Context::default();
     theme::install(&ctx);

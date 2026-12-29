@@ -51,8 +51,9 @@ Open a binary (`Ctrl+O`), open a project (`Ctrl+Shift+O`), or drop a file.
 When another program is open, its tab stays available. You can have up to
 four programs open at once. Switch via the program row or
 `Ctrl+PageUp` / `Ctrl+PageDown`. Numbers disambiguate equal filenames.
-A star marks a tab with unsaved changes. Tabs and save prompts show escaped
-control characters in file names.
+A star marks a tab with unsaved changes. When multiple programs are open,
+the save prompt includes the tab number and file path. Tabs and save
+prompts show escaped control characters in file names.
 
 Program selection, filters, navigation history, annotations, undo, analysis
 results, search state and decompiler pins belong to their tab. A failed or

@@ -86,6 +86,26 @@ impl DesktopApp {
             .unwrap_or_else(|| "Opening…".to_owned())
     }
 
+    /// Two open projects may have both the same basename and the same image.
+    /// Keep the workspace number visible even when a quit prompt changes tabs.
+    pub(super) fn save_prompt(&self, ui: &mut egui::Ui) {
+        let label = self.program_label();
+        if !self.multiple_programs() {
+            ui.label(format!("Save {label} before continuing?"));
+            return;
+        }
+        let number = self.workspace.active + 1;
+        ui.label(format!(
+            "Save program {number} ({label}) before continuing?"
+        ));
+        if let Some(path) = self.project_path.as_ref().or(self.binary_path.as_ref()) {
+            let text = theme::display_label(&crop(&path.to_string_lossy(), 512));
+            ui.set_max_width((ui.ctx().content_rect().width() - 60.).clamp(300., 520.));
+            ui.add(egui::Label::new(RichText::new(&text).weak()).truncate())
+                .on_hover_text(text);
+        }
+    }
+
     fn program_names(&self) -> Vec<(u64, String)> {
         let mut names: Vec<_> = self
             .workspace
