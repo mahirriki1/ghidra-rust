@@ -25,6 +25,7 @@ fn visible_marks(code: &PreparedDecompilation) -> impl FnMut(usize) -> bool + '_
 pub(super) struct Uses {
     pub(super) ranges: Vec<Range<usize>>,
     current: Option<usize>,
+    mapping_notice: Option<String>,
 }
 
 impl Uses {
@@ -34,6 +35,23 @@ impl Uses {
 }
 
 impl DesktopApp {
+    // A declaration can have no PC while the next use has several. Only
+    // retire the old selection's own message, never a newer worker status.
+    pub(super) fn clear_variable_uses(&mut self) {
+        let previous = std::mem::take(&mut self.variable_uses);
+        if previous
+            .mapping_notice
+            .is_some_and(|message| message == self.status)
+        {
+            self.status = "Ready".into();
+        }
+    }
+
+    pub(super) fn report_mapping_notice(&mut self, message: String) {
+        self.status.clone_from(&message);
+        self.variable_uses.mapping_notice = Some(message);
+    }
+
     pub(super) fn visible_local_byte(&self, local: usize) -> Option<usize> {
         let code = self.code.as_deref()?;
         let mut visible = visible_marks(code);
@@ -44,11 +62,11 @@ impl DesktopApp {
     }
 
     pub(super) fn update_variable_uses(&mut self, clicked: Option<usize>) {
-        let mut uses = Uses::default();
+        self.clear_variable_uses();
         let Some(code) = self.code.as_ref() else {
-            self.variable_uses = uses;
             return;
         };
+        let uses = &mut self.variable_uses;
         let mut visible = visible_marks(code);
         if let Some(index) = self.selected_local {
             uses.ranges
@@ -66,7 +84,6 @@ impl DesktopApp {
             let index = uses.ranges.partition_point(|r| r.end <= byte);
             uses.ranges.get(index)?.contains(&byte).then_some(index)
         });
-        self.variable_uses = uses;
     }
 
     pub(super) fn step_variable_use(&mut self, forward: bool) {
@@ -168,13 +185,16 @@ mod tests {
         app.select_decompiled_byte(4);
         assert_eq!(app.variable_uses.ranges, [4..5, 7..8]);
         assert!(app.semantic.addresses.is_empty());
+        assert!(app.status.contains("no machine instruction mapping"));
         app.step_variable_use(false);
         assert_eq!(app.selected, Some(0x1004));
+        assert_eq!(app.status, "Ready");
         assert_eq!(app.semantic.addresses.len(), 2);
         assert_eq!(app.pending_listing_scroll, Some(1));
         assert_eq!(app.pending_code_scroll, Some(1));
         app.step_variable_use(true);
         assert!(app.semantic.addresses.is_empty());
+        assert!(app.status.contains("no machine instruction mapping"));
         assert_eq!(app.pending_code_scroll, Some(0));
         app.select_decompiled_byte(15);
         assert!(app.variable_uses.ranges.is_empty());
@@ -184,6 +204,36 @@ mod tests {
         app.select_decompiled_byte(4);
         app.clear_decompilation();
         assert!(app.variable_uses.ranges.is_empty() && app.selected_local.is_none());
+        assert_eq!(app.status, "Ready");
+    }
+
+    #[test]
+    fn mapping_notices_expire_without_erasing_a_newer_worker_status() {
+        let mut app = semantic_app();
+        let mappings = vec![
+            CodeMapping {
+                start: 0,
+                end: 3,
+                addresses: vec![0x1010],
+            },
+            CodeMapping {
+                start: 4,
+                end: 6,
+                addresses: vec![0x1004],
+            },
+        ];
+        show_code(&mut app, "out ok;", mappings, SemanticInfo::default());
+        app.select_decompiled_byte(0);
+        assert!(app.status.contains("outside the current bounded CFG"));
+        app.select_decompiled_byte(4);
+        assert_eq!(app.status, "Ready");
+        app.select_decompiled_byte(6);
+        app.status = "Worker stopped".into();
+        app.select_decompiled_byte(4);
+        assert_eq!(app.status, "Worker stopped");
+        app.select_decompiled_byte(6);
+        app.select_instruction(0x1004);
+        assert_eq!(app.status, "Ready");
     }
 
     #[test]

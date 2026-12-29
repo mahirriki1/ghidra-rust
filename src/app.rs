@@ -1502,7 +1502,7 @@ impl DesktopApp {
         self.decompiler_evidence = Default::default();
         self.pseudocode_folds = Default::default();
         self.integer_formats = Default::default();
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -2416,7 +2416,7 @@ impl DesktopApp {
     }
 
     fn focus_hex(&mut self) {
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.decompiler_rename_context = false;
         self.selected_local = None;
         self.selected_global = None;
@@ -2665,7 +2665,7 @@ impl DesktopApp {
     /// Only navigation or an explicit choice in another pane moves input
     /// focus. A refresh must not retarget T or L to an old address.
     fn clear_decompilation(&mut self) {
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.code_text_revision = self.code_text_revision.wrapping_add(1);
         self.cancel_upgrade();
         self.pending_type_refresh = None;
@@ -2735,7 +2735,7 @@ impl DesktopApp {
 
     /// Shows one indivisible decompilation for the displayed graph.
     fn adopt_decompilation(&mut self, code: Shared<PreparedDecompilation>, origin: ResultOrigin) {
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.code_text_revision = self.code_text_revision.wrapping_add(1);
         let _adoption = crate::performance::span("function_result_adopt_decompilation");
         self.pending_type_refresh = None;
@@ -2793,7 +2793,7 @@ impl DesktopApp {
     }
 
     fn set_selected_address(&mut self, address: u64) {
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.string_focus = None;
         self.linkage_focus = false;
         self.selected_call = None;
@@ -2839,7 +2839,9 @@ impl DesktopApp {
             self.pending_code_scroll = None;
             self.pending_comment_scroll = None;
             self.pending_listing_scroll = None;
-            self.status = "This source location has no machine instruction mapping".into();
+            self.report_mapping_notice(
+                "This source location has no machine instruction mapping".into(),
+            );
             return;
         };
         self.program.cursor = None;
@@ -2849,8 +2851,9 @@ impl DesktopApp {
         self.editor_address = None;
         self.pending_listing_scroll = self.listing().position(primary);
         if self.pending_listing_scroll.is_none() {
-            self.status =
-                format!("Selected instruction {primary:#x} is outside the current bounded CFG");
+            self.report_mapping_notice(format!(
+                "Selected instruction {primary:#x} is outside the current bounded CFG"
+            ));
         }
         if let Some(canvas) = &mut self.canvas {
             canvas.reveal_instruction(primary);
@@ -9197,7 +9200,7 @@ impl DesktopApp {
     /// selection, and so the Back/Forward departure point, stays where it was;
     /// tokens chosen in code views no longer apply.
     fn select_linkage(&mut self, item: crate::linkage_ui::LinkageItem) {
-        self.variable_uses = Default::default();
+        self.clear_variable_uses();
         self.string_focus = None;
         self.selected_call = None;
         self.selected_call_byte = None;
