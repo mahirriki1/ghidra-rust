@@ -10170,8 +10170,7 @@ impl DesktopApp {
                         let call_index = self.call_index.as_deref();
                         let info = self.info.as_ref();
                         let menu = |ui: &mut egui::Ui, pc: Option<u64>| {
-                            let call =
-                                pc.and_then(|pc| view.calls.iter().find(|call| call.address == pc));
+                            let call = pc.and_then(|pc| view.call_at(pc));
                             if let Some(call) = call
                                 && let Some(target) = call.navigation_target()
                                 && ui
@@ -10319,10 +10318,7 @@ impl DesktopApp {
                         );
                         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
                         self.paint_live_pc(ui, rect, entry, instruction.address);
-                        let call = view
-                            .calls
-                            .iter()
-                            .find(|call| call.address == instruction.address);
+                        let call = view.call_at(instruction.address);
                         let callee = call
                             .and_then(CallSite::navigation_target)
                             .and_then(|target| self.function_names(target));

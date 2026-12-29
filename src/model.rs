@@ -884,7 +884,7 @@ impl TryFrom<EdgeRecord> for Edge {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "CallRecord", try_from = "CallRecord")]
 pub struct CallSite {
     pub address: u64,
@@ -929,8 +929,11 @@ impl IndirectTarget {
 
 impl CallSite {
     pub fn navigation_target(&self) -> Option<u64> {
-        self.target
-            .or_else(|| self.inferred.map(|hint| hint.target))
+        match (self.target, self.inferred, self.no_return) {
+            (Some(target), None, _) => Some(target),
+            (None, Some(hint), None) => Some(hint.target),
+            _ => None,
+        }
     }
 }
 
@@ -969,6 +972,13 @@ impl TryFrom<CallRecord> for CallSite {
     type Error = &'static str;
 
     fn try_from(record: CallRecord) -> Result<Self, Self::Error> {
+        if record.inferred.is_some()
+            && (record.target.is_some()
+                || record.no_return.is_some()
+                || record.no_return_via.is_some())
+        {
+            return Err("Conflicting indirect call evidence");
+        }
         let no_return = match (record.no_return, record.no_return_via) {
             (None, Some(callee)) => Some(NoReturnEvidence::InferredWrapper { callee }),
             (Some(NoReturnEvidence::InferredWrapper { .. }), _) | (Some(_), Some(_)) => {
@@ -1028,6 +1038,16 @@ pub struct FunctionView {
     pub calls: Vec<CallSite>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_WARNINGS }>")]
     pub warnings: Vec<String>,
+}
+
+impl FunctionView {
+    /// A menu or double-click must never choose the first of conflicting
+    /// records. Duplicate identical records do not change the destination.
+    pub(crate) fn call_at(&self, pc: u64) -> Option<&CallSite> {
+        let mut calls = self.calls.iter().filter(|call| call.address == pc);
+        let first = calls.next()?;
+        calls.all(|other| first == other).then_some(first)
+    }
 }
 
 /// Identity of one Program-listing request: the binary generation and a

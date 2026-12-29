@@ -222,9 +222,7 @@ pub enum GraphAction {
 fn instruction_action(view: &FunctionView, address: u64, double_clicked: bool) -> GraphAction {
     if double_clicked
         && let Some(target) = view
-            .calls
-            .iter()
-            .find(|call| call.address == address)
+            .call_at(address)
             .and_then(|call| call.navigation_target())
     {
         return GraphAction::Navigate(target);
@@ -1930,6 +1928,17 @@ mod tests {
             GraphAction::Navigate(0x402000)
         );
         assert_eq!(view.calls[1].target, None);
+        let mut conflicting = view.calls[1].clone();
+        conflicting.target = Some(0x403000);
+        assert_eq!(conflicting.navigation_target(), None);
+        let encoded = serde_json::to_vec(&conflicting).unwrap();
+        assert!(serde_json::from_slice::<CallSite>(&encoded).is_err());
+        conflicting.inferred = None;
+        view.calls.push(conflicting);
+        assert_eq!(
+            instruction_action(&view, 0x40115d, true),
+            GraphAction::Select(0x40115d)
+        );
     }
 
     #[test]
