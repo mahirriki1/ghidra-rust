@@ -44,7 +44,11 @@ pub(in crate::debug_info) enum Node {
     Scalar(B),
     Alias(Id),
     Pointer(Option<Id>),
-    Array(Id, Vec<Dimension>),
+    Array {
+        element: Id,
+        dimensions: Vec<Dimension>,
+        bytes: Option<u32>,
+    },
     Callback {
         ret: Option<Id>,
         args: Vec<Id>,
@@ -96,6 +100,7 @@ pub(in crate::debug_info) struct Member {
     pub name: String,
     pub ty: Id,
     pub offset: u32,
+    pub bytes: Option<u32>,
     pub alignment: Option<u32>,
     pub bits: Option<Bits>,
     pub base: bool,
@@ -401,9 +406,9 @@ fn dependency(nodes: &BTreeMap<Id, Node>, mut key: Id) -> Option<Id> {
     for _ in 0..=MAX_TY_DEPTH {
         match nodes.get(&key) {
             None => return Some(key),
-            Some(Node::Alias(to) | Node::Array(to, _) | Node::BitField { base: to, .. }) => {
-                key = *to
-            }
+            Some(
+                Node::Alias(to) | Node::Array { element: to, .. } | Node::BitField { base: to, .. },
+            ) => key = *to,
             _ => return None,
         }
     }
@@ -490,7 +495,11 @@ impl Types<'_> {
                     }),
                 ))
             }
-            Some(Node::Array(element, dimensions)) => {
+            Some(Node::Array {
+                element,
+                dimensions,
+                bytes,
+            }) => {
                 if dimensions.is_empty() || depth + dimensions.len() > MAX_TY_DEPTH {
                     return Err("missing or excessive array bounds");
                 }
@@ -511,6 +520,9 @@ impl Types<'_> {
                         .ok_or("unsupported array size")?;
                     shape.integer = false;
                     ty = Ty::array(ty, count);
+                }
+                if bytes.is_some_and(|n| n != shape.layout.size) {
+                    return Err("array bounds disagree with the declared byte size");
                 }
                 Ok((ty, Some(shape)))
             }
@@ -572,6 +584,9 @@ impl Types<'_> {
             }
             let (ty, shape) = self.ty(member.ty, 0)?;
             let shape = shape.ok_or("incomplete by-value member")?;
+            if member.bytes.is_some_and(|n| n != shape.layout.size) {
+                return Err("member byte size disagrees with its type");
+            }
             depth = depth.max(shape.depth + 1);
             if depth > MAX_NESTING {
                 return Err("excessive by-value nesting");

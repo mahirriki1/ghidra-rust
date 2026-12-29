@@ -22,6 +22,7 @@ fn field(name: &str, ty: Id, offset: u32) -> Member {
         name: name.into(),
         ty,
         offset,
+        bytes: None,
         alignment: None,
         bits: None,
         base: false,
@@ -145,8 +146,14 @@ fn bad_value_cycles_offsets_and_aliases_degrade_independently() {
     let mut g = graph();
     g.nodes.insert(1, Node::Alias(2));
     g.nodes.insert(2, Node::Alias(1));
-    g.nodes
-        .insert(3, Node::Array(0x20, vec![Dimension::Count(u32::MAX)]));
+    g.nodes.insert(
+        3,
+        Node::Array {
+            element: 0x20,
+            dimensions: vec![Dimension::Count(u32::MAX)],
+            bytes: None,
+        },
+    );
     for (key, name, children) in [
         (0x60, "AliasCycle", vec![field("x", 1, 0)]),
         (0x61, "ValueCycle", vec![field("x", 0x62, 0)]),

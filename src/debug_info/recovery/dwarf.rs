@@ -104,7 +104,7 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                     }
                     if matches!(
                         graph.nodes.get(&id),
-                        Some(Node::Array(..) | Node::Callback { .. })
+                        Some(Node::Array { .. } | Node::Callback { .. })
                     ) {
                         graph.nodes.remove(&id);
                     }
@@ -155,10 +155,9 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                     r.declaration = flag(&die, g::DW_AT_declaration);
                     r.alignment = number(&die, g::DW_AT_alignment);
                     if (die.attr_value(g::DW_AT_alignment).is_some() && r.alignment.is_none())
-                        || die.attr_value(g::DW_AT_byte_stride).is_some()
-                        || die.attr_value(g::DW_AT_bit_size).is_some()
+                        || !ordinary_storage(&die)
                     {
-                        r.problem = Some("unsupported record alignment or stride");
+                        r.problem = Some("unsupported record alignment, byte order or stride");
                     }
                     if tag == Tag::Enum {
                         let signed = match die.attr_value(g::DW_AT_encoding) {
@@ -257,6 +256,10 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                 g::DW_TAG_pointer_type => {
                     let width = graph.abi.organization().pointer_size();
                     if (die.attr_value(g::DW_AT_byte_size).is_some() && size() != Some(width))
+                        || !ordinary_storage(&die)
+                        || (die.attr_value(g::DW_AT_alignment).is_some()
+                            && number(&die, g::DW_AT_alignment)
+                                != Some(graph.abi.organization().pointer_alignment(width)))
                         || die.attr_value(g::DW_AT_address_class).is_some()
                         || (die.attr_value(g::DW_AT_type).is_some() && target().is_none())
                     {
@@ -279,14 +282,25 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                     target().map(Node::Alias)
                 }
                 g::DW_TAG_array_type => {
-                    if has_stride(&die) || die.attr_value(g::DW_AT_ordering).is_some() {
+                    if !ordinary_storage(&die)
+                        || die.attr_value(g::DW_AT_alignment).is_some()
+                        || (die.attr_value(g::DW_AT_byte_size).is_some() && size().is_none())
+                        || !matches!(
+                            die.attr_value(g::DW_AT_ordering),
+                            None | Some(g::AttributeValue::Ordering(g::DW_ORD_row_major))
+                        )
+                    {
                         None
                     } else {
-                        target().map(|to| Node::Array(to, vec![]))
+                        target().map(|element| Node::Array {
+                            element,
+                            dimensions: vec![],
+                            bytes: size(),
+                        })
                     }
                 }
                 g::DW_TAG_subrange_type => {
-                    if let Some(Node::Array(_, dimensions)) = graph.nodes.get_mut(&parent) {
+                    if let Some(Node::Array { dimensions, .. }) = graph.nodes.get_mut(&parent) {
                         if let Some(count) = count(&die)
                             && dimensions.len() < MAX_TY_DEPTH
                         {
@@ -422,6 +436,29 @@ fn has_stride(die: &Die<'_>) -> bool {
         .iter()
         .any(|&a| die.attr_value(a).is_some())
 }
+fn native_order(die: &Die<'_>) -> bool {
+    matches!(
+        die.attr_value(g::DW_AT_endianity),
+        None | Some(g::AttributeValue::Endianity(
+            g::DW_END_default | g::DW_END_little
+        ))
+    )
+}
+
+// These values must be directly representable by the project's little-endian,
+// byte-addressed types. Bitfield positions are checked separately on members.
+fn ordinary_storage(die: &Die<'_>) -> bool {
+    native_order(die)
+        && !has_stride(die)
+        && [
+            g::DW_AT_bit_size,
+            g::DW_AT_bit_offset,
+            g::DW_AT_data_bit_offset,
+        ]
+        .iter()
+        .all(|&attr| die.attr_value(attr).is_none())
+}
+
 fn count(die: &Die<'_>) -> Option<u32> {
     if has_stride(die)
         || (die.attr_value(g::DW_AT_lower_bound).is_some()
@@ -440,6 +477,9 @@ fn count(die: &Die<'_>) -> Option<u32> {
 }
 
 fn member(die: &Die<'_>, name: Option<String>, ty: Option<Id>, union: bool) -> Option<Member> {
+    if !native_order(die) || has_stride(die) {
+        return None;
+    }
     let base = die.tag() == g::DW_TAG_inheritance;
     if base
         && !matches!(
@@ -469,7 +509,13 @@ fn member(die: &Die<'_>, name: Option<String>, ty: Option<Id>, union: bool) -> O
         }),
         _ => return None,
     };
-    let offset = match die.attr_value(g::DW_AT_data_member_location) {
+    let location = die.attr_value(g::DW_AT_data_member_location);
+    if (base && bits.is_some())
+        || (matches!(bits, Some(Bits::Absolute { .. })) && location.is_some())
+    {
+        return None;
+    }
+    let offset = match location {
         None if union || matches!(bits, Some(Bits::Absolute { .. })) => 0,
         // The only supported location expression is a single constant
         // adjustment to the implicit object address. Never evaluate code.
@@ -490,6 +536,13 @@ fn member(die: &Die<'_>, name: Option<String>, ty: Option<Id>, union: bool) -> O
         name: name.unwrap_or_default(),
         ty: ty?,
         offset,
+        // The legacy bit offset has its own storage unit width.
+        bytes: match die.attr_value(g::DW_AT_byte_size) {
+            Some(bytes) if !matches!(bits, Some(Bits::Legacy { .. })) => {
+                Some(bytes.udata_value()?.try_into().ok()?)
+            }
+            _ => None,
+        },
         alignment: match die.attr_value(g::DW_AT_alignment) {
             None => None,
             Some(value) => Some(value.udata_value()?.try_into().ok()?),
@@ -508,6 +561,9 @@ fn scalar(
     let g::AttributeValue::Encoding(encoding) = die.attr_value(g::DW_AT_encoding)? else {
         return None;
     };
+    if !ordinary_storage(die) {
+        return None;
+    }
     let bytes = size?;
     let value = match (encoding, bytes) {
         (g::DW_ATE_boolean, 1) => B::Bool,
@@ -527,5 +583,11 @@ fn scalar(
         (g::DW_ATE_float, _) if name == Some("long double") => B::LongDouble,
         _ => return None,
     };
-    (value.size(abi.organization()) == Some(bytes)).then_some(value)
+    let layout = value.layout(abi.organization())?;
+    if die.attr_value(g::DW_AT_alignment).is_some()
+        && number(die, g::DW_AT_alignment) != Some(layout.align)
+    {
+        return None;
+    }
+    (layout.size == bytes).then_some(value)
 }

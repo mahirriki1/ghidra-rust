@@ -464,6 +464,10 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
         .unwrap();
     assert_eq!(layout.layout.align, 16);
     assert_eq!(structure(&catalog, "Counter").fields[0].offset, 8);
+    assert_eq!(
+        structure(&catalog, "Rows").fields[0].ty,
+        Ty::array(Ty::array(Ty::builtin(BuiltinId::UInt32), 3), 2)
+    );
     let invoke = &structure(&catalog, "Handler").fields[0].ty;
     let Ty::Pointer { to, .. } = invoke else {
         panic!("Expected a pointer: {invoke:?}");
@@ -483,6 +487,11 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
         "WrongBase",
         "Indirect",
         "ExtraOp",
+        "Swapped",
+        "ColumnMajor",
+        "BadArraySize",
+        "BadMemberSize",
+        "AmbiguousBits",
     ] {
         assert!(
             matches!(row(&catalog, name).kind, Kind::Opaque(_)),

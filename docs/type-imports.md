@@ -130,8 +130,9 @@ generated names and inferred alignments before embedding a recovered
 layout in another record.
 
 Incomplete or unrepresentable layouts may remain opaque declarations.
-Examples include dynamic member locations, virtual bases, unsupported
-encodings and invalid overlaps. Methods and static members add no data
+Examples include dynamic member locations, virtual bases, reversed byte
+order, conflicting bit locations, inconsistent field or array sizes and
+invalid overlaps. Methods and static members add no data
 fields. Recovery does not reconstruct source-level C++ behavior.
 The worker bounds a review to 65,536 type nodes, 12,288 member and callback
 parameter entries, 2,048 named or generated records, 64 notices and the
