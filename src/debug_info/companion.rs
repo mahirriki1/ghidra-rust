@@ -190,7 +190,7 @@ impl DebugSource {
     pub(crate) fn pdb_state(&self) -> Option<String> {
         let age = self.pdb_age?;
         Some(format!(
-            "debug-pdb-v2:{:x}",
+            "debug-pdb-v3:{:x}",
             Sha256::digest(format!(
                 "{}:{}:{age}:{}",
                 super::DEBUG_FINGERPRINT,

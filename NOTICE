@@ -64,6 +64,7 @@ The bounded debug declaration reader and MSF/CodeView reader are original
 Rust implementations. Ghidra 12.2 behavioral references include
 DWARFDataTypeImporter.java from Features/Base/lib/Base-src.zip, plus
 Msf700.java, Pdb700.java, PdbIdentifiers.java, TypeProgramInterface800.java,
+PointerMsType.java, ExtraFrameAndProcedureInformationMsSymbol.java,
 CompositeTypeApplier.java and RegisterRelativeSymbolApplier.java from
 Features/PDB/lib/PDB-src.zip. The readers require no Java runtime, DIA
 library or symbol service.
