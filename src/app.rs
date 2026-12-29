@@ -1492,7 +1492,7 @@ impl DesktopApp {
         self.definitions = Default::default();
         self.manual_code = Vec::new();
         self.manual_data = Default::default();
-        self.listing_edit = Default::default();
+        self.listing_edit.reset();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;

@@ -14,7 +14,11 @@ use crate::model::{Instruction, Request, Response, function_at};
 use crate::program_listing::Rank;
 pub(super) use dialog::{Action, Target};
 use eframe::egui;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
@@ -82,6 +86,9 @@ pub(super) struct State {
     draft: Option<dialog::Draft>,
     decode: Option<Decode>,
     preparing: Option<Preparation>,
+    // A cancelled job can still be dropping its snapshot. Do not launch
+    // overlapping copies of the (potentially large) resident view set.
+    preparer: Weak<AtomicBool>,
     installing: Option<Box<Installation>>,
     replay: Option<Box<Replay>>,
     checking: Option<Box<verify::TypeCheck>>,
@@ -90,6 +97,21 @@ pub(super) struct State {
 }
 
 impl State {
+    fn cancel_preparation(&mut self) -> bool {
+        if self.preparing.take().is_none() {
+            return false;
+        }
+        if let Some(cancel) = self.preparer.upgrade() {
+            cancel.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.stopped();
+        self.draft = None;
+    }
+
     pub(super) fn active(&self) -> bool {
         self.draft.is_some() || self.busy()
     }
@@ -105,7 +127,7 @@ impl State {
         self.refresh = None;
         if self.busy() {
             self.decode = None;
-            self.preparing = None;
+            self.cancel_preparation();
             self.installing = None;
             if let Some(draft) = &mut self.draft {
                 draft.error = "The worker stopped. The listing is unchanged.".into();
@@ -124,6 +146,22 @@ pub(super) struct Applied {
 }
 
 impl DesktopApp {
+    fn cancel_listing_change(&mut self) {
+        if self.listing_edit.cancel_preparation() {
+            return;
+        }
+        if self
+            .listing_edit
+            .decode
+            .as_ref()
+            .is_some_and(|job| job.sent.is_none())
+        {
+            self.listing_edit.decode = None;
+        } else {
+            self.stop_worker();
+        }
+    }
+
     pub(super) fn listing_error(&mut self, message: impl AsRef<str>) {
         let message = crop(message.as_ref(), 4096);
         if let Some(draft) = &mut self.listing_edit.draft {
@@ -259,6 +297,10 @@ impl DesktopApp {
         redo: bool,
         context: &egui::Context,
     ) {
+        if self.listing_edit.preparer.upgrade().is_some() {
+            self.listing_error("The previous listing check is still stopping. Try again shortly.");
+            return;
+        }
         let Some(info) = self.info.clone() else {
             return;
         };
@@ -293,6 +335,8 @@ impl DesktopApp {
             .map(|(_, body)| Arc::clone(body))
             .collect();
         let repaint = context.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.listing_edit.preparer = Arc::downgrade(&cancelled);
         let (sender, result) = mpsc::sync_channel(1);
         let spawn = std::thread::Builder::new()
             .name("listing-edit".into())
@@ -303,6 +347,7 @@ impl DesktopApp {
                         .map(|g| g.view())
                         .chain(stored.iter().map(|graph| graph.view()))
                         .chain(listing.iter().map(|body| body.view()))
+                        .take_while(|_| !cancelled.load(Ordering::Acquire))
                 };
                 let ready = match operation {
                     Some((change, decoded)) => {
@@ -320,6 +365,9 @@ impl DesktopApp {
                         }),
                 };
                 let ready = ready.and_then(|mut prepared| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("Listing edit cancelled".into());
+                    }
                     let impact = prepared.scope.impact(
                         &validation,
                         &prepared.functions,
@@ -327,6 +375,9 @@ impl DesktopApp {
                         code.iter().map(|c| &***c),
                         prior.as_ref().map(|snapshot| &snapshot.report),
                     );
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("Listing edit cancelled".into());
+                    }
                     prepared.prepare_refresh(
                         &validation,
                         prior.as_deref(),

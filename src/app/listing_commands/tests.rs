@@ -173,6 +173,35 @@ fn stale_selection_epoch_inventory_and_revision_cannot_publish_edits_or_consume_
 }
 
 #[test]
+fn cancelling_local_preparation_keeps_unrelated_requests_and_limits_new_checks() {
+    let mut app = keyboard_app();
+    let context = egui::Context::default();
+    app.pending = Some(Pending::new(
+        7,
+        Request::Graph { address: 0x1000 },
+        std::time::Instant::now(),
+        app.request_origin(),
+        None,
+    ));
+    let (sender, result) = mpsc::sync_channel(1);
+    let worker = Arc::new(AtomicBool::new(false));
+    app.listing_edit.preparer = Arc::downgrade(&worker);
+    app.listing_edit.preparing = Some(Preparation {
+        binding: Binding::for_edit(&app),
+        result,
+    });
+    app.cancel_listing_change();
+    assert!(worker.load(Ordering::Acquire));
+    assert_eq!(app.pending.as_ref().map(|p| p.id), Some(7));
+    assert!(sender.send(Err("late reply".into())).is_err());
+    app.listing_edit.reset();
+    app.submit_listing_change(Change::Clear(Span::new(0x1080, 1).unwrap()), &context);
+    assert!(!app.listing_edit.busy());
+    assert!(app.status.contains("stopping"));
+    assert!(app.undo.is_empty() && app.definitions.is_empty());
+}
+
+#[test]
 fn targeted_refresh_rejects_cancelled_or_obsolete_publications() {
     let ctx = egui::Context::default();
     for case in 0..6 {

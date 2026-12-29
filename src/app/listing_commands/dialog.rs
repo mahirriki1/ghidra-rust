@@ -472,7 +472,7 @@ impl DesktopApp {
                         ui.button("Cancel").clicked()
                     });
                 if modal.inner || modal.should_close() {
-                    self.stop_worker();
+                    self.cancel_listing_change();
                     self.status = "Listing history cancelled".into();
                 }
             }
@@ -547,7 +547,7 @@ impl DesktopApp {
             || context.input(|input| input.viewport().close_requested())
         {
             if busy {
-                self.stop_worker();
+                self.cancel_listing_change();
                 self.status = "Listing edit cancelled".into();
             }
             return;
