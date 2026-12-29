@@ -104,10 +104,7 @@ impl Run {
         let (kind, name) = match self.step {
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
-            Step::SubmitAlias => {
-                self.step = Step::CheckAlias;
-                (SaveProject, "left-alias.grproj")
-            }
+            Step::SubmitAlias => (SaveProject, "left-alias.grproj"),
             Step::SaveRight => (SaveProject, "external.grproj"),
             Step::OpenRight => (OpenBinary, "right.exe"),
             Step::ReopenLeft => (OpenProject, "embedded.grproj"),
@@ -118,9 +115,14 @@ impl Run {
             Step::ReopenRight => (LocateProjectBinary, "right.exe"),
             _ => return Err("Unexpected chooser".into()),
         };
-        self.app
-            .file_dialogs
-            .select_fixture(kind, &self.root.join(name))
+        if self.app.file_dialogs.select_fixture(
+            kind,
+            &self.root.join(name),
+            matches!(self.step, Step::SubmitAlias),
+        )? {
+            self.step = Step::CheckAlias;
+        }
+        Ok(())
     }
 
     fn tick(&mut self, ctx: &egui::Context) -> Result<(), String> {

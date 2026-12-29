@@ -144,23 +144,50 @@ impl FileDialogs {
         self.requests.clone()
     }
 
-    /// Settle the chooser in a scripted native test without touching the
-    /// user's pointer, keyboard or clipboard. The normal file job owns I/O.
+    /// Drive the native test through the ordinary path inspection. Only its
+    /// explicitly named, existing alias may receive a replacement decision.
     #[cfg(all(test, windows, target_arch = "x86_64"))]
     pub(crate) fn select_fixture(
         &mut self,
         kind: FileDialogKind,
         path: &Path,
-    ) -> Result<(), String> {
-        if !self
-            .active
-            .as_ref()
-            .is_some_and(|(picker, _)| picker.kind == kind)
-        {
+        expect_replace: bool,
+    ) -> Result<bool, String> {
+        let Some((picker, _)) = &mut self.active else {
+            return Err("No active fixture chooser".into());
+        };
+        if picker.kind != kind || !path.is_absolute() {
             return Err(format!("Expected {kind:?} chooser"));
         }
-        self.finish(Some(path.to_owned()));
-        Ok(())
+        match &picker.confirmation {
+            Confirmation::Inspecting(_) => return Ok(false),
+            Confirmation::Replace(candidate) => {
+                if !expect_replace || candidate != path || kind != FileDialogKind::SaveProject {
+                    return Err("Unexpected replacement prompt".into());
+                }
+                self.finish(Some(path.to_owned()));
+                return Ok(true);
+            }
+            Confirmation::Idle => {}
+        }
+        let filename = path.to_str().ok_or("Non-UTF-8 test path")?;
+        if picker.filename == filename
+            && let Some(error) = &picker.error
+        {
+            return Err(format!("Fixture chooser: {error}"));
+        }
+        picker.filename = filename.into();
+        picker.source = FilenameSource::Typed;
+        picker.touch();
+        let mut io = Io {
+            scheduler: &mut self.scheduler,
+            recents: &mut self.recents,
+            places: &self.places,
+        };
+        if picker.submit(&mut io).is_some() {
+            return Err("Typed fixture path skipped inspection".into());
+        }
+        Ok(false)
     }
 
     #[cfg(test)]
