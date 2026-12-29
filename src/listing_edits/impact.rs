@@ -81,9 +81,31 @@ impl Scope {
                 result.graphs.insert(function.address);
             }
         }
-        let mut resident = BTreeSet::new();
+        // Discovery can outlive a graph, and a partial graph can list
+        // calls outside its displayed blocks. Without complete boundaries,
+        // an edit between the entry and the observed instruction can cut
+        // the path to it. This is only an invalidation range, never a seed.
+        let edits_code = self.0.iter().any(|s| {
+            let n = info
+                .sections
+                .partition_point(|section| section.address <= s.start);
+            n > 0 && info.sections[n - 1].executable
+        });
+        let may_be_cut = |owner: u64, pc: u64| {
+            edits_code
+                && self.overlaps(
+                    owner.min(pc),
+                    owner
+                        .abs_diff(pc)
+                        .saturating_add(MAX_INSTRUCTION_BYTES as u64),
+                )
+        };
+        let mut complete = BTreeSet::new();
         for view in views.clone() {
-            resident.insert(view.address);
+            let partial = !view.warnings.is_empty();
+            if edits_code && prior.is_some() && !partial {
+                complete.insert(view.address);
+            }
             if self.contains(view.address)
                 || view.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
                     // A suppressed fallthrough may now become decodable.
@@ -94,6 +116,9 @@ impl Scope {
                     .iter()
                     .filter_map(|e| e.target)
                     .any(|pc| self.contains(pc))
+                || view.calls.iter().any(|call| {
+                    self.contains(call.address) || partial && may_be_cut(view.address, call.address)
+                })
             {
                 result.graphs.insert(view.address);
             }
@@ -115,28 +140,10 @@ impl Scope {
             }
         }
         if let Some(report) = prior {
-            // A saved report can outlive its graph. A code edit between an
-            // entry and an observed source can sever the path to the source.
-            // Without instruction boundaries, conservatively retire that
-            // owner's evidence, including edits inside its final instruction.
-            // This never assigns bytes to a function or creates a new entry.
-            let edits_code = self.0.iter().any(|s| {
-                let n = info
-                    .sections
-                    .partition_point(|section| section.address <= s.start);
-                n > 0 && info.sections[n - 1].executable
-            });
             let invalid_source = |owner: u64, pc: u64| {
                 self.contains(pc)
                     || self.contains(owner)
-                    || edits_code
-                        && !resident.contains(&owner)
-                        && self.overlaps(
-                            owner.min(pc),
-                            owner
-                                .abs_diff(pc)
-                                .saturating_add(MAX_INSTRUCTION_BYTES as u64),
-                        )
+                    || !complete.contains(&owner) && may_be_cut(owner, pc)
             };
             for r in &report.references {
                 if invalid_source(r.caller, r.address) {

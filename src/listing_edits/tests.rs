@@ -93,6 +93,139 @@ fn change(
 }
 
 #[test]
+fn edit_before_an_omitted_call_retires_its_partial_graph_and_evidence_only() {
+    use crate::model::{CallReference, CallSite};
+    let mut image = info();
+    image.functions.push(FunctionInfo {
+        address: 0x1060,
+        name: "independent".into(),
+    });
+    let scope = Scope::changed(
+        &Definitions::default(),
+        &Change::Clear(span(0x1010, 0x1011)),
+        &[],
+    )
+    .unwrap();
+    let mut clipped = view(
+        0x1000,
+        vec![Instruction {
+            address: 0x1000,
+            bytes: vec![0x90],
+            mnemonic: "NOP".into(),
+            operands: String::new(),
+        }],
+    );
+    clipped.warnings.push("Some instructions omitted".into());
+    let independent = view(
+        0x1060,
+        vec![
+            Instruction {
+                address: 0x1060,
+                bytes: vec![0xe8, 0x1b, 0, 0, 0],
+                mnemonic: "CALL".into(),
+                operands: "0x1080".into(),
+            },
+            one(0x1065),
+        ],
+    );
+    let report = CallAnalysis {
+        references: vec![
+            CallReference {
+                caller: 0x1000,
+                address: 0x1020,
+                target: 0x1080,
+            },
+            CallReference {
+                caller: 0x1060,
+                address: 0x1060,
+                target: 0x1080,
+            },
+        ],
+        ..Default::default()
+    };
+    let impact = |graph: &FunctionView, prior: Option<&CallAnalysis>| {
+        scope.impact(
+            &image,
+            &image.functions,
+            [graph, &independent].into_iter(),
+            std::iter::empty(),
+            prior,
+        )
+    };
+    // Saved evidence may be the only record of the omitted source.
+    assert_eq!(
+        impact(&clipped, Some(&report)).graphs,
+        BTreeSet::from([0x1000])
+    );
+    // Calls for navigation can also survive outside the graph's blocks,
+    // even when this project has never had a discovery pass.
+    clipped.calls.push(CallSite {
+        address: 0x1020,
+        target: Some(0x1080),
+        no_return: None,
+    });
+    let affected = impact(&clipped, None);
+    assert_eq!(affected.graphs, BTreeSet::from([0x1000]));
+    assert!(!affected.affects(0x1060));
+    assert_eq!(
+        affected.seeds(&image.functions, &Definitions::default()),
+        [0x1000]
+    );
+}
+
+#[test]
+fn targeted_refresh_invalidates_consumers_beyond_its_walk_budget() {
+    use crate::model::{AddressAnalysis, AddressReference, MAX_ANALYSIS_FUNCTIONS};
+    let mut image = info();
+    image.functions = (0..MAX_ANALYSIS_FUNCTIONS + 2)
+        .map(|i| FunctionInfo {
+            address: 0x1000 + i as u64,
+            name: format!("f{i}"),
+        })
+        .collect();
+    let scope = Scope::changed(
+        &Definitions::default(),
+        &Change::Clear(span(0x2000, 0x2004)),
+        &[],
+    )
+    .unwrap();
+    let report = CallAnalysis {
+        addresses: Some(Box::new(AddressAnalysis {
+            references: image
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, f)| AddressReference {
+                    function: f.address,
+                    address: f.address,
+                    target: if i <= MAX_ANALYSIS_FUNCTIONS {
+                        0x2003
+                    } else {
+                        0x2004
+                    },
+                    provenance: Default::default(),
+                })
+                .collect(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let impact = scope.impact(
+        &image,
+        &image.functions,
+        std::iter::empty(),
+        std::iter::empty(),
+        Some(&report),
+    );
+    let seeds = impact.seeds(&image.functions, &Definitions::default());
+    assert_eq!(seeds.len(), MAX_ANALYSIS_FUNCTIONS);
+    assert!(impact.graphs.is_empty());
+    let last = image.functions[MAX_ANALYSIS_FUNCTIONS].address;
+    assert!(!seeds.contains(&last) && impact.affects(last));
+    assert!(!impact.affects(last + 1));
+}
+
+#[test]
 fn invalid_selections_and_mismatched_worker_streams_never_define_partial_code() {
     let mut image = info();
     assert!(Span::new(u64::MAX, 1).is_err());
