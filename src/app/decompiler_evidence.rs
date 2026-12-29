@@ -78,7 +78,10 @@ impl DesktopApp {
             Some(Action::Scan) if self.can_request_tables() => {
                 self.request(Request::ClassTables, &context)
             }
-            Some(Action::Select(index)) => self.decompiler_evidence.selected = Some(index),
+            Some(Action::Select(index)) => {
+                self.decompiler_evidence.classes = true;
+                self.decompiler_evidence.selected = Some(index);
+            }
             Some(Action::Tables) => self.decompiler_evidence.selected = None,
             Some(Action::Method(target)) if self.function_names(target).is_some() => {
                 self.navigate(target, true, &context)
@@ -162,6 +165,21 @@ impl DesktopApp {
                         }
                         if let Some(call) = call {
                             if let Some(hint) = call.inferred {
+                                if let Some(slot) = hint.pointer_slot
+                                    && let Some(report) =
+                                        self.decompiler_evidence.report(self.generation)
+                                    && let Some((table, index)) =
+                                        report.table_slot(width, slot, hint.target)
+                                    && ui
+                                        .small_button(format!("Slot {index}"))
+                                        .on_hover_text(format!(
+                                            "Inspect {} · candidate table slot at {slot:#x}",
+                                            report.tables[table].name
+                                        ))
+                                        .clicked()
+                                {
+                                    action = Some(Action::Select(table));
+                                }
                                 let label = hint.label(self.reference_name(hint.target));
                                 if ui
                                     .add(egui::Button::new(label).truncate())
@@ -209,8 +227,17 @@ impl DesktopApp {
                                 fact.offset / fact.bytes
                             ),
                         };
-                        let label =
-                            format!("{} · {detail} · {} B", crop(&local.name, 48), fact.bytes);
+                        let size = match fact.kind {
+                            StackAddress => format!("{} B storage", fact.bytes),
+                            StackUse | StackDefinition if fact.bytes < local.identity.size => {
+                                format!("first {} of {} B", fact.bytes, local.identity.size)
+                            }
+                            _ => format!("{} B", fact.bytes),
+                        };
+                        let label = format!(
+                            "{} · {detail} · {size}",
+                            crate::annotation_display::preview(&local.name, 48),
+                        );
                         if ui
                             .add(egui::Button::new(&label).truncate())
                             .on_hover_text(format!(
@@ -319,8 +346,11 @@ impl DesktopApp {
                         if let Some(name) = self.reference_name(target) {
                             if ui
                                 .add(
-                                    egui::Button::new(format!("{target:#x}  {}", crop(name, 96)))
-                                        .truncate(),
+                                    egui::Button::new(format!(
+                                        "{target:#x}  {}",
+                                        crate::annotation_display::preview(name, 96)
+                                    ))
+                                    .truncate(),
                                 )
                                 .on_hover_text(crop(name, MAX_HOVER_NAME))
                                 .clicked()

@@ -334,6 +334,43 @@ mod tests {
         values: Vec<u8>,
     }
 
+    #[test]
+    fn class_table_replies_fit_preflight_and_have_one_shared_slot_limit() {
+        use crate::class_tables::{
+            ClassReport, MAX_CLASS_NAME, MAX_METHODS, MAX_TABLES, TableAbi, VirtualTable,
+        };
+        let mut report = ClassReport::empty(TableAbi::Msvc);
+        for i in 0..MAX_TABLES {
+            report.tables.push(VirtualTable {
+                address: 0x3000 + i as u64 * 256,
+                rtti: 0x30000 + i as u64 * 32,
+                subobject_offset: 0,
+                name: format!("C{i:0width$}", width = MAX_CLASS_NAME - 1),
+                base_table: (i > 0).then_some(0),
+                end: (i + 1) * MAX_METHODS / MAX_TABLES,
+            });
+        }
+        report.methods = vec![0x1000; MAX_METHODS];
+        let reply = WorkerResponse {
+            id: 2,
+            response: Response::ClassTables {
+                report: report.clone(),
+            },
+        };
+        let line = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(check_reply(&line).unwrap().kind, "class_tables");
+        serde_json::from_slice::<WorkerResponse>(&line).unwrap();
+        let reject = |edit: fn(&mut ClassReport)| {
+            let mut value = report.clone();
+            edit(&mut value);
+            let encoded = serde_json::to_vec(&value).unwrap();
+            assert!(serde_json::from_slice::<ClassReport>(&encoded).is_err());
+        };
+        reject(|r| r.methods.push(0x1001));
+        reject(|r| r.tables.push(r.tables[0].clone()));
+        reject(|r| r.tables[0].name.push('a'));
+    }
+
     /// The largest legal managed replies pass the shape preflight; one
     /// element past a job list fails while decoding.
     #[test]

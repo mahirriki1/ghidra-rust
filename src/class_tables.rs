@@ -79,6 +79,26 @@ impl ClassReport {
         self.methods.get(start..self.tables.get(index)?.end)
     }
 
+    /// Match a read-only indirect load to a scanned table only when its
+    /// exact source slot *and* its destination agree. A method can appear
+    /// in unrelated tables or in a plain callback array.
+    pub(crate) fn table_slot(
+        &self,
+        width: u64,
+        address: u64,
+        target: u64,
+    ) -> Option<(usize, usize)> {
+        if !matches!(width, 4 | 8) || !address.is_multiple_of(width) {
+            return None;
+        }
+        let index = self
+            .tables
+            .partition_point(|t| t.address <= address)
+            .checked_sub(1)?;
+        let slot = usize::try_from((address - self.tables[index].address) / width).ok()?;
+        (self.slots(index)?.get(slot) == Some(&target)).then_some((index, slot))
+    }
+
     /// The desktop can validate shape and provenance boundaries, not reparse
     /// the locator or a relocation. Only the worker consults image bytes.
     pub(crate) fn validate(&self, info: &BinaryInfo) -> Result<(), String> {

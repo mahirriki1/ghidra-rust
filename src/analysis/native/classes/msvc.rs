@@ -257,6 +257,17 @@ mod tests {
         assert_eq!(report.tables[0].address, 0x1008);
         assert_eq!(report.tables[0].name, "sample::Meter");
         assert_eq!(report.slots(0).unwrap(), [0x2000, 0x2001]);
+        assert_eq!(report.table_slot(8, 0x1010, 0x2001), Some((0, 1)));
+        for (address, method) in [
+            (0x1000, 0x2000), // metadata prefix
+            (0x1009, 0x2000), // unaligned load
+            (0x1010, 0x2000), // stale target
+            (0x1018, 0x2001), // past the last slot
+            (0x1020, 0x2000), // unrelated array with the same target
+            (u64::MAX, 0x2000),
+        ] {
+            assert_eq!(report.table_slot(8, address, method), None);
+        }
         for offset in [
             0, 9, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x60, 0x68, 0x70, 0x80, 0x8c, 0x98, 0xc8,
             0xd0,
