@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    analysis::tests::raw_x86,
+    analysis::tests::{raw_aarch64, raw_x86},
     semantic::{AccessKind, SemanticInfo},
 };
 
@@ -14,6 +14,72 @@ fn decompile(code: &[u8]) -> (String, SemanticInfo) {
         .validate(&text, 0x1000, &program.info.sections)
         .unwrap();
     (text, semantics)
+}
+
+#[test]
+fn aarch64_constant_blr_requires_a_known_aligned_nonfallthrough_destination() {
+    let candidate = |destination: u32| {
+        let bytes = [
+            0xd2800008 | (destination << 5), // movz x8, #destination
+            0xd63f0100,                      // blr x8
+            0xd65f03c0,                      // ret
+            0xd503201f,                      // nop
+            0xd65f03c0,                      // leaf: ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let mut program = raw_aarch64(bytes);
+        program.info.functions = [0x1000, 0x1008, 0x1010]
+            .map(|address| FunctionInfo {
+                address,
+                name: format!("f{address:x}"),
+            })
+            .into();
+        let graph = program.graph(0x1000).unwrap();
+        let listing = program
+            .listing(&[0x1000], ListingLimits::default())
+            .unwrap();
+        assert_eq!(graph.calls, listing[0].view.as_ref().unwrap().calls);
+        let call = graph.call_at(0x1004).unwrap();
+        assert_eq!(call.target, None);
+        call.navigation_target()
+    };
+    assert_eq!(candidate(0x1010), Some(0x1010));
+    for ambiguous in [0x1011, 0x1008, 0x100c, 0x1020] {
+        assert_eq!(candidate(ambiguous), None);
+    }
+}
+
+#[test]
+fn aarch64_byte_and_word_loads_retain_their_exact_instruction_addresses() {
+    let bytes = [
+        0x39400009, // ldrb w9,[x0]
+        0xb9400408, // ldr w8,[x0,#4]
+        0x0b090100, // add w0,w8,w9
+        0xd65f03c0, // ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let mut p = raw_aarch64(bytes);
+    p.program.set_function_name(0x1000, "read_pair").unwrap();
+    let (text, mappings, code) =
+        crate::decompile::render(&mut p.program, 0x1000, &p.info.sections).unwrap();
+    crate::selection::validate_mappings(&text, &mappings, &p.info.sections).unwrap();
+    code.validate_in_image(&text, 0x1000, &p.info.sections, Some(&p.info.architecture))
+        .unwrap();
+    let reads: Vec<_> = code
+        .recovery
+        .iter()
+        .filter(|f| f.kind == AccessKind::FieldRead)
+        .map(|f| (f.offset, f.bytes, f.pc))
+        .collect();
+    assert_eq!(
+        reads,
+        [(0, 1, 0x1000), (4, 4, 0x1004)],
+        "{text}\n{code:#x?}"
+    );
 }
 
 #[test]
@@ -74,6 +140,44 @@ fn read_only_calls_need_a_full_immutable_aligned_nonimport_slot() {
     p.pe_imports.clear();
     p.info.functions.clear();
     assert_eq!(p.graph(0x1000).unwrap().calls[0].navigation_target(), None);
+}
+
+#[test]
+fn a_spilled_callback_must_survive_every_intervening_memory_write() {
+    let test = |middle: &[u8]| {
+        let mut bytes = vec![
+            0x48, 0x83, 0xec, 0x28, // sub rsp,40
+            0xb8, 0x40, 0x10, 0, 0, // mov eax,1040h
+            0x48, 0x89, 0x44, 0x24, 0x18, // mov [rsp+24],rax
+            0x31, 0xc0, // xor eax,eax
+        ];
+        bytes.extend_from_slice(middle);
+        bytes.extend([
+            0x48, 0x8b, 0x54, 0x24, 0x18, // mov rdx,[rsp+24]
+            0xff, 0xd2, // call rdx
+            0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ]);
+        bytes.resize(0x40, 0x90);
+        bytes.push(0xc3);
+        let mut p = raw_x86(bytes);
+        p.info.functions = vec![FunctionInfo {
+            name: "callback".into(),
+            address: 0x1040,
+        }];
+        p.graph(0x1000)
+            .unwrap()
+            .calls
+            .last()
+            .unwrap()
+            .navigation_target()
+    };
+    assert_eq!(test(&[]), Some(0x1040));
+    assert_eq!(test(&[0x48, 0x89, 0x4c, 0x24, 0x10]), Some(0x1040)); // adjacent spill
+    assert_eq!(test(&[0x88, 0x4c, 0x24, 0x1f]), None); // high byte overwritten
+    assert_eq!(test(&[0x89, 0x4c, 0x24, 0x17]), None); // unaligned overlap
+    assert_eq!(test(&[0x89, 0x0f]), None); // unknown pointer
+    assert_eq!(test(&[0xff, 0xd1]), None); // another call
+    assert_eq!(test(&[0x48, 0x89, 0xcc]), None); // replace SP
 }
 
 #[test]
@@ -182,6 +286,23 @@ fn indexed_uniform_and_conflicting_loads_do_not_become_fields() {
 }
 
 #[test]
+fn an_indexed_access_vetoes_a_mixed_width_header_only_on_its_own_base() {
+    // The same first two instructions as mixed_member_loads, followed
+    // by a dynamically indexed dword. The last instruction can refer to
+    // the same buffer (RDI) or an independent array (RDX).
+    let fields = |sib| {
+        let (_, code) = decompile(&[0x0f, 0xb6, 7, 3, 0x47, 4, 3, 4, sib, 0xc3]);
+        code.recovery
+            .into_iter()
+            .filter(|f| f.kind.field())
+            .map(|f| (f.offset, f.bytes))
+            .collect::<Vec<_>>()
+    };
+    assert!(fields(0xb7).is_empty()); // [rdi+rsi*4]
+    assert_eq!(fields(0xb2), [(0, 1), (4, 4)]); // [rdx+rsi*4]
+}
+
+#[test]
 fn slot_call_shape_does_not_resolve_an_unknown_object() {
     // mov rax,[rdi]; call [rax+8]; ret
     let code = [0x48, 0x8b, 7, 0xff, 0x50, 8, 0xc3];
@@ -229,7 +350,21 @@ fn two_address_taken_stack_locals_keep_distinct_storage_and_verified_print_marks
         }
         let local = &semantics.locals[fact.local];
         offsets.insert(local.identity.offset as i64);
-        assert_eq!(fact.bytes, 4);
+        assert_eq!(fact.bytes, local.identity.size);
+        let definition_pc = match local.identity.offset as i64 {
+            -12 => 0x1004,
+            -16 => 0x1008,
+            offset => panic!("unexpected stack base {offset}"),
+        };
+        assert!(
+            semantics.recovery.iter().any(|def| {
+                def.local == fact.local
+                    && def.kind == AccessKind::StackDefinition
+                    && def.bytes == 4
+                    && def.pc == definition_pc
+            }),
+            "{text}\n{semantics:#?}"
+        );
         let mut uses = semantics.tokens.iter().filter(|t| {
             t.kind
                 == crate::semantic::TokenKind::Local {

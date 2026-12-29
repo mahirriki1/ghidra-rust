@@ -4210,7 +4210,7 @@ pub(crate) mod tests {
         assert!(!segments.contains(b"__TEXT", 0x100001000, 8));
     }
 
-    fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
         let mut image = elf_fixture();
         image[18..20].copy_from_slice(&183u16.to_le_bytes());
         let (mut info, target) = metadata_with_target(Path::new("synthetic"), &image).unwrap();
