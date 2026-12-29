@@ -79,8 +79,10 @@ buffers, background threads, the active worker, optional debug-info worker
 and coverage worker consume additional memory. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
-Wait for a file operation, project restoration or coverage verification to
-finish before switching programs. End a live debug session before switching
+Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
+waits for its startup reply before allowing another file operation and
+discards the late result. Wait for a file operation, project restoration
+or coverage verification to finish before switching programs. End a live debug session before switching
 away from its program. Updates require a single program.
 
 `Ctrl+S` saves the active project. `Ctrl+W` closes the active program. On

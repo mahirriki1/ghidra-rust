@@ -239,6 +239,29 @@ fn quitting_reviews_each_dirty_program_and_cancel_keeps_every_edit() {
 }
 
 #[test]
+fn disconnected_worker_start_returns_to_the_edited_tab() {
+    let ctx = egui::Context::default();
+    let mut app = program("first.exe", "unedited by late callback");
+    app.workspace.fallback = Some(0);
+    app.exchange(Parked::new(1, DesktopApp::empty(None)), false, &ctx);
+    app.opening = Some(Opening {
+        path: "second.exe".into(),
+        preserve: false,
+        follow: None,
+        revision: app.revision,
+        follow_origin: app.request_origin(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(1);
+    app.file_job = Some(receiver);
+    drop(sender);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.program_label(), "first.exe");
+    assert_eq!(app.status, "File operation stopped unexpectedly");
+    assert!(app.dirty() && app.program_switchable().is_ok());
+    assert!(!app.multiple_programs());
+}
+
+#[test]
 fn close_prompts_only_for_active_edits_and_open_failure_falls_back() {
     let ctx = egui::Context::default();
     let mut app = program("first", "keep");

@@ -227,6 +227,63 @@ fn enter_does_not_activate_a_different_row_when_context_changes() {
 }
 
 #[test]
+fn cancel_menu_stops_worker_start_but_yields_to_dialogs_and_unrelated_file_jobs() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    app.file_job = Some(receiver);
+    assert!(app.action_available(Action::Cancel).is_err());
+    app.opening = Some(Opening {
+        path: "fixture".into(),
+        preserve: true,
+        follow: Some(Request::Graph { address: 0x1000 }.into()),
+        revision: app.revision,
+        follow_origin: app.request_origin(),
+    });
+    app.help_dialog = Some(crate::help::HelpDialog::Shortcuts);
+    assert!(app.action_available(Action::Cancel).is_err());
+    app.help_dialog = None;
+    app.commands
+        .bindings
+        .set(Action::Cancel, Some(Chord::plain(Key::F8)))
+        .unwrap();
+    frame(&mut app, &ctx, tap(Key::F8, Modifiers::NONE));
+    assert!(app.opening.is_some());
+    assert!(app.action_available(Action::Cancel).is_ok());
+    app.run_action(Action::Cancel, &ctx);
+    assert!(app.opening.is_none() && app.file_job.is_some());
+    assert!(app.action_available(Action::Open).is_err());
+    assert!(
+        sender
+            .send(FileEvent::WorkerStarted {
+                epoch: app.worker_epoch,
+                result: Err("late error".into())
+            })
+            .is_ok()
+    );
+    app.poll_files(&ctx);
+    assert_eq!(app.status, "Analysis cancelled");
+    assert!(app.client.is_none() && app.file_job.is_none());
+    assert!(app.action_available(Action::Open).is_ok());
+}
+
+#[test]
+fn save_and_continue_returns_to_the_prompt_when_save_cannot_start() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    app.revision += 1;
+    assert!(app.binary_protection.is_none());
+    app.request_intent(Intent::Close, &ctx);
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, "Save and continue");
+    assert!(app.dirty() && matches!(app.intent, Some(Intent::Close)));
+    assert!(app.after_save.is_none() && app.file_job.is_none());
+    click(&mut app, &ctx, "Cancel");
+    assert!(app.dirty() && app.program_switchable().is_ok());
+}
+
+#[test]
 fn palette_does_not_open_in_fields_or_file_jobs_or_invoke_disabled_items() {
     let mut app = DesktopApp::empty(None);
     let ctx = egui::Context::default();

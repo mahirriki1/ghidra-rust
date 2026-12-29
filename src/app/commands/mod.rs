@@ -144,9 +144,13 @@ impl DesktopApp {
     /// palette has been open while a background operation completes.
     fn action_available(&self, action: Action) -> Result<(), String> {
         use Action::*;
-        if self.navigation_commands_blocked()
-            && !(action == Cancel && self.opening.is_some() && self.file_job.is_none())
-        {
+        // Canceling a worker start does not start a second file job. Keep
+        // the original receiver until its response can be dropped. Keyboard
+        // dispatch still yields to every file operation, including that one.
+        if action == Cancel && self.opening.is_some() && !self.command_dialog_active() {
+            return Ok(());
+        }
+        if self.navigation_commands_blocked() {
             return Err("Finish the current operation first".into());
         }
         if self.info.is_none()

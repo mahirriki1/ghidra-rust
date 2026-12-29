@@ -1753,6 +1753,15 @@ impl DesktopApp {
                 });
             FileEvent::WorkerStarted { epoch, result }
         });
+        if self.file_job.is_none() {
+            // The file thread could not start. No event will clear Opening.
+            self.abort_worker_start();
+        }
+    }
+
+    fn abort_worker_start(&mut self) {
+        self.debug_retry_failed();
+        self.stop_worker();
     }
 
     fn debug_info_supported(&self) -> bool {
@@ -3317,7 +3326,11 @@ impl DesktopApp {
         // Stopping the worker also cancels a memory search and abandons a
         // starting replacement worker with its recovery.
         self.end_memory_search(SearchState::Canceled);
-        self.stop_worker();
+        if self.opening.is_some() {
+            self.abort_worker_start();
+        } else {
+            self.stop_worker();
+        }
         self.analysis_plan = None;
         self.status = "Analysis cancelled".into();
     }
@@ -5428,6 +5441,9 @@ impl DesktopApp {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.file_job = None;
+                if self.opening.is_some() && self.pending.is_none() {
+                    self.abort_worker_start();
+                }
                 self.intent = self.after_save.take();
                 self.status = "File operation stopped unexpectedly".into();
                 return;
@@ -5460,7 +5476,7 @@ impl DesktopApp {
                         self.install_pending(pending);
                     }
                     Err(error) => {
-                        self.stop_worker();
+                        self.abort_worker_start();
                         self.status = error;
                     }
                 }
@@ -5716,6 +5732,9 @@ impl DesktopApp {
             Some(0) => {
                 self.after_save = self.intent.take();
                 self.save_project(false, context);
+                if self.file_job.is_none() {
+                    self.intent = self.after_save.take();
+                }
             }
             Some(1) => {
                 if let Some(intent) = self.intent.take() {
