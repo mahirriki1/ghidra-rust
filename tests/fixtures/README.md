@@ -113,7 +113,16 @@ copied types and their source hashes should remain. Run `cargo test
 exercise damaged companions and stale requests.
 [Import workflow and limits](../../docs/type-imports.md)
 
-For a repeatable desktop check, build with `cargo build --locked --features
+For a repeatable native desktop check, set `GHIDRA_RUST_TEST_RECORDS`
+and `GHIDRA_RUST_TEST_RECORDS_PDB` to the original MSVC DLL and its
+matching PDB. The test checks the saved source history and input hashes,
+then removes the temporary project and screenshot.
+
+```sh
+cargo test --locked --features capture --test headless type_import::desktop_imports_selected_pdb -- --ignored --nocapture
+```
+
+To retain the screenshot, build with `cargo build --locked --features
 capture`. Run the application with the original MSVC DLL as its argument
 and these variables set to absolute paths in a disposable directory.
 

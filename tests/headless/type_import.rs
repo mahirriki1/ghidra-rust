@@ -1,5 +1,6 @@
 //! Carry a real recovered local from a header through a second project's
-//! library import and into the worker's type replay.
+//! library import and into the worker's type replay. Check both header
+//! and local PDB imports with the native desktop when explicitly enabled.
 use super::*;
 use ghidra_rust::{
     semantic::LocalStorage,
@@ -158,29 +159,75 @@ fn imported_alias_reaches_pseudocode_and_survives_a_worker_checkpoint() {
 fn desktop_reopens_imported_types_during_navigation_and_worker_restart() {
     let f = fixture().expect("compile the sample fixture before running the desktop check");
     let path = imported_project(&f);
+    let scratch = tempfile::tempdir_in(f._directory.path()).unwrap();
+    let saved = capture_project(
+        scratch.path(),
+        &path,
+        "GHIDRA_RUST_CAPTURE_CACHE_CHECK",
+        format!("{:x},{:x}", f.a, f.b),
+    );
+    check_resaved(&f, &saved);
+}
+
+#[cfg(feature = "capture")]
+#[test]
+#[ignore = "requires a native OpenGL desktop and the matching MSVC debug record fixtures"]
+fn desktop_imports_selected_pdb_types_and_reopens_without_debug_names() {
+    let fixture = |key| std::path::absolute(std::env::var_os(key).expect(key)).unwrap();
+    let image = fixture("GHIDRA_RUST_TEST_RECORDS");
+    let pdb = fixture("GHIDRA_RUST_TEST_RECORDS_PDB");
+    let original = fingerprint(&image).unwrap();
+    let digest = fingerprint(&pdb).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let saved = capture_project(
+        scratch.path(),
+        &image,
+        "GHIDRA_RUST_CAPTURE_PDB_CHECK",
+        &pdb,
+    );
+    let checkpoint = ProjectData::load(&saved).unwrap();
+    assert!(checkpoint.binary.is_some());
+    assert_eq!(checkpoint.data.info.sha256, original);
+    let source = checkpoint.data.debug_source.as_ref().unwrap();
+    assert!(source.pdb_age.is_some());
+    assert_eq!(source.sha256, digest);
+    let types = &checkpoint.data.types;
+    let packet = types.store().find(ROOT, "Packet").unwrap();
+    let origin = &types.provenance(packet.id).unwrap().sources[0];
+    assert_eq!(origin.kind, SourceKind::Pdb);
+    assert_eq!(origin.sha256, digest);
+    assert_eq!(fingerprint(&image).unwrap(), original);
+    assert_eq!(fingerprint(&pdb).unwrap(), digest);
+}
+
+#[cfg(feature = "capture")]
+fn capture_project(
+    scratch: &Path,
+    input: &Path,
+    option: &str,
+    value: impl AsRef<std::ffi::OsStr>,
+) -> PathBuf {
     // The native capture harness exits from the render callback. Isolate its
     // private extracted images and screenshot for cleanup by the test parent.
-    let scratch = tempfile::tempdir_in(f._directory.path()).unwrap();
-    let saved = scratch.path().join("desktop.grproj");
-    let frame = scratch.path().join("desktop.ppm");
+    let saved = scratch.join("desktop.grproj");
+    let frame = scratch.join("desktop.ppm");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ghidra-rust"))
-        .arg(path)
-        .env("TEMP", scratch.path())
-        .env("TMP", scratch.path())
-        .env("TMPDIR", scratch.path())
+        .arg(input)
+        .env("TEMP", scratch)
+        .env("TMP", scratch)
+        .env("TMPDIR", scratch)
         .env("GHIDRA_RUST_CAPTURE_TO", &frame)
         .env("GHIDRA_RUST_CAPTURE_DELAY", "0.25")
         .env("GHIDRA_RUST_CAPTURE_SIZE", "1000x640")
-        .env(
-            "GHIDRA_RUST_CAPTURE_CACHE_CHECK",
-            format!("{:x},{:x}", f.a, f.b),
-        )
         .env("GHIDRA_RUST_CAPTURE_PROJECT", &saved)
         .env_remove("GHIDRA_RUST_CAPTURE_GOTO")
         .env_remove("GHIDRA_RUST_CAPTURE_PDB_CHECK")
+        .env_remove("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
+        .env_remove("GHIDRA_RUST_CAPTURE_TAB")
         .env_remove("GHIDRA_RUST_CAPTURE_SELECT")
         .env_remove("GHIDRA_RUST_CAPTURE_ANALYZE")
         .env_remove("GHIDRA_RUST_CAPTURE_UPDATES")
+        .env(option, value)
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
@@ -198,5 +245,5 @@ fn desktop_reopens_imported_types_during_navigation_and_worker_restart() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(frame.metadata().unwrap().len() > 1024);
-    check_resaved(&f, &saved);
+    saved
 }
