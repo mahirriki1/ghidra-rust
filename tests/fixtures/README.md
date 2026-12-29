@@ -189,7 +189,12 @@ image. Both use the same function entry and local type IDs. The projects
 differ in their imported type names and four-byte listing definitions.
 The tests switch tabs, undo, redo and save with keyboard events, then
 reopen both files and verify the source declarations, prototypes and notes.
-A second test generates cache-free snapshots for versions 1–8, opens each
+The same desktop also opens each of the seven nonempty subsets of listing,
+prototypes and type sources, in embedded and external projects. Every
+combination goes through a real worker twice, with undo, redo, save and
+close on each pass. The check reads the SQLite keys after each save to
+catch both lost and unexpectedly added records.
+A separate test generates cache-free snapshots for versions 1–8, opens each
 with and without an embedded input, edits it through the desktop and
 checks the saved project. These generated inputs exercise legacy format
 shapes. They do not cover every historical producer or cache fingerprint.

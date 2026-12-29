@@ -39,62 +39,75 @@ impl Choice {
     }
 
     fn prepare(&self, seed: &Path, guard: &BinaryProtection) {
+        self.prepare_records(seed, guard, ALL);
+    }
+
+    fn prepare_records(&self, seed: &Path, guard: &BinaryProtection, mask: u8) {
         let mut data = ProjectData::load(seed).unwrap().data;
         data.info.source_identity = Some(guard.file_identity());
         guard.verify_sha256(&data.info.sha256).unwrap();
         let guard = guard.clone().bind_snapshot(&data.info).unwrap();
         let root = CategoryId::ROOT;
-        let abi = crate::project::type_abi(&data.info).unwrap();
-        let proposal = parse_headers(
-            &[Header {
-                name: "count.h".into(),
-                text: format!("typedef unsigned int {};", self.count),
-            }],
-            abi,
-            &data.types,
-            root,
-        )
-        .unwrap();
-        proposal
-            .preview(&data.types, abi, &proposal.all(root))
-            .unwrap()
-            .apply(&mut data)
-            .unwrap();
-        let id = data.types.store().find(root, self.count).unwrap().id;
-        let entry = data.info.entry + 48;
-        let count = SignatureType {
-            base: SignatureBase::Project(id),
-            pointer_depth: 0,
-        };
-        let mut signature = FunctionSignature {
-            function: entry,
-            engine: SIGNATURE_FINGERPRINT.into(),
-            abi: current_abi(&data.info).unwrap(),
-            convention: CallingConvention::Aapcs64,
-            type_context: String::new(),
-            return_type: count,
-            parameters: vec![SignatureParameter {
-                name: "limit".into(),
-                ty: count,
-            }],
-        };
-        signature.bind_types(&data.types).unwrap();
-        data.set_signature(entry, Some(signature)).unwrap();
-        // The two unreachable padding words immediately before fixture_sum.
-        let edit = data
-            .definitions
-            .prepare(
-                data.info.clone(),
-                data.types.clone(),
-                Change::Formatted(self.marker()),
-                &[],
-                data.view.iter(),
-                None,
+        if mask & TYPE_SOURCES != 0 {
+            let abi = crate::project::type_abi(&data.info).unwrap();
+            let proposal = parse_headers(
+                &[Header {
+                    name: "count.h".into(),
+                    text: format!("typedef unsigned int {};", self.count),
+                }],
+                abi,
+                &data.types,
+                root,
             )
             .unwrap();
-        data.definitions = edit.definitions;
-        data.types = edit.types;
-        data.info.functions = edit.functions;
+            proposal
+                .preview(&data.types, abi, &proposal.all(root))
+                .unwrap()
+                .apply(&mut data)
+                .unwrap();
+        }
+        let entry = data.info.entry + 48;
+        if mask & PROTOTYPES != 0 {
+            let count = SignatureType {
+                base: data
+                    .types
+                    .store()
+                    .find(root, self.count)
+                    .map_or(SignatureBase::U32, |t| SignatureBase::Project(t.id)),
+                pointer_depth: 0,
+            };
+            let mut signature = FunctionSignature {
+                function: entry,
+                engine: SIGNATURE_FINGERPRINT.into(),
+                abi: current_abi(&data.info).unwrap(),
+                convention: CallingConvention::Aapcs64,
+                type_context: String::new(),
+                return_type: count,
+                parameters: vec![SignatureParameter {
+                    name: "limit".into(),
+                    ty: count,
+                }],
+            };
+            signature.bind_types(&data.types).unwrap();
+            data.set_signature(entry, Some(signature)).unwrap();
+        }
+        if mask & LISTING != 0 {
+            // The two unreachable padding words immediately before fixture_sum.
+            let edit = data
+                .definitions
+                .prepare(
+                    data.info.clone(),
+                    data.types.clone(),
+                    Change::Formatted(self.marker()),
+                    &[],
+                    data.view.iter(),
+                    None,
+                )
+                .unwrap();
+            data.definitions = edit.definitions;
+            data.types = edit.types;
+            data.info.functions = edit.functions;
+        }
         data.selected_address = Some(entry);
         data.save(&self.path, &guard, self.embedded).unwrap();
     }
@@ -192,6 +205,150 @@ fn prepare_seed(binary: &Path, seed: &Path) {
         embed_binary: false,
     })
     .unwrap();
+}
+
+const LISTING: u8 = 1;
+const PROTOTYPES: u8 = 2;
+const TYPE_SOURCES: u8 = 4;
+const ALL: u8 = LISTING | PROTOTYPES | TYPE_SOURCES;
+
+fn check_record_set(path: &Path, mask: u8) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(project_version(&db), 9);
+    for (key, bit) in [
+        ("listing", LISTING),
+        ("prototypes", PROTOTYPES),
+        ("type_sources", TYPE_SOURCES),
+    ] {
+        let count: usize = db
+            .query_row(
+                "SELECT count(*) FROM project_data WHERE key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count,
+            usize::from(mask & bit != 0),
+            "{} {key}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn each_v9_subset_survives_worker_replay_keyboard_edits_close_and_reopen_in_both_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("source.elf");
+    let seed = dir.path().join("seed.grproj");
+    let (bytes, base) = crate::architecture::fixtures::elf(true);
+    fs::write(&binary, &bytes).unwrap();
+    let guard = BinaryProtection::open(&binary).unwrap();
+    prepare_seed(&binary, &seed);
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    // Use the same desktop across all 28 opens. Closing the final program
+    // must retire every record and every undo entry before the next open.
+    let mut app = DesktopApp::empty(None);
+    app.auto_decompile = false;
+    let entry = base + 48;
+    for mask in 1..=ALL {
+        for embedded in [false, true] {
+            let choice = Choice {
+                path: dir.path().join(format!("subset-{mask}-{embedded}.grproj")),
+                count: "Count",
+                address: base + 40,
+                embedded,
+            };
+            choice.prepare_records(&seed, &guard, mask);
+            check_record_set(&choice.path, mask);
+            for (previous, note) in [(None, "first"), (Some("first"), "second")] {
+                app.open_program(choice.path.clone(), true, &ctx);
+                if !embedded {
+                    app.file_dialogs
+                        .select_project_binary_for_test(binary.clone());
+                }
+                settle(&mut app, &ctx);
+                assert_eq!(
+                    app.project_path.as_ref(),
+                    Some(&choice.path),
+                    "{}",
+                    app.status
+                );
+                assert_eq!(app.project_binary.is_some(), embedded);
+                assert!(!app.can_undo_edit());
+                let session = app.session.as_ref().unwrap();
+                assert_eq!(
+                    session.annotations.get(&entry).map(|a| a.comment.as_str()),
+                    previous
+                );
+                let id = app
+                    .types
+                    .store()
+                    .find(CategoryId::ROOT, choice.count)
+                    .map(|t| t.id);
+                assert_eq!(id.is_some(), mask & TYPE_SOURCES != 0);
+                if let Some(id) = id {
+                    assert_eq!(app.types.provenance(id).unwrap().sources[0].name, "count.h");
+                }
+                assert_eq!(
+                    session.signatures.len(),
+                    usize::from(mask & PROTOTYPES != 0)
+                );
+                if let Some(signature) = session.signatures.first() {
+                    assert_eq!(signature.function, entry);
+                    assert_eq!(signature.convention, CallingConvention::Aapcs64);
+                    assert_eq!(
+                        signature.return_type.base,
+                        id.map_or(SignatureBase::U32, SignatureBase::Project)
+                    );
+                    signature.check_types(&app.types).unwrap();
+                }
+                assert_eq!(
+                    app.types.store().memory_at(choice.address).is_some(),
+                    mask & LISTING != 0
+                );
+                if mask & LISTING != 0 {
+                    assert_eq!(app.definitions.formats(), &[choice.marker()]);
+                } else {
+                    assert!(app.definitions.formats().is_empty());
+                }
+                app.edit_annotation(
+                    entry,
+                    Annotation {
+                        comment: note.into(),
+                        ..Default::default()
+                    },
+                );
+                frame(&mut app, &ctx, key(Key::Z));
+                assert_eq!(
+                    app.session
+                        .as_ref()
+                        .unwrap()
+                        .annotations
+                        .get(&entry)
+                        .map(|a| a.comment.as_str()),
+                    previous
+                );
+                frame(&mut app, &ctx, key(Key::Y));
+                frame(&mut app, &ctx, key(Key::S));
+                settle(&mut app, &ctx);
+                assert!(
+                    !app.dirty(),
+                    "mask {mask}, embedded {embedded}: {}",
+                    app.status
+                );
+                check_record_set(&choice.path, mask);
+                let saved = ProjectData::load(&choice.path).unwrap();
+                assert_eq!(saved.binary.is_some(), embedded);
+                assert_eq!(saved.data.session.annotations[&entry].comment, note);
+                frame(&mut app, &ctx, key(Key::W));
+                assert!(app.info.is_none(), "{}", app.status);
+            }
+        }
+    }
+    app.finish_program_workers();
+    assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
 
 #[test]
