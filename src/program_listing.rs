@@ -1906,6 +1906,7 @@ mod tests {
 mod evidence_tests {
     use super::*;
     use crate::call_analysis::CallIndex;
+    use crate::function_presentation::ListingIndex;
     use crate::listing_evidence::EvidenceKind;
     use crate::model::{BasicBlock, BinaryInfo, Instruction, StringEntry};
     use crate::session::{Annotation, Session};
