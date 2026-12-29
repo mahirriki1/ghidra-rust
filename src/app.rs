@@ -120,6 +120,7 @@ mod program_cursor;
 mod program_listing;
 mod project_restore;
 mod type_manager;
+mod workspace;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -861,6 +862,7 @@ struct SignatureChange {
 }
 
 pub struct DesktopApp {
+    workspace: workspace::Workspace,
     commands: commands::Commands,
     preferences: preferences::Preferences,
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1100,6 +1102,7 @@ impl DesktopApp {
 
     fn empty(initial_path: Option<PathBuf>) -> Self {
         Self {
+            workspace: Default::default(),
             commands: Default::default(),
             preferences: Default::default(),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1337,17 +1340,19 @@ impl DesktopApp {
                     self.start_open(path, false, None, context);
                 }
             }
-            Intent::Close => self.clear_binary(),
-            Intent::Quit => {
-                self.quit_confirmed = true;
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Intent::Close => self.close_program(context),
+            Intent::Quit => self.continue_quit(context),
             Intent::InstallUpdate => self.install_update(context),
             Intent::LoadAnnotations => self.load_annotations(context),
         }
     }
 
     fn install_update(&mut self, context: &egui::Context) {
+        if self.multiple_programs() {
+            self.status = "Close other programs before installing an update".into();
+            self.updater.open = true;
+            return;
+        }
         let Some(prepared) = self.updater.ready() else {
             return;
         };
@@ -4834,6 +4839,8 @@ impl DesktopApp {
         let result_revision = self.result_revision;
         let previous = (!save_as).then(|| self.project_path.clone()).flatten();
         let embedded = self.embed_binary;
+        let mut additional = self.other_tab_guards();
+        additional.path(self.session_path.as_ref());
         let sender = self.file_dialogs.sender();
         let initial_dir = self.dialog_directory();
         self.file_task(context, move || {
@@ -4850,7 +4857,10 @@ impl DesktopApp {
             let path = previous
                 .or_else(|| request_file(&sender, FileDialogKind::SaveProject, initial_dir));
             let result = path
-                .map(|path| data.save(&path, &protection, embedded).map(|_| path))
+                .map(|path| {
+                    data.save_with_guards(&path, &protection, embedded, &additional.resolve()?)
+                        .map(|_| path)
+                })
                 .transpose();
             FileEvent::ProjectSaved {
                 generation,
@@ -5339,8 +5349,9 @@ impl DesktopApp {
         let generation = self.generation;
         let revision = self.revision;
         let previous = self.session_path.clone();
-        let project_path = self.project_path.clone();
-        let info = self.info.clone();
+        let mut additional = self.other_tab_guards();
+        additional.path(self.project_path.as_ref());
+        additional.binary(None, self.info.as_ref());
         let sender = self.file_dialogs.sender();
         let initial_dir = self.dialog_directory();
         self.file_task(context, move || {
@@ -5348,15 +5359,8 @@ impl DesktopApp {
                 .or_else(|| request_file(&sender, FileDialogKind::SaveAnnotations, initial_dir));
             let result = path
                 .map(|path| {
-                    let project_guard = project_path
-                        .as_ref()
-                        .map(|p| BinaryProtection::open(p))
-                        .transpose()?;
-                    if let Some(info) = &info {
-                        crate::project::protect_binary_destination(&path, info)?;
-                    }
                     session
-                        .save_with_guards(&path, &protection, project_guard.as_slice())
+                        .save_with_guards(&path, &protection, &additional.resolve()?)
                         .map(|_| path)
                 })
                 .transpose();
@@ -5414,7 +5418,7 @@ impl DesktopApp {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.file_job = None;
-                self.after_save = None;
+                self.intent = self.after_save.take();
                 self.status = "File operation stopped unexpectedly".into();
                 return;
             }
@@ -5464,10 +5468,8 @@ impl DesktopApp {
                     self.set_debug_info(true, context);
                 }
             }
-            FileEvent::Chosen(Some(path)) => self.request_intent(Intent::OpenPath(path), context),
-            FileEvent::ProjectChosen(Some(path)) => {
-                self.request_intent(Intent::OpenProjectPath(path), context)
-            }
+            FileEvent::Chosen(Some(path)) => self.open_program(path, false, context),
+            FileEvent::ProjectChosen(Some(path)) => self.open_program(path, true, context),
             FileEvent::Chosen(None) | FileEvent::ProjectChosen(None) => {}
             FileEvent::ProjectLoaded {
                 generation,
@@ -5681,9 +5683,9 @@ impl DesktopApp {
             return;
         }
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
             ui.heading("Unsaved project changes");
-            ui.label("Save your project before continuing?");
+            ui.label(format!("Save {} before continuing?", self.program_label()));
             ui.horizontal(|ui| {
                 if ui.button("Save and continue").clicked() {
                     choice = Some(0);
@@ -5696,6 +5698,9 @@ impl DesktopApp {
                 }
             });
         });
+        if modal.should_close() {
+            choice = Some(2);
+        }
         match choice {
             Some(0) => {
                 self.after_save = self.intent.take();
@@ -5706,7 +5711,7 @@ impl DesktopApp {
                     self.execute_intent(intent, context);
                 }
             }
-            Some(2) => self.intent = None,
+            Some(2) => self.cancel_intent(),
             _ => {}
         }
     }
@@ -10393,7 +10398,7 @@ impl DesktopApp {
             })
             .filter(|_| !self.navigation_commands_blocked() && !self.updater.installing())
         {
-            self.request_intent(Intent::OpenPath(path), &context);
+            self.open_program(path, false, &context);
         }
         self.poll_files(&context);
         if !self.updater.installing() {
@@ -10403,6 +10408,8 @@ impl DesktopApp {
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.follow_debug_stop(&context);
         self.pump_text_search(&context);
+        self.settle_program_open(&context);
+        self.resume_program(&context);
         if let Some(installed) = self.updater.poll(&context) {
             self.status = "Update ready. Restarting…".into();
             self.restart.set(crate::updater::Restart {
@@ -10412,25 +10419,13 @@ impl DesktopApp {
             self.quit_confirmed = true;
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if (self.updater.installing() || self.type_manager.is_some())
-            && context.input(|input| input.viewport().close_requested())
-        {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if context.input(|input| input.viewport().close_requested())
-            && !self.updater.installing()
-            && self.type_manager.is_none()
-            && self.dirty()
-            && !self.quit_confirmed
-        {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.intent.is_none() {
-                self.request_intent(Intent::Quit, &context);
-            }
-        }
+        self.viewport_close(&context);
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(ui.style()))
-            .show(ui, |ui| self.toolbar(ui));
+            .show(ui, |ui| {
+                self.toolbar(ui);
+                self.program_tabs(ui);
+            });
         egui::Panel::bottom("status")
             .frame(theme::status_frame(ui.style()))
             .show(ui, |ui| self.status_bar(ui));

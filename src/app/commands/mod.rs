@@ -36,13 +36,15 @@ actions! {
     ConfigureKeys, "View", "Configure shortcuts…";
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
-    Open, "File", "Open binary…";
-    OpenProject, "File", "Open project…";
+    Open, "File", "Open binary…", Chord::ctrl(Key::O);
+    OpenProject, "File", "Open project…", Chord::ctrl(Key::O).shifted();
     Save, "File", "Save project…", Chord::ctrl(Key::S);
     SaveAs, "File", "Save project as…";
     ExportAnnotations, "File", "Export annotations (JSON)…";
     LoadAnnotations, "File", "Open annotations…";
-    Close, "File", "Close binary";
+    Close, "File", "Close binary", Chord::ctrl(Key::W);
+    NextProgram, "Navigation", "Next program", Chord::ctrl(Key::PageDown);
+    PreviousProgram, "Navigation", "Previous program", Chord::ctrl(Key::PageUp);
     Undo, "Edit", "Undo annotation", Chord::ctrl(Key::Z);
     Rename, "Edit", "Rename function / label / local…", Chord::plain(Key::L);
     ApplyType, "Edit", "Set data type…", Chord::plain(Key::T);
@@ -164,7 +166,12 @@ impl DesktopApp {
         }
         let enabled = match action {
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
-            Close => self.info.is_some(),
+            Open | OpenProject => return self.can_open_program(),
+            Close => return self.program_switchable(),
+            NextProgram | PreviousProgram => {
+                self.program_switchable()?;
+                self.multiple_programs()
+            }
             Undo => !self.undo.is_empty(),
             Rename | Comment => self.selected.is_some(),
             GoTo | Xrefs => true,
@@ -213,6 +220,7 @@ impl DesktopApp {
             ExportAnnotations => self.save_annotations(context),
             LoadAnnotations => self.request_intent(Intent::LoadAnnotations, context),
             Close => self.request_intent(Intent::Close, context),
+            NextProgram | PreviousProgram => self.cycle_program(action == NextProgram, context),
             Undo => self.undo(context),
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
@@ -356,6 +364,7 @@ impl DesktopApp {
             self.items(ui, &[GoTo, Back, Forward, Xrefs]);
             ui.separator();
             self.items(ui, &[PreviousFunction, NextFunction]);
+            self.items(ui, &[PreviousProgram, NextProgram]);
         });
         ui.menu_button("Search", |ui| self.items(ui, &[SearchMemory, SearchText]));
         ui.menu_button("View", |ui| {

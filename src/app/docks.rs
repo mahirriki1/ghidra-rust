@@ -141,6 +141,10 @@ impl Docks {
 
     pub fn restore(&mut self, layouts: &Layouts) {
         self.current = layouts.active;
+        self.reapply();
+    }
+
+    pub fn reapply(&mut self) {
         self.restore_sidebar = true;
         self.restore_tree = true;
         self.restore_code = true;

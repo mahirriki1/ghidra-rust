@@ -383,6 +383,21 @@ impl ProjectData {
         protection: &BinaryProtection,
         embed_binary: bool,
     ) -> Result<(), String> {
+        self.save_with_guards(
+            path,
+            protection,
+            embed_binary,
+            &crate::save_guards::Guards::default(),
+        )
+    }
+
+    pub(crate) fn save_with_guards(
+        &self,
+        path: &Path,
+        protection: &BinaryProtection,
+        embed_binary: bool,
+        guards: &crate::save_guards::Guards,
+    ) -> Result<(), String> {
         self.validate()?;
         if let Some(discovery) = &self.discovery {
             discovery.validate(&self.info)?;
@@ -449,6 +464,7 @@ impl ProjectData {
         let annotations = encode(&self.session, session::MAX_SESSION_BYTES as usize)?;
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
+        guards.check(&destination)?;
         let directory = destination
             .parent()
             .ok_or("Project path has no directory")?;
@@ -546,6 +562,7 @@ impl ProjectData {
             drop(file);
             session::safe_destination(&destination, protection)?;
             protect_binary_destination(&destination, &self.info)?;
+            guards.check(&destination)?;
             session::atomic_replace(&temporary, &destination)
                 .map_err(|e| format!("Cannot replace project: {e}"))?;
             if let Ok(file) = File::open(directory) {
@@ -973,9 +990,23 @@ pub(crate) fn protect_binary_destination(
     destination: &Path,
     info: &BinaryInfo,
 ) -> Result<(), String> {
-    protect_original_path(destination, Path::new(&info.path))?;
+    protect_source(
+        destination,
+        Path::new(&info.path),
+        info.file_len,
+        &info.sha256,
+    )
+}
+
+pub(crate) fn protect_source(
+    destination: &Path,
+    hint: &Path,
+    file_len: u64,
+    sha256: &str,
+) -> Result<(), String> {
+    protect_original_path(destination, hint)?;
     match fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == info.file_len => {
+        Ok(metadata) if metadata.is_file() && metadata.len() == file_len => {
             let file = session::open_regular_file(destination, MAX_BINARY as u64)?;
             let mut hash = Sha256::new();
             let mut bytes = [0u8; 64 * 1024];
@@ -994,7 +1025,7 @@ pub(crate) fn protect_binary_destination(
                 }
                 hash.update(&bytes[..length]);
             }
-            if count == info.file_len && format!("{:x}", hash.finalize()) == info.sha256 {
+            if count == file_len && format!("{:x}", hash.finalize()) == sha256 {
                 return Err(
                     "Cannot save a project over a file containing the original input binary".into(),
                 );

@@ -433,7 +433,7 @@ impl Session {
 
     /// Save annotations to a sidecar, rejecting the binary and its aliases.
     pub fn save(&self, path: &Path, protection: &BinaryProtection) -> Result<(), String> {
-        self.save_with_guards(path, protection, &[])
+        self.save_with_guards(path, protection, &crate::save_guards::Guards::default())
     }
 
     /// Extra protected files (such as the active project) are checked at both
@@ -442,7 +442,7 @@ impl Session {
         &self,
         path: &Path,
         protection: &BinaryProtection,
-        guards: &[BinaryProtection],
+        guards: &crate::save_guards::Guards,
     ) -> Result<(), String> {
         self.save_inner(path, protection, guards, || {})
     }
@@ -451,7 +451,7 @@ impl Session {
         &self,
         path: &Path,
         protection: &BinaryProtection,
-        guards: &[BinaryProtection],
+        guards: &crate::save_guards::Guards,
         before_publication: impl FnOnce(),
     ) -> Result<(), String> {
         self.validate()?;
@@ -465,9 +465,7 @@ impl Session {
         serde_json::to_writer_pretty(&mut output, self)
             .map_err(|error| format!("Cannot serialize session: {error}"))?;
         let path = safe_destination(path, protection)?;
-        for guard in guards {
-            safe_destination(&path, guard)?;
-        }
+        guards.check(&path)?;
         let directory = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -498,9 +496,7 @@ impl Session {
             // Recheck immediately before publication as well. We never open the
             // destination for writing, including when it names a symlink.
             safe_destination(&path, protection)?;
-            for guard in guards {
-                safe_destination(&path, guard)?;
-            }
+            guards.check(&path)?;
             atomic_replace(&temporary, &path)
                 .map_err(|error| format!("Cannot replace session: {error}"))?;
             // Some filesystems/platforms do not support syncing directories. The
@@ -1055,12 +1051,13 @@ mod tests {
         let protection = protect(&binary, &hash);
         let project_path = directory.path("active.grproj");
         fs::write(&project_path, b"existing project bytes").unwrap();
-        let project_guard = BinaryProtection::open(&project_path).unwrap();
+        let mut capture = crate::save_guards::Capture::default();
+        capture.path(Some(&project_path));
+        let guards = capture.resolve().unwrap();
         let destination = directory.path("annotations.json");
-        let result =
-            Session::new(hash).save_inner(&destination, &protection, &[project_guard], || {
-                fs::hard_link(&project_path, &destination).unwrap();
-            });
+        let result = Session::new(hash).save_inner(&destination, &protection, &guards, || {
+            fs::hard_link(&project_path, &destination).unwrap();
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&project_path).unwrap(), b"existing project bytes");
         assert_eq!(fs::read(&destination).unwrap(), b"existing project bytes");

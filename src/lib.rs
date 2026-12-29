@@ -52,6 +52,7 @@ mod pointer_discovery;
 pub mod program_listing;
 pub mod project;
 pub mod result_store;
+mod save_guards;
 pub mod search;
 mod search_jobs;
 pub mod search_text;

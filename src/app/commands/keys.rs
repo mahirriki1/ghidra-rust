@@ -73,8 +73,9 @@ impl Chord {
         // Never steal text editing, OS window commands, list navigation,
         // debugger controls, or the alternate redo bindings.
         match self.key {
-            Escape | Enter | Tab | Backspace | Delete | Insert | Copy | Cut | Paste | PageUp
-            | PageDown | Home | End => true,
+            Escape | Enter | Tab | Backspace | Delete | Insert | Copy | Cut | Paste | Home
+            | End => true,
+            PageUp | PageDown => !self.ctrl || self.alt || self.shift,
             ArrowUp | ArrowDown | ArrowLeft | ArrowRight => !self.ctrl && !self.alt,
             F5 | F6 | F9 | F10 | F11 if !self.ctrl && !self.alt => true,
             F4 | Space if self.alt => true,

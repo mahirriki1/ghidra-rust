@@ -35,8 +35,25 @@ pub fn save(
     compressed: bool,
     guards: &[BinaryProtection],
 ) -> Result<(), String> {
+    save_with_guards(
+        path,
+        trace,
+        compressed,
+        guards,
+        &crate::save_guards::Guards::default(),
+    )
+}
+
+pub(crate) fn save_with_guards(
+    path: &Path,
+    trace: &Trace,
+    compressed: bool,
+    guards: &[BinaryProtection],
+    other: &crate::save_guards::Guards,
+) -> Result<(), String> {
     trace.validate()?;
     let destination = new_destination(path, guards)?;
+    other.check(&destination)?;
     let parent = destination.parent().ok_or("Missing trace directory")?;
     let staging = private_directory(parent)?;
     let file = NamedTempFile::new_in(staging.path()).map_err(io_error)?;
@@ -48,6 +65,7 @@ pub fn save(
     if new_destination(path, guards)? != destination {
         return Err("Trace destination changed while saving".into());
     }
+    other.check(&destination)?;
     file.persist_noclobber(&destination)
         .map_err(|e| io_error(e.error))?;
     if let Ok(directory) = File::open(parent) {

@@ -116,7 +116,7 @@ impl Snapshot {
         Ok(Box::new(settings))
     }
 
-    fn save(mut self: Box<Self>, guards: &[BinaryProtection]) -> Job {
+    fn save(mut self: Box<Self>, guards: &crate::save_guards::Guards) -> Job {
         let Some(path) = &self.path else {
             return Ok(self);
         };
@@ -137,9 +137,7 @@ impl Snapshot {
             if read(&destination)? != self.previous {
                 return Err("Desktop preferences changed on disk. Restart before saving.".into());
             }
-            for guard in guards {
-                crate::session::safe_destination(&destination, guard)?;
-            }
+            guards.check(&destination)?;
             Ok(())
         };
         check()?;
@@ -252,9 +250,15 @@ impl DesktopApp {
             self.finish_preferences(Ok(settings), change);
             return;
         }
-        let guards: Vec<_> = self.binary_protection.iter().cloned().collect();
+        let mut guards = self.other_tab_guards();
+        guards.binary(self.binary_protection.as_ref(), self.info.as_ref());
+        guards.path(self.project_path.as_ref());
+        guards.path(self.session_path.as_ref());
         self.file_task(context, move || {
-            FileEvent::PreferencesSaved(settings.save(&guards), change)
+            FileEvent::PreferencesSaved(
+                guards.resolve().and_then(|guards| settings.save(&guards)),
+                change,
+            )
         });
     }
 }
@@ -270,17 +274,19 @@ mod tests {
         let path = dir.path().join("desktop.json");
         let mut next = Snapshot::load(path.clone()).unwrap();
         next.bindings.set(Action::Save, None).unwrap();
-        let first = next.save(&[]).unwrap();
+        let first = next.save(&Default::default()).unwrap();
         let reloaded = Snapshot::load(path.clone()).unwrap();
         assert_eq!(reloaded.bindings.get(Action::Save), None);
         let alias = dir.path().join("protected");
         fs::hard_link(&path, &alias).unwrap();
         let guard = BinaryProtection::open(&alias).unwrap();
-        assert!(reloaded.save(&[guard]).is_err());
+        let mut capture = crate::save_guards::Capture::default();
+        capture.binary(Some(&guard), None);
+        assert!(reloaded.save(&capture.resolve().unwrap()).is_err());
         let valid = fs::read(&path).unwrap();
         assert_eq!(Some(&valid), first.previous.as_ref());
         fs::write(&path, b"separate edit").unwrap();
-        assert!(first.save(&[]).is_err());
+        assert!(first.save(&Default::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"separate edit");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }

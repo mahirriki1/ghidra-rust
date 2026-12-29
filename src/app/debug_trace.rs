@@ -42,6 +42,7 @@ impl DesktopApp {
         let Some(action) = action else { return };
         let sender = self.file_dialogs.sender();
         let initial = self.dialog_directory();
+        let other = self.other_tab_guards();
         let source = self.binary_protection.clone();
         let project = self.project_path.clone();
         let annotations = self.session_path.clone();
@@ -76,7 +77,13 @@ impl DesktopApp {
                         for file in project.iter().chain(&annotations) {
                             guards.push(BinaryProtection::open(file)?);
                         }
-                        store::save(&path, &trace, compressed, &guards)?;
+                        store::save_with_guards(
+                            &path,
+                            &trace,
+                            compressed,
+                            &guards,
+                            &other.resolve()?,
+                        )?;
                         Ok(FileResult::Exported(path))
                     }
                 })
