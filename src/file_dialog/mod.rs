@@ -147,6 +147,15 @@ impl FileDialogs {
         self.active.is_some()
     }
 
+    /// Answer the desktop's real file job with the test's explicit selection.
+    /// A saved source hint must never skip the request.
+    #[cfg(all(test, any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    pub(crate) fn select_project_binary_for_test(&self, selected: PathBuf) {
+        let request = self.receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(request.kind, FileDialogKind::LocateProjectBinary);
+        request.result.send(Some(selected)).unwrap();
+    }
+
     pub fn show(&mut self, context: &egui::Context) {
         self.open_next();
         let mut choice = self.pump();

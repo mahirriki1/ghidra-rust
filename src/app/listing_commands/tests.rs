@@ -821,6 +821,12 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     );
     app.navigate(first, true, &context);
     settle(&mut app);
+    let external = dir.path().join("external.grproj");
+    app.project_path = Some(external.clone());
+    app.embed_binary = false;
+    app.save_project(false, &context);
+    settle(&mut app);
+    assert!(!app.dirty() && external.is_file(), "{}", app.status);
     app.project_path = Some(dir.path().join("edit.grproj"));
     app.embed_binary = true;
     app.save_project(false, &context);
@@ -828,6 +834,28 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     assert!(!app.dirty(), "{}", app.status);
     let path = app.project_path.clone().unwrap();
     let digest = app.definitions.digest().to_owned();
+    app.clear_binary();
+    // A same-length replacement with a different byte must fail before any
+    // saved listing, pointer or cache is adopted.
+    let other = dir.path().join("different-image");
+    let mut changed = original.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&other, changed).unwrap();
+    app.open_project(external.clone(), &context);
+    app.file_dialogs.select_project_binary_for_test(other);
+    wait_until_idle(&mut app);
+    assert!(app.info.is_none() && app.client.is_none() && app.definitions.is_empty());
+    assert!(app.manual_data.incoming(main).is_empty());
+    app.open_project(external, &context);
+    app.file_dialogs
+        .select_project_binary_for_test(binary.clone());
+    settle(&mut app);
+    assert!(!app.embed_binary && app.saved_references && app.saved_analysis);
+    assert_eq!(app.definitions.digest(), digest);
+    assert_eq!(app.pointer_destination(table + 8), Some(main + 16));
+    assert_eq!(app.manual_data.incoming(main).len(), 2);
+    assert_eq!(app.view().unwrap().address, first);
+    assert!(app.undo.is_empty() && app.redo.is_empty());
     app.clear_binary();
     app.open_project(path.clone(), &context);
     settle(&mut app);

@@ -145,6 +145,26 @@ impl DesktopApp {
             29 => {
                 assert!(!self.saved_analysis && !self.decompiled().is_empty());
                 assert_eq!(self.listing().len(), 4);
+                let (byte, pc) = self
+                    .semantic
+                    .mappings
+                    .iter()
+                    .find_map(|m| {
+                        m.addresses
+                            .iter()
+                            .find(|&&pc| self.listing().contains(pc))
+                            .map(|&pc| (m.start, pc))
+                    })
+                    .expect("manual function has a mapped instruction");
+                self.select_decompiled_byte(byte);
+                assert!(self.semantic.addresses.contains(&pc));
+                self.select_instruction(pc);
+                assert!(
+                    self.semantic
+                        .ranges
+                        .iter()
+                        .any(|range| range.contains(&byte))
+                );
                 self.open_listing_dialog(Target::function(first), Action::Body);
                 eprintln!("native listing check passed");
                 return true;
