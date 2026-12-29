@@ -81,6 +81,7 @@ fn open(path: &Path, source: Option<&Path>) -> (WorkerClient, BinaryInfo, Option
 
 fn project(info: BinaryInfo, debug: DebugSummary) -> ProjectData {
     ProjectData {
+        definitions: Default::default(),
         types: Default::default(),
         debug_source: debug.source,
         debug_state: debug.state,
