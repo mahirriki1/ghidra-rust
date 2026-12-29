@@ -327,6 +327,33 @@ fn slot_call_shape_does_not_resolve_an_unknown_object() {
 }
 
 #[test]
+fn an_overwritten_stack_initializer_is_not_the_defining_instruction() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x18, // sub rsp,24
+        0x89, 0x7c, 0x24, 0x08, // [rsp+8] = edi (overwritten)
+        0x89, 0x74, 0x24, 0x08, // [rsp+8] = esi
+        0x48, 0x8d, 0x7c, 0x24, 0x08, // rdi = &slot
+        0xe8, 0x1a, 0, 0, 0, // call 1030
+        0x03, 0x44, 0x24, 0x08, // add eax,[rsp+8]
+        0x48, 0x83, 0xc4, 0x18, 0xc3,
+    ];
+    code.resize(0x30, 0x90);
+    code.extend([0x8b, 7, 0xc3]);
+    let (text, info) = decompile(&code);
+    let slot = info
+        .recovery
+        .iter()
+        .find(|f| f.kind == AccessKind::StackAddress)
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(info.locals[slot.local].identity.offset as i64, -16);
+    assert!(
+        !info.recovery.iter().any(|f| f.local == slot.local
+            && f.kind == AccessKind::StackDefinition
+            && f.pc == 0x1004)
+    );
+}
+
+#[test]
 fn two_address_taken_stack_locals_keep_distinct_storage_and_verified_print_marks() {
     // Two initialized four-byte slots followed by a call consuming their addresses.
     let mut code = vec![
@@ -343,6 +370,11 @@ fn two_address_taken_stack_locals_keep_distinct_storage_and_verified_print_marks
     code.resize(0x30, 0x90);
     code.extend([0x8b, 7, 3, 6, 0xc3]);
     let (text, semantics) = decompile(&code);
+    let call = semantics
+        .tokens
+        .iter()
+        .position(|t| t.kind == crate::semantic::TokenKind::Call { target: 0x1030 })
+        .unwrap();
     let mut offsets = BTreeSet::new();
     for fact in &semantics.recovery {
         if fact.kind != AccessKind::StackAddress {
@@ -351,11 +383,12 @@ fn two_address_taken_stack_locals_keep_distinct_storage_and_verified_print_marks
         let local = &semantics.locals[fact.local];
         offsets.insert(local.identity.offset as i64);
         assert_eq!(fact.bytes, local.identity.size);
-        let definition_pc = match local.identity.offset as i64 {
-            -12 => 0x1004,
-            -16 => 0x1008,
+        let (argument, definition_pc, address_pc, use_pc) = match local.identity.offset as i64 {
+            -12 => (1, 0x1004, 0x100c, 0x101f),
+            -16 => (2, 0x1008, 0x1011, 0x101b),
             offset => panic!("unexpected stack base {offset}"),
         };
+        assert_eq!(fact.pc, address_pc);
         assert!(
             semantics.recovery.iter().any(|def| {
                 def.local == fact.local
@@ -365,16 +398,30 @@ fn two_address_taken_stack_locals_keep_distinct_storage_and_verified_print_marks
             }),
             "{text}\n{semantics:#?}"
         );
-        let mut uses = semantics.tokens.iter().filter(|t| {
-            t.kind
-                == crate::semantic::TokenKind::Local {
-                    local: Some(fact.local),
-                }
-        });
         assert!(
-            uses.any(|t| text[..t.start].ends_with('&')),
+            semantics.recovery.iter().any(|used| {
+                used.local == fact.local
+                    && used.kind == AccessKind::StackUse
+                    && used.bytes == 4
+                    && used.pc == use_pc
+            }),
             "{text}\n{semantics:#?}"
         );
+        let arg = &semantics.tokens[call + argument];
+        assert_eq!(
+            arg.kind,
+            crate::semantic::TokenKind::Local {
+                local: Some(fact.local)
+            }
+        );
+        assert_eq!(&text[arg.start..arg.end], local.name);
+        // Either an explicit address or an array decaying to its address.
+        if !text[..arg.start].ends_with('&') {
+            assert!(
+                text[..arg.start].contains(&format!("{} [", local.name)),
+                "{text}"
+            );
+        }
     }
     assert_eq!(
         offsets,

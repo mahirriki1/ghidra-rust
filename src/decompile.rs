@@ -5,6 +5,7 @@
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
+mod entry_stack;
 mod globals;
 mod integers;
 mod preserved;
@@ -137,6 +138,7 @@ impl Action for CaptureAction {
             self.inner.as_deref_mut().expect("Installed action"),
             &self.executable,
             &self.abi,
+            !self.probe,
         );
         let result = analysis.perform(data, architecture)?;
         engine.finish(0);
@@ -239,6 +241,7 @@ impl Action for CaptureAction {
                 architecture,
                 &capture.locals,
                 &capture.stack,
+                &analysis.entry_stores,
                 &capture.operations,
             );
         }

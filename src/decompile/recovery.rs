@@ -264,6 +264,7 @@ pub(super) fn recover(
     arch: &Architecture,
     locals: &Locals,
     stack: &Stack,
+    entry_stores: &super::entry_stack::EntryStores,
     operations: &BTreeMap<OpId, u64>,
 ) -> Vec<RecoveryFact> {
     if operations.len() > MAX_OPERATIONS || locals.variables.is_empty() {
@@ -329,6 +330,22 @@ pub(super) fn recover(
                 analysis.dispatch(op, pc, &mut facts);
             }
             _ => (),
+        }
+    }
+    // A pre-SSA STORE can supply a missing definition address, never a
+    // symbol or a print mark. The final pass must independently identify
+    // an exclusive address-taken local and a use of exactly that width.
+    for &local in &stack.exclusive {
+        let get = |kind| facts.first.get(&(local, 0, kind)).copied();
+        if let (Some(address), Some(used), None) =
+            (get(StackAddress), get(StackUse), get(StackDefinition))
+            && let Some(pc) = entry_stores.definition(
+                locals.variables[local].identity.offset,
+                used.bytes,
+                address.pc.min(used.pc),
+            )
+        {
+            facts.add(local, 0, StackDefinition, used.bytes, pc);
         }
     }
     facts.finish()
