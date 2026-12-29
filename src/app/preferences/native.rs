@@ -502,7 +502,6 @@ impl eframe::App for Run {
         input.dropped_files.clear();
         input.hovered_files.clear();
         input.focused = true;
-        input.modifiers = Modifiers::NONE;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
