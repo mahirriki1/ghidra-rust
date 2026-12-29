@@ -267,8 +267,9 @@ Compatible results survive worker restarts. Function renames, inventory changes,
 and signature edits can invalidate results. Local renames invalidate that
 function's pseudocode. Comments and decoded notes can reuse existing analysis.
 
-The session keeps up to 64 MiB of accounted result allocations and evicts
-inactive, unpinned entries first. If a pinned result prevents admission,
+The session keeps up to 64 MiB of accounted result allocations. It can
+evict entries once no view or job holds a reference. Pinning a decompiler
+tab retains only navigation state. If retained results prevent admission,
 the current view can still display uncached. Worker allocations, image copies,
 temporary preparation, and uncached results also contribute to memory use.
 
@@ -293,6 +294,20 @@ Each pass considers at most 128 calls, 64 preceding p-code operations per
 call and 64 instructions per helper. A shared budget limits call checks
 and helper instruction decodes to 256 per pass. The same checks apply
 when the worker repeats analysis for a custom local type.
+
+### AArch64 return buffers
+
+The ARM64 calling conventions can reserve `x8` for a return buffer.
+For a direct call without a known prototype, the worker can rule out
+that input when the callee overwrites it before reading it. A read of
+the incoming `w8` also counts. A branch or an unsupported effect
+before the overwrite leaves the engine's argument recovery unchanged.
+
+The worker examines up to 128 call sites and 16 instructions at each
+callee entry. It shares a budget of 256 call checks and instruction
+decodes across at most eight argument recovery passes per analysis.
+It leaves indirect calls, recursive calls to the same entry and locked
+signatures alone.
 
 ## Annotations and signatures
 
