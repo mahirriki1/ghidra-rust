@@ -220,7 +220,7 @@ fn check_record_set(path: &Path, mask: u8) {
         ("prototypes", PROTOTYPES),
         ("type_sources", TYPE_SOURCES),
     ] {
-        let count: usize = db
+        let count: i64 = db
             .query_row(
                 "SELECT count(*) FROM project_data WHERE key=?1",
                 [key],
@@ -229,7 +229,7 @@ fn check_record_set(path: &Path, mask: u8) {
             .unwrap();
         assert_eq!(
             count,
-            usize::from(mask & bit != 0),
+            i64::from(mask & bit != 0),
             "{} {key}",
             path.display()
         );
