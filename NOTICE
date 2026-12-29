@@ -72,6 +72,17 @@ https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-process
 https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-wndclassexw
 No Ghidra source or Java runtime is included.
 
+Function prototype behavior
+
+The Rust prototype editor, storage planner and worker installation use
+Ghidra 12.2 as a behavioral reference. The following classes were inspected
+in the official Base, SoftwareModeling and Decompiler source archives at
+the Ghidra 12.2 revision above (Apache License, Version 2.0).
+ApplyFunctionSignatureCmd, FunctionEditorModel, FunctionDefinitionDataType,
+VariableStorage, FunctionDB, HighFunctionDBUtil and
+FunctionSignatureDecompilerHover. The Rust code uses the pinned public
+engine APIs and the project's own type graph.
+
 Ghidra function-start patterns
 
 data/function-starts/x86-64gcc_patterns.xml and x86-64win_patterns.xml are

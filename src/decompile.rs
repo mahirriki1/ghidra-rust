@@ -11,7 +11,10 @@ mod preserved;
 mod probe_process;
 mod typed;
 
-pub(crate) use typed::{AppliedTypes, install_types};
+pub(crate) use typed::{
+    AppliedTypes, install_for_replay,
+    registry::{Cache as TypeCache, Registry as TypeRegistry},
+};
 
 use crate::model::{
     CodeMapping, MAX_CODE_ADDRESS_REFS, MAX_CODE_MAPPINGS, MAX_DECOMPILED_BYTES,

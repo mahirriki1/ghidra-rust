@@ -15,8 +15,9 @@ pub struct ProjectTypes {
     // Empty, never-edited projects acquire their ABI on first publication.
     abi: Option<Abi>,
     sources: Arc<Sources>,
-    // Only assigned projects need an encoded snapshot for worker replay.
-    // Compute both payload and digest here, never while rendering the UI.
+    // A prototype can be the first use of a definition, long after the
+    // manager closes. Prepare its immutable replay bytes and transitive
+    // record hashes during validation, never while rendering the UI.
     payload: Option<Arc<Payload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
@@ -40,18 +41,21 @@ impl Snapshot {
 struct Payload {
     bytes: Arc<[u8]>,
     digest: String,
+    hashes: super::hash::Hashes,
 }
 
 impl Payload {
-    // Keep provenance in the desktop. Only canonical store bytes belong to
-    // the replay payload, which must be ready before changing either stack.
-    fn prepare(store: &TypeStore, bytes: Vec<u8>) -> Option<Arc<Self>> {
-        store.has_assignments().then(|| {
-            Arc::new(Self {
-                digest: format!("{:x}", Sha256::digest(&bytes)),
-                bytes: bytes.into(),
-            })
-        })
+    // Prepare canonical replay bytes and prototype hashes before mutating
+    // either history stack. Provenance stays with the desktop snapshots.
+    fn prepare(store: &TypeStore, bytes: Vec<u8>) -> Result<Option<Arc<Self>>, String> {
+        if store.is_empty() && !store.has_assignments() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            digest: format!("{:x}", Sha256::digest(&bytes)),
+            bytes: bytes.into(),
+            hashes: store.content_hashes()?,
+        })))
     }
 }
 
@@ -189,11 +193,27 @@ impl ProjectTypes {
     }
 
     pub fn assignment_bytes(&self) -> Option<Arc<[u8]>> {
-        self.payload.as_ref().map(|p| p.bytes.clone())
+        self.payload
+            .as_ref()
+            .filter(|_| self.current.has_assignments())
+            .map(|p| p.bytes.clone())
     }
 
     pub fn assignment_digest(&self) -> &str {
-        self.payload.as_ref().map_or("", |p| &p.digest)
+        self.payload
+            .as_ref()
+            .filter(|_| self.current.has_assignments())
+            .map_or("", |p| &p.digest)
+    }
+
+    pub(crate) fn replay(&self, definitions: bool) -> Option<(Arc<[u8]>, String)> {
+        let payload = self.payload.as_ref()?;
+        (definitions || self.current.has_assignments())
+            .then(|| (payload.bytes.clone(), payload.digest.clone()))
+    }
+
+    pub(crate) fn type_hash(&self, id: TypeId) -> Option<&[u8; 32]> {
+        self.payload.as_ref()?.hashes.get(&id)
     }
 
     pub(crate) fn encoded(&self, abi: Abi) -> Result<Arc<[u8]>, String> {
@@ -229,7 +249,7 @@ impl ProjectTypes {
         // spacing. Never forward unnormalized project bytes to a worker.
         Ok(Self {
             abi: Some(abi),
-            payload: Payload::prepare(&store, store.encode(abi)?),
+            payload: Payload::prepare(&store, store.encode(abi)?)?,
             current: Arc::new(store),
             ..Self::default()
         })
@@ -250,7 +270,7 @@ impl ProjectTypes {
         if before.store.as_ref() == after && before.sources.as_deref() == after_sources.as_deref() {
             return Ok((result, false));
         }
-        let payload = Payload::prepare(&next, after);
+        let payload = Payload::prepare(&next, after)?;
         self.redo.clear();
         self.undo.push_back(before);
         self.trim_history(true);
@@ -288,7 +308,7 @@ impl ProjectTypes {
         // The larger counters can push a near-limit store over its byte cap.
         let after = restored.encode(abi)?;
         let before = self.snapshot(abi)?;
-        let payload = Payload::prepare(&restored, after);
+        let payload = Payload::prepare(&restored, after)?;
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {

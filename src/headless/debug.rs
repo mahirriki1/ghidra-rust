@@ -146,6 +146,8 @@ impl Analyzer {
         let plan = catalog
             .preview(&self.data.types, abi, &options)
             .map_err(failed)?;
+        crate::signatures::check_type_edit(&self.data.session.signatures, plan.result(), abi)
+            .map_err(failed)?;
         self.active()?;
         self.debug_review = Some(Review {
             binding,
@@ -260,10 +262,19 @@ impl Analyzer {
         }
         self.wait_context()?;
         let Review { plan, binding, .. } = self.debug_review.take().expect("checked preview");
-        let replay = plan.result().assignment_digest() != self.data.types.assignment_digest();
+        let definitions = self
+            .data
+            .session
+            .signatures
+            .iter()
+            .any(crate::signatures::FunctionSignature::uses_project_types);
+        let digest = |types: &crate::type_store::history::ProjectTypes| {
+            types.replay(definitions).map(|(_, digest)| digest)
+        };
+        let replay = digest(plan.result()) != digest(&self.data.types);
         if replay {
-            // A worker that already installed assignments cannot accept a new
-            // store in place. Replay the staged project on a clean worker,
+            // A worker using assignments or project-typed prototypes cannot
+            // accept a new store in place. Replay on a clean worker,
             // checking the companion again before committing this controller.
             let mut staged = self.data.clone();
             plan.apply(&mut staged).map_err(failed)?;

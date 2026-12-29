@@ -1227,6 +1227,7 @@ impl Request {
 #[serde(deny_unknown_fields)]
 pub struct SignatureStatus {
     pub function: u64,
+    #[serde(deserialize_with = "crate::bounded::string::<_, 1024>")]
     pub reason: String,
 }
 

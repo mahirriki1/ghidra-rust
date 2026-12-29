@@ -308,7 +308,13 @@ impl Session {
 
     /// Minimum format that can preserve every annotation in this session.
     pub fn needed_version(&self) -> u32 {
-        if !self.signatures.is_empty()
+        if self
+            .signatures
+            .iter()
+            .any(crate::signatures::FunctionSignature::extended)
+        {
+            4
+        } else if !self.signatures.is_empty()
             || self
                 .local_renames
                 .iter()
@@ -531,9 +537,9 @@ impl Session {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=3) {
+        if !matches!(self.version, 1..=4) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 3)",
+                "Unsupported session version {} (expected 1 to 4)",
                 self.version
             ));
         }
@@ -541,6 +547,9 @@ impl Session {
             return Err("Session v1 cannot contain local names; use version 2".into());
         }
         if self.version < self.needed_version() {
+            if self.needed_version() == 4 {
+                return Err("Project types, floating types and calling conventions require session version 4".into());
+            }
             return Err(
                 "Session signatures and signature-context local names require version 3".into(),
             );
@@ -880,6 +889,8 @@ mod tests {
             FunctionSignature, SignatureBase, SignatureParameter, SignatureType,
         };
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "saved-abi".into(),
@@ -1441,7 +1452,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 4, u32::MAX] {
+        for version in [0, 5, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1501,7 +1512,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 4;
+        replacement.version = 5;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);

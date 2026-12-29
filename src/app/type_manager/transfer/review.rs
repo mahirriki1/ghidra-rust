@@ -148,7 +148,7 @@ impl Review {
         let abi = self.catalog.abi();
         let plan = self.catalog.preview(project, abi, &self.options)?;
         let store = plan.result().store();
-        preflight.validate(plan.result())?;
+        preflight.validate(plan.result(), abi)?;
         let changes = plan.changes();
         let count = |d| plan.rows.iter().filter(|r| r.decision == d).count();
         let replacements = count(Decision::Replace);

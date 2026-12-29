@@ -460,6 +460,8 @@ fn explicit_signature_keeps_priority_over_pdb_and_debug_type_review() {
         function: entry,
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: current_abi(&info).unwrap(),
+        convention: CallingConvention::Default,
+        type_context: String::new(),
         return_type: ty,
         parameters: ["manual_amount", "manual_scale"]
             .map(|name| SignatureParameter {

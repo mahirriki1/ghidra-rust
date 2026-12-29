@@ -115,6 +115,7 @@ mod program_cursor;
 mod program_listing;
 mod project_restore;
 mod type_manager;
+pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -3480,8 +3481,10 @@ impl DesktopApp {
         }
         // A failed/canceled edit restores the committed state once. Recovery
         // has no staged edit, so another failure cannot start a retry loop.
-        if let Some(function) = self.signature_recovery.take()
-            && self.client.is_none()
+        if self.client.is_none()
+            && self.file_job.is_none()
+            && self.opening.is_none()
+            && let Some(function) = self.signature_recovery.take()
             && let Some(path) = self.binary_path.clone()
         {
             self.start_open(
@@ -3974,10 +3977,9 @@ impl DesktopApp {
                             .map(|session| session.signatures.clone())
                     })
                     .unwrap_or_default();
-                let types = self
-                    .info
-                    .as_ref()
-                    .and_then(|info| crate::type_replay::Replay::new(&self.types, &info.sha256));
+                let types = self.info.as_ref().and_then(|info| {
+                    crate::type_replay::Replay::new(&self.types, &info.sha256, &signatures)
+                });
                 if types.is_some() || !signatures.is_empty() || self.signature_change.is_some() {
                     self.signature_replay = Some(SignatureReplay {
                         types,
@@ -4223,13 +4225,7 @@ impl DesktopApp {
                             && replay.revision == self.revision
                             && replay.epoch == self.worker_epoch
                     })
-                    && unapplied.len() <= signatures.len()
-                    && unapplied.iter().all(|status| {
-                        status.reason.len() <= 1024
-                            && signatures
-                                .iter()
-                                .any(|signature| signature.function == status.function)
-                    });
+                    && signatures::valid_statuses(&signatures, &unapplied);
                 if !valid {
                     self.stop_worker();
                     self.status = "Signature acknowledgement was stale or incompatible; saved signatures were retained".into();
@@ -4260,12 +4256,24 @@ impl DesktopApp {
                             self.undo.push_back(edit);
                         }
                         self.stop_worker();
-                        self.signature_recovery = Some(change.function);
-                        self.signature_error = Some("Signature change was not committed: the replay could not confirm the edited function".into());
+                        self.signature_recovery = Some(
+                            self.signature_restore_pc
+                                .map_or(change.function, |(function, _)| function),
+                        );
+                        let reason = unapplied
+                            .iter()
+                            .find(|s| s.function == change.function)
+                            .map_or("the replay could not confirm the edited function", |s| {
+                                s.reason.as_str()
+                            });
+                        self.signature_error =
+                            Some(format!("Signature change was not committed: {reason}"));
                         self.status = self.signature_error.clone().unwrap_or_default();
                         return;
                     }
+                    let refresh = self.pending_type_refresh;
                     self.invalidate_signature_analysis();
+                    self.pending_type_refresh = refresh;
                     self.result_revision = self.result_revision.wrapping_add(1);
                     if let Some(session) = &mut self.session {
                         session.signatures = change.signatures;
@@ -5485,6 +5493,7 @@ impl DesktopApp {
         let generation = self.generation;
         let revision = self.revision;
         let hash = session.binary_sha256.clone();
+        let types = self.types.clone();
         let sections = self
             .info
             .as_ref()
@@ -5503,6 +5512,9 @@ impl DesktopApp {
                 .map(|path| {
                     let session = Session::load(&path, &hash)?;
                     session.validate_ranges(&sections, &architecture)?;
+                    for signature in &session.signatures {
+                        signature.check_types(&types)?;
+                    }
                     Ok((session, path))
                 })
                 .transpose();
@@ -6064,6 +6076,7 @@ impl DesktopApp {
     /// Prototypes can change caller types and CFG recovery. Retain only the
     /// immutable byte scans and exact inventory; every engine result is rebuilt.
     fn invalidate_signature_analysis(&mut self) {
+        self.decision_book = Default::default();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.keep_for_signature_restore();
         self.graph = None;
@@ -6098,8 +6111,8 @@ impl DesktopApp {
     fn stage_signature(
         &mut self,
         function: u64,
-        replacement: Option<FunctionSignature>,
-        undone: Option<Edit>,
+        mut replacement: Option<FunctionSignature>,
+        mut undone: Option<Edit>,
         context: &egui::Context,
     ) -> Result<(), String> {
         if self.signature_change.is_some() || self.file_job.is_some() || self.opening.is_some() {
@@ -6110,6 +6123,18 @@ impl DesktopApp {
             return Err("Choose an exact known function entry".into());
         }
         let session = self.session.as_ref().ok_or("Open a binary first")?;
+        if let Some(signature) = &mut replacement {
+            if let Some(edit) = &mut undone {
+                // Type history is independent. Restore the same referenced
+                // IDs against the current definitions, never a stale layout.
+                signature.bind_types(&self.types)?;
+                if let Some((_, saved)) = &mut edit.signature {
+                    *saved = Some(signature.clone());
+                }
+            } else {
+                signature.check_types(&self.types)?;
+            }
+        }
         let before = session
             .signatures
             .iter()
@@ -6118,17 +6143,11 @@ impl DesktopApp {
         if before == replacement {
             return Ok(());
         }
-        if replacement.as_ref().is_some_and(|s| s.function != function) {
-            return Err("Signature function does not match the editor".into());
-        }
-        let mut signatures = session.signatures.clone();
-        signatures.retain(|s| s.function != function);
-        signatures.extend(replacement);
-        signatures.sort_by_key(|s| s.function);
-        signatures::validate_signatures(&signatures)?;
+        let signatures = signatures::replacing(&session.signatures, function, replacement)?;
         let path = self.binary_path.clone().ok_or("No binary is available")?;
         let restore_function = self.view().map_or(function, |view| view.address);
         let restore_pc = self.selected.map(|pc| (restore_function, pc));
+        let manual_refresh = self.code.is_some() && !self.auto_decompile;
         self.stop_worker();
         self.signature_recovery = None;
         // Pending signature edits cannot destroy committed discovery evidence.
@@ -6150,9 +6169,14 @@ impl DesktopApp {
             }),
             context,
         );
-        if self.client.is_none() {
+        // Worker startup is asynchronous. The client is only installed
+        // once WorkerStarted arrives for this exact opening epoch.
+        if self.opening.is_none() || self.file_job.is_none() {
+            self.opening = None;
+            self.signature_recovery = Some(restore_function);
             return Err(self.status.clone());
         }
+        self.pending_type_refresh = manual_refresh.then_some(restore_function);
         self.signature_error = None;
         self.signature_change = Some(SignatureChange {
             function,
@@ -6182,7 +6206,7 @@ impl DesktopApp {
             self.status = "Signature editing requires an exact known function entry".into();
             return;
         };
-        let abi = match signatures::current_abi(info) {
+        let abi = match signatures::layout_abi(info) {
             Ok(abi) => abi,
             Err(error) => {
                 self.status = error;
@@ -6233,6 +6257,15 @@ impl DesktopApp {
         {
             notes.push(status.reason.clone());
         }
+        let convention = saved
+            .map(|s| s.convention)
+            .or_else(|| {
+                semantics_of(&self.code)
+                    .prototype
+                    .as_ref()
+                    .map(|p| p.convention)
+            })
+            .unwrap_or_default();
         self.signature_editor = Some(SignatureEditor {
             function,
             generation: self.generation,
@@ -6240,6 +6273,8 @@ impl DesktopApp {
             selection: self.selection_generation,
             name: entry.name.clone(),
             abi,
+            convention,
+            preview: Default::default(),
             return_type,
             parameters,
             notes,
@@ -6277,7 +6312,7 @@ impl DesktopApp {
         {
             return;
         }
-        match editor.show(context) {
+        match editor.show(context, &self.types) {
             Some(SignatureAction::Cancel) => {}
             Some(SignatureAction::Apply(signature)) => {
                 if let Err(error) =
@@ -8195,6 +8230,47 @@ impl DesktopApp {
         }
     }
 
+    /// Only reached for a verified call token or the open function. Show
+    /// the formal declaration even when the printer exposes a hidden result.
+    fn signature_hover(&self, ui: &mut egui::Ui, entry: u64) {
+        let Some(sig) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.signatures.iter().find(|s| s.function == entry))
+        else {
+            return;
+        };
+        ui.set_max_width(460.0);
+        if let Some(status) = self
+            .signature_unapplied
+            .iter()
+            .find(|s| s.function == entry)
+        {
+            ui.colored_label(theme::WARNING, &status.reason);
+        }
+        ui.weak(format!("Saved prototype · {}", sig.convention.label()));
+        let describe =
+            |ty: signatures::SignatureType| crop(&self.types.store().describe_type(&ty.ty()), 96);
+        let name = self
+            .function_names(entry)
+            .map_or("function", |(name, _)| name);
+        let mut params = sig
+            .parameters
+            .iter()
+            .map(|p| format!("{} {}", describe(p.ty), p.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if params.is_empty() {
+            params = "void".into();
+        }
+        let declaration = format!(
+            "{} {}({params})",
+            describe(sig.return_type),
+            crop(name, MAX_HOVER_NAME)
+        );
+        ui.add(egui::Label::new(egui::RichText::new(crop(&declaration, 1024)).monospace()).wrap());
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         self.update_comment_rows();
         let context = ui.ctx().clone();
@@ -8318,7 +8394,8 @@ impl DesktopApp {
                     "Saved signature · worker inactive"
                 } else {
                     "Applied signature override"
-                });
+                })
+                .on_hover_ui(|ui| self.signature_hover(ui, entry));
             } else if self.semantics().prototype.is_some() {
                 let label = ui.weak(
                     if self.semantics().prototype_source
@@ -8472,7 +8549,10 @@ impl DesktopApp {
                             response
                                 .clone()
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(hover);
+                                .on_hover_ui(|ui| {
+                                    self.signature_hover(ui, target);
+                                    ui.label(hover);
+                                });
                             if clicked {
                                 navigate = Some(target);
                             }
@@ -11910,6 +11990,7 @@ fn edit_size(edit: &Edit) -> usize {
         16 + before.as_ref().map_or(0, |s| {
             s.engine.len()
                 + s.abi.len()
+                + s.type_context.len()
                 + 64
                 + s.parameters
                     .iter()
@@ -12141,10 +12222,13 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod prototypes;
     use super::*;
 
     fn test_signature() -> FunctionSignature {
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function: 0x1000,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "x86:LE:64:default:gcc".into(),
@@ -12326,7 +12410,7 @@ mod tests {
                     edit.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt32)))
                 })
                 .unwrap();
-            let types = crate::type_replay::Replay::new(&app.types, &info.sha256).unwrap();
+            let types = crate::type_replay::Replay::new(&app.types, &info.sha256, &[]).unwrap();
             let request = types.request();
             let Request::SyncTypes {
                 binary_sha256,
@@ -12601,6 +12685,7 @@ mod tests {
         let mut app = semantic_app();
         edit_semantics(&mut app, |semantics| {
             semantics.prototype = Some(signatures::InferredSignature {
+                convention: Default::default(),
                 return_type: None,
                 abi: "x86:LE:64:default:gcc".into(),
                 parameters: vec![signatures::InferredParameter {

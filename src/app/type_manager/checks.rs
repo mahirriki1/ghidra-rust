@@ -23,6 +23,7 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Checks {
     image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    pub(super) signatures: Arc<[crate::signatures::FunctionSignature]>,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,
@@ -38,10 +39,11 @@ pub(super) struct Checks {
 /// or imported batch. Check the result on its background task before Apply.
 pub(super) struct Preflight {
     image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    signatures: Arc<[crate::signatures::FunctionSignature]>,
 }
 
 impl Preflight {
-    pub(super) fn validate(&self, types: &ProjectTypes) -> Result<(), String> {
+    pub(super) fn validate(&self, types: &ProjectTypes, abi: Abi) -> Result<(), String> {
         let store = types.store();
         if store.has_assignments() {
             let (architecture, sections) = self
@@ -50,6 +52,7 @@ impl Preflight {
                 .ok_or("Open a binary before applying types")?;
             store.validate_assignments(architecture, sections)?;
         }
+        crate::signatures::check_type_edit(&self.signatures, types, abi)?;
         Ok(())
     }
 }
@@ -62,6 +65,7 @@ impl Checks {
     pub(super) fn preflight(&self) -> Preflight {
         Preflight {
             image: self.image.clone(),
+            signatures: self.signatures.clone(),
         }
     }
 
@@ -166,7 +170,7 @@ impl Checks {
             .spawn(move || {
                 drop(retired);
                 let ready = change.prepare(types, abi).and_then(|prepared| {
-                    preflight.validate(&prepared.types)?;
+                    preflight.validate(&prepared.types, abi)?;
                     Ok(prepared)
                 });
                 let _ = tx.send(ready);

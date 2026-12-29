@@ -330,6 +330,8 @@ mod tests {
             &[0xc3],
         );
         let signature = signatures::FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function: ENTRY,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
             abi: abi.into(),
