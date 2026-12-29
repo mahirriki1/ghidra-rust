@@ -71,6 +71,11 @@ try {
         & cmd.exe /d /c "`"$vcvars`" && cl /nologo /Od /Zi /Fo`"$fixtureDir\sample.obj`" /Fd`"$fixtureDir\compiler.pdb`" /Fe`"$fixture`" `"$source`" /link /INCREMENTAL:NO /PDB:`"$fixtureDir\sample.pdb`" /EXPORT:branch_loop /EXPORT:base64_message /EXPORT:aes_sbox_prefix"
         if ($LASTEXITCODE -ne 0) { throw 'Building the original PE fixture failed.' }
         $env:GHIDRA_RUST_TEST_PE = $fixture
+        # Compile only our assertions against the installed SDK. No user
+        # header or generated analysis input goes through this compiler.
+        $contextChecks = Join-Path $root 'tests\fixtures\windows_context.cpp'
+        & cmd.exe /d /c "`"$vcvars`" && cl /nologo /std:c++17 /permissive- /Zs `"$contextChecks`""
+        if ($LASTEXITCODE -ne 0) { throw 'The Windows SDK layout assertions failed.' }
         # Bundled LLVM is mandatory for the independent DWARF-in-PE fixture.
         $llvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
         $clang = Join-Path $llvm 'clang.exe'
