@@ -126,6 +126,26 @@ fn a_linked_call_reveals_its_exact_slot_even_when_all_methods_share_the_same_tar
 }
 
 #[test]
+#[cfg(feature = "capture")]
+fn completion_of_a_decompiler_capture_cannot_close_a_changed_project() {
+    let context = egui::Context::default();
+    let mut app = semantic_app();
+    let event = |generation| FileEvent::DecompilerCaptured {
+        generation,
+        result: Ok(()),
+    };
+    let generation = app.generation;
+    app.apply_file_event(event(generation.wrapping_sub(1)), &context);
+    assert!(app.info.is_some() && !app.quit_confirmed);
+    app.revision = app.saved_revision.wrapping_add(1);
+    app.apply_file_event(event(generation), &context);
+    assert!(app.info.is_some() && !app.quit_confirmed);
+    app.revision = app.saved_revision;
+    app.apply_file_event(event(generation), &context);
+    assert!(app.info.is_none() && app.quit_confirmed);
+}
+
+#[test]
 fn evidence_link_rechecks_the_site_and_leaves_history_at_the_call() {
     let context = egui::Context::default();
     theme::install(&context);

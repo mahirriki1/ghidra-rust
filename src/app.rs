@@ -873,6 +873,11 @@ enum Intent {
 }
 
 enum FileEvent {
+    #[cfg(feature = "capture")]
+    DecompilerCaptured {
+        generation: u64,
+        result: Result<(), String>,
+    },
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -5566,6 +5571,19 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            #[cfg(feature = "capture")]
+            FileEvent::DecompilerCaptured { generation, result } => {
+                if generation == self.generation
+                    && self.revision == self.saved_revision
+                    && self.client.is_none()
+                {
+                    self.clear_binary();
+                    result.expect("save the decompiler frame and reap its worker");
+                    eprintln!("native decompiler check passed");
+                    crate::performance::event("capture_exit", 0);
+                    self.execute_intent(Intent::Quit, context);
+                }
+            }
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {
@@ -11349,9 +11367,26 @@ impl DesktopApp {
             || self.results.preparing()
             || self.deferred_restore.is_some()
             || self.info.is_none();
+        if !busy && let Some((generation, path, image)) = capture.decompiler_frame() {
+            *guard = None;
+            if generation == self.generation && self.revision == self.saved_revision {
+                let worker = self.client.take();
+                self.file_task(context, move || {
+                    let result =
+                        worker
+                            .map_or(Ok(()), WorkerClient::stop_and_wait)
+                            .and_then(|()| {
+                                crate::capture::save_decompiler_frame(&path, &image)
+                                    .map_err(|e| e.to_string())
+                            });
+                    FileEvent::DecompilerCaptured { generation, result }
+                });
+            }
+            return;
+        }
         if !busy && let Some(check) = &mut capture.decompiler_check {
             if self.capture_decompiler_check(check, context) {
-                capture.decompiler_check = None;
+                capture.decompiler_checked(self.generation);
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;

@@ -302,7 +302,6 @@ impl DesktopApp {
                 assert!(!self.decompiler_evidence_open());
                 self.toggle_decompiler_evidence();
                 assert!(self.decompiler_evidence_open());
-                eprintln!("native decompiler check passed");
                 return true;
             }
             _ => unreachable!(),
