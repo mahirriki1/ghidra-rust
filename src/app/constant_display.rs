@@ -129,6 +129,19 @@ impl Formats {
         self.0.get(&(code.display_key(), token)).copied()
     }
 
+    /// A signature upgrade can preserve the raw text but lose a literal's
+    /// verified mark or introduce a mapping boundary inside that literal.
+    pub(super) fn same_edits(
+        &self,
+        old: &PreparedDecompilation,
+        new: &PreparedDecompilation,
+    ) -> bool {
+        self.0.is_empty()
+            || self
+                .range(old, 0..old.text().len())
+                .eq(self.range(new, 0..new.text().len()))
+    }
+
     fn update(&mut self, key: Key, format: Option<Format>) -> Change {
         let before = if let Some(new) = format {
             self.0.insert(key, new)

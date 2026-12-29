@@ -9,6 +9,12 @@ pub(super) struct Uses {
     current: Option<usize>,
 }
 
+impl Uses {
+    pub(super) fn current(&self) -> Option<Range<usize>> {
+        self.ranges.get(self.current?).cloned()
+    }
+}
+
 impl DesktopApp {
     pub(super) fn update_variable_uses(&mut self, clicked: Option<usize>) {
         let mut uses = Uses::default();

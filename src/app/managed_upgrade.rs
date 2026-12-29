@@ -709,7 +709,20 @@ impl DesktopApp {
                 &code,
             )
         });
-        if !same_text {
+        let same_display = same_text
+            && previous
+                .as_ref()
+                .is_some_and(|old| self.integer_formats.same_edits(old, &code));
+        let occurrence = self.variable_uses.current().filter(|range| {
+            same_text
+                && local.is_some()
+                && code.semantics().token_at(range.start).is_some_and(|token| {
+                    token.start == range.start
+                        && token.end == range.end
+                        && token.kind == TokenKind::Local { local }
+                })
+        });
+        if !same_display {
             self.code_text_revision = self.code_text_revision.wrapping_add(1);
         }
         if !same_text
@@ -726,7 +739,7 @@ impl DesktopApp {
         if call.is_none() {
             self.selected_call = None;
         }
-        let same_rows = same_text
+        let same_rows = same_display
             && previous
                 .as_ref()
                 .is_some_and(|previous| previous.mappings() == code.mappings());
@@ -753,7 +766,7 @@ impl DesktopApp {
                 .unwrap_or_else(|| "Ready".into());
         }
         self.code = Some(code);
-        self.update_variable_uses(None);
+        self.update_variable_uses(occurrence.map(|r| r.start));
     }
 }
 
@@ -1228,6 +1241,78 @@ mod tests {
                 executable: false,
             });
         app
+    }
+
+    #[test]
+    fn same_text_upgrade_rechecks_edits_and_rebinds_only_exact_occurrences() {
+        use crate::app::{constant_display::Format, tests::show_code};
+        use crate::semantic::{
+            IntegerToken, LOCAL_FINGERPRINT, LocalIdentity, LocalStorage, LocalVariable,
+            SemanticToken,
+        };
+        let mut app = semantic_app();
+        let source = "x = x + 65 + x;";
+        let literal = source.find("65").unwrap();
+        let mut info = SemanticInfo {
+            locals: vec![LocalVariable {
+                identity: LocalIdentity {
+                    function: 0x1000,
+                    engine: LOCAL_FINGERPRINT.into(),
+                    storage: LocalStorage::Register,
+                    offset: 8,
+                    size: 4,
+                    verification: "f".repeat(64),
+                },
+                name: "x".into(),
+                signature_parameter: None,
+            }],
+            tokens: source
+                .match_indices('x')
+                .map(|(start, _)| SemanticToken {
+                    start,
+                    end: start + 1,
+                    kind: TokenKind::Local { local: Some(0) },
+                })
+                .collect(),
+            integers: vec![IntegerToken {
+                start: literal,
+                end: literal + 2,
+                value: 65,
+                bytes: 4,
+            }],
+            ..Default::default()
+        };
+        show_code(&mut app, source, vec![], info.clone());
+        app.select_decompiled_byte(4);
+        app.set_integer_format(literal, Some(Format::Binary));
+        app.update_comment_rows();
+        let old_width = app.code_chars;
+        let revision = app.code_text_revision;
+        let replace = |app: &mut DesktopApp, semantics: SemanticInfo| {
+            let prepared = PreparedDecompilation::prepare(0x1000, source.into(), vec![], semantics);
+            let next =
+                app.results
+                    .admit_decompilation(None, prepared, ResultOrigin::Computed, None);
+            app.replace_decompilation(next, true, "");
+        };
+        info.warnings.push("same identity".into());
+        replace(&mut app, info.clone());
+        assert_eq!(app.variable_uses.current(), Some(4..5));
+        assert_eq!(app.code_text_revision, revision);
+        info.integers.clear();
+        replace(&mut app, info.clone());
+        app.update_comment_rows();
+        assert!(app.code_chars < old_width);
+        assert_ne!(app.code_text_revision, revision);
+        app.step_variable_use(true);
+        assert_eq!(
+            app.variable_uses.current().unwrap().start,
+            source.rfind('x').unwrap()
+        );
+        info.locals[0].identity.verification = "a".repeat(64);
+        replace(&mut app, info);
+        assert_eq!(app.selected_local, None);
+        assert!(app.variable_uses.ranges.is_empty());
     }
 
     #[test]
