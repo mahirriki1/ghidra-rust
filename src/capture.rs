@@ -25,6 +25,7 @@ pub struct Capture {
     pub tab: Option<String>,
     pub analyze: bool,
     pub updates: bool,
+    pub pdb_check: Option<PdbCheck>,
     pub size: Option<egui::Vec2>,
     idle_since: Option<Instant>,
     requested: bool,
@@ -73,6 +74,13 @@ impl Capture {
             tab: std::env::var("GHIDRA_RUST_CAPTURE_TAB").ok(),
             analyze: std::env::var_os("GHIDRA_RUST_CAPTURE_ANALYZE").is_some(),
             updates: std::env::var_os("GHIDRA_RUST_CAPTURE_UPDATES").is_some(),
+            pdb_check: std::env::var_os("GHIDRA_RUST_CAPTURE_PDB_CHECK").map(|pdb| PdbCheck {
+                pdb: pdb.into(),
+                project: std::env::var_os("GHIDRA_RUST_CAPTURE_PROJECT")
+                    .expect("PDB check needs a new GHIDRA_RUST_CAPTURE_PROJECT")
+                    .into(),
+                ..Default::default()
+            }),
             size,
             idle_since: None,
             requested: false,
@@ -129,4 +137,17 @@ pub struct CacheCheck {
     pub code:
         Option<crate::result_store::Shared<crate::function_presentation::PreparedDecompilation>>,
     pub project: Option<std::path::PathBuf>,
+}
+
+/// Original debug_records.cpp fixture. The capture host supplies both paths.
+#[derive(Default)]
+pub struct PdbCheck {
+    pub pdb: std::path::PathBuf,
+    pub project: std::path::PathBuf,
+    pub submitted: bool,
+    pub step: u8,
+    pub entry: u64,
+    pub pc: u64,
+    pub epoch: u64,
+    pub digest: String,
 }

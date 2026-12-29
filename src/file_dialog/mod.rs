@@ -263,6 +263,28 @@ impl FileDialogs {
         self.scheduler.cancel();
         let _ = result.send(choice);
     }
+
+    /// Type the capture host's explicit fixture path into the active PDB
+    /// chooser. The regular asynchronous inspection decides what to open.
+    #[cfg(feature = "capture")]
+    pub(crate) fn submit_pdb_for_capture(&mut self, path: &Path) -> bool {
+        let Some((picker, _)) = &mut self.active else {
+            return false;
+        };
+        assert_eq!(picker.kind, FileDialogKind::OpenPdb);
+        picker.filename = path.to_str().expect("UTF-8 fixture path").into();
+        picker.source = FilenameSource::Typed;
+        picker.touch();
+        let mut io = Io {
+            scheduler: &mut self.scheduler,
+            recents: &mut self.recents,
+            places: &self.places,
+        };
+        if let Some(choice) = picker.submit(&mut io) {
+            self.finish(Some(choice));
+        }
+        true
+    }
 }
 
 const MAX_HISTORY: usize = 64;

@@ -84,6 +84,23 @@ copied types and their source hashes should remain. Run `cargo test
 exercise damaged companions and stale requests.
 [Import workflow and limits](../../docs/type-imports.md)
 
+For a repeatable desktop check, build with `cargo build --locked --features
+capture`. Run the application with the original MSVC DLL as its argument
+and these variables set to absolute paths in a disposable directory.
+
+| Variable | Value |
+| --- | --- |
+| `GHIDRA_RUST_CAPTURE_PDB_CHECK` | Matching local PDB for the DLL |
+| `GHIDRA_RUST_CAPTURE_PROJECT` | New file ending in `.grproj` |
+| `GHIDRA_RUST_CAPTURE_TO` | New `.ppm` image |
+
+The check submits the path through the in-app chooser and navigates to
+`plus_weight`. It verifies instruction and pseudocode selection, applies
+the review, tests undo and redo, and reopens an embedded project without
+reselecting the PDB. Look for `native debug import check passed` on stderr
+and a screenshot of the reopened Data Type Manager. This scenario is
+compiled only with the developer capture feature.
+
 ## Worker integration
 
 The Linux build script exercises the direct protocol and the production

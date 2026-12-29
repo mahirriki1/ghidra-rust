@@ -2,6 +2,8 @@
 mod details;
 mod export;
 mod jobs;
+#[cfg(feature = "capture")]
+mod native;
 mod review;
 
 pub(super) use details::provenance;
@@ -52,6 +54,8 @@ pub(super) struct Transfer {
     preprocess: bool,
     review: Option<Box<Review>>,
     export: Option<ExportForm>,
+    #[cfg(feature = "capture")]
+    capture_apply: bool,
 }
 
 impl Transfer {
@@ -71,6 +75,8 @@ impl Transfer {
             preprocess: false,
             review: None,
             export: exporting.then(|| ExportForm::new(selected, destination)),
+            #[cfg(feature = "capture")]
+            capture_apply: false,
         }
     }
 
@@ -332,6 +338,11 @@ impl Manager {
         if state.running.is_some() || state.waiting.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
+        }
+        #[cfg(feature = "capture")]
+        if std::mem::take(&mut state.capture_apply) {
+            assert!(can_publish && action.is_none());
+            action = Some(Action::Apply);
         }
         if response.should_close() || ctx.input(|i| i.viewport().close_requested()) {
             action = Some(Action::Cancel);

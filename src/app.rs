@@ -11272,6 +11272,13 @@ impl DesktopApp {
             context.request_repaint_after(Duration::from_millis(50));
             return;
         }
+        if let Some(check) = &mut capture.pdb_check {
+            if self.capture_pdb_check(check, context, busy) {
+                capture.pdb_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
         if !busy && let Some(address) = capture.goto.take() {
             self.tab = match capture.tab.as_deref() {
                 Some("graph") => Tab::Graph,
