@@ -8,6 +8,9 @@ use std::{
     io::{Read, Write},
 };
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod native;
+
 const MAX_BYTES: u64 = 64 * 1024;
 const VERSION: u16 = 1;
 

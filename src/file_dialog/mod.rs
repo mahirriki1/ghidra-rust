@@ -144,6 +144,25 @@ impl FileDialogs {
         self.requests.clone()
     }
 
+    /// Settle the chooser in a scripted native test without touching the
+    /// user's pointer, keyboard or clipboard. The normal file job owns I/O.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn select_fixture(
+        &mut self,
+        kind: FileDialogKind,
+        path: &Path,
+    ) -> Result<(), String> {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|(picker, _)| picker.kind == kind)
+        {
+            return Err(format!("Expected {kind:?} chooser"));
+        }
+        self.finish(Some(path.to_owned()));
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.active.is_some()
