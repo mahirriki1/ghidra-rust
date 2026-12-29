@@ -60,6 +60,30 @@ fn palette_keyboard_search_runs_one_action_and_leaves_the_listing_alone() {
 }
 
 #[test]
+fn enter_does_not_activate_a_different_row_when_context_changes() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    frame(
+        &mut app,
+        &ctx,
+        tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::Text("view graph".into())]);
+    // Toggle Listing / Graph loses availability, moving Function Graph up.
+    app.tab = Tab::Strings;
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(app.commands.open());
+    assert_eq!(app.tab, Tab::Strings);
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(!app.commands.open());
+    assert_eq!(app.tab, Tab::Graph);
+}
+
+#[test]
 fn palette_does_not_open_in_fields_or_file_jobs_or_invoke_disabled_items() {
     let mut app = DesktopApp::empty(None);
     let ctx = egui::Context::default();

@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Target {
     Desktop(Action),
     Extension(String),
@@ -15,7 +16,7 @@ struct Row {
 #[derive(Default)]
 pub(super) struct Dialog {
     filter: String,
-    selected: usize,
+    selected: Option<Target>,
     focus: bool,
     edit: Option<Bindings>,
     listening: Option<Action>,
@@ -153,7 +154,7 @@ impl DesktopApp {
                 field.request_focus();
             }
             if field.changed() {
-                dialog.selected = 0;
+                dialog.selected = None;
             }
             let bindings = dialog.edit.as_ref().unwrap_or(&self.commands.bindings);
             let mut rows: Vec<_> = Action::ALL
@@ -180,18 +181,29 @@ impl DesktopApp {
                 rows.sort_by_key(|row| row.available.is_err());
             }
             let count = rows.iter().take_while(|row| row.available.is_ok()).count();
+            // A worker can change availability while this modal is open.
+            // Keep both pointer capture and the highlighted row tied to the
+            // command. Never deliver Enter to a replacement at the same index.
+            let previous = dialog
+                .selected
+                .as_ref()
+                .and_then(|target| rows[..count].iter().position(|row| &row.target == target));
+            let enter = enter && (dialog.selected.is_none() || previous.is_some());
+            let mut selected_index = previous.unwrap_or(0);
             let last = count.saturating_sub(1);
-            dialog.selected = dialog.selected.min(last);
             if up {
-                dialog.selected = dialog.selected.checked_sub(1).unwrap_or(last);
+                selected_index = selected_index.checked_sub(1).unwrap_or(last);
             }
             if down {
-                dialog.selected = if dialog.selected == last {
+                selected_index = if selected_index == last {
                     0
                 } else {
-                    dialog.selected + 1
+                    selected_index + 1
                 };
             }
+            dialog.selected = rows[..count]
+                .get(selected_index)
+                .map(|row| row.target.clone());
             let max_height = (context.content_rect().height() * 0.55).clamp(90., 390.);
             ScrollArea::vertical()
                 .id_salt(("command-list", editing))
@@ -202,14 +214,15 @@ impl DesktopApp {
                         ui.weak("No matching commands");
                     }
                     for (index, row) in rows.into_iter().enumerate() {
-                        ui.push_id(index, |ui| {
+                        let id = ui.scope_id().with(&row.target);
+                        ui.push_id(id, |ui| {
                             if editing {
                                 if let Target::Desktop(action) = row.target {
                                     dialog.binding(ui, action);
                                 }
                                 return;
                             }
-                            let selected = index == dialog.selected && row.available.is_ok();
+                            let selected = index == selected_index && row.available.is_ok();
                             let button = egui::Button::new(&row.label)
                                 .selected(selected)
                                 .min_size(egui::vec2(ui.available_width() - 2., 24.))

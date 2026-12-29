@@ -11,7 +11,7 @@ pub(super) use keys::{Bindings, Override};
 
 macro_rules! actions {
     ($($id:ident, $group:literal, $label:literal $(, $shortcut:expr)?;)+) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
         #[serde(rename_all = "snake_case")]
         pub(super) enum Action { $($id),+ }
         impl Action {
