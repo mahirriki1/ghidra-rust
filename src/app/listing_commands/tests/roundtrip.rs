@@ -22,6 +22,7 @@ pub(super) fn headless_edits(binary: &Path, directory: &Path, main: u64, data: u
             &worker,
             Options {
                 output_project: Some(path.clone()),
+                allow_listing_edits: true,
                 ..Default::default()
             },
         )
@@ -35,8 +36,7 @@ pub(super) fn headless_edits(binary: &Path, directory: &Path, main: u64, data: u
             json!({"api_version":1,"id":3,"command":{"kind":"edit_listing","edit":{"operation":"clear","span":span(0,4)}}}),
             json!({"api_version":2,"id":4,"command":{"kind":"edit_listing","edit":{"operation":"undo"}}}),
         ].map(|v| v.to_string()).join("\n");
-        crate::headless::protocol::serve_with_listing(stream.as_bytes(), &mut replies, &mut api)
-            .unwrap();
+        crate::headless::protocol::serve(stream.as_bytes(), &mut replies, &mut api).unwrap();
         let replies: Vec<Value> = String::from_utf8(replies)
             .unwrap()
             .lines()
@@ -142,13 +142,32 @@ pub(super) fn headless_edits(binary: &Path, directory: &Path, main: u64, data: u
             json!({"kind":"save_project","embed_binary":embed_binary}),
         );
         drop(api);
+        let project = || Input::Project {
+            path: path.clone(),
+            external_binary: (!embed_binary).then(|| binary.to_owned()),
+        };
+        let mut reader = Analyzer::open(project(), &worker, Options::default()).unwrap();
+        for command in [
+            json!({"kind":"preview_data","item":item}),
+            json!({"kind":"edit_listing","edit":{"operation":"clear","span":span(76,8)}}),
+        ] {
+            let err = reader
+                .execute(serde_json::from_value(command).unwrap())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidRequest);
+        }
+        assert_eq!(
+            run(&mut reader, json!({"kind":"data","address":data+76}))["definition"]["preview"],
+            "A"
+        );
+        drop(reader);
         let mut reopened = Analyzer::open(
-            Input::Project {
-                path,
-                external_binary: (!embed_binary).then(|| binary.to_owned()),
-            },
+            project(),
             &worker,
-            Options::default(),
+            Options {
+                allow_listing_edits: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(

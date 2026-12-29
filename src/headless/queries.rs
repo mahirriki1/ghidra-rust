@@ -914,15 +914,19 @@ fn variants(bits: u8) -> Vec<&'static str> {
 }
 
 impl Analyzer {
-    pub(super) fn hello(&self) -> Output {
+    pub(super) fn hello(&self, allow_listing: bool) -> Output {
+        let mut commands = COMMANDS.to_vec();
+        if allow_listing {
+            commands.extend(["preview_data", "edit_listing"]);
+        }
         Output::Hello(Box::new(Hello {
             server: "ghidra-rust",
             version: env!("CARGO_PKG_VERSION"),
             api_versions: VersionRange {
                 minimum: API_VERSION,
-                maximum: API_VERSION,
+                maximum: self.maximum_api_version(),
             },
-            commands: COMMANDS.to_vec(),
+            commands,
             limits: Limits {
                 request_bytes: super::protocol::MAX_REQUEST_BYTES,
                 reply_bytes: MAX_REPLY_BYTES,

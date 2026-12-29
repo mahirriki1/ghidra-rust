@@ -1,6 +1,6 @@
 //! Versioned public JSON-lines framing. The internal worker protocol is never
 //! exposed directly, and every reply is encoded completely before publication.
-use super::{API_VERSION, Analyzer, Command, Error, ErrorCode, LISTING_API_VERSION, Output};
+use super::{API_VERSION, Analyzer, Command, Error, ErrorCode, Output};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
@@ -36,28 +36,11 @@ enum Outcome {
 /// frames close the stream so their remainder can never be mistaken for a
 /// second command.
 pub fn serve(
-    input: impl BufRead,
-    output: impl Write,
-    analyzer: &mut Analyzer,
-) -> Result<(), Error> {
-    serve_versions(input, output, analyzer, API_VERSION)
-}
-
-/// Host opt-in. Version 1 frames remain read-only, including on this stream.
-pub fn serve_with_listing(
-    input: impl BufRead,
-    output: impl Write,
-    analyzer: &mut Analyzer,
-) -> Result<(), Error> {
-    serve_versions(input, output, analyzer, LISTING_API_VERSION)
-}
-
-fn serve_versions(
     mut input: impl BufRead,
     mut output: impl Write,
     analyzer: &mut Analyzer,
-    maximum: u16,
 ) -> Result<(), Error> {
+    let maximum = analyzer.maximum_api_version();
     let mut last_id = 0;
     loop {
         let mut line = Vec::new();
@@ -87,13 +70,8 @@ fn serve_versions(
         if let Some(id) = id {
             last_id = id;
         }
-        let mut response = parsed.and_then(|request| analyzer.execute(request.command));
-        if let Ok(Output::Hello(hello)) = &mut response {
-            hello.api_versions.maximum = maximum;
-            if version == LISTING_API_VERSION {
-                hello.commands.extend(["preview_data", "edit_listing"]);
-            }
-        }
+        let response = parsed
+            .and_then(|request| analyzer.execute_version(request.command, request.api_version));
         write_versioned(&mut output, id, version, response)?;
     }
 }

@@ -456,6 +456,7 @@ struct Console {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     id: u64,
+    api_version: u16,
     schema: Schema,
 }
 
@@ -475,6 +476,7 @@ impl Console {
             stdout: BufReader::new(child.stdout.take().unwrap()),
             child,
             id: 0,
+            api_version: 1,
             schema: Schema::load(),
         }
     }
@@ -513,7 +515,7 @@ impl Console {
     /// Requests meant to be rejected may fall outside the schema.
     fn frame(&mut self, command: Value, ending: &str, valid: bool) -> Value {
         self.id += 1;
-        let request = json!({"api_version": 1, "id": self.id, "command": command});
+        let request = json!({"api_version": self.api_version, "id": self.id, "command": command});
         if valid {
             self.schema.assert("request", &request);
         }
@@ -655,6 +657,56 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
     rows.iter()
         .map(|row| row[field].as_u64().unwrap())
         .collect()
+}
+
+#[test]
+fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_session() {
+    let Some(f) = fixture() else { return };
+    let original = std::fs::read(&f.path).unwrap();
+    let output = f.folder.join("listing project.grproj");
+    let message = "aGVsbG8gcmV2ZXJzZXI=";
+    let end = f.message + message.len() as u64 + 1;
+    let item = json!({"span":{"start":f.message,"end":end},
+        "format":{"kind":"string","encoding":"ascii","terminated":true}});
+    let create = json!({"kind":"edit_listing","edit":{"operation":"define","item":item}});
+    let mut reader = Console::binary(&f, &[]);
+    let rejected = reader.raw(
+        &json!({"api_version":2,"id":1,"command":create}).to_string(),
+        json!(1),
+    );
+    assert_eq!(rejected["error"]["code"], "unsupported_version");
+    reader.finish();
+    let mut console = Console::binary(
+        &f,
+        &[
+            "--listing-edits".as_ref(),
+            "--output-project".as_ref(),
+            output.as_os_str(),
+        ],
+    );
+    assert_eq!(console.error(create.clone()), "invalid_request");
+    console.api_version = 2;
+    console.schema =
+        Schema(serde_json::from_str(include_str!("../docs/headless-v2.schema.json")).unwrap());
+    let hello = console.ok(json!({"kind":"hello"}));
+    assert_eq!(hello["api_versions"], json!({"minimum":1,"maximum":2}));
+    let preview = console.ok(json!({"kind":"preview_data","item":item}));
+    assert_eq!(preview["value"]["text"], message);
+    let read = json!({"kind":"data","address":f.message+1});
+    assert!(console.ok(read.clone())["definition"].is_null());
+    assert_eq!(console.ok(create)["can_undo"], true);
+    assert_eq!(console.ok(read.clone())["definition"]["preview"], message);
+    let history = |op| json!({"kind":"edit_listing","edit":{"operation":op}});
+    assert_eq!(console.ok(history("undo"))["can_redo"], true);
+    assert!(console.ok(read.clone())["definition"].is_null());
+    assert_eq!(console.ok(history("redo"))["can_redo"], false);
+    assert!(!output.exists());
+    console.ok(json!({"kind":"save_project","embed_binary":true}));
+    console.finish();
+    let mut reopened = Console::start(&["--project".as_ref(), output.as_os_str()]);
+    assert_eq!(reopened.ok(read)["definition"]["preview"], message);
+    reopened.finish();
+    assert_eq!(std::fs::read(&f.path).unwrap(), original);
 }
 
 #[test]

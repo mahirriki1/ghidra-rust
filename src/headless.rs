@@ -54,6 +54,8 @@ pub struct Options {
     pub output_project: Option<PathBuf>,
     pub use_debug_info: Option<bool>,
     pub debug_info: Option<PathBuf>,
+    /// Allow explicit listing previews and edits through API v2.
+    pub allow_listing_edits: bool,
     /// May shorten, but never extend, the production worker deadline.
     pub worker_timeout: Duration,
     pub cancellation: CancellationToken,
@@ -78,6 +80,7 @@ impl Default for Options {
             output_project: None,
             use_debug_info: None,
             debug_info: None,
+            allow_listing_edits: false,
             worker_timeout: WORKER_REQUEST_TIMEOUT,
             cancellation: CancellationToken::default(),
             worker_arguments: Vec::new(),
@@ -1013,7 +1016,31 @@ impl Analyzer {
     }
 
     pub fn execute(&mut self, command: Command) -> Result<Output, Error> {
-        let result = self.execute_inner(command);
+        self.execute_version(command, self.maximum_api_version())
+    }
+
+    fn maximum_api_version(&self) -> u16 {
+        if self.options.allow_listing_edits {
+            LISTING_API_VERSION
+        } else {
+            API_VERSION
+        }
+    }
+
+    fn execute_version(&mut self, command: Command, version: u16) -> Result<Output, Error> {
+        let allow_listing = self.options.allow_listing_edits && version == LISTING_API_VERSION;
+        if !allow_listing
+            && matches!(
+                command,
+                Command::EditListing { .. } | Command::PreviewData { .. }
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "Listing commands require API v2 and --listing-edits",
+            ));
+        }
+        let result = self.execute_inner(command, allow_listing);
         if result.as_ref().is_err_and(|e| {
             matches!(
                 e.code,
@@ -1025,7 +1052,7 @@ impl Analyzer {
         result
     }
 
-    fn execute_inner(&mut self, command: Command) -> Result<Output, Error> {
+    fn execute_inner(&mut self, command: Command, allow_listing: bool) -> Result<Output, Error> {
         if self.options.cancellation.is_cancelled() {
             self.stop();
         }
@@ -1168,7 +1195,7 @@ impl Analyzer {
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }
-            Command::Hello {} => Ok(self.hello()),
+            Command::Hello {} => Ok(self.hello(allow_listing)),
             Command::Functions { start, limit } => self.functions(start, limit),
             Command::Symbols { cursor, limit } => self.symbols(cursor, limit),
             Command::Xrefs {

@@ -89,6 +89,7 @@ fn main() -> std::process::ExitCode {
                 output_project: output,
                 use_debug_info,
                 debug_info,
+                allow_listing_edits: listing_edits,
                 ..Default::default()
             },
         )
@@ -97,12 +98,7 @@ fn main() -> std::process::ExitCode {
         Ok(mut analyzer) => {
             let input = std::io::stdin().lock();
             let output = std::io::stdout().lock();
-            let outcome = if listing_edits {
-                headless::protocol::serve_with_listing(input, output, &mut analyzer)
-            } else {
-                headless::protocol::serve(input, output, &mut analyzer)
-            };
-            match outcome {
+            match headless::protocol::serve(input, output, &mut analyzer) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");

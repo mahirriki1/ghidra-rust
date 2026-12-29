@@ -1,6 +1,8 @@
 # Editing a listing without a desktop
 
 Start an editing session with `ghidra-rust-headless --listing-edits --binary sample.exe --output-project review.grproj`.
+Rust hosts set `Options::allow_listing_edits` to `true` before opening the
+analyzer. The default denies previews and edits even for direct Rust calls.
 You can also open an existing project with `--project`. Supply `--binary`
 for an external project. The input bytes stay unchanged. The only write
 command is `save_project` and the host chooses its destination.
