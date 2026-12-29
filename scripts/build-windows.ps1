@@ -17,6 +17,7 @@ $previousFixture = $env:GHIDRA_RUST_TEST_PE
 $previousDwarfFixture = $env:GHIDRA_RUST_TEST_PE_DWARF
 $previousCallerFixture = $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER
 $previousCppFixture = $env:GHIDRA_RUST_TEST_PE_CPP
+$previousDecompilerFixtures = $env:GHIDRA_RUST_TEST_DECOMPILER_PE
 Push-Location $root
 try {
     $compiler = & rustc -vV
@@ -100,6 +101,8 @@ try {
         & cmd.exe /d /c "`"$vcvars`" && cl /nologo /Od /LD /Fo`"$fixtureDir\demangle.obj`" /Fe`"$cppFixture`" `"$cppSource`" /link /INCREMENTAL:NO"
         if ($LASTEXITCODE -ne 0) { throw 'Building the original C++ DLL fixture failed.' }
         $env:GHIDRA_RUST_TEST_PE_CPP = $cppFixture
+        & "$PSScriptRoot\build-decompiler-fixtures.ps1" -FixtureDirectory $fixtureDir -Vcvars $vcvars
+        $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $fixtureDir
     }
 
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = & python "$PSScriptRoot/embed-notices.py" --target $target
@@ -133,6 +136,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Release DWARF PE fixture tests failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test windows_worker
         if ($LASTEXITCODE -ne 0) { throw 'Windows release worker/project test failed.' }
+        & cargo test --release --locked --target $target --features test-hooks --test decompiler_native
+        if ($LASTEXITCODE -ne 0) { throw 'Windows release decompiler fixtures failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test aarch64
         if ($LASTEXITCODE -ne 0) { throw 'AArch64 release worker/project test failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test headless
@@ -152,6 +157,7 @@ try {
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = $previousNotices
     $env:GHIDRA_RUST_TEST_PE = $previousFixture
     $env:GHIDRA_RUST_TEST_PE_CPP = $previousCppFixture
+    $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $previousDecompilerFixtures
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     Pop-Location
