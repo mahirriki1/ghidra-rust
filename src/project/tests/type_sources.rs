@@ -78,9 +78,7 @@ fn a_provenance_only_extension_preserves_the_edit_and_rejects_unsupported_siblin
             )
             .unwrap();
             drop(db);
-            let error = ProjectData::load(&path)
-                .err()
-                .expect("must not discard unknown edits");
+            let error = ProjectData::load(&path).expect_err("must not discard unknown edits");
             assert!(error.contains(key), "{error}");
             data.save(&path, &protection, embedded).unwrap();
         }
