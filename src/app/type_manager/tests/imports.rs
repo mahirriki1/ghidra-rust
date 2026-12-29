@@ -115,6 +115,29 @@ fn debug_transfer_discards_a_reply_when_the_selection_changes() {
     assert!(app.client.is_some());
 }
 
+#[cfg(windows)]
+#[test]
+fn debug_transfer_retires_a_finished_preview_with_its_worker() {
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_DWARF") else {
+        return;
+    };
+    let ctx = context();
+    let mut app = DesktopApp::empty(None);
+    app.auto_decompile = false;
+    app.start_open(binary.into(), false, None, &ctx);
+    settle_debug_worker(&ctx, &mut app);
+    import(&ctx, &mut app);
+    click(&ctx, &mut app, "Debug info");
+    click(&ctx, &mut app, "Review embedded DWARF");
+    settle_debug_worker(&ctx, &mut app);
+    assert!(labels(&ctx, &mut app).iter().any(|s| s == "Apply import"));
+    app.stop_worker();
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.type_manager.as_ref().unwrap().transfer.is_none());
+    assert!(app.types.pristine() && app.file_job.is_none());
+    assert!(!labels(&ctx, &mut app).iter().any(|s| s == "Apply import"));
+}
+
 fn labels(ctx: &egui::Context, app: &mut DesktopApp) -> Vec<String> {
     rendered_text(&frame(ctx, app, vec![]))
 }

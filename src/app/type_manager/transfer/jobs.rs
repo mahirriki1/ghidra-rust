@@ -165,7 +165,7 @@ impl DesktopApp {
         }
         match response {
             Response::DebugTypes { recovered } => {
-                state.debug_binding = Some(expected.clone());
+                state.debug_binding = Some((self.worker_epoch, expected.clone()));
                 state.request = Some(Job::ReviewDebug(Box::new((expected, recovered))));
             }
             Response::Error { message } => state.error = Some(crate::app::crop(&message, 4096)),
@@ -185,14 +185,16 @@ impl DesktopApp {
             return;
         };
         if state.binding != Some(self.transfer_binding())
-            || state
-                .debug_binding
-                .as_ref()
-                .is_some_and(|b| self.debug_type_binding(b.source).as_ref().ok() != Some(b))
+            || state.debug_binding.as_ref().is_some_and(|(epoch, b)| {
+                self.client.is_none()
+                    || self.worker_epoch != *epoch
+                    || self.debug_type_binding(b.source).as_ref().ok() != Some(b)
+            })
         {
             manager.transfer = None;
-            manager.checks.error =
-                Some("Project or selection changed. Start a new type preview.".into());
+            manager.checks.error = Some(
+                "Project, selection or debug source changed. Start a new type preview.".into(),
+            );
         } else if state.waiting.is_some_and(|(epoch, id)| {
             epoch != self.worker_epoch || self.pending.as_ref().is_none_or(|p| p.id != id)
         }) {
@@ -293,6 +295,22 @@ impl DesktopApp {
             && manager.types.same_snapshot(&self.types)
             && state.running == Some(reply.request)
         {
+            // A worker can supply a well-framed reply with an invalid store.
+            // Decode and validate off the GUI thread, then retire only the
+            // worker that issued this reply. Ordinary preview conflicts are
+            // part of a successful Review, never a transport failure.
+            if let Some((epoch, _)) = &state.debug_binding
+                && self.worker_epoch == *epoch
+                && let Err(reason) = &reply.result
+            {
+                manager.checks.error = Some(format!(
+                    "Invalid debug type response. Worker stopped. {}",
+                    crate::app::crop(reason, 4096)
+                ));
+                manager.transfer = None;
+                self.stop_worker();
+                return;
+            }
             state.finish(reply);
         }
     }

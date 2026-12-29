@@ -42,7 +42,7 @@ pub(super) struct Transfer {
     binding: Option<(u64, u64, u64)>,
     running: Option<u64>,
     waiting: Option<(u64, u64)>,
-    debug_binding: Option<Binding>,
+    debug_binding: Option<(u64, Binding)>,
     request: Option<Job>,
     error: Option<String>,
     destination: CategoryId,
