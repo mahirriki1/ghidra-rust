@@ -1718,7 +1718,9 @@ impl DesktopApp {
         self.update_discovery_summary();
         self.analysis_progress = None;
         self.progress_events = 0;
-        self.client = None;
+        // A navigation restart can be followed immediately by a tab switch.
+        // Both openings must wait for the same worker and its debug peer.
+        self.retire_program_worker();
         self.pending = None;
         self.opening = None;
         self.queue.clear();
@@ -3530,7 +3532,6 @@ impl DesktopApp {
         // Stopping the worker also cancels a memory search and abandons a
         // starting replacement worker with its recovery.
         self.end_memory_search(SearchState::Canceled);
-        self.retire_program_worker();
         if self.opening.is_some() {
             self.abort_worker_start();
         } else {

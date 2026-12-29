@@ -85,8 +85,8 @@ the stored pseudocode and project revision unchanged.
 
 Switching programs stops the previous analysis worker and cancels pending
 searches and background analysis. Completed results stay in the tab.
-The next worker starts only after the old program's worker and optional
-debug peer exit. Waiting happens in the file job, so cached views remain
+The next worker starts only after the previous worker and optional
+debug peer exit. This also applies to restarts in the same program. Waiting happens in the file job, so cached views remain
 usable. If the desktop cannot confirm shutdown, save your work and restart
 before opening another worker.
 Revisiting a tab can start a fresh worker for a missing view. It verifies

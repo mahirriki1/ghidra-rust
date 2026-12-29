@@ -1,4 +1,4 @@
-//! A tab switch drops analysis immediately from the UI. The next Open must
+//! A tab switch or restart stops analysis in the UI. The next Open must
 //! also wait for the *processes* to leave, including any optional debug peer.
 //! Only the file job waits. The same handoff follows the workspace through
 //! switches to cached views, which need no worker at all.
@@ -105,6 +105,58 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn restart_waits_for_the_previous_image_lease_and_remains_cancellable() {
+        use std::sync::Mutex;
+
+        struct Lease {
+            reaped: mpsc::Sender<()>,
+            release: Mutex<Receiver<()>>,
+        }
+
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                let _ = self.reaped.send(());
+                let _ = self.release.get_mut().unwrap().recv_timeout(DEADLINE);
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("restart");
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
+        let mut app = DesktopApp::empty(None);
+        let mut client =
+            WorkerClient::start_using_executable(ctx.clone(), &binary, &test_worker().unwrap())
+                .unwrap();
+        let (reaped, closing) = mpsc::channel();
+        let (release, receiver) = mpsc::channel();
+        client.retain_source(Arc::new(Lease {
+            reaped,
+            release: Mutex::new(receiver),
+        }));
+        app.client = Some(client);
+
+        // Opening the same program for a retry must detach immediately but
+        // wait in the file thread even after the child exits. The lease is
+        // deliberately held to make that interval observable without sleeps.
+        app.start_open(binary, true, None, &ctx);
+        closing.recv_timeout(DEADLINE).unwrap();
+        assert!(app.workspace.workers.ready().is_err());
+        assert!(app.client.is_none() && app.opening.is_some());
+        app.cancel_analysis();
+        release.send(()).unwrap();
+        let event = app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap();
+        assert!(matches!(
+            &event,
+            FileEvent::WorkerStarted { result: Err(reason), .. } if reason == "Analysis cancelled"
+        ));
+        app.apply_file_event(event, &ctx);
+        assert!(app.workspace.workers.ready().is_ok());
+        assert!(app.client.is_none() && app.opening.is_none());
+    }
 
     #[test]
     fn canceled_open_cannot_start_when_previous_worker_finishes() {
