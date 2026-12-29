@@ -38,8 +38,11 @@ enum Step {
     CloseLeft,
     ReopenLeft,
     CheckEmbedded,
-    CloseEmbedded,
+    SelectExternal,
     CloseRight,
+    RejectWrongInput,
+    UndoPending,
+    ResaveEmbedded,
     ReopenRight,
     CheckExternal,
     Done,
@@ -108,6 +111,7 @@ impl Run {
             Step::SaveRight => (SaveProject, "external.grproj"),
             Step::OpenRight => (OpenBinary, "right.exe"),
             Step::ReopenLeft => (OpenProject, "embedded.grproj"),
+            Step::RejectWrongInput => (LocateProjectBinary, "mismatch.exe"),
             Step::ReopenRight if !self.events.is_empty() => {
                 return Err("Unexpected chooser input".into());
             }
@@ -420,19 +424,53 @@ impl Run {
                 if self.app.program_switchable().is_err() {
                     return Ok(());
                 }
-                self.tap(Key::W, Modifiers::CTRL);
-                CloseEmbedded
+                self.tap(Key::PageDown, Modifiers::CTRL);
+                SelectExternal
             }
-            CloseEmbedded => {
-                if self.comment() != Some("right comment") {
+            SelectExternal => {
+                if self.comment() != Some("right comment") || self.app.project_binary.is_some() {
                     return Err("Lost external program".into());
                 }
                 self.tap(Key::W, Modifiers::CTRL);
                 CloseRight
             }
             CloseRight => {
-                if self.app.info.is_some() {
-                    return Err("Program did not close".into());
+                if self.app.multiple_programs() || self.comment() != Some("left comment") {
+                    return Err("Close did not return to the embedded project".into());
+                }
+                self.edit("unsaved before rejected open");
+                self.app
+                    .open_program(self.root.join("external.grproj"), true, ctx);
+                RejectWrongInput
+            }
+            RejectWrongInput => {
+                if !self.app.status.contains("SHA-256 mismatch")
+                    || self.app.multiple_programs()
+                    || self.app.project_binary.is_none()
+                    || self.app.info.as_ref().is_none_or(|i| i.sha256 != self.hash)
+                    || !self.app.dirty()
+                    || self.comment() != Some("unsaved before rejected open")
+                {
+                    return Err(
+                        "A same-size mismatched input lost the edited embedded project".into(),
+                    );
+                }
+                self.tap(Key::Z, Modifiers::CTRL);
+                UndoPending
+            }
+            UndoPending => {
+                if self.comment() != Some("left comment") {
+                    return Err("A rejected external open lost the previous undo stack".into());
+                }
+                self.tap(Key::S, Modifiers::CTRL);
+                ResaveEmbedded
+            }
+            ResaveEmbedded => {
+                if self.app.dirty()
+                    || self.app.project_path != Some(self.root.join("embedded.grproj"))
+                    || self.app.project_binary.is_none()
+                {
+                    return Err("Embedded project did not resave after undo".into());
                 }
                 self.app
                     .open_program(self.root.join("external.grproj"), true, ctx);
@@ -506,6 +544,9 @@ fn native_windows_palette_selection_projects_and_layouts() {
     let mut second = raw.clone();
     second.extend_from_slice(TAIL);
     fs::write(root.join("right.exe"), &second).unwrap();
+    let mut wrong = second.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    fs::write(root.join("mismatch.exe"), &wrong).unwrap();
     fs::write(
         root.join("fixture.grext"),
         include_bytes!("../../../examples/extensions/fixture-inspection.grext"),
@@ -558,6 +599,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
     assert_eq!(fs::read(root.join("left-alias.grproj")).unwrap(), raw);
     assert_eq!(fs::read(root.join("right.exe")).unwrap(), second);
+    assert_eq!(fs::read(root.join("mismatch.exe")).unwrap(), wrong);
     for (name, embedded, expected) in [
         ("embedded.grproj", true, "left comment"),
         ("external.grproj", false, "right comment"),
