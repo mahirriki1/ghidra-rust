@@ -1,0 +1,421 @@
+//! Same trusted bytes, unrelated work. Each project has independent manual
+//! data, an imported type, and a prototype referring to that local type ID.
+use super::*;
+use crate::{
+    headless::{Analyzer, Command, Input, Options},
+    listing_edits::{
+        Change, Span,
+        data::{ByteOrder, Format, Formatted},
+    },
+    session::BinaryProtection,
+    signatures::{
+        CallingConvention, FunctionSignature, SIGNATURE_FINGERPRINT, SignatureBase,
+        SignatureParameter, SignatureType, current_abi,
+    },
+    type_library::{Header, parse_headers},
+    type_store::{BuiltinId, CategoryId, Kind, Ty, TypeRecord},
+};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+struct Choice {
+    path: PathBuf,
+    count: &'static str,
+    address: u64,
+    embedded: bool,
+}
+
+impl Choice {
+    fn marker(&self) -> Formatted {
+        Formatted {
+            span: Span::new(self.address, 4).unwrap(),
+            format: Format::Pointer {
+                width: 4,
+                order: ByteOrder::Little,
+            },
+        }
+    }
+
+    fn prepare(&self, seed: &Path, guard: &BinaryProtection) {
+        let mut data = ProjectData::load(seed).unwrap().data;
+        data.info.source_identity = Some(guard.file_identity());
+        guard.verify_sha256(&data.info.sha256).unwrap();
+        let guard = guard.clone().bind_snapshot(&data.info).unwrap();
+        let root = CategoryId::ROOT;
+        let abi = crate::project::type_abi(&data.info).unwrap();
+        let proposal = parse_headers(
+            &[Header {
+                name: "count.h".into(),
+                text: format!("typedef unsigned int {};", self.count),
+            }],
+            abi,
+            &data.types,
+            root,
+        )
+        .unwrap();
+        proposal
+            .preview(&data.types, abi, &proposal.all(root))
+            .unwrap()
+            .apply(&mut data)
+            .unwrap();
+        let id = data.types.store().find(root, self.count).unwrap().id;
+        let entry = data.info.entry + 48;
+        let count = SignatureType {
+            base: SignatureBase::Project(id),
+            pointer_depth: 0,
+        };
+        let mut signature = FunctionSignature {
+            function: entry,
+            engine: SIGNATURE_FINGERPRINT.into(),
+            abi: current_abi(&data.info).unwrap(),
+            convention: CallingConvention::Aapcs64,
+            type_context: String::new(),
+            return_type: count,
+            parameters: vec![SignatureParameter {
+                name: "limit".into(),
+                ty: count,
+            }],
+        };
+        signature.bind_types(&data.types).unwrap();
+        data.set_signature(entry, Some(signature)).unwrap();
+        // The two unreachable padding words immediately before fixture_sum.
+        let edit = data
+            .definitions
+            .prepare(
+                data.info.clone(),
+                data.types.clone(),
+                Change::Formatted(self.marker()),
+                &[],
+                data.view.iter(),
+                None,
+            )
+            .unwrap();
+        data.definitions = edit.definitions;
+        data.types = edit.types;
+        data.info.functions = edit.functions;
+        data.selected_address = Some(entry);
+        data.save(&self.path, &guard, self.embedded).unwrap();
+    }
+
+    fn check(&self, other: &Self) {
+        let loaded = ProjectData::load(&self.path).unwrap();
+        assert_eq!(loaded.binary.is_some(), self.embedded);
+        let data = loaded.data;
+        let entry = data.info.entry + 48;
+        let root = CategoryId::ROOT;
+        let ty = data.types.store().find(root, self.count).unwrap();
+        assert!(data.types.store().find(root, other.count).is_none());
+        let provenance = data.types.provenance(ty.id).unwrap();
+        assert_eq!(provenance.sources.len(), 1);
+        assert_eq!(provenance.sources[0].name, "count.h");
+        let prototype = &data.session.signatures[0];
+        assert_eq!(prototype.function, entry);
+        assert_eq!(prototype.return_type.base, SignatureBase::Project(ty.id));
+        assert_eq!(prototype.convention, CallingConvention::Aapcs64);
+        prototype.check_types(&data.types).unwrap();
+        assert_eq!(
+            data.types.store().memory_at(self.address + 3).unwrap().0,
+            self.address
+        );
+        assert!(data.types.store().memory_at(other.address).is_none());
+        assert_eq!(data.definitions.formats(), &[self.marker()]);
+        assert_eq!(data.session.annotations[&entry].comment, self.count);
+    }
+}
+
+fn settle(app: &mut DesktopApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        app.analyze_prompt = None;
+        frame(app, ctx, vec![]);
+        if app.program_switchable().is_ok()
+            && app.pending.is_none()
+            && app.queue.is_empty()
+            && app.preparing_baseline.is_none()
+            && !app.results.preparing()
+            && !app.graph_preparation.awaits(|_| true)
+            && !app.discovery_running
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn prepare_seed(binary: &Path, seed: &Path) {
+    Analyzer::open(
+        Input::Binary(binary.to_owned()),
+        &test_worker().unwrap(),
+        Options {
+            output_project: Some(seed.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .execute(Command::SaveProject {
+        embed_binary: false,
+    })
+    .unwrap();
+}
+
+#[test]
+fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("shared.elf");
+    let seed = dir.path().join("seed.grproj");
+    let (bytes, base) = crate::architecture::fixtures::elf(true);
+    fs::write(&binary, &bytes).unwrap();
+    let guard = BinaryProtection::open(&binary).unwrap();
+    prepare_seed(&binary, &seed);
+    let left = Choice {
+        path: dir.path().join("left.grproj"),
+        count: "LeftCount",
+        address: base + 40,
+        embedded: true,
+    };
+    let right = Choice {
+        path: dir.path().join("right.grproj"),
+        count: "RightCount",
+        address: base + 44,
+        embedded: false,
+    };
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = DesktopApp::empty(None);
+    let mut previous_id = None;
+    for choice in [&left, &right] {
+        choice.prepare(&seed, &guard);
+        app.open_program(choice.path.clone(), true, &ctx);
+        if !choice.embedded {
+            app.file_dialogs
+                .select_project_binary_for_test(binary.clone());
+        }
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.project_path.as_ref(),
+            Some(&choice.path),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.embed_binary, choice.embedded);
+        assert_eq!(
+            app.types.store().memory_at(choice.address + 1).unwrap().0,
+            choice.address
+        );
+        let id = app
+            .types
+            .store()
+            .find(CategoryId::ROOT, choice.count)
+            .unwrap()
+            .id;
+        if let Some(previous) = previous_id.replace(id) {
+            assert_eq!(
+                id, previous,
+                "Both tabs deliberately reuse one local type ID"
+            );
+        }
+        assert!(!app.can_undo_edit());
+        app.edit_annotation(
+            base + 48,
+            Annotation {
+                comment: choice.count.into(),
+                ..Default::default()
+            },
+        );
+        assert!(app.dirty());
+    }
+    let original_right = fs::read(&right.path).unwrap();
+    frame(&mut app, &ctx, key(Key::PageUp));
+    assert_eq!(app.project_path.as_ref(), Some(&left.path));
+    frame(&mut app, &ctx, key(Key::Z));
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    frame(&mut app, &ctx, key(Key::Y));
+    frame(&mut app, &ctx, key(Key::S));
+    settle(&mut app, &ctx);
+    assert!(!app.dirty(), "{}", app.status);
+    left.check(&right);
+    assert_eq!(fs::read(&right.path).unwrap(), original_right);
+
+    let saved_left = fs::read(&left.path).unwrap();
+    frame(&mut app, &ctx, key(Key::PageDown));
+    assert_eq!(app.project_path.as_ref(), Some(&right.path));
+    assert!(app.dirty() && app.can_undo_edit() && !app.can_redo_edit());
+    frame(&mut app, &ctx, key(Key::S));
+    settle(&mut app, &ctx);
+    assert!(!app.dirty(), "{}", app.status);
+    right.check(&left);
+    assert_eq!(fs::read(&left.path).unwrap(), saved_left);
+    assert_eq!(fs::read(&binary).unwrap(), bytes);
+}
+
+// Produce cache-free legacy inputs from a real worker snapshot using only
+// fields and record names supported by each version. These are generated
+// fixtures, not a collection of project files obtained from older releases.
+fn legacy_fixture(
+    seed: &Path,
+    path: &Path,
+    guard: &BinaryProtection,
+    version: i64,
+    embedded: bool,
+) {
+    let mut data = ProjectData::load(seed).unwrap().data;
+    data.info.source_identity = Some(guard.file_identity());
+    guard.verify_sha256(&data.info.sha256).unwrap();
+    let guard = guard.clone().bind_snapshot(&data.info).unwrap();
+    let address = data.info.entry + 40;
+    data.session.version = 1;
+    data.session.annotations.insert(
+        data.info.entry,
+        Annotation {
+            comment: format!("From v{version}"),
+            ..Default::default()
+        },
+    );
+    if version >= 7 {
+        data.edit_types(|edit| {
+            let id = edit.insert(TypeRecord::new(
+                "OldCount",
+                Kind::typedef(Ty::builtin(BuiltinId::UInt32)),
+            ))?;
+            if version == 8 {
+                edit.set_memory_type(address, Some(Ty::user(id)))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    data.save(path, &guard, embedded).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    if version < 6 {
+        db.pragma_update(None, "user_version", version).unwrap();
+        if version < 5 {
+            db.execute("DELETE FROM project_data WHERE key='functions'", [])
+                .unwrap();
+        }
+        if version == 1 {
+            db.execute("DELETE FROM project_data WHERE key='discovery'", [])
+                .unwrap();
+        }
+        for key in ["body", "annotations"] {
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "SELECT value FROM project_data WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let fields = document.as_object_mut().unwrap();
+            if key == "body" {
+                for name in [
+                    "debug_source",
+                    "debug_state",
+                    "use_debug_info",
+                    "debug_skip",
+                ] {
+                    fields.remove(name);
+                }
+                if version < 4 {
+                    fields.remove("signature_fingerprint");
+                    fields.remove("signature_context");
+                }
+                if version < 3 {
+                    fields.remove("semantics");
+                }
+            } else {
+                if version < 4 {
+                    fields.remove("signatures");
+                }
+                if version < 3 {
+                    fields.remove("local_renames");
+                }
+            }
+            db.execute(
+                "UPDATE project_data SET value=?1 WHERE key=?2",
+                rusqlite::params![serde_json::to_vec(&document).unwrap(), key],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(project_version(&db), version);
+}
+
+fn project_version(db: &rusqlite::Connection) -> i64 {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn legacy_desktop_checkpoints_keep_notes_types_and_storage_mode_after_a_keyboard_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("legacy.elf");
+    let seed = dir.path().join("seed.grproj");
+    let (bytes, base) = crate::architecture::fixtures::elf(true);
+    fs::write(&binary, &bytes).unwrap();
+    let guard = BinaryProtection::open(&binary).unwrap();
+    prepare_seed(&binary, &seed);
+    for version in 1..=8 {
+        for embedded in [false, true] {
+            let path = dir.path().join(format!("v{version}-{embedded}.grproj"));
+            legacy_fixture(&seed, &path, &guard, version, embedded);
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = DesktopApp::empty(None);
+            app.auto_decompile = false;
+            app.open_program(path.clone(), true, &ctx);
+            if !embedded {
+                app.file_dialogs
+                    .select_project_binary_for_test(binary.clone());
+            }
+            settle(&mut app, &ctx);
+            assert_eq!(
+                app.project_path.as_ref(),
+                Some(&path),
+                "v{version} embedded={embedded} {}",
+                app.status
+            );
+            assert_eq!(
+                app.session.as_ref().unwrap().annotations[&base].comment,
+                format!("From v{version}")
+            );
+            app.edit_annotation(
+                base + 48,
+                Annotation {
+                    comment: "After migration".into(),
+                    ..Default::default()
+                },
+            );
+            frame(&mut app, &ctx, key(Key::S));
+            settle(&mut app, &ctx);
+            assert!(
+                !app.dirty(),
+                "v{version} embedded={embedded} {}",
+                app.status
+            );
+            let saved = ProjectData::load(&path).unwrap();
+            assert_eq!(saved.binary.is_some(), embedded);
+            assert_eq!(
+                saved.data.session.annotations[&base].comment,
+                format!("From v{version}")
+            );
+            assert_eq!(
+                saved.data.session.annotations[&(base + 48)].comment,
+                "After migration"
+            );
+            let store = saved.data.types.store();
+            assert_eq!(
+                store.find(CategoryId::ROOT, "OldCount").is_some(),
+                version >= 7
+            );
+            assert_eq!(store.memory_at(base + 40).is_some(), version == 8);
+            assert_eq!(
+                project_version(&rusqlite::Connection::open(&path).unwrap()),
+                version.max(6)
+            );
+            assert_eq!(fs::read(&binary).unwrap(), bytes);
+        }
+    }
+}

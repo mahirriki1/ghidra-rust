@@ -2,6 +2,9 @@ use super::*;
 use crate::app::tests::{key_event, keyboard_app};
 use eframe::egui::{Event, Key, Modifiers};
 
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+mod projects;
+
 fn program(name: &str, comment: &str) -> DesktopApp {
     let mut app = keyboard_app();
     app.info.as_mut().unwrap().path = name.into();
