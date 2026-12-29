@@ -1188,7 +1188,7 @@ impl Analyzer {
             }
             self.data
                 .definitions
-                .validate_view(&view)
+                .validate_live_view(&view, &self.replay_status.manual_code)
                 .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             let graph = PreparedGraph::validate(view, &self.data.info)
                 .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;

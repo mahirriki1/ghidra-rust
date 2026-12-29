@@ -1738,10 +1738,7 @@ impl Analyzer {
                 Row::Instruction { start, end, .. } | Row::Defined { start, end, .. } => {
                     let owner = current.function();
                     let decoded = if matches!(current, Row::Defined { .. }) {
-                        let code = &self.replay_status.manual_code;
-                        code.binary_search_by_key(&start, |i| i.address)
-                            .ok()
-                            .map(|index| &code[index])
+                        crate::listing_edits::instruction_at(&self.replay_status.manual_code, start)
                     } else {
                         owner.and_then(|owner| instruction(owner, start))
                     }
@@ -1835,7 +1832,11 @@ impl Analyzer {
                 && crate::call_analysis::code_address(&self.data.info, outcome.entry)
                 && outcome.view.as_ref().is_none_or(|view| {
                     crate::project::validate_view(view, &ranges, &self.data.info).is_ok()
-                        && self.data.definitions.validate_view(view).is_ok()
+                        && self
+                            .data
+                            .definitions
+                            .validate_live_view(view, &self.replay_status.manual_code)
+                            .is_ok()
                 });
             if !valid {
                 self.stop();

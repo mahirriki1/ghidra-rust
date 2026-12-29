@@ -288,7 +288,7 @@ impl Definitions {
         mut types: ProjectTypes,
         change: Change,
         decoded: &[Instruction],
-        known: impl Iterator<Item = &'a FunctionView>,
+        known: impl Iterator<Item = &'a FunctionView> + Clone,
         label: Option<String>,
     ) -> Result<Prepared, String> {
         let mut builder = Builder::new(self);
@@ -309,11 +309,42 @@ impl Definitions {
         }
         let mut function = None;
         let mut data_undo = None;
+        // Collect only the edited function's old instructions. Two automatic
+        // views can decode different streams at an offcut. Dropping one
+        // owner must not pin its interpretation over a surviving view.
+        let previous_owner = match change {
+            Change::Remove(entry)
+            | Change::Function {
+                entry,
+                create: false,
+                ..
+            } => Some(entry),
+            _ => None,
+        };
         let mut retained = BTreeMap::new();
+        if let Some(entry) = previous_owner {
+            for view in known.clone().filter(|v| v.address == entry) {
+                for i in view.blocks.iter().flat_map(|block| &block.instructions) {
+                    let span = Span::new(i.address, i.bytes.len() as u64)?;
+                    retained.insert(span.start, span.end);
+                }
+            }
+        }
         let mut found_code = false;
         for view in known {
+            let other = previous_owner.is_some_and(|entry| entry != view.address);
             for i in view.blocks.iter().flat_map(|block| &block.instructions) {
                 let span = Span::new(i.address, i.bytes.len() as u64)?;
+                if other {
+                    // One wider instruction can cover several old units.
+                    // Keep exact shared units, removing each conflict once.
+                    while let Some((&start, &end)) = retained.range(..span.end).next_back()
+                        && end > span.start
+                        && (start != span.start || end != span.end)
+                    {
+                        retained.remove(&start);
+                    }
+                }
                 match change {
                     Change::Data { span: selected, .. } if selected.overlaps(span) => {
                         return Err(format!(
@@ -329,15 +360,6 @@ impl Definitions {
                             ));
                         }
                         found_code = true;
-                    }
-                    Change::Remove(entry)
-                    | Change::Function {
-                        entry,
-                        create: false,
-                        ..
-                    } if view.address == entry => {
-                        // Removing or shrinking a function does not erase its code.
-                        retained.insert(span.start, span.end);
                     }
                     _ => {}
                 }
@@ -371,9 +393,9 @@ impl Definitions {
             // An existing offcut entry remains independent. Never pin an
             // ambiguous instruction across that entry when removing an owner.
             let n = info.functions.partition_point(|f| f.address < start);
-            let edited = matches!(change, Change::Remove(entry) | Change::Function { entry, .. } if entry == start);
             let next = n + usize::from(
-                edited && info.functions.get(n).is_some_and(|f| f.address == start),
+                previous_owner == Some(start)
+                    && info.functions.get(n).is_some_and(|f| f.address == start),
             );
             if info.functions.get(next).is_none_or(|f| f.address >= end) {
                 builder.insert(Span { start, end })?;
