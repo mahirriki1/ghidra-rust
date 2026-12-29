@@ -78,6 +78,15 @@ impl Pdb {
         partial |= procedures.is_none();
         let mut procedures = procedures.unwrap_or_default();
         let embedded = DebugIndex::build(binary, info);
+        // Aliases are independent of prototype selection. A preferred
+        // embedded prototype must not hide the local companion's name.
+        let names = procedures
+            .iter()
+            .map(|(&entry, p)| super::DebugName {
+                entry,
+                name: p.name.clone(),
+            })
+            .collect();
         procedures.retain(|entry, _| !embedded.entries.contains_key(entry));
         let available = crate::model::MAX_FUNCTIONS.saturating_sub(embedded.entries.len());
         while procedures.len() > available {
@@ -108,7 +117,7 @@ impl Pdb {
             },
             functions,
             source: Some(source),
-            names: pdb.names(),
+            names,
         };
         Some(DebugIndex {
             summary: Some(summary),
@@ -124,16 +133,6 @@ impl Pdb {
         self.types
             .as_ref()
             .is_some_and(|t| t.procedure(proc.ty).is_some())
-    }
-
-    fn names(&self) -> Vec<super::DebugName> {
-        self.procedures
-            .iter()
-            .map(|(&entry, p)| super::DebugName {
-                entry,
-                name: p.name.clone(),
-            })
-            .collect()
     }
 
     pub(super) fn indexed(&self, entry: u64) -> bool {

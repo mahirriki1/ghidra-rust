@@ -94,10 +94,11 @@ pub(super) fn parse(
     };
     let mut streams = Modules::default();
     let mut count = 0;
+    let mut complete_modules = true;
     while !mods.0.is_empty() {
         count += 1;
         if count > MAX_MODULES || symbols.full() {
-            *partial = true;
+            complete_modules = false;
             break;
         }
         let before = mods.0.len();
@@ -108,7 +109,7 @@ pub(super) fn parse(
         mods.cstr(4096)?;
         mods.cstr(4096)?;
         mods.take((before - mods.0.len()).wrapping_neg() & 3)?;
-        if index == u16::MAX || size == 0 {
+        if size == 0 {
             continue;
         }
         if streams
@@ -116,9 +117,10 @@ pub(super) fn parse(
             .and_then(|bytes| symbols.module(&bytes))
             .is_none()
         {
-            *partial = true;
+            complete_modules = false;
         }
     }
+    *partial |= !complete_modules;
     let publics = u16_at(dbi, 20)?;
     if publics != u16::MAX && !symbols.full() {
         let result = msf
@@ -127,16 +129,28 @@ pub(super) fn parse(
         *partial |= result.is_none();
     }
     *partial |= symbols.full();
-    Some(
-        symbols
-            .records
-            .into_iter()
-            .filter_map(|(entry, proc)| proc.map(|p| (entry, p)))
-            .collect(),
-    )
+    // Skipped or damaged module records could hide another procedure with
+    // the same entry (e.g. identical code folding). Complete records can
+    // still supply display names, but cannot prove a unique signature.
+    Some(symbols.finish(complete_modules))
 }
 
 impl Symbols<'_> {
+    fn finish(self, complete_modules: bool) -> BTreeMap<u64, Procedure> {
+        self.records
+            .into_iter()
+            .filter_map(|(entry, proc)| {
+                let mut proc = proc?;
+                if !complete_modules {
+                    proc.ty = 0;
+                    proc.parameters.clear();
+                    proc.homes.clear();
+                }
+                Some((entry, proc))
+            })
+            .collect()
+    }
+
     fn full(&self) -> bool {
         self.records.len() >= MAX_PROCEDURES
             || self.bytes >= MAX_SYMBOL_BYTES
@@ -168,6 +182,9 @@ impl Symbols<'_> {
         }
         self.remaining -= 1;
         let size = usize::from(stream.u16()?);
+        if size % 4 != 2 {
+            return None;
+        }
         let mut record = Reader(stream.take(size)?);
         Some((record.u16()?, record))
     }
@@ -184,7 +201,8 @@ impl Symbols<'_> {
             let position = data.len() - stream.0.len();
             let (kind, mut record) = self.next(&mut stream)?;
             if let Some((_, end, _)) = active.as_ref() {
-                if position > *end || (position == *end && kind != S_END) {
+                if position > *end || (position == *end && (kind != S_END || !record.0.is_empty()))
+                {
                     return None;
                 }
                 if position == *end {
@@ -213,7 +231,8 @@ impl Symbols<'_> {
                     let Some(address) = self.address(section, offset, size) else {
                         continue;
                     };
-                    let Some(name) = record.name().filter(|s| !s.is_empty()) else {
+                    let Some(name) = record.name().filter(|s| !s.trim().is_empty()) else {
+                        self.records.insert(address, None);
                         continue;
                     };
                     if end < data.len() - stream.0.len() || end >= data.len() {
@@ -305,12 +324,20 @@ impl Symbols<'_> {
             let Some(address) = self.address(section, offset, 1) else {
                 continue;
             };
-            if self.records.contains_key(&address) {
-                continue;
-            }
-            let Some(name) = record.name().filter(|s| !s.is_empty()) else {
+            let Some(name) = record.name().filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
+            // Prefer the module spelling to a decorated public. Conflicting
+            // public-only names for an entry have no preferred spelling.
+            if let Some(existing) = self.records.get_mut(&address) {
+                if existing
+                    .as_ref()
+                    .is_some_and(|p| p.ty == 0 && p.name != name)
+                {
+                    *existing = None;
+                }
+                continue;
+            }
             self.bytes += name.len();
             self.records.insert(
                 address,

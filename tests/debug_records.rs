@@ -1,6 +1,7 @@
-//! Original C++ declarations through the real suspended-spawn Windows worker.
-//! The Windows build script supplies the linked DLLs and local PDB.
-#![cfg(windows)]
+//! Original C++ declarations through the production worker. The Windows
+//! script supplies PE, PDB, Mach-O and ELF fixtures. Linux x86-64 builds
+//! the same declarations with GCC to cover another DWARF producer.
+#![cfg(any(windows, target_os = "linux"))]
 
 use ghidra_rust::{
     client::{WorkerClient, WorkerEvent},
@@ -346,7 +347,49 @@ fn real_dwarf5_elf_records_retain_lp64() {
     let Some(path) = fixture("GHIDRA_RUST_TEST_RECORDS_ELF") else {
         return;
     };
-    let (mut client, info, debug) = open(&path, None);
+    check_elf(&path);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn gcc_dwarf4_and_dwarf5_retain_lp64_and_both_bit_offset_encodings() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in ["-gdwarf-4", "-gdwarf-5"] {
+        let path = dir.path().join(format!("records{version}"));
+        let output = std::process::Command::new("g++")
+            .args([
+                "-std=c++17",
+                "-O0",
+                "-g",
+                version,
+                "-ffreestanding",
+                "-fno-exceptions",
+                "-fno-stack-protector",
+                "-fno-rtti",
+                "-fno-eliminate-unused-debug-types",
+                "-nostdlib",
+                "-no-pie",
+                "-Wl,-e,plus_weight",
+            ])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/debug_records.cpp"
+            ))
+            .arg("-o")
+            .arg(&path)
+            .output()
+            .expect("Linux C++ debug tests require G++");
+        assert!(
+            output.status.success(),
+            "{version}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        check_elf(&path);
+    }
+}
+
+fn check_elf(path: &Path) {
+    let (mut client, info, debug) = open(path, None);
     assert_eq!(info.format, "ELF");
     check_lp64(&recover(
         &mut client,
@@ -387,6 +430,7 @@ fn darwin_companion(path: &Path) -> (Vec<u8>, usize) {
 
 #[test]
 fn real_x64_macho_verifies_companion_and_replays_lp64() {
+    use ghidra_rust::signatures::*;
     let Some(path) = fixture("GHIDRA_RUST_TEST_X64_MACHO") else {
         return;
     };
@@ -435,6 +479,198 @@ fn real_x64_macho_verifies_companion_and_replays_lp64() {
         .record(TypeRef::User(id))
         .unwrap();
     assert_eq!((native.layout.size, native.layout.align), (48, 16));
+    let mut prototype = FunctionSignature {
+        function: loaded.data.info.entry,
+        engine: SIGNATURE_FINGERPRINT.into(),
+        abi: current_abi(&loaded.data.info).unwrap(),
+        convention: CallingConvention::SystemV,
+        type_context: String::new(),
+        return_type: SignatureType {
+            base: SignatureBase::I64,
+            pointer_depth: 0,
+        },
+        parameters: vec![SignatureParameter {
+            name: "record".into(),
+            ty: SignatureType {
+                base: SignatureBase::Project(id),
+                pointer_depth: 1,
+            },
+        }],
+    };
+    prototype.bind_types(&loaded.data.types).unwrap();
+    let plan = StoragePlan::for_signature(&prototype, &loaded.data.types, Abi::X64Darwin).unwrap();
+    assert!(
+        plan.parameter_storage(0)
+            .unwrap()
+            .to_uppercase()
+            .contains("RDI")
+    );
+    assert!(plan.return_storage().to_uppercase().contains("RAX"));
+    prototype.convention = CallingConvention::MicrosoftX64;
+    assert!(StoragePlan::for_signature(&prototype, &loaded.data.types, Abi::X64Darwin).is_err());
+}
+
+#[test]
+fn real_pdb_project_pointer_prototype_replays_during_import_and_without_the_companion() {
+    use ghidra_rust::{
+        headless::{Analyzer, Command, Input, Options, Output},
+        signatures::*,
+    };
+    let Some(path) = fixture("GHIDRA_RUST_TEST_RECORDS") else {
+        return;
+    };
+    let pdb = fixture("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("before.grproj");
+    let second = dir.path().join("after.grproj");
+    let (mut client, info, debug) = open(&path, Some(&pdb));
+    let debug = debug.unwrap();
+    let entry = debug
+        .names
+        .iter()
+        .find(|n| n.name == "read_queue")
+        .unwrap()
+        .entry;
+    let catalog = recover(
+        &mut client,
+        &info,
+        &debug,
+        Source::Companion,
+        Abi::X64Windows,
+    );
+    let mut options = catalog.all(ROOT);
+    options.selected = [row(&catalog, "Queue").id].into();
+    let protection = client.protection().bind_snapshot(&info).unwrap();
+    let mut data = project(info, debug);
+    catalog
+        .preview(&data.types, Abi::X64Windows, &options)
+        .unwrap()
+        .apply(&mut data)
+        .unwrap();
+    let queue = data.types.store().find(ROOT, "Queue").unwrap().id;
+    let mut prototype = FunctionSignature {
+        function: entry,
+        engine: SIGNATURE_FINGERPRINT.into(),
+        abi: current_abi(&data.info).unwrap(),
+        convention: CallingConvention::MicrosoftX64,
+        type_context: String::new(),
+        return_type: SignatureType {
+            base: SignatureBase::U32,
+            pointer_depth: 0,
+        },
+        parameters: vec![SignatureParameter {
+            name: "reviewed_queue".into(),
+            ty: SignatureType {
+                base: SignatureBase::Project(queue),
+                pointer_depth: 1,
+            },
+        }],
+    };
+    prototype.bind_types(&data.types).unwrap();
+    data.set_signature(entry, Some(prototype.clone())).unwrap();
+    let provenance = data.types.provenance(queue).unwrap().clone();
+    assert!(
+        data.undo_types().is_err(),
+        "A bound prototype must veto an undo that removes its target"
+    );
+    assert!(data.types.can_undo() && !data.types.can_redo());
+    assert_eq!(data.types.provenance(queue), Some(&provenance));
+    data.edit_types(|edit| edit.rename(queue, "ChosenQueue"))
+        .unwrap();
+    data.session.signatures[0].check_types(&data.types).unwrap();
+    assert!(data.undo_types().unwrap());
+    assert_eq!(data.session.signatures, [prototype.clone()]);
+    assert_eq!(data.types.provenance(queue), Some(&provenance));
+    data.save(&first, &protection, true).unwrap();
+    drop(client);
+    let open_project = |path: &Path, source: Option<PathBuf>, output_project: Option<PathBuf>| {
+        Analyzer::open(
+            Input::Project {
+                path: path.to_owned(),
+                external_binary: None,
+            },
+            Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+            Options {
+                allow_debug_type_imports: true,
+                debug_info: source,
+                output_project,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let check = |analyzer: &mut Analyzer, cached: bool| {
+        let Output::Info {
+            unapplied_signatures,
+            type_warnings,
+            ..
+        } = analyzer.execute(Command::Info {}).unwrap()
+        else {
+            panic!()
+        };
+        assert!(unapplied_signatures.is_empty(), "{unapplied_signatures:?}");
+        assert!(type_warnings.is_empty(), "{type_warnings:?}");
+        let Output::Function { analysis } = analyzer
+            .execute(Command::Function {
+                address: entry,
+                refresh: false,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(analysis.cache_hit, cached);
+        assert!(
+            analysis.text.contains("reviewed_queue"),
+            "{}",
+            analysis.text
+        );
+        assert_ne!(
+            analysis.semantics.prototype_source,
+            ghidra_rust::semantic::PrototypeSource::DebugInfo
+        );
+    };
+    let mut analyzer = open_project(&first, Some(pdb), Some(second.clone()));
+    check(&mut analyzer, false);
+    check(&mut analyzer, true);
+    let Output::DebugTypes(page) = analyzer
+        .execute(Command::DebugTypes {
+            source: Source::Companion,
+            selected: vec![row(&catalog, "Packet").id],
+            cursor: None,
+            limit: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let result = analyzer
+        .execute(Command::ImportDebugTypes {
+            token: page.token.unwrap(),
+        })
+        .unwrap();
+    assert!(matches!(result, Output::DebugTypesImported {changes} if changes > 0));
+    check(&mut analyzer, false);
+    analyzer
+        .execute(Command::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(analyzer);
+    let saved = ProjectData::load(&second).unwrap();
+    assert_eq!(saved.data.session.signatures, [prototype]);
+    assert_eq!(saved.data.types.provenance(queue), Some(&provenance));
+    assert!(saved.data.types.store().find(ROOT, "Packet").is_some());
+    let mut offline = open_project(&second, None, None);
+    let Output::DebugInfo(page) = offline
+        .execute(Command::DebugInfo {
+            start: 0,
+            limit: None,
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(page.companion.is_none());
+    check(&mut offline, false);
 }
 
 #[test]
@@ -607,6 +843,39 @@ fn real_pdb_stream_failures_preserve_only_verified_evidence() {
     ));
     summary.source.as_mut().unwrap().pdb_age = Some(77);
     assert!(summary.validate().is_err());
+
+    // Break the final procedure terminator after several good records.
+    // An incomplete module scan cannot rule out another record for an
+    // earlier entry. Keep complete names, never bind an ambiguous type.
+    let module = first(u16::from_le_bytes(bytes[dbi + 98..dbi + 100].try_into().unwrap()) as usize);
+    let symbols = word(dbi + 100);
+    assert!(symbols <= block);
+    let mut position = 4;
+    let mut end = None;
+    while position < symbols {
+        let at = module + position;
+        let size = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+        let kind = u16::from_le_bytes(bytes[at + 2..at + 4].try_into().unwrap());
+        if matches!(kind, 0x110f | 0x1110) {
+            end = Some(word(at + 8));
+        }
+        position += 2 + size;
+    }
+    let terminator = module + end.unwrap() + 2;
+    assert_eq!(&bytes[terminator..terminator + 2], &[6, 0]);
+    let truncated = damaged(terminator);
+    let (mut client, info, summary) = open(&path, Some(&truncated));
+    let summary = summary.unwrap();
+    assert_eq!(summary.status, DebugStatus::Partial);
+    assert_eq!(summary.functions, 0);
+    assert!(summary.names.iter().any(|n| n.name == "inspect_packet"));
+    check_layout(&recover(
+        &mut client,
+        &info,
+        &summary,
+        Source::Companion,
+        Abi::X64Windows,
+    ));
     let symbol_error = damaged(dbi + 24);
     let (mut client, info, summary) = open(&path, Some(&symbol_error));
     let summary = summary.unwrap();
