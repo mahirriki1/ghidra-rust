@@ -267,16 +267,17 @@ fn pasted_conflicts_need_a_fresh_preview_and_cannot_resize_past_the_section() {
         "typedef uint64_t Word; struct Entry { Word tag; };",
     );
     click(&ctx, &mut app, "Project");
+    let current = labels(&ctx, &mut app);
     assert!(
-        labels(&ctx, &mut app)
-            .iter()
-            .any(|s| s.contains("Size 4 B"))
+        current.iter().any(|s| s.contains("Size 4 B")),
+        "{current:?}"
     );
     click(&ctx, &mut app, "Result");
+    let result = labels(&ctx, &mut app);
+    assert!(result.iter().any(|s| s.contains("Size 8 B")), "{result:?}");
     assert!(
-        labels(&ctx, &mut app)
-            .iter()
-            .any(|s| s.contains("Size 8 B"))
+        result.iter().any(|s| s.contains("/Word_conflict2")),
+        "{result:?}"
     );
     click(&ctx, &mut app, "Complete forwards or rename");
     frame(&ctx, &mut app, vec![]);

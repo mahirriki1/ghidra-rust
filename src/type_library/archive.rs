@@ -326,3 +326,81 @@ pub fn export(
         bytes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::type_store::{BuiltinId, Kind, Ty, TypeRecord};
+
+    #[test]
+    fn a_valid_checksum_does_not_authorize_assignments_dangling_types_or_unsafe_labels() {
+        let abi = Abi::X64Windows;
+        // A producer controls both documents and can recompute the checksum.
+        // Deliberately bypass the safe export selection for these inputs.
+        let file = |store: &[u8], history: &[u8]| {
+            let manifest = Manifest {
+                format: FORMAT.into(),
+                version: VERSION,
+                name: "Fixture".into(),
+                release: "1.0.0".into(),
+                abi,
+                store_bytes: store.len(),
+            };
+            let sha256 = manifest.digest(store, history).unwrap();
+            let mut bytes = serde_json::to_vec(&Envelope { manifest, sha256 }).unwrap();
+            bytes.push(b'\n');
+            bytes.extend_from_slice(store);
+            bytes.extend_from_slice(history);
+            bytes
+        };
+        let mut project = ProjectTypes::default();
+        let (id, _) = project
+            .commit(abi, |edit| {
+                let id = edit.insert(TypeRecord::new(
+                    "Number",
+                    Kind::typedef(Ty::builtin(BuiltinId::Int)),
+                ))?;
+                edit.insert(TypeRecord::new(
+                    "Reference",
+                    Kind::typedef(Ty::pointer(Ty::user(id))),
+                ))?;
+                Ok(id)
+            })
+            .unwrap();
+        let definitions = project.store().encode(abi).unwrap();
+        assert_eq!(
+            Catalog::decode(&file(&definitions, &[]), abi)
+                .unwrap()
+                .ids()
+                .len(),
+            2
+        );
+        let mut dangling: serde_json::Value = serde_json::from_slice(&definitions).unwrap();
+        dangling["records"].as_array_mut().unwrap().remove(0);
+        assert!(Catalog::decode(&file(&serde_json::to_vec(&dangling).unwrap(), &[]), abi).is_err());
+        let history = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "abi": abi,
+            "entries": [[id, {
+                "revision": 0, "previously_edited": false, "sources": [{
+                    "kind": "header", "name": "../external.h", "version": null,
+                    "sha256": "0".repeat(64), "line": 1
+                }]
+            }]]
+        }))
+        .unwrap();
+        assert!(
+            Catalog::decode(&file(&definitions, &history), abi)
+                .unwrap_err()
+                .contains("without paths")
+        );
+        project
+            .commit(abi, |edit| edit.set_memory_type(0x2000, Some(Ty::user(id))))
+            .unwrap();
+        let assigned = project.store().encode(abi).unwrap();
+        assert!(
+            Catalog::decode(&file(&assigned, &[]), abi)
+                .unwrap_err()
+                .contains("no project assignments")
+        );
+    }
+}
