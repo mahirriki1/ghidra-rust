@@ -283,6 +283,40 @@ fn close_prompts_only_for_active_edits_and_open_failure_falls_back() {
 }
 
 #[test]
+fn closing_the_only_program_releases_its_tables_and_filters_but_keeps_preferences() {
+    let ctx = egui::Context::default();
+    let mut app = program("private.exe", "work");
+    let names = Arc::<crate::symbol_names::SymbolNames>::default();
+    let table = Arc::downgrade(&names);
+    app.symbol_names = Some((app.generation, names));
+    app.debug_path = Some("local.dSYM".into());
+    app.debug_state = "verified source".into();
+    app.debug_skip.push(0x1000);
+    app.string_filter = "secret".into();
+    app.linkage_filters = ["one".into(), "two".into()];
+    app.comment_rows.addresses.insert(0x1000);
+    let widget = egui::Id::unique("private-widget");
+    ctx.data_mut(|data| data.insert_temp(widget, "typed text".to_owned()));
+    let mut keys = app.commands.bindings.clone();
+    keys.set(commands::Action::GoTo, None).unwrap();
+    app.save_bindings(keys.clone(), &ctx);
+    app.docks.toggle_sidebar();
+
+    app.request_intent(Intent::Close, &ctx);
+    assert!(matches!(app.intent.take(), Some(Intent::Close)));
+    app.execute_intent(Intent::Close, &ctx);
+    assert!(app.info.is_none() && app.session.is_none());
+    assert!(table.upgrade().is_none());
+    assert!(app.debug_path.is_none() && app.debug_state.is_empty() && app.debug_skip.is_empty());
+    assert!(app.function_filter.is_empty() && app.string_filter.is_empty());
+    assert!(app.linkage_filters.iter().all(String::is_empty));
+    assert!(app.comment_rows.addresses.is_empty());
+    assert!(ctx.data(|data| data.get_temp::<String>(widget)).is_none());
+    assert!(app.docks.sidebar_hidden());
+    assert_eq!(app.commands.bindings, keys);
+}
+
+#[test]
 fn program_limit_and_busy_guards_apply_to_shortcuts_and_open_requests() {
     let ctx = egui::Context::default();
     let mut app = program("one", "one");

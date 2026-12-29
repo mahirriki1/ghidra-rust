@@ -379,7 +379,27 @@ impl DesktopApp {
             self.switch_to(slot.id, true, context);
         } else {
             self.clear_binary();
+            // This is the one case where the same DesktopApp survives its
+            // program. Retire private data even when the next image supplies
+            // no symbol table or debug companion to replace it.
+            self.symbol_names = None;
+            self.symbol_fetch = None;
+            self.symbol_failed = None;
+            self.peer_functions = None;
+            self.debug_source = None;
+            self.debug_path = None;
+            self.debug_state.clear();
+            self.debug_skip.clear();
+            self.debug_open_override = None;
+            self.debug_open_restore = None;
+            self.debug_fallback_pending = false;
+            self.comment_rows = Default::default();
+            self.menus = Default::default();
             self.function_filter.clear();
+            self.filter_query.clear();
+            self.linkage_filters = Default::default();
+            self.string_filter.clear();
+            self.go_error = None;
             self.address.clear();
             context.memory_mut(|m| {
                 m.stop_text_input();
