@@ -175,3 +175,87 @@ fn inactive_source_and_its_alias_cannot_be_overwritten_by_a_different_tab() {
     assert!(guards.check(&alias).is_err());
     assert_eq!(std::fs::read(input).unwrap(), b"original input");
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn switching_during_real_graph_requests_drops_the_worker_and_rechecks_each_image() {
+    use std::time::{Duration, Instant};
+
+    fn wait_for_graph(app: &mut DesktopApp, ctx: &egui::Context, entry: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.poll_files(ctx);
+            app.poll_graph_preparation(ctx);
+            app.poll_worker(ctx);
+            app.settle_program_open(ctx);
+            app.resume_program(ctx);
+            app.analyze_prompt = None;
+            if app.view().is_some_and(|v| v.address == entry)
+                && app.pending.is_none()
+                && app.queue.is_empty()
+                && app.program_switchable().is_ok()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "graph {entry:#x}: {}",
+                app.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    test_worker().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (left, base) = crate::architecture::fixtures::elf(true);
+    let mut right = left.clone();
+    let entry = base + 48;
+    let offset = 0x100 + 48;
+    // Both original AArch64 images use the same symbol and PC. The second
+    // initializes the running sum to one instead of zero. Neither is run.
+    right[offset..offset + 4].copy_from_slice(&0x5280_0021u32.to_le_bytes());
+    let paths = [dir.path().join("one.elf"), dir.path().join("two.elf")];
+    let images = [left, right];
+    let ctx = egui::Context::default();
+    let mut app = DesktopApp::empty(None);
+    for (path, image) in paths.iter().zip(&images) {
+        std::fs::write(path, image).unwrap();
+        app.open_program(path.clone(), false, &ctx);
+        app.auto_decompile = false;
+        wait_for_graph(&mut app, &ctx, base);
+        app.navigate(entry, true, &ctx);
+        // No polling between navigation and parking. Even a reply already
+        // waiting on the outgoing channel must be discarded.
+        assert!(
+            matches!(app.interrupted_view(), Some(Request::Graph { address }) if address == entry)
+        );
+        assert!(app.client.is_some());
+    }
+    assert_eq!(app.workspace.parked.len(), 1);
+    for (i, image) in images.iter().enumerate() {
+        let parked = &app.workspace.parked[0];
+        assert!(parked.program.client.is_none());
+        assert!(parked.program.pending.is_none());
+        assert!(parked.program.queue.is_empty());
+        assert!(matches!(parked.resume, Some(Request::Graph { address }) if address == entry));
+        let epoch = parked.program.worker_epoch;
+        app.cycle_program(true, &ctx);
+        wait_for_graph(&mut app, &ctx, entry);
+        assert_eq!(app.workspace.active, i as u64);
+        assert_ne!(app.worker_epoch, epoch);
+        assert_eq!(app.selected, Some(entry));
+        let first = &app.view().unwrap().blocks[0].instructions[0];
+        assert_eq!(first.address, entry);
+        assert_eq!(first.bytes, image[offset..offset + 4]);
+        assert!(app.workspace.parked[0].program.client.is_none());
+    }
+    // A completed view survives a second switch with no idle worker.
+    app.cycle_program(true, &ctx);
+    assert_eq!(app.workspace.active, 0);
+    assert_eq!(app.view().unwrap().address, entry);
+    assert!(app.client.is_none() && app.file_job.is_none());
+    for (path, expected) in paths.iter().zip(images) {
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+}
