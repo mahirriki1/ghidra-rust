@@ -581,8 +581,16 @@ impl ProjectData {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = tempfile::NamedTempFile::new()
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
-        let copied = std::io::copy(&mut file.take(MAX_PROJECT + 1), snapshot.as_file_mut())
+        let bounded = file.take(MAX_PROJECT + 1);
+        // Batch Windows reads and writes for large embedded projects. Keep
+        // the length cap inside the reader and Linux's file-copy fast path.
+        #[cfg(windows)]
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, bounded);
+        #[cfg(not(windows))]
+        let mut reader = bounded;
+        let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
+        drop(reader);
         if copied > MAX_PROJECT {
             return Err("Project exceeds the 224 MiB size limit".into());
         }
@@ -603,6 +611,10 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
+        // The decoded records own their fields. Only the encoded length
+        // is needed to preserve the shared metadata/discovery budget.
+        let discovery_budget = MAX_BODY - body_bytes.len();
+        drop(body_bytes);
         let types = if version >= DEFINITIONS_VERSION {
             let bytes =
                 read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
@@ -622,7 +634,7 @@ impl ProjectData {
         };
         // Version 1 never recorded discovery; absence is not "never analyzed".
         let discovery = if version >= 2 {
-            read_blob(&db, "discovery", MAX_BODY - body_bytes.len())?
+            read_blob(&db, "discovery", discovery_budget)?
         } else {
             None
         };
@@ -637,6 +649,7 @@ impl ProjectData {
             .ok_or("Project annotations are missing")?;
         let session: Session = serde_json::from_slice(&annotations)
             .map_err(|e| format!("Invalid project annotations: {e}"))?;
+        drop(annotations);
         session.validate()?;
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
