@@ -3,7 +3,7 @@
 use super::*;
 use ghidra_rust::{
     headless::FunctionAnalysis,
-    semantic::{LocalRename, TokenKind},
+    semantic::{LocalRename, PrototypeSource, TokenKind},
     signatures::{
         self, CallingConvention, FunctionSignature, SignatureBase::*, SignatureParameter,
         SignatureType,
@@ -12,43 +12,81 @@ use ghidra_rust::{
 };
 use std::collections::BTreeMap;
 
-fn binary(bits: &str) -> (Fixture, BTreeMap<String, u64>) {
+#[cfg(windows)]
+#[path = "../support/prototype_image.rs"]
+mod prototype_image;
+
+#[cfg(windows)]
+const NATIVE64: CallingConvention = CallingConvention::MicrosoftX64;
+#[cfg(target_os = "linux")]
+const NATIVE64: CallingConvention = CallingConvention::SystemV;
+
+fn binary(machine: &str) -> Option<(Fixture, BTreeMap<String, u64>)> {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("fixture");
-    let out = Command::new("gcc")
-        .args([
-            bits,
-            "-O0",
-            "-g",
-            "-gdwarf-4",
-            "-ffreestanding",
-            "-nostdlib",
-            "-fno-stack-protector",
-            "-fno-pie",
-            "-no-pie",
-            "-fno-inline",
-            "-Wl,-e,fixture_entry",
-        ])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/prototype_abi.c"
-        ))
-        .arg("-o")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    #[cfg(windows)]
+    let path = if machine.ends_with("-linux-gnu") {
+        prototype_image::build(directory.path(), machine)?
+    } else {
+        prototype_image::build(directory.path(), &format!("{machine}-pc-windows-msvc"))?
+    };
+    #[cfg(target_os = "linux")]
+    let path = {
+        let path = directory.path().join("fixture");
+        let out = Command::new("gcc")
+            .args([
+                if machine.starts_with("i686") {
+                    "-m32"
+                } else {
+                    "-m64"
+                },
+                "-O0",
+                "-g",
+                "-gdwarf-4",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-stack-protector",
+                "-fno-pie",
+                "-no-pie",
+                "-fno-inline",
+                "-Wl,-e,fixture_entry",
+            ])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/prototype_abi.c"
+            ))
+            .arg("-o")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        path
+    };
     let bytes = std::fs::read(&path).unwrap();
     let file = object::File::parse(bytes.as_slice()).unwrap();
-    let entries: BTreeMap<_, _> = file
-        .symbols()
-        .filter_map(|s| Some((s.name().ok()?.to_owned(), s.address())))
-        .collect();
-    (
+    let entries: BTreeMap<_, _> = if file.format() == object::BinaryFormat::Elf {
+        file.symbols()
+            .filter_map(|s| Some((s.name().ok()?.to_owned(), s.address())))
+            .collect()
+    } else {
+        file.exports()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let name = std::str::from_utf8(s.name())
+                    .unwrap()
+                    .trim_start_matches(['_', '@'])
+                    .split('@')
+                    .next()
+                    .unwrap();
+                (name.to_string(), s.address())
+            })
+            .collect()
+    };
+    Some((
         Fixture {
             _directory: directory,
             path,
@@ -56,7 +94,7 @@ fn binary(bits: &str) -> (Fixture, BTreeMap<String, u64>) {
             b: entries["read_next"],
         },
         entries,
-    )
+    ))
 }
 
 fn new_project(f: &Fixture, project: &Path, debug: bool) -> ProjectData {
@@ -177,7 +215,9 @@ fn assert_direct(caller: &FunctionAnalysis, target: u64) -> &str {
 
 #[test]
 fn definitions_alone_reach_direct_callers_and_follow_type_edits_across_reopen() {
-    let (f, _) = binary("-m64");
+    let Some((f, _)) = binary("x86_64") else {
+        return;
+    };
     let original = std::fs::read(&f.path).unwrap();
     let path = f._directory.path().join("prototypes.grproj");
     let saved = f._directory.path().join("analyzed.grproj");
@@ -210,7 +250,7 @@ fn definitions_alone_reach_direct_callers_and_follow_type_edits_across_reopen() 
     install(
         &mut data,
         f.a,
-        CallingConvention::SystemV,
+        NATIVE64,
         pointer,
         &[("samples", pointer), ("ordinal", value(I32))],
     );
@@ -234,7 +274,7 @@ fn definitions_alone_reach_direct_callers_and_follow_type_edits_across_reopen() 
     let formal = callee.semantics.prototype.as_ref().unwrap();
     assert_eq!(formal.return_type, Some(pointer));
     assert_eq!(formal.parameters[0].ty, Some(pointer));
-    assert_eq!(formal.convention, CallingConvention::SystemV);
+    assert_eq!(formal.convention, NATIVE64);
     let input = callee
         .semantics
         .locals
@@ -324,8 +364,240 @@ fn definitions_alone_reach_direct_callers_and_follow_type_edits_across_reopen() 
 }
 
 #[test]
+fn unsupported_stored_convention_is_reported_without_losing_other_calls_or_the_override() {
+    let Some((f, entries)) = binary("x86_64") else {
+        return;
+    };
+    let project = f._directory.path().join("unsupported.grproj");
+    let saved = f._directory.path().join("retained.grproj");
+    let mut data = new_project(&f, &project, false);
+    let valid = entries["scale_count"];
+    let pending = entries["weighted"];
+    install(
+        &mut data,
+        valid,
+        NATIVE64,
+        value(U32),
+        &[("quantity", value(U32)), ("factor", value(U32))],
+    );
+    let mut unsupported = data.session.signatures[0].clone();
+    unsupported.function = pending;
+    unsupported.convention = CallingConvention::Regparm3;
+    unsupported.parameters[0].name = "never_applied".into();
+    assert!(
+        data.set_signature(pending, Some(unsupported.clone()))
+            .is_err()
+    );
+    assert_eq!(data.session.signatures.len(), 1);
+    // Simulate a saved annotation from a build with a different model set.
+    data.session.signatures.push(unsupported.clone());
+    write_project(&f, &project, &data);
+    let mut api = Analyzer::open(
+        Input::Project {
+            path: project,
+            external_binary: None,
+        },
+        executable(),
+        Options {
+            output_project: Some(saved.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let Output::Info {
+        unapplied_signatures,
+        ..
+    } = api.execute(ApiCommand::Info {}).unwrap()
+    else {
+        panic!("expected signature status");
+    };
+    assert_eq!(unapplied_signatures.len(), 1);
+    assert_eq!(unapplied_signatures[0].function, pending);
+    assert!(unapplied_signatures[0].reason.contains("unavailable"));
+    let caller = analyze(&mut api, entries["count_twice"], false);
+    assert!(
+        assert_direct(&caller, valid).contains(','),
+        "{}",
+        caller.text
+    );
+    assert!(analyze(&mut api, valid, false).text.contains("quantity"));
+    assert!(
+        !analyze(&mut api, pending, false)
+            .text
+            .contains("never_applied")
+    );
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+    assert!(
+        ProjectData::load(&saved)
+            .unwrap()
+            .data
+            .session
+            .signatures
+            .contains(&unsupported)
+    );
+}
+
+#[test]
+fn explicit_signature_supersedes_verified_debug_types_until_removed() {
+    let Some((f, entries)) = binary("x86_64") else {
+        return;
+    };
+    let project = f._directory.path().join("debug.grproj");
+    let mut data = new_project(&f, &project, true);
+    let entry = entries["scale_count"];
+    let caller = entries["count_twice"];
+    let mut api = reopen(&project, None);
+    let debug = analyze(&mut api, entry, true);
+    assert_eq!(
+        debug.semantics.prototype_source,
+        PrototypeSource::DebugInfo,
+        "{debug:?}"
+    );
+    assert!(debug.text.contains("multiplier"), "{}", debug.text);
+    drop(api);
+
+    install(
+        &mut data,
+        entry,
+        NATIVE64,
+        value(U32),
+        &[("sample_size", value(U32)), ("copies", value(U32))],
+    );
+    write_project(&f, &project, &data);
+    let mut api = reopen(&project, None);
+    let first = analyze(&mut api, caller, true);
+    assert!(assert_direct(&first, entry).contains(','), "{}", first.text);
+    for refresh in [false, true] {
+        let manual = analyze(&mut api, entry, refresh);
+        assert_ne!(
+            manual.semantics.prototype_source,
+            PrototypeSource::DebugInfo
+        );
+        assert!(
+            manual.text.contains("sample_size")
+                && manual.text.contains("copies")
+                && !manual.text.contains("multiplier"),
+            "{}",
+            manual.text
+        );
+        assert_eq!(
+            manual.semantics.prototype.as_ref().unwrap().return_type,
+            Some(value(U32))
+        );
+    }
+    assert_eq!(
+        references(&analyze(&mut api, caller, true)),
+        references(&first)
+    );
+    drop(api);
+    data.set_signature(entry, None).unwrap();
+    write_project(&f, &project, &data);
+    let mut api = reopen(&project, None);
+    let restored = analyze(&mut api, entry, false);
+    assert_eq!(
+        restored.semantics.prototype_source,
+        PrototypeSource::DebugInfo
+    );
+    assert_eq!(restored.text, debug.text);
+}
+
+#[cfg(windows)]
+#[test]
+fn arm64_pe_callers_use_homogeneous_floats_and_indirect_aggregate_results() {
+    let Some((f, entries)) = binary("aarch64") else {
+        return;
+    };
+    let project = f._directory.path().join("arm64.grproj");
+    let mut data = new_project(&f, &project, false);
+    let (sample, triple) = data
+        .edit_types(|tx| {
+            let sample = tx.insert(TypeRecord::new(
+                "Point3",
+                Kind::Struct(Composite::packed(vec![Field::new(
+                    "xyz",
+                    Ty::array(Ty::builtin(BuiltinId::Float), 3),
+                )])),
+            ))?;
+            let triple = tx.insert(TypeRecord::new(
+                "Values",
+                Kind::Struct(Composite::packed(
+                    ["left", "middle", "right"]
+                        .into_iter()
+                        .map(|name| Field::new(name, Ty::builtin(BuiltinId::UInt64)))
+                        .collect(),
+                )),
+            ))?;
+            Ok((value(Project(sample)), value(Project(triple))))
+        })
+        .unwrap();
+    install(
+        &mut data,
+        entries["shift_sample"],
+        CallingConvention::Default,
+        sample,
+        &[("position", sample), ("delta", value(F32))],
+    );
+    install(
+        &mut data,
+        entries["adjust_triplet"],
+        CallingConvention::Default,
+        triple,
+        &[("source", triple), ("offset", value(U64))],
+    );
+    write_project(&f, &project, &data);
+    let mut api = reopen(&project, None);
+    for (caller, callee, ty, field) in [
+        ("sample_x", "shift_sample", sample, ".xyz[0]"),
+        ("read_triplet", "adjust_triplet", triple, ".middle"),
+    ] {
+        let before = analyze(&mut api, entries[caller], false);
+        assert!(
+            assert_direct(&before, entries[callee]).contains(','),
+            "{}",
+            before.text
+        );
+        assert!(
+            before
+                .text
+                .lines()
+                .any(|line| line.contains("return ") && line.contains(field)),
+            "caller lost the result field: {}",
+            before.text
+        );
+        let definition = analyze(&mut api, entries[callee], false);
+        if callee == "shift_sample" {
+            assert!(
+                definition.text.contains("position.xyz[0]")
+                    && definition.text.contains("position.xyz[1]"),
+                "callee lost its array-backed structure: {}",
+                definition.text
+            );
+        }
+        let formal = definition.semantics.prototype.as_ref().unwrap();
+        assert_eq!(formal.return_type, Some(ty));
+        assert_eq!(formal.parameters.len(), 2);
+        assert_eq!(formal.parameters[0].ty, Some(ty));
+        assert_eq!(analyze(&mut api, entries[caller], true).text, before.text);
+    }
+}
+
+#[test]
 fn mixed_float_and_aggregate_calls_have_verified_inputs_and_formal_results() {
-    let (f, entries) = binary("-m64");
+    check_mixed_calls("x86_64", NATIVE64);
+}
+
+#[cfg(windows)]
+#[test]
+fn elf_system_v_callers_use_explicit_microsoft_and_native_conventions() {
+    check_mixed_calls("x86_64-linux-gnu", CallingConvention::SystemV);
+}
+
+fn check_mixed_calls(machine: &str, native: CallingConvention) {
+    let Some((f, entries)) = binary(machine) else {
+        return;
+    };
     let path = f._directory.path().join("storage.grproj");
     let mut data = new_project(&f, &path, false);
     let (packet, triplet) = data
@@ -352,7 +624,7 @@ fn mixed_float_and_aggregate_calls_have_verified_inputs_and_formal_results() {
     install(
         &mut data,
         entries["weighted"],
-        CallingConvention::SystemV,
+        native,
         value(F64),
         &[
             ("scale", value(F32)),
@@ -376,14 +648,14 @@ fn mixed_float_and_aggregate_calls_have_verified_inputs_and_formal_results() {
     install(
         &mut data,
         entries["rotate_packet"],
-        CallingConvention::SystemV,
+        native,
         packet,
         &[("packet", packet), ("stamp", value(U64))],
     );
     install(
         &mut data,
         entries["adjust_triplet"],
-        CallingConvention::SystemV,
+        native,
         triplet,
         &[("input", triplet), ("delta", value(U64))],
     );
@@ -407,6 +679,21 @@ fn mixed_float_and_aggregate_calls_have_verified_inputs_and_formal_results() {
         assert_eq!(formal.return_type, Some(ret));
         assert_eq!(formal.parameters.len(), args, "{}", callee.text);
         assert!(formal.unsupported.is_empty(), "{formal:?}");
+        if native == CallingConvention::MicrosoftX64
+            && matches!(target, "rotate_packet" | "adjust_triplet")
+        {
+            let fields = if target == "rotate_packet" {
+                [".gain", ".stamp"]
+            } else {
+                [".middle", ".right"]
+            };
+            assert!(
+                caller.text.lines().any(|line| line.contains("return ")
+                    && fields.into_iter().all(|field| line.contains(field))),
+                "caller lost indirect result fields: {}",
+                caller.text
+            );
+        }
         if target == "adjust_triplet" {
             assert_eq!(formal.parameters[0].name, "input");
             assert!(
@@ -423,7 +710,9 @@ fn mixed_float_and_aggregate_calls_have_verified_inputs_and_formal_results() {
 
 #[test]
 fn i386_register_arguments_are_used_in_the_direct_call_expression() {
-    let (f, entries) = binary("-m32");
+    let Some((f, entries)) = binary("i686-linux-gnu") else {
+        return;
+    };
     let path = f._directory.path().join("registers.grproj");
     let mut data = new_project(&f, &path, false);
     install(
@@ -448,6 +737,61 @@ fn i386_register_arguments_are_used_in_the_direct_call_expression() {
             && (call.contains("0x13") || call.contains("19"))
             && (call.contains("0x1f") || call.contains("31")),
         "{}",
+        caller.text
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn x86_fastcall_and_stdcall_callers_receive_register_and_stack_arguments() {
+    let Some((f, entries)) = binary("i686") else {
+        return;
+    };
+    let path = f._directory.path().join("registers.grproj");
+    let mut data = new_project(&f, &path, false);
+    install(
+        &mut data,
+        entries["fast_sum"],
+        CallingConvention::Fastcall,
+        value(I32),
+        &[
+            ("first", value(I32)),
+            ("factor", value(I32)),
+            ("tail", value(I32)),
+        ],
+    );
+    install(
+        &mut data,
+        entries["std_weighted"],
+        CallingConvention::Stdcall,
+        value(F64),
+        &[
+            ("scale", value(F32)),
+            ("units", value(I32)),
+            ("adjust", value(F64)),
+        ],
+    );
+    write_project(&f, &path, &data);
+    let mut api = reopen(&path, None);
+    let caller = analyze(&mut api, entries["use_fast"], false);
+    let call = assert_direct(&caller, entries["fast_sum"]);
+    assert_eq!(call.matches(',').count(), 2, "{}", caller.text);
+    assert!(
+        (call.contains("0x13") || call.contains("19"))
+            && (call.contains("0x1f") || call.contains("31")),
+        "{}",
+        caller.text
+    );
+    let caller = analyze(&mut api, entries["use_std"], false);
+    let call = assert_direct(&caller, entries["std_weighted"]);
+    assert_eq!(call.matches(',').count(), 2, "{}", caller.text);
+    let callee = analyze(&mut api, entries["std_weighted"], false);
+    assert_eq!(
+        callee.semantics.prototype.as_ref().unwrap().return_type,
+        Some(value(F64))
+    );
+    assert_eq!(
+        analyze(&mut api, entries["use_std"], true).text,
         caller.text
     );
 }

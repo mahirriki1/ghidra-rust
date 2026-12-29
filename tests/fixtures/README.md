@@ -54,6 +54,27 @@ cross-block data references, nested switch tables, exception metadata and
 no-return inference using [original C, C++ and assembly](correctness/).
 The worker reads the compiled binaries without running them.
 
+### Function prototypes
+
+`prototype_abi.c` is an original freestanding fixture. The storage tests
+compile x86, x64 and ARM64 objects with Clang. The desktop and headless
+tests analyze linked images, including calls made before the callee is
+first displayed. Linux uses GCC for the linked x86 and x64 ELF fixtures.
+The Windows build script supplies `GHIDRA_RUST_TEST_PROTOTYPE_CLANG` and
+`GHIDRA_RUST_TEST_PROTOTYPE_LINK` with paths to `clang.exe` and
+`lld-link.exe`. Set both for direct Windows test runs. When `ld.lld.exe`
+is available alongside `lld-link.exe`, Windows workers also analyze linked
+ELF callers for System V, Microsoft x64 and i386 regparm. Compiled fixture
+tests skip on Windows when the compiler variable is absent.
+
+For a desktop check, open a linked x64 build of this fixture. Create a
+structure with two 32-bit signed fields named `reading` and `adjustment`.
+Give `next_meter` a pointer to that structure as its return and first
+parameter, followed by a signed 32-bit index. Check the storage preview
+and apply. In `read_next`, check the field names and hover over the direct
+call. Save and reopen the project, rename a field in the manager, then
+refresh the caller and check the updated name.
+
 ## Optional large PE
 
 Put a trusted PE under ignored `target/local-input`. Set
