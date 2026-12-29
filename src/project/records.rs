@@ -52,7 +52,7 @@ pub(super) fn verify(db: &Connection, version: i64, supported: &[&str]) -> Resul
                     THEN key END, typeof(value) = 'blob' FROM project_data LIMIT ?1",
         )
         .map_err(sql_error)?;
-    let mut rows = statement.query([limit + 1]).map_err(sql_error)?;
+    let mut rows = statement.query([limit as i64 + 1]).map_err(sql_error)?;
     let mut keys = BTreeSet::new();
     while let Some(row) = rows.next().map_err(sql_error)? {
         if keys.len() == limit {

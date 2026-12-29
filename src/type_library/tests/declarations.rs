@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn guide_example_imports_only_the_selected_structure_and_its_callback() {
+    let guide = include_str!("../../../docs/type-imports.md");
+    let (_, example) = guide.split_once("```c\n").unwrap();
+    let (declarations, _) = example.split_once("```").unwrap();
+    for abi in [Abi::X64Gcc, Abi::X64Windows] {
+        let project = ProjectTypes::default();
+        let catalog = parse_headers(&[header(declarations)], abi, &project, ROOT).unwrap();
+        let mut options = catalog.all(ROOT);
+        options.selected = BTreeSet::from([id(catalog.store(), "Node")]);
+        let plan = catalog.preview(&project, abi, &options).unwrap();
+        let store = plan.result().store();
+        let node = id(store, "Node");
+        let layout = store.layouts(abi).record(TypeRef::User(node)).unwrap();
+        assert_eq!(layout.layout, Layout { size: 24, align: 1 });
+        assert_eq!(layout.members[4].unwrap().offset, 8);
+        assert_eq!(layout.members[5].unwrap().offset, 16);
+        assert!(record(store, "Visit").refers_to(node));
+        assert!(store.find(ROOT, "State").is_none());
+        assert_eq!(store.len(), 2);
+    }
+}
+
+#[test]
 fn ordered_headers_match_native_c_offsets_and_bind_forward_and_callback_references() {
     for abi in Abi::ALL {
         let project = ProjectTypes::default();

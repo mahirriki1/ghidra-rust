@@ -614,6 +614,17 @@ significant bit. Only an unnamed computed bitfield may have width zero.
   the project. Annotation undo remains separate. Save the project as a
   `.grproj` file. Exporting annotations as JSON does not save types.
 
+### Import and share types
+
+Use **Import…** to add local C headers in order, paste declarations, choose
+an ABI-compatible collection or open a `.grtypes` library. Check the notices,
+select types and compare the incoming, current and proposed layouts.
+**Update preview** checks changed choices. **Apply import** commits one
+undoable edit. Click **Source** on a copied type to see its origin.
+**Export…** previews the definitions and dependencies that will travel
+with a library. See [Type imports and libraries](type-imports.md) for a
+worked example, conflicts, supported syntax and limits.
+
 ### Apply a type
 
 1. Select a variable in the **Decompiler**, a data row in **Listing → Program**,
@@ -702,10 +713,16 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–8. Projects
-with assignments save as version 8, including assignments of built-ins.
-After clearing all assignments, saves use version 7 if the project has ever
-issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
+source paths are display hints. The desktop reads versions 1–8 and version 9
+projects whose extensions it supports. Import history uses the independent
+version 9 `type_sources` record alongside `types`. The record is optional in
+version 9 and requires definitions. An unsupported extension blocks opening
+the project to avoid losing edits on save.
+
+Without extensions, assignments use version 8, including assignments of
+built-ins. After clearing all assignments, saves use version 7 if the project
+has ever issued a type or category ID and version 6 otherwise. Old IDs stay
+reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.
 Projects saved before the switch, no-return and symbol updates need new
@@ -744,6 +761,8 @@ autosave or Ghidra/IDA project import.
 | Operation | Main limit |
 | --- | --- |
 | Binary / project / annotation JSON | 128 MiB / 224 MiB / 8 MiB |
+| C declarations per batch | 32 inputs / 2 MiB / 200,000 tokens |
+| Project types / source history | 8 MiB / 4 MiB, up to 8 source entries per type |
 | Debugger trace | 4,096 stops / 32 MiB expanded records / 64 MiB on disk |
 | Function inventory | 262,144 entries, with a separate name budget |
 | Single function walk / graph | 2,048 instruction attempts / 128 displayed blocks |

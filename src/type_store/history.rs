@@ -17,7 +17,7 @@ pub struct ProjectTypes {
     sources: Arc<Sources>,
     // Only assigned projects need an encoded snapshot for worker replay.
     // Compute both payload and digest here, never while rendering the UI.
-    payload: Option<Arc<AssignmentPayload>>,
+    payload: Option<Arc<Payload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
     undo: VecDeque<Snapshot>,
@@ -37,9 +37,22 @@ impl Snapshot {
 }
 
 #[derive(Debug)]
-struct AssignmentPayload {
+struct Payload {
     bytes: Arc<[u8]>,
     digest: String,
+}
+
+impl Payload {
+    // Keep provenance in the desktop. Only canonical store bytes belong to
+    // the replay payload, which must be ready before changing either stack.
+    fn prepare(store: &TypeStore, bytes: Vec<u8>) -> Option<Arc<Self>> {
+        store.has_assignments().then(|| {
+            Arc::new(Self {
+                digest: format!("{:x}", Sha256::digest(&bytes)),
+                bytes: bytes.into(),
+            })
+        })
+    }
 }
 
 /// A transaction can change records but cannot replace the ID allocator.
@@ -155,10 +168,12 @@ impl ProjectTypes {
     }
 
     pub(crate) fn encoded_sources(&self, abi: Abi) -> Result<Option<Vec<u8>>, String> {
+        self.check_abi(abi)?;
         sources::encode(self.store(), &self.sources, abi)
     }
 
     pub(crate) fn load_sources(&mut self, bytes: &[u8], abi: Abi) -> Result<(), String> {
+        self.check_abi(abi)?;
         let sources = sources::decode(bytes, self.store(), abi)?;
         // Ensure a noncanonical document fits after normalisation as well.
         sources::encode(self.store(), &sources, abi)?;
@@ -191,7 +206,7 @@ impl ProjectTypes {
 
     /// A stale job must be rejected even after an undo to identical content.
     pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.current, &other.current)
+        Arc::ptr_eq(&self.current, &other.current) && Arc::ptr_eq(&self.sources, &other.sources)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -212,25 +227,12 @@ impl ProjectTypes {
         let store = TypeStore::decode(bytes, abi)?;
         // A valid external document need not have canonical ordering or
         // spacing. Never forward unnormalized project bytes to a worker.
-        let encoded = if store.has_assignments() {
-            store.encode(abi)?
-        } else {
-            Vec::new()
-        };
-        let mut types = Self::default();
-        types.publish(store, abi, encoded);
-        Ok(types)
-    }
-
-    fn publish(&mut self, store: TypeStore, abi: Abi, bytes: Vec<u8>) {
-        self.abi = Some(abi);
-        self.payload = store.has_assignments().then(|| {
-            Arc::new(AssignmentPayload {
-                digest: format!("{:x}", Sha256::digest(&bytes)),
-                bytes: bytes.into(),
-            })
-        });
-        self.current = Arc::new(store);
+        Ok(Self {
+            abi: Some(abi),
+            payload: Payload::prepare(&store, store.encode(abi)?),
+            current: Arc::new(store),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn commit<T>(
@@ -248,11 +250,14 @@ impl ProjectTypes {
         if before.store.as_ref() == after && before.sources.as_deref() == after_sources.as_deref() {
             return Ok((result, false));
         }
+        let payload = Payload::prepare(&next, after);
         self.redo.clear();
         self.undo.push_back(before);
         self.trim_history(true);
+        self.abi = Some(abi);
         self.sources = sources;
-        self.publish(next, abi, after);
+        self.payload = payload;
+        self.current = Arc::new(next);
         Ok((result, true))
     }
 
@@ -283,6 +288,7 @@ impl ProjectTypes {
         // The larger counters can push a near-limit store over its byte cap.
         let after = restored.encode(abi)?;
         let before = self.snapshot(abi)?;
+        let payload = Payload::prepare(&restored, after);
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -292,7 +298,8 @@ impl ProjectTypes {
         to.push_back(before);
         self.trim_history(redo);
         self.sources = Arc::new(sources);
-        self.publish(restored, abi, after);
+        self.payload = payload;
+        self.current = Arc::new(restored);
         Ok(true)
     }
 
@@ -395,6 +402,41 @@ mod tests {
         assert!(types.redo(ABI).unwrap());
         assert_eq!(types.store().find(category, "Entry").unwrap().id, node);
         assert_eq!(types.store().category(category).unwrap().name, "list");
+    }
+
+    #[test]
+    fn bad_provenance_or_wrong_abi_cannot_publish_a_valid_edit_or_consume_redo() {
+        let mut types = ProjectTypes::default();
+        let ((_, node), _) = types.commit(ABI, insert_node).unwrap();
+        types
+            .commit(ABI, |edit| {
+                edit.set_memory_type(0x2000, Some(Ty::user(node)))
+            })
+            .unwrap();
+        let digest = types.assignment_digest().to_owned();
+        assert!(!digest.is_empty());
+        assert!(types.undo(ABI).unwrap());
+        let saved = types.clone();
+        let invalid = types.commit(ABI, |edit| {
+            edit.rename(node, "InvalidBatch")?;
+            edit.record_source(
+                node,
+                Provenance {
+                    revision: 0,
+                    previously_edited: false,
+                    sources: vec![],
+                },
+            );
+            Ok(())
+        });
+        assert!(invalid.unwrap_err().contains("source history"));
+        assert!(types.redo(Abi::X64Windows).is_err());
+        assert!(types.same_snapshot(&saved));
+        assert!(types.assignment_bytes().is_none());
+        assert!(types.redo(ABI).unwrap());
+        assert_eq!(types.assignment_digest(), digest);
+        assert_eq!(types.store().get(node).unwrap().name, "Node");
+        assert!(types.provenance(node).is_none());
     }
 
     #[test]

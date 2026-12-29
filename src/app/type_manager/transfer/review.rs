@@ -1,11 +1,10 @@
 //! Review the complete staged snapshot. Selection and policy changes
 //! invalidate Apply until the user reviews a newly validated result.
 use super::{
-    super::{Prepared, kind_label},
+    super::{Prepared, checks::Preflight, kind_label},
     Action, Item, details, message,
 };
 use crate::{
-    model::SectionInfo,
     theme,
     type_library::{Catalog, Decision, ImportOptions, ImportRow},
     type_store::{
@@ -128,15 +127,11 @@ impl Review {
         }
     }
 
-    pub(super) fn validate(
-        &mut self,
-        project: &ProjectTypes,
-        image: Option<&(String, Vec<SectionInfo>)>,
-    ) {
+    pub(super) fn validate(&mut self, project: &ProjectTypes, preflight: &Preflight) {
         // Free any previous large staged result on this worker.
         self.checked = None;
         self.error = None;
-        match self.prepare(project, image) {
+        match self.prepare(project, preflight) {
             Ok(checked) => self.checked = Some(checked),
             Err(error) => {
                 self.error = Some(error);
@@ -149,19 +144,11 @@ impl Review {
         self.filter_rows();
     }
 
-    fn prepare(
-        &self,
-        project: &ProjectTypes,
-        image: Option<&(String, Vec<SectionInfo>)>,
-    ) -> Result<Checked, String> {
+    fn prepare(&self, project: &ProjectTypes, preflight: &Preflight) -> Result<Checked, String> {
         let abi = self.catalog.abi();
         let plan = self.catalog.preview(project, abi, &self.options)?;
         let store = plan.result().store();
-        if store.has_assignments() {
-            let (architecture, sections) =
-                image.ok_or("Open a binary before importing applied types")?;
-            store.validate_assignments(architecture, sections)?;
-        }
+        preflight.validate(plan.result())?;
         let changes = plan.changes();
         let count = |d| plan.rows.iter().filter(|r| r.decision == d).count();
         let replacements = count(Decision::Replace);

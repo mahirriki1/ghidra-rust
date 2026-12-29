@@ -22,7 +22,7 @@ struct Running {
 
 #[derive(Default)]
 pub(super) struct Checks {
-    pub(super) image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,
@@ -34,9 +34,35 @@ pub(super) struct Checks {
     pub applying: bool,
 }
 
+/// The same immutable inputs and validation apply to a draft, history step
+/// or imported batch. Check the result on its background task before Apply.
+pub(super) struct Preflight {
+    image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+}
+
+impl Preflight {
+    pub(super) fn validate(&self, types: &ProjectTypes) -> Result<(), String> {
+        let store = types.store();
+        if store.has_assignments() {
+            let (architecture, sections) = self
+                .image
+                .as_deref()
+                .ok_or("Open a binary before applying types")?;
+            store.validate_assignments(architecture, sections)?;
+        }
+        Ok(())
+    }
+}
+
 impl Checks {
     pub(super) fn bind(&mut self, info: &crate::model::BinaryInfo) {
         self.image = Some(Arc::new((info.architecture.clone(), info.sections.clone())));
+    }
+
+    pub(super) fn preflight(&self) -> Preflight {
+        Preflight {
+            image: self.image.clone(),
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -131,7 +157,7 @@ impl Checks {
             Operation::Redo(item) => Change::Redo(item),
         };
         let types = types.clone();
-        let image = self.image.clone();
+        let preflight = self.preflight();
         let retired = self.retired.take();
         let wake = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
@@ -140,13 +166,7 @@ impl Checks {
             .spawn(move || {
                 drop(retired);
                 let ready = change.prepare(types, abi).and_then(|prepared| {
-                    let store = prepared.types.store();
-                    if store.has_assignments() {
-                        let (architecture, sections) = image
-                            .as_deref()
-                            .ok_or("Open a binary before applying types")?;
-                        store.validate_assignments(architecture, sections)?;
-                    }
+                    preflight.validate(&prepared.types)?;
                     Ok(prepared)
                 });
                 let _ = tx.send(ready);

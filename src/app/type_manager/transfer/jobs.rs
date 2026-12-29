@@ -1,10 +1,9 @@
 //! One desktop file task owns each chooser or preview, including the
 //! immutable project snapshot, selection and protected file handles.
-use super::{Manager, Transfer, export::Scope, review::Review};
+use super::{super::checks::Preflight, Manager, Transfer, export::Scope, review::Review};
 use crate::{
     app::{DesktopApp, FileEvent},
     file_dialog::{FileDialogKind, FileDialogRequest, request_file},
-    model::SectionInfo,
     session::BinaryProtection,
     type_library::{self, Export, Header, MAX_HEADER_BYTES, Standard},
     type_store::{Abi, CategoryId, history::ProjectTypes},
@@ -41,7 +40,7 @@ struct Context {
     project: ProjectTypes,
     abi: Abi,
     destination: CategoryId,
-    image: Option<Arc<(String, Vec<SectionInfo>)>>,
+    preflight: Preflight,
     sender: Sender<FileDialogRequest>,
     directory: Option<PathBuf>,
     binary: Option<BinaryProtection>,
@@ -77,7 +76,7 @@ impl Context {
             }
             Job::Standard(standard) => standard.catalog(self.abi)?,
             Job::Recheck(mut review) => {
-                review.validate(&self.project, self.image.as_deref());
+                review.validate(&self.project, &self.preflight);
                 return Ok(Some(Output::Review(review)));
             }
             Job::Export(scope, name, release) => {
@@ -105,7 +104,7 @@ impl Context {
             }
         };
         let mut review = Box::new(Review::new(catalog, self.destination));
-        review.validate(&self.project, self.image.as_deref());
+        review.validate(&self.project, &self.preflight);
         Ok(Some(Output::Review(review)))
     }
 }
@@ -149,7 +148,7 @@ impl DesktopApp {
             project: manager.types.clone(),
             abi: manager.abi,
             destination: state.destination,
-            image: manager.checks.image.clone(),
+            preflight: manager.checks.preflight(),
             sender: self.file_dialogs.sender(),
             directory: self.dialog_directory(),
             binary: self.binary_protection.clone(),

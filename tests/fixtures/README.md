@@ -31,6 +31,23 @@ Open the resulting file. Check these behaviors in the desktop.
    Check annotations, selection, and **Saved analysis** provenance. Verify
    the input's SHA-256 stays the same and the worker exits with the app.
 
+## Type imports
+
+With the same fixture open, use **Data Type Manager → Import…**. Add
+[`shared.h`](type_import/shared.h) before [`frame.h`](type_import/frame.h).
+Inspect the include notice, select only `Queue`, and update the preview.
+The dependencies include `Frame`, `Ticket` and `Visitor`. Check the packed
+`Frame` offsets against [the C11 assertions](type_import/layout.c).
+Apply the batch, undo and redo it, then save and reopen the project.
+Check the **Source** history and export `Queue` to a new library.
+Import it into a second project with the same ABI and reimport it to
+check for duplicate definitions.
+
+Adding [`unsupported.h`](type_import/unsupported.h) should diagnose its
+conditional directive without installing `NeverPublish`. Adding `frame.h`
+alone to an empty project should report the missing `Ticket` declaration.
+[Import workflow and limits](../../docs/type-imports.md)
+
 ## Worker integration
 
 The Linux build script exercises the direct protocol and the production

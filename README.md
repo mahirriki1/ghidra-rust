@@ -106,6 +106,12 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
+In the manager, choose **Import…** to review local C declarations, a
+versioned `.grtypes` library or built-in collections for C, Linux, ELF,
+Mach-O and Windows. Check the layouts and conflicts before applying the
+batch. **Export…** saves reusable definitions with their dependencies.
+Imported types remain editable even after you move the source files.
+
 A `.grproj` project stores annotations, types and selected analysis results.
 It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**
@@ -121,6 +127,7 @@ Browse the full guide set online if you are reading from a portable archive.
 | --- | --- |
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
+| Import C headers or share project types | [Type imports and libraries](docs/type-imports.md) |
 | Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |
 | Interpret C++, Rust, or MSVC names | [Demangled display names](docs/demangling.md) |
 | Decode bytes or identify crypto constants | [Decode and FindCrypt](docs/crypto-signatures.md) |
