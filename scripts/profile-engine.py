@@ -68,23 +68,32 @@ def measure(exe, binary, address):
             if phase == "open_language_registry":
                 require(matches[0]["value"] > 0, "language registry fell back to embedded files")
             times[phase] = matches[0]["elapsed_us"] / 1000
-        return hashlib.sha256(output).hexdigest(), times
+        # Older executables didn't distinguish the builder and load image.
+        # Preserve their timing reports without assuming an ownership policy.
+        payload = None
+        if any(r["phase"] == "open_builder_bytes" for r in rows):
+            opened = desktop.worker_open(rows, rows[0]["pid"], binary.stat().st_size)
+            payload = {key: value for key, value in opened.items() if key.endswith("_bytes")}
+        return hashlib.sha256(output).hexdigest(), times, payload
 
 
 def compare(executables, repeats, root, case):
     binary, identity = desktop.fixture(root, case)
     expected = None
     runs = [[], []]
+    payloads = {}
     for i in range(repeats + 1):
         for index in (range(2) if i % 2 else (1, 0)):
-            digest, times = measure(executables[index], binary, identity["branch"])
+            digest, times, payload = measure(executables[index], binary, identity["branch"])
             if expected is None:
                 expected = digest
             require(digest == expected, f"{case}: Open, Graph or Decompile replies differ")
+            require(payloads.setdefault(index, payload) == payload, f"{case}: unstable image ownership")
             if i:
                 runs[index].append(times)
     require(desktop.digest(binary) == identity["input_sha256"], "fixture changed")
     return {"input": identity, "replies_sha256": expected, "runs_ms": runs,
+            "worker_image_payloads": [payloads[0], payloads[1]],
             "medians_ms": [{key: statistics.median(r[key] for r in group) for key in group[0]}
                            for group in runs]}
 
@@ -94,11 +103,13 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeats", type=int, choices=range(1, 31), default=10)
+    parser.add_argument("--large", action="store_true", help="also measure a 32 MiB mapped payload")
     args = parser.parse_args()
     exes = [args.reference.resolve(strict=True), args.candidate.resolve(strict=True)]
     hashes = list(map(desktop.digest, exes))
     with tempfile.TemporaryDirectory() as tmp:
-        cases = {case: compare(exes, args.repeats, Path(tmp), case) for case in desktop.CASES}
+        names = desktop.LARGE_CASES if args.large else desktop.CASES
+        cases = {case: compare(exes, args.repeats, Path(tmp), case) for case in names}
     require(hashes == list(map(desktop.digest, exes)), "executables changed")
     print(json.dumps({"order": ["reference", "candidate"], "executable_sha256": hashes, "cases": cases}, indent=2))
 

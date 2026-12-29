@@ -1082,6 +1082,21 @@ impl LoadedProgram {
                 "Engine language does not match the validated binary architecture and ABI.".into(),
             );
         }
+        // At this engine pin the initialized object loader and the builder
+        // each own a Vec. Record logical payloads separately from allocator
+        // capacity and resident process memory. The scan copy is traced above.
+        #[cfg(feature = "performance")]
+        {
+            let arch = program.architecture();
+            crate::performance::event(
+                "open_loader_bytes",
+                info.file_len * u64::from(arch.loader.is_some()),
+            );
+            crate::performance::event(
+                "open_builder_bytes",
+                info.file_len * u64::from(arch.builder.is_some()),
+            );
+        }
         let mut pe_ranges = Vec::new();
         let mut pe_imports = BTreeMap::new();
         let mut pe_names = BTreeMap::new();

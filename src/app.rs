@@ -10901,7 +10901,7 @@ impl eframe::App for DesktopApp {
         #[cfg(all(
             feature = "capture",
             feature = "performance",
-            target_os = "linux",
+            any(target_os = "linux", windows),
             target_arch = "x86_64"
         ))]
         if desktop_benchmark::tick(self, ui.ctx(), _frame) {
@@ -10915,7 +10915,7 @@ impl eframe::App for DesktopApp {
 #[cfg(all(
     feature = "capture",
     feature = "performance",
-    target_os = "linux",
+    any(target_os = "linux", windows),
     target_arch = "x86_64"
 ))]
 mod desktop_benchmark;

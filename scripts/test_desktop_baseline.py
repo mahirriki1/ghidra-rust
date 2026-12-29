@@ -151,6 +151,36 @@ class DesktopTraceTests(unittest.TestCase):
             with self.subTest(phase=phase), self.assertRaises(ValueError):
                 self.measure(rows)
 
+    def test_setup_must_finish_before_open_and_names_the_correct_worker(self):
+        rows = records()
+        launches = [r for r in rows if r["phase"] == "worker_start"]
+        launches[0].update(elapsed_us=250, value=12)
+        launches[1].update(elapsed_us=850, value=15)
+        result = self.measure(rows)
+        self.assertEqual((result["initial_worker_ms"], result["initial_worker_pid"]), (0.25, 12))
+        self.assertEqual((result["reopen_worker_ms"], result["reopen_worker_pid"]), (0.85, 15))
+        launches[1].update(elapsed_us=1001)
+        with self.assertRaisesRegex(ValueError, "Open timing"):
+            self.measure(rows)
+
+    def test_killed_worker_must_have_published_a_clean_open_for_its_own_image(self):
+        def event(phase, value=0):
+            return dict(phase=phase, pid=123, request=1, value=value,
+                        elapsed_us=300 if phase == "open" else 20, dropped=0, panicking=False)
+
+        rows = [event("trace_started"), event("open_read", 80), event("open_snapshot_copy", 80),
+                event("open_loader_bytes", 80), event("open_builder_bytes", 0),
+                event("open_engine_image"), event("open"), event("request_result_error"),
+                event("request_published", 1), event("graph")]
+        rows[-1].update(request=2, dropped=3)
+        self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 80)
+        rows[4].update(value=80)
+        self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 160)
+        for i, bad in [(1, {"pid": 456}), (2, {"dropped": 1}), (3, {"value": 12}),
+                       (4, {"panicking": True}), (7, {"value": 1}), (8, {"request": 2})]:
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                desktop.worker_open(rows[:i] + [dict(rows[i], **bad)] + rows[i+1:], 123, 80)
+
     def test_cache_hit_must_not_send_new_graph_or_decompilation_requests(self):
         for phase in ("graph", "decompile", "prepare_decompile"):
             rows = records()
@@ -179,7 +209,7 @@ class DesktopResourceTests(unittest.TestCase):
         with patch.object(Path, "read_bytes", return_value=b"23 (gone) Z 1"):
             self.assertIsNone(resources.stat(23))
 
-    @unittest.skipUnless(sys.platform == "linux", "Linux /proc sampling")
+    @unittest.skipUnless(sys.platform in ("linux", "win32"), "native observer")
     def test_samples_include_live_descendants_and_stop_at_root(self):
         script = ("import subprocess, sys\n"
                   "with subprocess.Popen([sys.executable, '-I', '-B', '-c', 'input()'],"
@@ -191,13 +221,33 @@ class DesktopResourceTests(unittest.TestCase):
                               stdout=subprocess.PIPE) as child:
             try:
                 descendant = int(child.stdout.readline())
-                data = resources.sample(child.pid, "active")
+                data = resources.native_sample(child.pid, "active")
                 self.assertEqual({pid for pid, birth in data.ticks}, {child.pid, descendant})
-                self.assertGreater(data.pss, 0)
-                self.assertGreaterEqual(data.rss, data.pss)
+                if sys.platform == "win32":
+                    self.assertGreater(data.working_set, 0)
+                    self.assertGreater(data.private, 0)
+                else:
+                    self.assertGreater(data.pss, 0)
+                    self.assertGreaterEqual(data.rss, data.pss)
             finally:
                 child.communicate(b"\n", timeout=10)
         self.assertEqual(child.returncode, 0)
+        resources.check_exit([data], child.pid)
+
+    def test_windows_commit_is_independent_of_resident_memory_and_cannot_be_read_as_pss(self):
+        samples = dict(peak_working_set_kib=100, peak_private_kib=150, loaded_private_kib=135,
+                       closed_private_kib=60, processes_at_peak_working_set=2,
+                       processes_at_peak_private=3, working_set_at_peak_private_kib=90,
+                       private_at_peak_working_set_kib=140, samples=10, active_samples=3,
+                       idle_processes=2, idle_ticks=1_000_000, idle_ns=5_000_000_000, collection_ns=20)
+        sampler = dict(tree="toolhelp", ticks_per_second=10**7, peak_details=True)
+        result = desktop.resource_metrics(samples, sampler)
+        self.assertEqual(result["idle_cpu_percent"], 2)
+        self.assertEqual(result["peak_private_kib"], 150)
+        with self.assertRaises(ValueError):
+            desktop.resource_metrics(samples, dict(sampler, tree="proc"))
+        with self.assertRaises(ValueError):
+            desktop.resource_metrics(dict(samples, working_set_at_peak_private_kib=101), sampler)
 
     def test_idle_must_be_between_verification_and_close_with_same_worker(self):
         # The first event's wall-clock anchor is 1 s after trace origin.
@@ -266,6 +316,29 @@ class DesktopComparisonTests(unittest.TestCase):
         self.assertTrue(case["metrics"]["startup_ms"]["meets_target"])
         self.assertEqual(case["analysis_frames"], 27)
         self.assertIn("above target", self.compare(0, "table"))
+
+    def test_native_worker_timing_and_payloads_require_the_matching_input(self):
+        self.base.update(document_type="windows_desktop_baseline", schema_version=2,
+                         graphics_sha256="5" * 64, compiler="MSVC")
+        for identity in self.base["inputs"].values():
+            identity["main"] = 1230
+        for row in self.base["runs"]:
+            size = self.base["inputs"][row["fixture"]]["input_bytes"]
+            row.update(host_busy_percent=12.5, cached_main=1230)
+            for phase in ("initial", "reopen"):
+                row[phase + "_worker_ms"] = 4
+                row[phase + "_worker_pid"] = 100
+                row[phase + "_worker_open"] = dict(scan_bytes=size, loader_bytes=size, builder_bytes=0,
+                                                   duplicate_bytes=size, engine_ms=15, copy_ms=2, open_ms=20)
+        self.new = copy.deepcopy(self.base)
+        for row in self.new["runs"][::2]:
+            row["initial_worker_ms"] = 12
+        self.assertTrue(self.compare(1)["fixtures"]["sample"]["metrics"]["initial_worker_ms"]["regression"])
+        self.new["runs"][0]["reopen_worker_open"]["duplicate_bytes"] = 0
+        self.assertIn("worker Open evidence", self.compare(2))
+        self.new = copy.deepcopy(self.base)
+        self.new["runs"][0]["cached_main"] += 1
+        self.assertIn("cached destination", self.compare(2))
 
     def test_target_counts_are_strict_and_independent_of_median(self):
         self.new["runs"][0]["cached_ms"] = 16

@@ -51,7 +51,7 @@ simd-adler32 = "0.3.10"
 
 [features]
 capture = ["eframe/__screenshot"]
-performance = []
+performance = ["windows-sys/Win32_System_Performance"]
 # Extra eframe scopes for the opt-in Linux desktop profiler only.
 desktop-profile = ["capture", "performance", "dep:profiling"]
 # Worker fault hooks for integration tests (`--test-debug-fault=`). Never
