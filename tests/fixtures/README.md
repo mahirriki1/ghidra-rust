@@ -48,6 +48,16 @@ conditional directive without installing `NeverPublish`. Adding `frame.h`
 alone to an empty project should report the missing `Ticket` declaration.
 [Import workflow and limits](../../docs/type-imports.md)
 
+The `headless` integration suite checks that a local variable assigned the
+imported `Ticket` alias uses that name in fresh worker pseudocode. With an
+OpenGL desktop available, run the same project through the native navigation,
+selection, refresh, save/reopen and worker restart scenario. On Windows set
+`GHIDRA_RUST_TEST_PE` to the compiled `sample.exe` above.
+
+```sh
+cargo test --locked --features capture --test headless type_import::desktop_reopens -- --ignored --nocapture
+```
+
 ## Worker integration
 
 The Linux build script exercises the direct protocol and the production

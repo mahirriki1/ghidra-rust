@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "headless/type_import.rs"]
+mod type_import;
+
 fn executable() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_ghidra-rust-headless"))
 }
