@@ -97,6 +97,16 @@ nearest-rank p95 and the share of total interval time for each part.
 It is null if none exceeded the budget. The regular runner gates the
 **median of the per-run p95s**, so its value can differ from the pooled p95.
 
+The last column breaks down the single longest interval for each fixture.
+All six times come from that same interval and sum to its duration.
+`slowest_interval` gives its one-based round and interval, whether analysis
+was active at the start, and each component in `parts_ms`. For example, in
+the archived candidate profile at `19d5ba229fba`, expanded round 8,
+interval 13 took 134.482 ms. Swap accounted for 86.803 ms and the UI
+callbacks took 19.743 ms. This explains one observed delay. Use the
+[desktop comparison](desktop-performance.md#regression-rules) to check
+whether a slowdown recurs across launches.
+
 For a view limited to automatic analysis, use the first `analysis_frames`
 rows of each run's `frames_us` and `frame_parts_us`. Each of these intervals
 started while analysis was running. The count depends on the speed of both

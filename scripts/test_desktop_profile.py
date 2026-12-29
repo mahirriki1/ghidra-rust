@@ -50,7 +50,7 @@ def scenario():
     emit("open", 8100, request=1)
     emit("reply_preflight_scan", 9000, 5, value=1, peer=9)
     emit("gui_reply_adoption", 9100, 10, request=1)
-    return rows, dict(startup_ms=0.7, listing_ms=2.7, first_code_ms=2.7,
+    return rows, dict(repeat=1, analysis_frames=1, startup_ms=0.7, listing_ms=2.7, first_code_ms=2.7,
                       cached_ms=1.0, frames_us=[[1000, 40], [1000, 30]])
 
 
@@ -80,10 +80,16 @@ class DesktopProfileTests(unittest.TestCase):
         self.assertAlmostEqual(summary["milestones"]["cached_end"]["swap_return_ms"], 1.6)
         self.assertEqual(summary["frame_parts"]["swap"]["share_percent"], 35)
         self.assertIsNone(summary["frame_parts"]["swap"]["over_budget_share_percent"])
-        result["frame_parts_us"][0][2] += 19_000
-        summary = profiler.summarize([{**measured, **result}])
+        other = {**measured, **result, "repeat": 2, "frames_us": [[1000, 40], [20000, 30]],
+                 "frame_parts_us": [result["frame_parts_us"][0], [10, 100, 19400, 100, 30, 360]]}
+        summary = profiler.summarize([{**measured, **result}, other])
         self.assertEqual(summary["over_budget"], 1)
-        self.assertAlmostEqual(summary["frame_parts"]["swap"]["over_budget_share_percent"], 96.5)
+        self.assertAlmostEqual(summary["frame_parts"]["swap"]["over_budget_share_percent"], 97)
+        slow = summary["slowest_interval"]
+        self.assertEqual((slow["repeat"], slow["interval"], slow["during_analysis"]), (2, 2, False))
+        self.assertEqual(slow["parts_ms"]["swap"], 19.4)
+        self.assertEqual(slow["parts_ms"]["ui"], slow["ui_ms"])
+        self.assertAlmostEqual(sum(slow["parts_ms"].values()), slow["interval_ms"])
 
     def test_incomplete_wrong_worker_or_impossible_timeline_fails(self):
         for phase, occurrence, field, value in (

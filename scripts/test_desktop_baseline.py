@@ -163,7 +163,8 @@ class DesktopTraceTests(unittest.TestCase):
     def test_nearest_rank_frame_tail_and_invalid_samples(self):
         samples = [[10000, 1000]] * 56 + [[30000, 2000]] * 4
         self.assertEqual(desktop.frame_metrics(samples),
-                         {"frame_ui_p95_ms": 2, "frame_interval_p95_ms": 30})
+                         {"frame_ui_p95_ms": 2, "frame_interval_p95_ms": 30,
+                          "frame_ui_max_ms": 2, "frame_interval_max_ms": 30})
         for bad in (samples[:-1], samples + [[4, 1]], [[5, 6]] * 60, [[True, 1]] * 60, [[0, 0]] * 60):
             with self.assertRaises(ValueError):
                 desktop.frame_metrics(bad)
@@ -266,6 +267,59 @@ class DesktopComparisonTests(unittest.TestCase):
         self.assertEqual(case["analysis_frames"], 27)
         self.assertIn("above target", self.compare(0, "table"))
 
+    def test_target_counts_are_strict_and_independent_of_median(self):
+        self.new["runs"][0]["cached_ms"] = 16
+        case = self.compare(0)["fixtures"]["sample"]
+        metric = case["metrics"]["cached_ms"]
+        self.assertTrue(metric["meets_target"])
+        self.assertEqual((metric["baseline_target_hits"], metric["target_hits"]), (3, 2))
+        self.assertIn("under target 3/3 -> 2/3", self.compare(0, "table"))
+        recorded = desktop.summary(self.new)["fixtures"]["sample"]["metrics"]["cached_ms"]
+        self.assertNotIn("baseline_target_hits", recorded)
+        self.assertEqual(recorded["target_hits"], 2)
+
+    def test_stalls_once_per_run_escape_p95_but_fail_independent_maxima(self):
+        for row in self.new["runs"][::2]:
+            # UI work spikes in a different interval from the longest gap.
+            row["frames_us"][8] = [110000, 2000]
+            row["frames_us"][9] = [15000, 13000]
+            row.update(frame_interval_max_ms=1, frame_ui_max_ms=1)
+        case = self.compare(1)["fixtures"]["sample"]
+        self.assertEqual({k for k, m in case["metrics"].items() if m["regression"]},
+                         {"frame_interval_max_ms", "frame_ui_max_ms"})
+        self.assertEqual(case["analysis_over_budget"], 3)
+        self.assertEqual(case["slowest_interval"], {
+            "repeat": 1, "interval": 9, "interval_ms": 110, "ui_ms": 2, "during_analysis": True})
+
+    def test_isolated_stall_is_located_but_does_not_fail_the_suite(self):
+        self.new["runs"][4]["frames_us"][9] = [190000, 24000]
+        case = self.compare(0)["fixtures"]["sample"]
+        self.assertEqual(case["metrics"]["frame_interval_max_ms"]["candidate"], 15)
+        self.assertEqual((case["analysis_over_budget"], case["over_budget"]), (0, 1))
+        self.assertEqual(case["slowest_interval"], {
+            "repeat": 3, "interval": 10, "interval_ms": 190, "ui_ms": 24, "during_analysis": False})
+        self.assertIn("round 3, interval 10, started after analysis", self.compare(0, "table"))
+
+    def test_faster_listing_alone_does_not_fail_the_code_gap_check(self):
+        for row in self.new["runs"][::2]:
+            row["listing_ms"] -= 100
+        gap = self.compare(0)["fixtures"]["sample"]["metrics"]["listing_to_code_ms"]
+        self.assertTrue(gap["gap_only"])
+        self.assertFalse(gap["regression"])
+        self.assertIn("longer gap only", self.compare(0, "table"))
+
+    def test_longer_wait_for_code_within_overall_launch_allowance(self):
+        # Compute the gap within each launch, including same-pass replies.
+        for row, listing in zip(self.base["runs"][::2], (350, 340, 390)):
+            row.update(listing_ms=listing, first_code_ms=listing)
+        for row, listing, code in zip(self.new["runs"][::2], (351, 300, 383), (391, 395, 398)):
+            row.update(listing_ms=listing, first_code_ms=code, listing_to_code_ms=0)
+        metrics = self.compare(1)["fixtures"]["sample"]["metrics"]
+        self.assertEqual({k for k, m in metrics.items() if m["regression"]}, {"listing_to_code_ms"})
+        gap = metrics["listing_to_code_ms"]
+        self.assertEqual((gap["baseline"], gap["candidate"]), (0, 40))
+        self.assertIsNone(gap["change_percent"])
+
     def add_resources(self, doc):
         doc["sampler"] = {"period_ms": 50, "ticks_per_second": 100}
         for row in doc["runs"]:
@@ -283,6 +337,9 @@ class DesktopComparisonTests(unittest.TestCase):
         case = self.compare(0)["fixtures"]["sample"]
         self.assertTrue(case["metrics"]["idle_cpu_percent"]["meets_target"])
         self.assertNotIn("text_ms", case["metrics"])
+        self.assertNotIn("listing_to_code_ms", case["metrics"])
+        self.assertNotIn("frame_interval_max_ms", case["metrics"])
+        self.assertNotIn("slowest_interval", case)
         self.assertEqual(case["median_sample_ms"], 10)
         for row in self.new["runs"][::2]:
             row["resources"].update(idle_ticks=6, loaded_pss_kib=110000, closed_pss_kib=50000,
