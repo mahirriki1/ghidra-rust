@@ -10,7 +10,7 @@
 namespace sample {
 class PUBLIC Meter {
 public:
-    explicit Meter(int bias) : bias_(bias) {}
+    explicit constexpr Meter(int bias) : bias_(bias) {}
     virtual NOINLINE int adjust(int input) const;
     virtual NOINLINE int scale(int input) const;
 protected:
@@ -28,6 +28,27 @@ int Meter::adjust(int input) const { return input + bias_; }
 int Meter::scale(int input) const { return input * 2 + bias_; }
 int Batch::adjust(int input) const { return input - bias_; }
 int Batch::scale(int input) const { return input * 3 - bias_; }
+}
+
+// Both functions use the same virtual slot. Only one receiver address
+// is itself stored in read-only memory. A volatile pointer load keeps the
+// indirect dispatch visible even when optimizing the rest of the function.
+static constexpr sample::Meter desktop_meter(7);
+#if defined(_MSC_VER)
+#pragma section(".meter", read)
+__declspec(allocate(".meter"))
+#else
+__attribute__((section(".data.rel.ro")))
+#endif
+static const sample::Meter *const volatile fixed_receiver = &desktop_meter;
+static const sample::Meter *volatile current_receiver = &desktop_meter;
+
+extern "C" PUBLIC NOINLINE int fixed_meter_scale(int n) {
+    return fixed_receiver->scale(n) + 2;
+}
+
+extern "C" PUBLIC NOINLINE int current_meter_scale(int n) {
+    return current_receiver->scale(n) + 2;
 }
 
 extern "C" PUBLIC NOINLINE int dispatch_sample(const sample::Meter *meter, int n) {

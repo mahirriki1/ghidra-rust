@@ -329,15 +329,52 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
             assert!(report.tables[root].base_table.is_none());
         }
         assert!(slots.len() >= 2, "{name} lost methods: {slots:x?}");
+        // The original fixture exports these exact implementations. A
+        // pair of arbitrary executable addresses could pass a shape check,
+        // and a swapped pair would send users to the wrong virtual method.
+        let class = name.strip_prefix("sample::").unwrap();
+        let expected = ["adjust", "scale"].map(|method| {
+            let symbol = match (abi, pointer_bytes) {
+                (TableAbi::Msvc, 8) => format!("?{method}@{class}@sample@@UEBAHH@Z"),
+                (TableAbi::Msvc, 4) => format!("?{method}@{class}@sample@@UBEHH@Z"),
+                (TableAbi::Itanium, 8) => format!("_ZNK6sample5{class}{}{method}Ei", method.len()),
+                _ => panic!("unexpected fixture ABI"),
+            };
+            sample.entry(&symbol)
+        });
+        assert_eq!(&slots[..2], &expected, "incorrect methods for {name}");
         assert_ne!(slots[0], slots[1]);
-        assert!(
-            slots[..2]
-                .iter()
-                .all(|&method| function_at(&sample.info.functions, method).is_some())
-        );
         methods.push(slots[0]);
     }
     assert_ne!(methods[0], methods[1]);
+    // Follow an actual three-load dispatch through immutable data. The
+    // graph must agree with the independent RTTI scan on both addresses.
+    let meter = report
+        .tables
+        .iter()
+        .position(|t| t.name == "sample::Meter")
+        .unwrap();
+    let slot = report.tables[meter].address + u64::from(pointer_bytes);
+    let method = report.slots(meter).unwrap()[1];
+    let fixed = sample.graph("fixed_meter_scale");
+    assert!(
+        fixed.calls.iter().any(|call| call.target.is_none()
+            && call
+                .inferred
+                .is_some_and(|hint| hint.target == method && hint.pointer_slot == Some(slot))),
+        "unresolved fixed receiver in {fixed:x?}"
+    );
+    let current = sample.graph("current_meter_scale");
+    assert!(current.calls.iter().any(|call| call.target.is_none()));
+    assert!(current.calls.iter().all(|call| call.inferred.is_none()));
+    let (text, code) = sample.decompile("current_meter_scale");
+    assert!(
+        !code
+            .tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::Call { target: method }),
+        "writable receiver unexpectedly became a direct method in {text}"
+    );
     assert!(
         report
             .tables
