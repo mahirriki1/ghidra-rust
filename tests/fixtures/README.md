@@ -44,6 +44,10 @@ variable at the built fixture. Without it, the PE check skips.
 The editable listing test uses `listing_edits.S` on Linux and Windows x64.
 It has a call to an ordinary function at entry + 16 and two unnamed
 six-byte sequences at entry + 64 and entry + 80 (decimal offsets).
+The data section includes a UTF-8 string at +4, UTF-16BE with a surrogate
+pair at +12, five absolute pointer slots at +24, a 2 × 3 array of 16-bit
+integers at +64 and UTF-32BE at +76. The table includes two references
+to the entry, one to the ordinary function, a null and an unmapped value.
 The Windows script sets `GHIDRA_RUST_TEST_PE_LISTING` to the resulting
 `listing-edits.exe`. To repeat the test with that variable set, run
 `cargo test --locked --features test-hooks real_worker_edit_refresh_discovery_undo_and_project_reopen`.
@@ -51,7 +55,8 @@ For the native event loop, build with `--features capture`, set
 `GHIDRA_RUST_CAPTURE_TO` to a disposable PPM file and
 `GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new absolute `.grproj` path,
 then open the fixture. The check exercises Hex, the listing editor, function
-boundaries, remove, clear, undo, embedded reopen and Refresh before capturing
+boundaries, remove, clear, string and pointer previews, pointer navigation,
+array creation, undo, redo, embedded reopen and Refresh before capturing
 the body editor. Both output files are disposable.
 
 The project tests exercise record-set validation for all seven combinations

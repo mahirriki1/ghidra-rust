@@ -30,6 +30,10 @@ The Rust listing commands use Ghidra 12.2 as a behavioral reference
 sources inspected in the official ghidra_12.2_PUBLIC distribution were
 CreateDataCmd, ClearCmd, DisassembleCommand, CreateFunctionCmd,
 DeleteFunctionCmd, ListingDB, FunctionDB and FunctionManagerDB.
+String and pointer previews, arrays and edit history also draw on
+CreateStringCmd, CreateArrayCmd, CreateArrayAction, CreatePointerAction,
+AbstractStringDataType, StringDataInstance, ArrayDataType, PointerDataType,
+DataUtilities, UndoAction, RedoAction and DomainObjectTransactionManager.
 Rust stores explicit listing decisions independently of the engine and
 verifies them against an immutable image in a disposable worker.
 

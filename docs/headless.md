@@ -21,6 +21,7 @@ startup syntax.
 | `--binary PATH` | Analyze a binary, or provide the matching image for an external project |
 | `--project PATH` | Reopen a project. Embedded projects supply their own image and reject `--binary`. |
 | `--output-project PATH` | Allow commands to save a checkpoint at this path |
+| `--listing-edits` | Also accept [version 2 listing commands](headless-listing.md) |
 | `--no-debug-info` | Open without reading debug info or any companion file |
 | `--use-debug-info` | Re-enable debug info for a saved project and clear its saved per-function skips |
 | `--debug-info PATH` | Use this Mach-O dSYM companion. Project paths never select one. |
@@ -216,8 +217,8 @@ the value shown only illustrates the form.
 
 Open a `.grproj` with `--project` to reuse its listing edits, memory
 definitions and decompiler variable types. `save_project` preserves all
-three. API v1 has no listing or type editing command. Use the desktop to edit assignments and reopen the
-saved project in a new session. The `annotations` command returns the
+three. API v1 has no listing or type editing command. Use the desktop or
+opt in to [version 2 listing edits](headless-listing.md). The `annotations` command returns the
 session annotations only. Applying types leaves the input bytes unchanged.
 
 ### Looking up a memory object
@@ -229,6 +230,16 @@ spelling, including the category path for named project types. Use
 up to 4,096 non-overlapping memory objects. Each must occupy 1 byte to
 16 MiB within one data section, including any zero-filled tail, or within
 one cleared range in file-backed executable memory.
+
+For explicit strings and pointers, `definition.format` gives the saved
+interpretation. `preview` is the escaped string prefix. `pointer` reports
+the containing slot's `source`, unsigned `value` and `mapped` flag.
+The worker rebuilds these values from the verified image on every open.
+The optional `references.pointers` count is the number of defined slots
+pointing to this address. In `xrefs`, pointer rows follow instruction evidence
+and carry `source` and `target`. Use `from` at the exact slot address or
+`to` at its mapped target. They are available before discovery. The
+`evidence` field describes the separate discovery results.
 
 The headless listing keeps structures and arrays collapsed. A label, comment,
 reference or boundary between file bytes and zero fill can split an object
@@ -352,12 +363,11 @@ An engine error in a debug render keeps the function's inferred render, with
 
 ## Versions and schema
 
-Every request and reply carries `api_version: 1`. `hello` reports the
+Every default request and reply carries `api_version: 1`. `hello` reports the
 supported range, the command kinds and the limits. A server older than
 `hello` rejects it with `invalid_request`; treat that as version 1 with only
 the commands listed before `hello` in the table above. Version 1 stays
-read-only. A later version will add annotation edits; servers will keep
-accepting version 1 requests unchanged. Within a version, replies may gain
+read-only even with `--listing-edits`. Within a version, replies may gain
 fields and new commands may be added, so clients must ignore unknown fields.
 
 [`headless-v1.schema.json`](headless-v1.schema.json) is a JSON Schema

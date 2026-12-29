@@ -89,13 +89,16 @@ See the architecture guide for exclusions and platform validation.
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+T` | Open the Data Type Manager |
 | `T` | Set or clear the type of a decompiler variable or a data address |
-| `Ctrl+S` / `Ctrl+Z` | Save a project / undo an annotation or listing edit |
+| `Ctrl+S` / `Ctrl+Z` | Save a project / undo the last project edit |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo a project edit |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
 to focus on one function. Right-click an instruction, function header or
 undefined row to edit the listing. For an exact byte range, select it in
 **Hex / Memory Map** and choose **Edit listing…**. You can disassemble,
-define or clear data, and create, resize or remove functions.
+preview an encoded string or a pointer table, define arrays of project
+types, clear data, and create, resize or remove functions. The desktop
+refreshes references for affected functions in the background.
 [Editing the listing](docs/analysis.md#editing-the-listing) ·
 [Desktop workflows](docs/analysis.md#desktop-workflows)
 
@@ -124,6 +127,7 @@ Browse the full guide set online if you are reading from a portable archive.
 | If you want to… | Read |
 | --- | --- |
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
+| Preview and edit listing definitions from the console | [Headless listing edits](docs/headless-listing.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
 | Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |
 | Interpret C++, Rust, or MSVC names | [Demangled display names](docs/demangling.md) |

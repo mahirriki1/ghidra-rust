@@ -45,11 +45,33 @@ covers four bytes. Edits change the project and leave the input untouched.
   Use **T** on the result to assign a project type. Clear existing code first.
   In an executable section the entire object must fit in bytes reserved by
   clearing or defining data. The reservation remains after clearing a type.
+- **Define string…** previews ASCII, Latin-1, UTF-8, UTF-16 or UTF-32.
+  Select little- or big-endian order for UTF-16 and UTF-32. In terminated
+  mode the end address limits the scan. The definition stops after the
+  first complete zero code unit. In fixed mode all bytes belong to the
+  string, including embedded zeros. An odd UTF-16 byte count, missing
+  terminator or malformed code point blocks the edit. **Preview** checks
+  the entire value and shows up to 512 UTF-8 bytes of escaped text.
+  Verify the length, then choose **Define string**.
+- **Define pointer / table…** reads 16-, 32- or 64-bit absolute values in
+  either byte order. Use the pointer count or an exact multiple of the slot
+  width. Preview first. Expand a table with Enter, then use Enter or
+  **Follow pointer** on a slot. **X** shows the incoming slot addresses
+  even before discovery. Null and unmapped values have no links. The
+  decompiler receives unsigned storage for big-endian slots. It does not
+  reinterpret them as native little-endian pointers.
+- **Define array…** accepts fixed-size built-ins and project types,
+  including padded structures. Leave dimensions empty to infer the
+  element count or enter up to eight positive sizes such as `2 × 3`.
+  The outermost dimension comes first. The ABI layout including any
+  padding must fit the selection exactly.
 - **Clear code / data…** requires whole instructions and whole typed objects.
   A click on a field defaults to its enclosing object. The affected
-  executable bytes remain undefined through refresh and discovery. Use
-  **Disassemble…** to make them code again. Labels, comments and decoded
-  notes remain at their original addresses.
+  bytes stay undefined across refresh, discovery and reopen. Use
+  **Allow automatic analysis…** on some or all of the cleared interval
+  to release that decision, or **Disassemble…** to make executable bytes
+  code again. Labels, comments and decoded notes stay at their addresses.
+  Clear a formatted object before assigning a different interpretation.
 - **Create function…** starts by following control flow from a listing row
   or using the exact selection from Hex. You can switch modes before
   applying. **Edit function body…** keeps the entry fixed. Enter one
@@ -72,17 +94,35 @@ known instruction from another function body. Shrink or remove that function
 first. An explicitly defined body takes precedence over later automatic
 recovery. The worker checks the complete proposal against the opened image
 again before adoption. A failed edit leaves prior definitions in place.
-Changing definitions retires dependent graph, pseudocode and reference
-results. Use **Analysis → Discover functions** to rebuild references.
-Use **Ctrl+Z** for listing and annotation history. A separate type-manager
-edit retires earlier listing undo records that depend on its type history.
-History is session-local. Save with **Ctrl+S** to persist the definitions.
+After a change, the desktop checks cached instruction spans, control-flow
+targets, direct calls, mapped globals and reference endpoints. Independent
+views stay in the cache. A background pass rebuilds references for up to
+128 affected known functions. It never promotes new entries. Cancel from
+**Analysis → Cancel analysis** to keep the edit and stop the remaining
+walks. Changing the active selection or editing the project can invalidate
+a pending result. Affected views outside this pass reload on demand.
+The pass is partial and can retain saved evidence. Original worker budget
+counts may include work on superseded rows. If the old totals cannot be
+validated for the retained subset, that subset is omitted. Use
+**Analysis → Discover functions** for a fresh whole-program pass.
+
+Use **Ctrl+Z** to undo the last project edit and **Ctrl+Y** or
+**Ctrl+Shift+Z** to redo it. Listing definitions, types, annotations,
+local renames and signatures share one chronological history. A new
+committed edit drops redo. A rejected proposal leaves it available.
+The session holds up to 32 steps and 4 MiB of edit records, subject to
+the separate type-snapshot budget. Save with **Ctrl+S** to persist the
+definitions. Undo and redo stacks end when the project closes.
 
 A disassembly or function edit accepts up to 64 KiB and 2,048 instructions,
 with at most 128 ranges per body. A project can retain 8,192 manually defined
 instructions and 1,024 entries each for instruction runs, cleared spans, body
 parts and removed entries, subject to a combined 48 KiB encoded limit.
 Clearing one whole typed object may exceed the ordinary 64 KiB range limit.
+Strings and pointers must fit in a single file-backed section, up to
+64 KiB per selection. A project can hold up to 1,024 explicit formats,
+1 MiB of string extents and 32,768 pointer slots within the listing
+document and type-store limits.
 
 ### Go to an address
 
@@ -343,7 +383,7 @@ when the worker repeats analysis for a custom local type.
   matches, it stays saved and shows **not applied**.
 - **;** edits a comment. Comments appear in the Listing and Graph and beside
   mapped pseudocode where possible. **View → Annotations** browses edits.
-  Ctrl+Z undoes annotations outside text fields.
+  Ctrl+Z undoes project edits outside text fields.
 - **Signature…** edits a function's prototype under the binary's ABI. Choose
   `void` for a scalar return, signed or unsigned 8-, 16-, 32-, or 64-bit
   integers, or pointers up to four levels deep. Up to 32 named parameters
@@ -667,8 +707,10 @@ significant bit. Only an unnamed computed bitfield may have width zero.
   layout leaves the project untouched. **Revert** discards a draft after
   confirmation. Before deleting a type, remove assignments and references
   from other definitions that use it. Delete a category only when it is empty.
-- **Undo** and **Redo** in the manager affect applied type changes across
-  the project. Annotation undo remains separate. Save the project as a
+- **Undo** and **Redo** in the manager are available when the next project
+  step in that direction is a type edit. Close the manager and use
+  **Edit** to undo or redo an intervening listing or annotation edit.
+  Save the project as a
   `.grproj` file. Exporting annotations as JSON does not save types.
 
 ### Apply a type
@@ -771,11 +813,14 @@ cannot drop work from a different build.
 
 | Record | When it is present |
 | --- | --- |
-| `listing` | Manual instructions, executable data reservations, edited bodies or removed entries. |
+| `listing` | Manual instructions, undefined ranges, string and pointer interpretations, edited bodies or removed entries. |
 | `prototypes` | Extended function signatures stored separately from legacy annotations. |
 | `type_sources` | Imported type provenance, which requires a corresponding `types` record. |
 
-The `listing` record stores instruction lengths and address ranges.
+The `listing` record stores instruction lengths, address ranges and optional
+string or pointer formats. Its typed objects must match the exact type,
+base and extent in the type store. Previews and pointer targets are
+reconstructed from the opened bytes.
 Its SHA-256 must match `listing_context` in the project metadata. The
 worker re-decodes instructions on reopen and rejects mismatched boundaries.
 Code-only edits do not require a type layout. Older versions start without
