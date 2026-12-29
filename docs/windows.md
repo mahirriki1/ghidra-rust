@@ -32,8 +32,13 @@ selects temporary files through a test-only chooser hook, and uses real
 analysis workers and save jobs. The check exercises two-way selection,
 program isolation, an unsaved-close cancellation, and a rejected save over a
 hard link to the other open input. It checks embedded and external projects,
-a reviewed extension search, image and open-function comparison, and on-disk
-desktop settings. It does not send OS-level input.
+a reviewed extension search, image, section and open-function comparison,
+and on-disk desktop settings. It then opens an RV64 ELF and an AArch64
+v9 project with the same image base alongside both PE projects. This
+exercises the four-program limit, halfword-aligned selection, per-tab pins,
+undo and redo, closing and reopening RV64, and saving an imported typedef,
+prototype and listing definition. The worker analyzes both ELF fixtures as
+data. The test sends no OS-level input.
 Never distribute a test-hooks build.
 
 ### Native project checks

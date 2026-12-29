@@ -5,6 +5,9 @@ use crate::app::tests::key_event;
 use egui::{Event, Key, Modifiers};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+mod architectures;
+use architectures::Mixed;
+
 const TAIL: &[u8] = b"second test build";
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +48,7 @@ enum Step {
     ResaveEmbedded,
     ReopenRight,
     CheckExternal,
+    Mixed(Mixed),
     Done,
 }
 
@@ -99,9 +103,50 @@ impl Run {
         );
     }
 
+    fn entry_ready(&self) -> bool {
+        self.app.view().is_some_and(|v| v.address == self.entry)
+            && self
+                .app
+                .code
+                .as_ref()
+                .is_some_and(|c| c.address() == self.entry)
+            && self.app.pending.is_none()
+            && self.app.queue.is_empty()
+    }
+
+    fn check_mapping_and_pin(&mut self) -> Result<(), String> {
+        let pc = self
+            .app
+            .semantic
+            .mappings
+            .iter()
+            .flat_map(|m| &m.addresses)
+            .find(|&&pc| self.app.listing().contains(pc))
+            .copied()
+            .ok_or("Missing mapped code")?;
+        self.app.select_instruction(pc);
+        let byte = self
+            .app
+            .semantic
+            .ranges
+            .first()
+            .ok_or("No linked source")?
+            .start;
+        self.app.select_decompiled_byte(byte);
+        if !self.app.semantic.addresses.contains(&pc) {
+            return Err("Lost linked instruction".into());
+        }
+        self.app.pin_decompiler();
+        if !self.app.can_unpin_decompiler() {
+            return Err("Pin was not retained".into());
+        }
+        Ok(())
+    }
+
     fn choose(&mut self) -> Result<(), String> {
         use FileDialogKind::*;
         let (kind, name) = match self.step {
+            Step::Mixed(stage) => stage.chooser()?,
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
             Step::SubmitAlias => (SaveProject, "left-alias.grproj"),
@@ -213,43 +258,11 @@ impl Run {
                 }
             }
             CheckLinks | EditRight => {
-                if self.app.view().is_none_or(|v| v.address != self.entry)
-                    || self
-                        .app
-                        .code
-                        .as_ref()
-                        .is_none_or(|code| code.address() != self.entry)
-                    || self.app.pending.is_some()
-                    || !self.app.queue.is_empty()
-                {
+                if !self.entry_ready() {
                     return Ok(());
                 }
                 if matches!(self.step, CheckLinks) {
-                    let pc = self
-                        .app
-                        .semantic
-                        .mappings
-                        .iter()
-                        .flat_map(|m| &m.addresses)
-                        .find(|&&pc| self.app.listing().contains(pc))
-                        .copied()
-                        .ok_or("Missing mapped code")?;
-                    self.app.select_instruction(pc);
-                    let byte = self
-                        .app
-                        .semantic
-                        .ranges
-                        .first()
-                        .ok_or("No linked source")?
-                        .start;
-                    self.app.select_decompiled_byte(byte);
-                    if !self.app.semantic.addresses.contains(&pc) {
-                        return Err("Lost linked instruction".into());
-                    }
-                    self.app.pin_decompiler();
-                    if !self.app.can_unpin_decompiler() {
-                        return Err("Pin was not retained".into());
-                    }
+                    self.check_mapping_and_pin()?;
                     self.edit("left comment");
                     self.tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
                     MarkerPalette
@@ -487,8 +500,13 @@ impl Run {
                 {
                     return Err("External reopen mixed the two projects or reset the layout".into());
                 }
-                Done
+                if self.app.program_switchable().is_err() {
+                    return Ok(());
+                }
+                self.tap(Key::O, Modifiers::CTRL);
+                Mixed(architectures::Mixed::OpenRv)
             }
+            Mixed(stage) => self.mixed(stage, ctx)?,
             Done => Done,
         };
         Ok(())
@@ -542,6 +560,9 @@ fn native_windows_palette_selection_projects_and_layouts() {
         std::env::var_os("GHIDRA_RUST_TEST_PE").expect("Build the original sample.c fixture first");
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().to_path_buf();
+    let (rv, _) = crate::architecture::fixtures::rv64_elf(true);
+    fs::write(root.join("rv64.elf"), &rv).unwrap();
+    DesktopApp::prepare_native_mixed_project(&root);
     let raw = fs::read(fixture).unwrap();
     fs::write(root.join("left.exe"), &raw).unwrap();
     fs::hard_link(root.join("left.exe"), root.join("left-alias.grproj")).unwrap();
@@ -603,10 +624,13 @@ fn native_windows_palette_selection_projects_and_layouts() {
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
     assert_eq!(fs::read(root.join("left-alias.grproj")).unwrap(), raw);
     assert_eq!(fs::read(root.join("right.exe")).unwrap(), second);
+    assert_eq!(fs::read(root.join("rv64.elf")).unwrap(), rv);
+    DesktopApp::check_native_mixed_project(&root);
     assert_eq!(fs::read(root.join("mismatch.exe")).unwrap(), wrong);
     for (name, embedded, expected) in [
         ("embedded.grproj", true, "left comment"),
         ("external.grproj", false, "right comment"),
+        ("rv64.grproj", true, "RV64 tab"),
     ] {
         let reopened = ProjectData::load(&root.join(name)).unwrap();
         assert_eq!(reopened.binary.is_some(), embedded);

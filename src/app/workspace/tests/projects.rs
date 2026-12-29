@@ -99,14 +99,17 @@ impl Choice {
         data.save(&self.path, &guard, self.embedded).unwrap();
     }
 
-    fn check(&self, other: &Self) {
+    fn check(&self, other: Option<&Self>) {
         let loaded = ProjectData::load(&self.path).unwrap();
         assert_eq!(loaded.binary.is_some(), self.embedded);
         let data = loaded.data;
         let entry = data.info.entry + 48;
         let root = CategoryId::ROOT;
         let ty = data.types.store().find(root, self.count).unwrap();
-        assert!(data.types.store().find(root, other.count).is_none());
+        if let Some(other) = other {
+            assert!(data.types.store().find(root, other.count).is_none());
+            assert!(data.types.store().memory_at(other.address).is_none());
+        }
         let provenance = data.types.provenance(ty.id).unwrap();
         assert_eq!(provenance.sources.len(), 1);
         assert_eq!(provenance.sources[0].name, "count.h");
@@ -119,9 +122,39 @@ impl Choice {
             data.types.store().memory_at(self.address + 3).unwrap().0,
             self.address
         );
-        assert!(data.types.store().memory_at(other.address).is_none());
         assert_eq!(data.definitions.formats(), &[self.marker()]);
         assert_eq!(data.session.annotations[&entry].comment, self.count);
+    }
+}
+
+// The Windows viewport opens this alongside two PE projects and a raw
+// RV64 tab. Reuse the worker-seeded fixture and the same project checks.
+#[cfg(windows)]
+fn mixed_choice(root: &Path, base: u64) -> Choice {
+    Choice {
+        path: root.join("typed.grproj"),
+        count: "TypedCount",
+        address: base + 40,
+        embedded: true,
+    }
+}
+
+#[cfg(windows)]
+impl DesktopApp {
+    pub(in crate::app) fn prepare_native_mixed_project(root: &Path) {
+        let binary = root.join("typed.elf");
+        let seed = root.join("typed-seed.grproj");
+        let (bytes, base) = crate::architecture::fixtures::elf(true);
+        fs::write(&binary, bytes).unwrap();
+        let guard = BinaryProtection::open(&binary).unwrap();
+        prepare_seed(&binary, &seed);
+        mixed_choice(root, base).prepare(&seed, &guard);
+    }
+
+    pub(in crate::app) fn check_native_mixed_project(root: &Path) {
+        let (bytes, base) = crate::architecture::fixtures::elf(true);
+        assert_eq!(fs::read(root.join("typed.elf")).unwrap(), bytes);
+        mixed_choice(root, base).check(None);
     }
 }
 
@@ -236,7 +269,7 @@ fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_his
     frame(&mut app, &ctx, key(Key::S));
     settle(&mut app, &ctx);
     assert!(!app.dirty(), "{}", app.status);
-    left.check(&right);
+    left.check(Some(&right));
     assert_eq!(fs::read(&right.path).unwrap(), original_right);
 
     let saved_left = fs::read(&left.path).unwrap();
@@ -246,7 +279,7 @@ fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_his
     frame(&mut app, &ctx, key(Key::S));
     settle(&mut app, &ctx);
     assert!(!app.dirty(), "{}", app.status);
-    right.check(&left);
+    right.check(Some(&left));
     assert_eq!(fs::read(&left.path).unwrap(), saved_left);
     assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
