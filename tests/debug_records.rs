@@ -574,7 +574,11 @@ fn darwin_companion(path: &Path) -> (Vec<u8>, usize) {
 
 #[test]
 fn real_x64_macho_verifies_companion_and_replays_lp64() {
-    use ghidra_rust::signatures::*;
+    use ghidra_rust::{
+        headless::{Analyzer, Command, Input, Options, Output},
+        signatures::*,
+    };
+    use object::{Object, ObjectSymbol};
     let Some(path) = fixture("GHIDRA_RUST_TEST_X64_MACHO") else {
         return;
     };
@@ -623,8 +627,18 @@ fn real_x64_macho_verifies_companion_and_replays_lp64() {
         .record(TypeRef::User(id))
         .unwrap();
     assert_eq!((native.layout.size, native.layout.align), (48, 16));
+    // The companion was built from an unlinked object. Only the linked
+    // image supplies the actual executable address for this prototype.
+    let linked = std::fs::read(&path).unwrap();
+    let entry = object::File::parse(&*linked)
+        .unwrap()
+        .symbols()
+        .find(|s| s.name().ok() == Some("_read_native"))
+        .unwrap()
+        .address();
+    assert!(data.info.functions.iter().any(|f| f.address == entry));
     let mut prototype = FunctionSignature {
-        function: loaded.data.info.entry,
+        function: entry,
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: current_abi(&loaded.data.info).unwrap(),
         convention: CallingConvention::SystemV,
@@ -650,8 +664,52 @@ fn real_x64_macho_verifies_companion_and_replays_lp64() {
             .contains("RDI")
     );
     assert!(plan.return_storage().to_uppercase().contains("RAX"));
+    data.set_signature(entry, Some(prototype.clone())).unwrap();
     prototype.convention = CallingConvention::MicrosoftX64;
     assert!(StoragePlan::for_signature(&prototype, &loaded.data.types, Abi::X64Darwin).is_err());
+    assert!(data.set_signature(entry, Some(prototype)).is_err());
+
+    let typed = dir.path().join("typed.grproj");
+    data.save(&typed, &protection, true).unwrap();
+    drop(client);
+    let mut analyzer = Analyzer::open(
+        Input::Project {
+            path: typed,
+            external_binary: None,
+        },
+        Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+        Options::default(),
+    )
+    .unwrap();
+    let Output::Info {
+        unapplied_signatures,
+        type_warnings,
+        ..
+    } = analyzer.execute(Command::Info {}).unwrap()
+    else {
+        panic!("Missing reopened Mach-O inventory");
+    };
+    assert!(unapplied_signatures.is_empty(), "{unapplied_signatures:?}");
+    assert!(type_warnings.is_empty(), "{type_warnings:?}");
+    let Output::Function { analysis } = analyzer
+        .execute(Command::Function {
+            address: entry,
+            refresh: false,
+        })
+        .unwrap()
+    else {
+        panic!("Missing Mach-O function");
+    };
+    assert_eq!(analysis.view.address, entry);
+    assert!(
+        analysis.text.contains("record") && analysis.text.contains("NativeLayout"),
+        "{}",
+        analysis.text
+    );
+    assert_ne!(
+        analysis.semantics.prototype_source,
+        ghidra_rust::semantic::PrototypeSource::DebugInfo
+    );
 }
 
 #[test]

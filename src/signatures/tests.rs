@@ -330,6 +330,41 @@ fn check_piece(arch: &Architecture, actual: &ProtoParameter, expected: &str) {
 }
 
 #[test]
+fn darwin_x64_uses_sysv_split_registers_and_hidden_results() {
+    if !compiler_available() {
+        return;
+    }
+    let mut f = Fixture::new(Abi::X64Darwin);
+    f.install(&[
+        f.signature("weighted", SystemV, F64, &[F32, I32, F64]),
+        f.signature("rotate_packet", Default, f.packet, &[f.packet, U64]),
+        f.signature("adjust_triplet", SystemV, f.triplet, &[f.triplet, U64]),
+    ]);
+    f.check(
+        "weighted",
+        "__stdcall",
+        8,
+        "XMM0:8",
+        &["XMM0:4", "RDI:4", "XMM1:8"],
+    );
+    f.check(
+        "rotate_packet",
+        "__stdcall",
+        8,
+        "XMM0:8+RAX:8",
+        &["XMM0:8+RDI:8", "RSI:8"],
+    );
+    f.check(
+        "adjust_triplet",
+        "__stdcall",
+        8,
+        "indirect RAX:8",
+        &["hidden RDI:8", "stack+8:24", "RSI:8"],
+    );
+    assert!(MicrosoftX64.model(f.abi).is_err());
+}
+
+#[test]
 fn sysv_and_microsoft_x64_use_distinct_banks_joins_and_result_pointers() {
     if !compiler_available() {
         return;

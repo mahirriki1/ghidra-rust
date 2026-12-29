@@ -122,9 +122,8 @@ constant bounds, nested records, bitfields with known storage and
 nonvirtual base subobjects with fixed offsets. Function pointers can
 preserve a fixed C or C++ callback signature with unnamed parameters.
 Variadic, unspecified and member function pointers are unsupported.
-Recursive pointers use
-local type IDs. A forward declaration resolves only to an unambiguous
-definition in the same scope. Inspect the comments for original names,
+Recursive pointers use local type IDs. A forward declaration resolves only
+to an unambiguous definition in the same scope. Inspect the comments for original names,
 generated names and inferred alignments before embedding a recovered
 layout in another record.
 
@@ -132,8 +131,9 @@ Incomplete or unrepresentable layouts may remain opaque declarations.
 Examples include dynamic member locations, virtual bases, unsupported
 encodings and invalid overlaps. Methods and static members add no data
 fields. Recovery does not reconstruct source-level C++ behavior.
-The worker bounds a review to 65,536 type nodes, 12,288 member and callback parameter entries,
-2,048 named or generated records, 64 notices and the 8 MiB store limit.
+The worker bounds a review to 65,536 type nodes, 12,288 member and callback
+parameter entries, 2,048 named or generated records, 64 notices and the
+8 MiB store limit.
 Inspect partial results before applying. DWARF DIE offsets and PDB TPI
 indices are recorded with the source SHA-256. These describe the source
 of a copy and never authorize reopening a file.

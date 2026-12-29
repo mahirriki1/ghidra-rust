@@ -472,8 +472,7 @@ without changing any prototype.
   To use recovered fields, import the layout and apply that project type
   with **T** or **Signature…**. The automatic pass never creates assignments.
 - **Limits** exclude automatic prototypes with aggregates passed by value,
-  variadic functions,
-  compressed or split DWARF, separate ELF debug files and local variable
+  variadic functions, compressed or split DWARF, separate ELF debug files and local variable
   recovery. Partial data may still yield names or reviewable records.
 - Assembler, GCC/G++ `-g1`, and Rust `debuginfo=1` usually give names and
   locations without types, so those functions keep inferred signatures. This
@@ -553,6 +552,19 @@ declarations. An incomplete module scan disables PDB prototypes because
 duplicate entries could be hidden. Legacy NB10, OMAP address remapping,
 member function prototypes and external type resolution are unsupported.
 A mismatched PDB leaves embedded debug data or inference available.
+
+| PDB work | Limit |
+| --- | --- |
+| MSF directory | 4 MiB, 65,535 streams |
+| Type information | 32 MiB, 524,288 TPI records |
+| Debug information | 16 MiB DBI, 16,384 modules |
+| Symbol input | 32 MiB across module streams, 16 MiB for the shared symbol stream, 500,000 records in total |
+| Retained symbols | 8,192 known entries, 2 MiB for names and parameter evidence |
+
+The separate [type review limits](type-imports.md#recover-debug-types)
+apply to both PDB and DWARF. A saved render can be reused with an identical
+copy of a selected companion. Selecting a PDB with the same GUID and age
+but a different SHA-256 invalidates that render.
 
 ### Mach-O companions
 
@@ -655,12 +667,12 @@ per scan window or 16,384 per function.
 
 ### Decisions and reuse
 
-Each function with DWARF is undecided, provisional, verified, or rejected. A
+Each function with a debug prototype is undecided, provisional, verified, or rejected. A
 callee accepted while rendering a caller is provisional. Callers use it, but
 it shows **Debug info signature** only after its own render passes the locked
 input check. Two expired direct verifications or one engine error reject it.
 The locked render checks inputs a second time because return locks can erase
-the code that uses an input. A return-type difference alone keeps the DWARF
+the code that uses an input. A return-type difference alone keeps the debug
 type, since inference can misread a tail call.
 
 On Linux, callee probes batch up to 32 undecided direct callees into one
@@ -675,7 +687,8 @@ changes only after accepting the current request. A cancelled or superseded
 result changes nothing. Clean, verified renders are kept for reuse, up to 64
 entries and 8 MiB, with a 2 MiB limit per entry. They are reused only while
 the function, its call dependencies, names, and signatures still match. PE
-images bypass reuse because import handling can change the engine's symbols.
+images bypass this optional render cache because import handling can change
+the engine's symbols. Completed function results have separate cache checks.
 
 ### DWARF limits
 
@@ -1005,7 +1018,7 @@ autosave or Ghidra/IDA project import.
 | Program-text search | 32 MiB of text scanned / 10,000 results |
 | Decode | 64 KiB input or key / 256 KiB output |
 | Pseudocode | 2 MiB per result |
-| Mach-O debug companion | 128 MiB |
+| PE PDB or Mach-O dSYM companion file | 128 MiB |
 | Worker request | 30 seconds wall time, including progress messages |
 
 Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs

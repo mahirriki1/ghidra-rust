@@ -67,6 +67,10 @@ impl DesktopApp {
         }
     }
 
+    fn type_history_directions(&self) -> [bool; 2] {
+        [false, true].map(|redo| self.manager_history_allowed(redo))
+    }
+
     fn open_type_editor(&mut self, assignment: Option<Editor>) {
         match self.manager_abi() {
             Ok(abi) => {
@@ -78,6 +82,7 @@ impl DesktopApp {
                     manager.checks.signatures = session.signatures.clone().into();
                 }
                 manager.checks.definitions = self.definitions.clone();
+                manager.history_allowed = self.type_history_directions();
                 manager.warnings.clone_from(&self.type_warnings);
                 if let Some(editor) = assignment {
                     manager.start_assignment(editor);
@@ -99,7 +104,6 @@ impl DesktopApp {
         self.open_type_editor(None);
         if let Some(manager) = &mut self.type_manager {
             manager.history_only = true;
-            manager.history_allowed[usize::from(redo)] = true;
             manager.act(
                 if redo {
                     super::Action::Redo
@@ -274,10 +278,7 @@ impl DesktopApp {
         let location = manager.editor.as_ref().and_then(|editor| editor.location);
         let from_decompiler = manager.editing_displayed_code();
         self.check_type_transfer(&mut manager);
-        manager.history_allowed = [
-            self.manager_history_allowed(false),
-            self.manager_history_allowed(true),
-        ];
+        manager.history_allowed = self.type_history_directions();
         let close = manager.show(ctx, self.type_edit_available());
         self.start_type_transfer(&mut manager, ctx);
         if close && manager.history_only && self.types.same_snapshot(&manager.types) {
@@ -348,6 +349,9 @@ impl DesktopApp {
                     ..Default::default()
                 });
             }
+            // Apply can finish an import or history operation in this frame.
+            // The very next action must see its committed chronology.
+            manager.history_allowed = self.type_history_directions();
             self.revision = self.revision.wrapping_add(1);
             self.results.types_changed();
             if changed_prototype {

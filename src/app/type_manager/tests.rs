@@ -615,6 +615,36 @@ fn data_app() -> DesktopApp {
 }
 
 #[test]
+fn immediate_manager_actions_follow_the_last_committed_type_step() {
+    let ctx = context();
+    let mut app = keyboard_app();
+    let (id, _) = app
+        .types
+        .commit(Abi::X64Gcc, |edit| {
+            edit.add_category(CategoryId::ROOT, "packet")
+        })
+        .unwrap();
+    app.record_edit(crate::app::Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+    app.begin_type_manager();
+    for (action, present) in [(Action::Undo, false), (Action::Redo, true)] {
+        let manager = app.type_manager.as_mut().unwrap();
+        manager.act(action, false);
+        let previous = app.revision;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.revision == previous {
+            assert!(std::time::Instant::now() < deadline, "{}", app.status);
+            frame(&ctx, &mut app, vec![]);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.types.store().category(id).is_some(), present);
+        // No extra render between publication and the next action.
+    }
+}
+
+#[test]
 fn project_history_interleaves_annotations_and_types_without_crossing_a_new_branch() {
     use crate::session::Annotation;
     let ctx = context();

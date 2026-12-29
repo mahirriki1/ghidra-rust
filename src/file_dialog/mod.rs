@@ -166,18 +166,6 @@ impl FileDialogs {
         request.result.send(Some(selected)).unwrap();
     }
 
-    /// Use the capture host's explicit fixture path only while the chooser
-    /// is actually waiting for a project binary. Never wait on the GUI thread.
-    #[cfg(feature = "capture")]
-    pub(crate) fn select_project_binary_for_capture(&mut self, selected: &std::path::Path) -> bool {
-        if let Some((picker, _)) = &self.active {
-            assert_eq!(picker.kind, FileDialogKind::LocateProjectBinary);
-            self.finish(Some(selected.to_owned()));
-            return true;
-        }
-        false
-    }
-
     pub fn show(&mut self, context: &egui::Context) {
         self.open_next();
         let mut choice = self.pump();
@@ -283,6 +271,38 @@ impl FileDialogs {
         }
         self.scheduler.cancel();
         let _ = result.send(choice);
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn select_project_binary_for_capture(&mut self, path: &Path) -> bool {
+        self.submit_capture_path(FileDialogKind::LocateProjectBinary, path)
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn submit_pdb_for_capture(&mut self, path: &Path) -> bool {
+        self.submit_capture_path(FileDialogKind::OpenPdb, path)
+    }
+
+    /// Type the capture host's explicit fixture path into the active chooser.
+    /// The ordinary asynchronous inspection decides what to open.
+    #[cfg(feature = "capture")]
+    fn submit_capture_path(&mut self, kind: FileDialogKind, path: &Path) -> bool {
+        let Some((picker, _)) = &mut self.active else {
+            return false;
+        };
+        assert_eq!(picker.kind, kind);
+        picker.filename = path.to_str().expect("UTF-8 fixture path").into();
+        picker.source = FilenameSource::Typed;
+        picker.touch();
+        let mut io = Io {
+            scheduler: &mut self.scheduler,
+            recents: &mut self.recents,
+            places: &self.places,
+        };
+        if let Some(choice) = picker.submit(&mut io) {
+            self.finish(Some(choice));
+        }
+        true
     }
 }
 

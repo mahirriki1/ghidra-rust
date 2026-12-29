@@ -167,6 +167,15 @@ impl Symbols<'_> {
             || self.remaining == 0
     }
 
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        if bytes > MAX_SYMBOL_BYTES.checked_sub(self.bytes)? {
+            self.bytes = MAX_SYMBOL_BYTES;
+            return None;
+        }
+        self.bytes += bytes;
+        Some(())
+    }
+
     fn address(&self, segment: u16, offset: u32, size: u32) -> Option<u64> {
         let &(base, bytes) = self.sections.get(&segment)?;
         if size == 0 || u64::from(offset) + u64::from(size) > bytes {
@@ -276,7 +285,7 @@ impl Symbols<'_> {
                     if end < data.len() - stream.0.len() || end >= data.len() {
                         return None;
                     }
-                    self.bytes += name.len();
+                    self.charge(name.len())?;
                     frame = None;
                     saw_frame = false;
                     scopes.push((end, if id_based { S_PROC_ID_END } else { S_END }));
@@ -321,7 +330,7 @@ impl Symbols<'_> {
                     else {
                         continue;
                     };
-                    self.bytes += name.len() + 32;
+                    self.charge(name.len() + 32)?;
                     proc.homes
                         .entry(slot)
                         .and_modify(|v| *v = None)
@@ -343,7 +352,7 @@ impl Symbols<'_> {
                         .name()
                         .filter(|name| crate::semantic::validate_name(name).is_ok())
                         .unwrap_or_default();
-                    self.bytes += name.len() + 32;
+                    self.charge(name.len() + 32)?;
                     proc.parameters.push((ty, name.to_owned()));
                 }
                 _ => (),
@@ -378,7 +387,7 @@ impl Symbols<'_> {
                 }
                 continue;
             }
-            self.bytes += name.len();
+            self.charge(name.len())?;
             self.records.insert(
                 address,
                 Some(Procedure {
@@ -423,8 +432,8 @@ mod tests {
         record(data, kind, &body)
     }
 
-    fn read(data: &[u8]) -> Option<BTreeMap<u64, Procedure>> {
-        let info = BinaryInfo {
+    fn image() -> BinaryInfo {
+        BinaryInfo {
             path: "sample.dll".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),
@@ -446,16 +455,46 @@ mod tests {
             }],
             functions_truncated: false,
             warnings: vec![],
-        };
-        let mut symbols = Symbols {
-            info: &info,
+        }
+    }
+
+    fn symbols(info: &BinaryInfo) -> Symbols<'_> {
+        Symbols {
+            info,
             sections: BTreeMap::from([(1, (0x1000, 0x400))]),
             records: BTreeMap::new(),
             bytes: 0,
             remaining: MAX_SYMBOLS,
-        };
+        }
+    }
+
+    fn read(data: &[u8]) -> Option<BTreeMap<u64, Procedure>> {
+        let info = image();
+        let mut symbols = symbols(&info);
         symbols.module(data)?;
         Some(symbols.finish(true))
+    }
+
+    #[test]
+    fn public_aliases_require_an_exact_function_and_room_for_the_whole_name() {
+        let info = image();
+        let mut stream = Vec::new();
+        for (flags, offset, section) in [(0, 0, 1), (2, 1, 1), (2, 0, 2), (2, 0, 1)] {
+            let mut data = vec![flags, 0, 0, 0, offset, 0, 0, 0, section, 0];
+            data.extend_from_slice(b"calculation\0");
+            record(&mut stream, S_PUB32, &data);
+        }
+        let mut tight = symbols(&info);
+        tight.bytes = MAX_SYMBOL_BYTES - "calculation".len() + 1;
+        assert!(tight.publics(&stream).is_none());
+        assert!(tight.finish(true).is_empty());
+        let mut exact = symbols(&info);
+        exact.bytes = MAX_SYMBOL_BYTES - "calculation".len();
+        exact.publics(&stream).unwrap();
+        let names = exact.finish(true);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[&0x1000].name, "calculation");
+        assert_eq!(names[&0x1000].ty, 0);
     }
 
     #[test]
