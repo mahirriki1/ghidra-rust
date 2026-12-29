@@ -4,6 +4,20 @@ These original fixtures exercise the loader and worker. Build generated files
 under ignored `target/` or a temporary directory. Open them for analysis
 without running them.
 
+## Generated performance inputs
+
+[desktop.c](desktop.c) is a freestanding x86-64 workload with a branch,
+a loop, a direct call and two wildcard matches. The Windows desktop runner
+uses MSVC exports and the link map. The matched headless runner uses this
+same source on Windows and Linux. The Linux desktop runner retains
+[sample.c](sample.c) and its debug information.
+
+[native-fixtures.py](../../scripts/native-fixtures.py) generates the expanded
+and optional large cases locally by appending 1,024 functions and a mapped
+data array of 2 or 32 MiB. No fixture is downloaded. See the
+[desktop workload](../../docs/desktop-performance.md#workload) and
+[matched function checks](../../docs/matched-function-performance.md).
+
 ## Desktop smoke test
 
 On Linux x86-64, build the C fixture from the repository root.

@@ -47,7 +47,7 @@ const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapp
 const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-const MAX_BINARY: usize = 128 * 1024 * 1024;
+const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
 /// A full function inventory uses about 1.3 million metadata nodes.
@@ -552,11 +552,10 @@ impl ProjectData {
         }
         protection.ensure_bound(&self.info.sha256)?;
         protection.verify_identity(&self.info)?;
-        // Check both modes against the immutable worker fingerprint. An external
-        // reference to an already modified file would otherwise be unreopenable.
-        let image = protection.verified_snapshot()?;
-        if image.len() as u64 != self.info.file_len {
-            return Err("Binary length changed after analysis".into());
+        // An external reference to a modified file would be unreopenable.
+        // Embedded saves verify the exact bytes written inside the transaction.
+        if !embed_binary {
+            protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
         }
         let mut persisted_info = self.info.clone();
         persisted_info.source_identity = None; // live file identities are not portable capabilities
@@ -716,12 +715,27 @@ impl ProjectData {
                     .map_err(sql_error)?;
             }
             if embed_binary {
+                let length = i32::try_from(self.info.file_len)
+                    .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
                 transaction
                     .execute(
                         "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
-                        params![&image],
+                        params![rusqlite::blob::ZeroBlob(length)],
                     )
                     .map_err(sql_error)?;
+                let mut blob = transaction
+                    .blob_open(
+                        "main",
+                        "project_data",
+                        "value",
+                        transaction.last_insert_rowid(),
+                        false,
+                    )
+                    .map_err(sql_error)?;
+                // A failed read, short write or final digest mismatch rolls
+                // back the transaction and discards the temporary database.
+                protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
+                blob.close().map_err(sql_error)?;
             }
             transaction.commit().map_err(sql_error)?;
             db.close().map_err(|(_, error)| sql_error(error))?;
@@ -766,8 +780,16 @@ impl ProjectData {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = tempfile::NamedTempFile::new()
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
-        let copied = std::io::copy(&mut file.take(MAX_PROJECT + 1), snapshot.as_file_mut())
+        let limited_file = file.take(MAX_PROJECT + 1);
+        // Batch Windows reads and writes for large embedded projects. Keep
+        // the length cap inside the reader and Linux's file-copy fast path.
+        #[cfg(windows)]
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
+        #[cfg(not(windows))]
+        let mut reader = limited_file;
+        let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
+        drop(reader);
         if copied > MAX_PROJECT {
             return Err("Project exceeds the 224 MiB size limit".into());
         }
@@ -788,6 +810,10 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
+        // The decoded records own their fields. Only the encoded length
+        // is needed to preserve the shared metadata/discovery budget.
+        let discovery_budget = MAX_BODY - body_bytes.len();
+        drop(body_bytes);
         let definitions = if let Some(bytes) =
             read_blob(&db, records::LISTING, crate::listing_edits::MAX_DOCUMENT)?
         {
@@ -807,7 +833,7 @@ impl ProjectData {
         let types = load_types(&db, version, &body)?;
         // Version 1 never recorded discovery; absence is not "never analyzed".
         let discovery = if version >= 2 {
-            read_blob(&db, "discovery", MAX_BODY - body_bytes.len())?
+            read_blob(&db, "discovery", discovery_budget)?
         } else {
             None
         };
@@ -821,6 +847,7 @@ impl ProjectData {
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
         let session = prototypes::load(&db, &annotations)?;
+        drop(annotations);
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
         }
@@ -2772,6 +2799,47 @@ mod tests {
         assert!(extracted.exists());
         drop(lease);
         assert!(!extracted.exists());
+    }
+
+    #[test]
+    fn multi_chunk_snapshot_is_exact_and_late_mismatches_never_replace_a_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, original) = sample(directory.path());
+        let input = original.path().to_owned();
+        drop(original);
+        let mut bytes: Vec<_> = (0..131_089).map(|n| (n % 251) as u8).collect();
+        fs::write(&input, &bytes).unwrap();
+        data.info.source_identity = FileIdentity::from_file(&File::open(&input).unwrap());
+        data.info.file_len = bytes.len() as u64;
+        data.info.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        data.session.binary_sha256.clone_from(&data.info.sha256);
+        let protection = BinaryProtection::open(&input)
+            .unwrap()
+            .bind_snapshot(&data.info)
+            .unwrap();
+        let path = directory.path().join("existing.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let reopened = ProjectData::load(&path).unwrap();
+        assert_eq!(fs::read(reopened.binary.unwrap().path()).unwrap(), bytes);
+        assert_eq!(protection.verified_snapshot().unwrap(), bytes);
+        protection.verify_current_snapshot().unwrap();
+        protection.verify_sha256(&data.info.sha256).unwrap();
+        let saved = fs::read(&path).unwrap();
+
+        // Simulate a bad worker binding without modifying a protected Windows file.
+        *bytes.last_mut().unwrap() ^= 1;
+        data.info.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        data.session.binary_sha256.clone_from(&data.info.sha256);
+        let mismatch = protection.bind_snapshot(&data.info).unwrap();
+        for embedded in [true, false] {
+            let error = data.save(&path, &mismatch, embedded).unwrap_err();
+            assert!(error.contains("changed after analysis"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+        assert!(mismatch.verify_current_snapshot().is_err());
+        assert!(mismatch.verified_snapshot().is_err());
+        assert!(mismatch.verify_sha256(&data.info.sha256).is_err());
     }
 
     #[test]

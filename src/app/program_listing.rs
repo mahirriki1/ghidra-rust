@@ -384,7 +384,7 @@ impl DesktopApp {
         if context.is_none() && self.program.cache.get(entry).is_some() {
             return;
         }
-        if let Some(body) = CachedBody::new(graph.view().clone(), context.clone()) {
+        if let Some(body) = CachedBody::from_graph(graph, context.clone()) {
             let results = &mut self.results;
             let kept = self
                 .program

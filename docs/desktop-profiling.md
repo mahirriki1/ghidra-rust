@@ -363,6 +363,9 @@ cargo +1.98.1 build --release --locked --features performance --bin ghidra-rust
 python3 -I -B scripts/profile-engine.py /path/to/reference /path/to/candidate --repeats 20
 ```
 
+Add `--large` for the optional mapped 32 MiB input. The same generated
+inputs are available in the [native desktop workload](desktop-performance.md#workload).
+
 Use only trusted builds. Each launch runs a fresh worker in bubblewrap with
 a generated fixture bound read-only and a disposable trace directory. The
 profiling command uses bubblewrap's `--as-pid-1` so the worker's CPU time
@@ -381,6 +384,31 @@ transport or rendering. The separate `process_tree_cpu` metric sums user and
 system CPU time for the whole child run, including bubblewrap, all three
 requests, tracing and exit. It uses Linux child resource accounting and
 excludes the Python host. Use the desktop runner to check the visible result.
+
+### Immutable image payloads
+
+The new profiler reports `worker_image_payloads` for instrumented workers
+that emit ownership markers. An older worker without those markers gets
+`null`. On Windows the native desktop runner collects the same fields
+separately for the initial worker and the worker that reopened the project.
+
+| Field | Logical input bytes held immediately after engine initialization |
+| --- | --- |
+| `scan_bytes` | Immutable copy used for metadata-bound byte responses, scanning and discovery |
+| `loader_bytes` | Pinned engine's initialized object load image |
+| `builder_bytes` | Original vector kept by the engine builder, or zero once released |
+| `duplicate_bytes` | Payload beyond one image, calculated as scan plus builder bytes |
+
+The pinned engine's `ObjectArchitecture::build_loader` copies the input
+vector. The worker releases the builder after verifying the language,
+loader and translator. It never reinitializes that architecture or restores
+engine XML. Reopening or restarting constructs a fresh worker and checks
+the file identity and digest again. Review ownership at each engine update.
+The scan snapshot and loader must remain independent of subsequent file
+changes. All three copies can coexist during initialization. Logical byte
+counts exclude vector slack, indexes and allocator overhead. Use the
+[tree sampler](desktop-performance.md#desktop-memory-and-idle-cpu) for
+observed process memory.
 
 ### Linux processor descriptions
 

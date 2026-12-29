@@ -93,6 +93,9 @@ fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
         target_arch = "x86_64"
     ))]
     let _profile = desktop_profile::subscribe();
+    let restart = ghidra_rust::updater::RestartSlot::default();
+    let (context, create_app) =
+        ghidra_rust::app::DesktopApp::prepare_launch(initial_path, restart.clone());
     let size = egui::vec2(1440.0, 920.0);
     let minimum = egui::vec2(1000.0, 640.0);
     let placement = ghidra_rust::window_chrome::initial_placement(size, minimum);
@@ -115,16 +118,11 @@ fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
         centered: placement.is_none(),
         ..Default::default()
     };
-    let restart = ghidra_rust::updater::RestartSlot::default();
-    let app_restart = restart.clone();
-    eframe::run_native(
+    eframe::run_native_ext(
         "Ghidra Rust — Native reverse engineering",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(
-                ghidra_rust::app::DesktopApp::new(cc, initial_path).with_restart(app_restart),
-            ))
-        }),
+        context,
+        create_app,
     )?;
     if let Some(restart) = restart.take() {
         restart

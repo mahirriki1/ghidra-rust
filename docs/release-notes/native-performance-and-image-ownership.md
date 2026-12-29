@@ -1,0 +1,20 @@
+- Launch the analysis worker for a command-line binary while the native
+  window opens. Project prompts and worker deadlines retain their usual behavior.
+- Reuse immutable function instructions and the listing index when leaving a
+  displayed graph. Cached rows no longer need a second copy of the instructions.
+- Reuse the selection range buffer when stepping through instructions and
+  apply highlights directly to visible decompiler text.
+- Release the worker's original image builder after engine initialization.
+  The scan snapshot and engine loader still retain separate copies.
+- Stream retained input bytes through SHA-256 verification when saving a
+  project or checking an annotation export. Embedded saves write the existing
+  SQLite record in bounded chunks and discard the temporary file on failure.
+- Release serialized metadata and annotation buffers earlier on project open.
+  Windows also buffers the copy into the private project snapshot.
+- Compare two local desktop builds on Windows or Linux with the same generated
+  inputs, optional 32 MiB data, and separate process-tree memory sampling.
+- Check selected x86-64 function coverage against local Ghidra 12.2 before
+  comparing headless timings. These checks exclude full automatic analysis
+  and desktop rendering.
+- Reject rooted, drive-relative and parent paths in differential benchmark
+  manifests on both Windows and Linux.

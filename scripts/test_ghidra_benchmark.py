@@ -99,10 +99,13 @@ class DocumentTests(unittest.TestCase):
             compare.validate_export(document, {"tool": "ghidra-rust"})
 
     def test_suite_paths_cannot_escape(self):
-        with self.assertRaises(compare.InvalidDocument):
-            compare.resolve(Path("/suite"), "../elsewhere.json")
-        with self.assertRaises(compare.InvalidDocument):
-            compare.resolve(Path("/suite"), "/etc/passwd")
+        base = Path("suite")
+        self.assertEqual(compare.resolve(base, "runs/case.json"), base / "runs" / "case.json")
+        for path in ("../elsewhere.json", "/etc/passwd", r"\outside", r"..\elsewhere.json",
+                     r"\\host\share\case.json", r"C:\outside", "D:relative", "report.json:stream",
+                     "folder/../report.json", "", "\0", None):
+            with self.subTest(path=path), self.assertRaises(compare.InvalidDocument):
+                compare.resolve(base, path)
 
 
 class MetricTests(unittest.TestCase):

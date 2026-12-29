@@ -187,30 +187,42 @@ impl BinaryProtection {
     /// Read the retained file, rather than following a pathname that may have changed.
     /// Reject concurrent changes if the bytes no longer match the analyzed image.
     pub fn verified_snapshot(&self) -> Result<Vec<u8>, String> {
+        let length = self.snapshot_len()?;
+        let mut bytes = Vec::with_capacity(length as usize);
+        self.copy_verified_snapshot(&mut bytes, length)?;
+        Ok(bytes)
+    }
+
+    /// Stream from the retained descriptor. The sink must remain private and
+    /// be discarded on any error, including a mismatch after the final write.
+    pub(crate) fn copy_verified_snapshot(
+        &self,
+        destination: &mut impl Write,
+        length: u64,
+    ) -> Result<(), String> {
         let expected = self
             .snapshot_sha256
             .as_deref()
             .ok_or("Binary has no verified analysis snapshot")?;
-        let bytes = self.read_snapshot()?;
-        if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        if self.hash_snapshot_into(destination, length)? != expected {
             return Err(
                 "Input binary changed after analysis; reopen it before saving a project or annotations".into(),
             );
         }
-        Ok(bytes)
+        Ok(())
     }
 
     /// Verify an explicitly selected external binary before starting analysis.
     pub fn verify_sha256(&self, expected: &str) -> Result<(), String> {
         validate_fingerprint(expected)?;
-        if format!("{:x}", Sha256::digest(self.read_snapshot()?)) != expected {
+        if self.hash_snapshot_into(&mut std::io::sink(), self.snapshot_len()?)? != expected {
             return Err("Project belongs to a different binary (SHA-256 mismatch)".into());
         }
         Ok(())
     }
 
     pub fn verify_current_snapshot(&self) -> Result<(), String> {
-        self.verified_snapshot().map(|_| ())
+        self.copy_verified_snapshot(&mut std::io::sink(), self.snapshot_len()?)
     }
 
     pub(crate) fn ensure_bound(&self, hash: &str) -> Result<(), String> {
@@ -221,41 +233,56 @@ impl BinaryProtection {
         }
     }
 
-    fn read_snapshot(&self) -> Result<Vec<u8>, String> {
-        const MAX: usize = 128 * 1024 * 1024;
+    fn snapshot_len(&self) -> Result<u64, String> {
         let length = self
             ._file
             .metadata()
             .map_err(|e| format!("Cannot inspect binary: {e}"))?
             .len();
-        if length > MAX as u64 {
+        if length > crate::analysis::MAX_IMAGE_BYTES {
             return Err("Binary exceeds the 128 MiB size limit".into());
         }
-        let mut bytes = Vec::with_capacity(length as usize);
+        Ok(length)
+    }
+
+    fn hash_snapshot_into(
+        &self,
+        destination: &mut impl Write,
+        length: u64,
+    ) -> Result<String, String> {
+        if length > crate::analysis::MAX_IMAGE_BYTES {
+            return Err("Binary exceeds the 128 MiB size limit".into());
+        }
+        let mut hash = Sha256::new();
+        let mut offset = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             #[cfg(unix)]
             let count = {
                 use std::os::unix::fs::FileExt;
-                self._file.read_at(&mut buffer, bytes.len() as u64)
+                self._file.read_at(&mut buffer, offset)
             };
             #[cfg(windows)]
             let count = {
                 use std::os::windows::fs::FileExt;
-                self._file.seek_read(&mut buffer, bytes.len() as u64)
+                self._file.seek_read(&mut buffer, offset)
             };
             #[cfg(not(any(unix, windows)))]
             let count: std::io::Result<usize> = Err(std::io::Error::other("Unsupported platform"));
             let count = count.map_err(|e| format!("Cannot read protected binary: {e}"))?;
-            if count == 0 {
+            if count == 0 && offset == length {
                 break;
             }
-            if count > MAX.saturating_sub(bytes.len()) {
-                return Err("Binary exceeds the 128 MiB size limit".into());
+            if count == 0 || count as u64 > length - offset {
+                return Err("Binary length changed after analysis".into());
             }
-            bytes.extend_from_slice(&buffer[..count]);
+            destination
+                .write_all(&buffer[..count])
+                .map_err(|e| format!("Cannot write protected snapshot: {e}"))?;
+            hash.update(&buffer[..count]);
+            offset += count as u64;
         }
-        Ok(bytes)
+        Ok(format!("{:x}", hash.finalize()))
     }
 }
 

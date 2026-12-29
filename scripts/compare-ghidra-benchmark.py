@@ -17,7 +17,7 @@ import re
 import statistics
 import sys
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 SCHEMA_VERSION = 1
 MAX_DOCUMENT_BYTES = 96 * 1024 * 1024
@@ -402,7 +402,12 @@ def distribution(values):
 
 
 def resolve(suite_dir: Path, relative) -> Path:
-    if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
+    if not isinstance(relative, str) or not relative or "\0" in relative:
+        raise InvalidDocument("expected a relative suite path")
+    # Suite manifests can move between platforms. Windows treats a leading
+    # slash as rooted on the current drive even though is_absolute() is false.
+    path = PureWindowsPath(relative)
+    if path.anchor or ".." in path.parts or ":" in relative:
         raise InvalidDocument(f"suite path {relative!r} escapes the suite directory")
     return suite_dir / relative
 

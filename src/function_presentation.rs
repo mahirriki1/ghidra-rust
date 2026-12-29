@@ -129,10 +129,50 @@ impl<'a> Listing<'a> {
     }
 }
 
+/// The immutable part shared by a graph and the Program listing. Keep the
+/// index attached to its exact view, independent of the graph's geometry.
+pub(crate) struct IndexedView {
+    view: FunctionView,
+    index: ListingIndex,
+    retained: Option<usize>,
+}
+
+impl IndexedView {
+    const ALLOCATION: usize = size_of::<Self>() + 2 * size_of::<usize>();
+
+    pub(crate) fn new(view: FunctionView) -> Self {
+        let index = ListingIndex::new(&view);
+        // Calculate once, on the thread preparing the immutable rows.
+        let retained = Bytes::of::<()>()
+            .plus(Self::ALLOCATION)
+            .add_total(view_bytes(&view))
+            .slots::<(u32, u32)>(index.len())
+            .total();
+        Self {
+            view,
+            index,
+            retained,
+        }
+    }
+
+    pub(crate) fn view(&self) -> &FunctionView {
+        &self.view
+    }
+
+    pub(crate) fn listing(&self) -> Listing<'_> {
+        self.index.listing(&self.view)
+    }
+}
+
+impl Retained for IndexedView {
+    fn retained_bytes(&self) -> Option<usize> {
+        self.retained
+    }
+}
+
 /// A validated graph reply with its listing index and base geometry.
 pub struct PreparedGraph {
-    view: FunctionView,
-    listing: ListingIndex,
+    rows: Arc<IndexedView>,
     geometry: Arc<GraphGeometry>,
 }
 
@@ -154,17 +194,21 @@ impl PreparedGraph {
     /// this on its presentation thread.
     pub fn prepare(view: FunctionView, cancelled: &dyn Fn() -> bool) -> Option<Self> {
         let geometry = crate::performance::span("gui_graph_geometry");
-        let listing = ListingIndex::new(&view);
+        let rows = Arc::new(IndexedView::new(view));
         if cancelled() {
             return None;
         }
         let empty = std::collections::BTreeMap::new();
         let prepared = Self {
-            listing,
-            geometry: Arc::new(GraphGeometry::prepare(&view, &empty, &empty, cancelled)?),
-            view,
+            geometry: Arc::new(GraphGeometry::prepare(
+                rows.view(),
+                &empty,
+                &empty,
+                cancelled,
+            )?),
+            rows,
         };
-        geometry.finish(prepared.view.blocks.len() as u64);
+        geometry.finish(prepared.view().blocks.len() as u64);
         Some(prepared)
     }
 
@@ -177,23 +221,25 @@ impl PreparedGraph {
             .fold(0usize, usize::saturating_add);
         view_bytes(view)
             .unwrap_or(usize::MAX)
+            .saturating_add(size_of::<Self>() + IndexedView::ALLOCATION)
             .saturating_add(instructions.saturating_mul(size_of::<(u32, u32)>()))
             .saturating_add(GraphGeometry::estimated_bytes(view, 0))
     }
 
     pub fn view(&self) -> &FunctionView {
-        &self.view
+        self.rows.view()
     }
 
     pub fn address(&self) -> u64 {
-        self.view.address
+        self.view().address
     }
 
     pub fn listing(&self) -> Listing<'_> {
-        Listing {
-            view: &self.view,
-            index: &self.listing.0,
-        }
+        self.rows.listing()
+    }
+
+    pub(crate) fn indexed_view(&self) -> Arc<IndexedView> {
+        self.rows.clone()
     }
 
     pub fn geometry(&self) -> Arc<GraphGeometry> {
@@ -204,8 +250,7 @@ impl PreparedGraph {
 impl Retained for PreparedGraph {
     fn retained_bytes(&self) -> Option<usize> {
         Bytes::of::<Self>()
-            .add_total(view_bytes(&self.view))
-            .slots::<(u32, u32)>(self.listing.0.len())
+            .add_total(self.rows.retained_bytes())
             .add_total(self.geometry.retained_bytes())
             .total()
     }
