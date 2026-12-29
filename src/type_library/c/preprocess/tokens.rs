@@ -39,13 +39,12 @@ impl Work {
             }
             let n = if c.is_ascii_alphanumeric() || c == b'_' {
                 split_name(line).0.len()
-            } else if c == b'\''
-                && line.as_bytes().get(2) == Some(&b'\'')
-                && line.as_bytes()[1].is_ascii_graphic()
-                && line.as_bytes()[1] != b'\\'
+            } else if line.starts_with("...")
+                || (c == b'\''
+                    && line.as_bytes().get(2) == Some(&b'\'')
+                    && line.as_bytes()[1].is_ascii_graphic()
+                    && line.as_bytes()[1] != b'\\')
             {
-                3
-            } else if line.starts_with("...") {
                 3
             } else if ["<<", ">>", "&&", "||", "<=", ">=", "==", "!=", "++", "--"]
                 .iter()

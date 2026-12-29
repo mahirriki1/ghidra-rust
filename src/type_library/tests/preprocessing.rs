@@ -15,13 +15,11 @@ fn selected_root_expands_only_supplied_files_and_preserves_batch_history() {
         (Abi::X64Darwin, 64),
         (Abi::X64Gcc, 64),
     ] {
-        let catalog = preprocessed(&files, abi).unwrap();
+        let project = ProjectTypes::default();
+        let catalog = parse_preprocessed_headers(&files, abi, &project, ROOT).unwrap();
         let mut choices = catalog.all(ROOT);
         choices.selected = [id(catalog.store(), "RegisterBank")].into();
-        let copied = catalog
-            .preview(&ProjectTypes::default(), abi, &choices)
-            .unwrap()
-            .after;
+        let copied = catalog.preview(&project, abi, &choices).unwrap().after;
         let store = copied.store();
         assert_eq!(layout(store, "Slot", abi), Layout { size: 5, align: 1 });
         assert_eq!(layout(store, "RegisterBank", abi).size, size);
