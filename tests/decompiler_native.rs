@@ -174,7 +174,7 @@ impl Sample {
         );
         assert_eq!(writes, BTreeSet::from([4, 8]));
         assert_eq!(bases.len(), 1);
-        for name in ["sum_words", "indexed_word"] {
+        for name in ["sum_words", "indexed_word", "inspect_words"] {
             let (text, code) = self.decompile(name);
             assert!(
                 !code
@@ -235,7 +235,7 @@ impl Sample {
         assert_eq!(restored_code.recovery, code.recovery);
     }
 
-    fn check_virtual_calls(&mut self) {
+    fn check_virtual_calls(&mut self, pointer_bytes: u32) {
         let view = self.graph("dispatch_sample");
         let (text, code) = self.decompile("dispatch_sample");
         let mut offsets = BTreeSet::new();
@@ -251,14 +251,15 @@ impl Sample {
             );
             offsets.insert(fact.offset);
         }
-        assert_eq!(offsets, BTreeSet::from([0, 8]), "{text}\n{code:#x?}");
+        assert_eq!(
+            offsets,
+            BTreeSet::from([0, pointer_bytes]),
+            "{text}\n{code:#x?}"
+        );
     }
 }
 
-fn inspect(path: &Path, abi: TableAbi) {
-    eprintln!("Inspecting {}", path.display());
-    let bytes = std::fs::read(path).unwrap();
-    let mut sample = Sample::open(path);
+fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
     let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables) else {
         panic!("expected class evidence")
     };
@@ -270,7 +271,7 @@ fn inspect(path: &Path, abi: TableAbi) {
             .tables
             .iter()
             .position(|t| t.name == name)
-            .unwrap_or_else(|| panic!("{}: no {name} in {report:x?}", path.display()));
+            .unwrap_or_else(|| panic!("no {name} in {report:x?}"));
         let slots = report.slots(index).unwrap();
         if name == "sample::Batch" {
             let root = report.tables[index]
@@ -304,7 +305,7 @@ fn inspect(path: &Path, abi: TableAbi) {
         "missing read-only callback in {slot:x?}"
     );
     let second = sample.entry("remove_bias");
-    let expected = sample.symbols["callback_array"] + 8;
+    let expected = sample.symbols["callback_array"] + u64::from(pointer_bytes);
     let vector = sample.graph("through_second_slot");
     assert!(
         vector.calls.iter().any(|call| call.target.is_none()
@@ -332,6 +333,15 @@ fn inspect(path: &Path, abi: TableAbi) {
             );
         }
     }
+    sample.check_virtual_calls(pointer_bytes);
+}
+
+fn inspect(path: &Path, abi: TableAbi) {
+    eprintln!("Inspecting {}", path.display());
+    let bytes = std::fs::read(path).unwrap();
+    let mut sample = Sample::open(path);
+    assert_eq!(sample.info.architecture, "x86-64");
+    inspect_dispatch(&mut sample, abi, 8);
     let recursive = sample.graph("recursive_samples");
     assert!(
         recursive
@@ -346,7 +356,6 @@ fn inspect(path: &Path, abi: TableAbi) {
     );
     sample.check_layout();
     sample.check_recursive_stack();
-    sample.check_virtual_calls();
     sample.worker.stop_and_wait().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
@@ -372,8 +381,28 @@ fn msvc_debug_and_optimized_dlls() {
     }));
     // Dispatch still exists without RTTI. Neither the C++ method names
     // nor the executable pointers may establish a dynamic target.
-    sample.check_virtual_calls();
+    sample.check_virtual_calls(8);
     sample.worker.stop_and_wait().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn optional_x86_msvc_absolute_rtti_and_four_byte_slots() {
+    let Some(directory) = std::env::var_os("GHIDRA_RUST_TEST_DECOMPILER_PE") else {
+        return;
+    };
+    let path = Path::new(&directory).join("decompiler-x86.dll");
+    if !path.try_exists().unwrap() {
+        eprintln!("Use -IncludeX86 with scripts/build-decompiler-fixtures.ps1");
+        return;
+    }
+    eprintln!("Inspecting {}", path.display());
+    let bytes = std::fs::read(&path).unwrap();
+    let mut sample = Sample::open(&path);
+    assert_eq!(sample.info.architecture, "x86");
+    inspect_dispatch(&mut sample, TableAbi::Msvc, 4);
+    sample.worker.stop_and_wait().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[cfg(windows)]

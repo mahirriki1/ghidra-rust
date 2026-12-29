@@ -29,6 +29,12 @@ PUBLIC unsigned int indexed_word(const unsigned int *p, unsigned int i) {
     return p[i & 3] + p[0];
 }
 
+/* Reading one byte of a word and then two array elements is legal in C.
+   Ignoring the indexed access would suggest a spurious mixed-width record. */
+PUBLIC unsigned int inspect_words(const unsigned int *p, unsigned int i) {
+    return ((const unsigned char *)p)[0] + p[1] + p[i & 3];
+}
+
 PUBLIC unsigned int apply_bias(unsigned int value) {
     return value + 37u;
 }

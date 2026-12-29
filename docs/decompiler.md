@@ -50,7 +50,12 @@ uses. Multiple operations can contribute to one printed expression.
 The panel shows one witness per access kind and offset. A candidate layout
 can omit padding, tail members and paths the engine did not recover. Access
 width does not establish signedness, pointer identity or source-language
-type. The worker excludes protected types and signature-owned parameters
+type. For address-taken stack variables the panel reports the size of the
+engine's storage, which can include padding or several array elements. A
+narrower operation at the same base is labeled with the bytes it uses.
+An indexed access traced to the same input can suppress a proposed
+layout, even when the input also has mixed-width accesses at fixed offsets.
+The worker excludes protected types and signature-owned parameters
 from field inference. No suggestion changes a name, prototype or type.
 
 Choose **Draft…** beside a candidate's base field to review its offsets in
@@ -67,7 +72,9 @@ call and choose **Go to inferred target**. This action does not add a
 direct cross-reference or a discovered function.
 The bounded pass resets at basic-block boundaries, calls, unsupported
 instructions and internal branches. Partial register writes invalidate the
-overlapping value. A constant table index can be followed only if the
+overlapping value. An exact, pointer-sized stack spill can survive a reload
+in that block. Unknown memory writes and overlapping stores invalidate it.
+A constant table index can be followed only if the
 loaded pointer and final slot both come from checked read-only storage.
 Writable and imported slots do not supply targets. An
 unresolved call remains available for inspection.
@@ -78,7 +85,10 @@ Choose **Evidence → C++ tables → Find C++ tables** when the worker is idle.
 Open a candidate, then select a slot offset to inspect its bytes in Listing.
 A known method opens in the regular function view. Other executable addresses
 are shown as unconfirmed entries. The browser lists candidate slots even when
-an implementation appears under an analyst-provided name.
+an implementation appears under an analyst-provided name. After scanning,
+**Evidence → Function** links an inferred indirect call back to a table
+when both the source slot address and method address match. A shared method
+name or a slot number alone cannot establish that link.
 
 **Base candidate** links a primary table to another primary table when
 metadata verifies one non-virtual root base at offset zero. MSVC needs
@@ -113,7 +123,9 @@ DLLs at `/Od` and `/O2`, plus a `/GR-` negative case without class RTTI.
 To run just the fixture tests from
 a native x64 MSVC setup, pass a disposable directory and the path of
 `vcvars64.bat` to [the fixture script](../scripts/build-decompiler-fixtures.ps1)
-using `-FixtureDirectory` and `-Vcvars`. Set
+using `-FixtureDirectory` and `-Vcvars`. Add `-IncludeX86` on a system with
+the x86 cross tools to exercise MSVC's 32-bit absolute RTTI references and
+four-byte callback slots in the same native x64 worker. Set
 `GHIDRA_RUST_TEST_DECOMPILER_PE` to that directory and run
 `cargo test --locked --features test-hooks --test decompiler_native`.
 On Linux x86-64 this test uses GCC and G++ to build two linked ELF images.
