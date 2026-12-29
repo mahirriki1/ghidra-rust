@@ -256,7 +256,7 @@ mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             analysis_started: false,
             types: Default::default(),
             debug: Default::default(),
