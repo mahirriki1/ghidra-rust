@@ -122,10 +122,7 @@ impl Transfer {
                 }
             }
             Source::Standard => {
-                ui.label(format!(
-                    "Original layout models · Apache-2.0 · v{}",
-                    Standard::RELEASE
-                ));
+                ui.label("Original layout models · Apache-2.0");
                 ui.weak(
                     "Choose a set to review. Other platforms are unavailable for the open binary.",
                 );
@@ -146,6 +143,7 @@ impl Transfer {
                         {
                             self.request = Some(Job::Standard(set));
                         }
+                        ui.weak(format!("v{}", set.release()));
                         ui.label(set.description());
                     });
                 }

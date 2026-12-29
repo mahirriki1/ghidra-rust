@@ -22,6 +22,13 @@ impl Standard {
     ];
     pub const RELEASE: &str = "1.0.0";
 
+    pub fn release(self) -> &'static str {
+        match self {
+            Self::Windows => "1.1.0",
+            _ => Self::RELEASE,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::CommonC => "Common C",
@@ -41,7 +48,7 @@ impl Standard {
             Self::Elf => "ELF32 and ELF64 headers, sections, symbols and relocations.",
             Self::MachO => "Mach headers, segments, load commands and symbols.",
             Self::Windows => {
-                "Win32 aliases, handles, strings, GUIDs, I/O, processes, windows and callbacks."
+                "Handles, files, processes, memory, exceptions, debug events, PE headers, windows and callbacks."
             }
         }
     }
@@ -79,7 +86,8 @@ impl Standard {
             abi,
             &ProjectTypes::default(),
             CategoryId::ROOT,
-            Some((self.name(), Self::RELEASE)),
+            Some((self.name(), self.release())),
+            self == Self::Windows,
         )
     }
 }

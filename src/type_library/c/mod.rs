@@ -74,7 +74,7 @@ pub fn parse_headers(
     project: &ProjectTypes,
     destination: CategoryId,
 ) -> Result<Catalog, String> {
-    parse(headers, abi, project, destination, None)
+    parse(headers, abi, project, destination, None, false)
 }
 
 /// Parse the first header as a translation unit. Its includes can only
@@ -85,20 +85,10 @@ pub fn parse_preprocessed_headers(
     project: &ProjectTypes,
     destination: CategoryId,
 ) -> Result<Catalog, String> {
-    read(headers, abi, project, destination, None, true)
+    parse(headers, abi, project, destination, None, true)
 }
 
 pub(super) fn parse(
-    headers: &[Header],
-    abi: Abi,
-    project: &ProjectTypes,
-    destination: CategoryId,
-    standard: Option<(&str, &str)>,
-) -> Result<Catalog, String> {
-    read(headers, abi, project, destination, standard, false)
-}
-
-fn read(
     headers: &[Header],
     abi: Abi,
     project: &ProjectTypes,
@@ -520,6 +510,7 @@ impl<'a> Parser<'a> {
                 name: standard.map_or_else(|| h.name.clone(), |(name, _)| name.to_owned()),
                 version: standard.map(|(_, release)| release.to_owned()),
                 sha256: preprocessed
+                    .filter(|_| standard.is_none())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{:x}", Sha256::digest(h.text.as_bytes()))),
                 line: None,
