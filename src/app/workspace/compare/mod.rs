@@ -5,6 +5,7 @@ use images::{Image, Report};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod images;
+mod observed;
 mod panel;
 
 #[derive(PartialEq, Eq)]
@@ -51,7 +52,7 @@ enum Stage {
     Idle,
     Capturing(Box<[Image; 2]>),
     Reading(Running),
-    Ready(Report),
+    Ready(Box<Report>),
 }
 
 #[derive(Default)]
@@ -67,6 +68,7 @@ pub(super) struct Comparison {
 #[derive(Clone, Copy)]
 enum Destination {
     Function(u64),
+    Instruction { function: u64, pc: u64 },
     Byte(u64),
 }
 
@@ -156,12 +158,15 @@ impl Comparison {
                 self.stage = Stage::Idle;
                 if !canceled && self.bound.is_some() {
                     match result {
-                        Ok(report) => self.stage = Stage::Ready(report),
+                        Ok(report) => self.stage = Stage::Ready(Box::new(report)),
                         Err(error) => self.message = Some(error),
                     }
                 }
             }
             Stage::Idle | Stage::Ready(_) => {}
+        }
+        if let Stage::Ready(report) = &mut self.stage {
+            report.observed.expire(app, self.ids);
         }
     }
 
@@ -174,10 +179,10 @@ impl Comparison {
     ) -> Result<(), String> {
         use crate::file_offsets::{FileAddress, address_at};
         app.program_switchable()?;
-        if !matches!(self.stage, Stage::Ready(_))
-            || self.bound.is_none()
-            || self.bound != self.versions(app)
-        {
+        let Stage::Ready(report) = &self.stage else {
+            return Err("The comparison is out of date".into());
+        };
+        if self.bound.is_none() || self.bound != self.versions(app) {
             return Err("The comparison is out of date".into());
         }
         let id = self.ids[side];
@@ -202,6 +207,18 @@ impl Comparison {
                 }
                 address
             }
+            Destination::Instruction { function, pc } => {
+                if !report.observed.current(app, self.ids)
+                    || report.observed.entries[side] != function
+                    || !app
+                        .program_by_id(id)
+                        .is_some_and(|p| p.listing().contains(pc))
+                    || !crate::call_analysis::code_address(info, pc)
+                {
+                    return Err("This instruction is no longer in the compared function".into());
+                }
+                pc
+            }
         };
         if id != app.workspace.active {
             app.switch_to(id, false, ctx);
@@ -211,6 +228,13 @@ impl Comparison {
             Destination::Function(_) => {
                 app.tab = Tab::Listing;
                 app.navigate(target, true, ctx);
+            }
+            Destination::Instruction { function, .. } => {
+                app.tab = Tab::Listing;
+                app.record_location(target, function);
+                app.select_instruction(target);
+                app.pending_listing_scroll = app.listing().position(target);
+                app.program.reveal = Some(program_listing::Reveal::Address(target));
             }
         }
         Ok(())

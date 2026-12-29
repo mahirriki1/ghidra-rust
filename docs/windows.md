@@ -31,7 +31,8 @@ The ignored check opens its own Glow viewport, drives egui keyboard events,
 selects temporary files through a test-only chooser hook, and uses real
 analysis workers and save jobs. The check exercises two-way selection,
 program isolation, an unsaved-close cancellation, embedded and external
-projects, and on-disk desktop settings. It does not send OS-level input.
+projects, a reviewed extension search, image and open-function comparison,
+and on-disk desktop settings. It does not send OS-level input.
 Never distribute a test-hooks build.
 
 ## Local debugging

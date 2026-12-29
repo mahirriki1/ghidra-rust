@@ -20,6 +20,10 @@
   Byte counts include the full verified images. The table shows at most
   4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish
   function equivalence. Navigation requires a genuine mapped destination.
+- Compare two open functions by observed instruction offsets from their
+  entries, including code beyond the entry previews. Each side is limited
+  to 4,096 instructions from a current worker graph. The comparison checks
+  their bytes against the retained file and can select a differing instruction.
 - Inspect experimental little-endian RV64 LP64D ELF images with the RVC flag.
   Other RISC-V ABIs, type or signature editing and DWARF recovery remain
   unsupported for this target.

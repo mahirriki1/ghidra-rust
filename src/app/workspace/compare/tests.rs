@@ -56,6 +56,16 @@ impl DesktopApp {
         }) {
             return Err("Comparison lost the shared branch_loop entry".into());
         }
+        if report.observed.entries != [entry; 2]
+            || report.observed.unchanged == 0
+            || !report.observed.rows.is_empty()
+            || !report.observed.current(self, dialog.ids)
+        {
+            return Err(format!(
+                "The two observed branch_loop listings did not agree: {:?}",
+                report.observed.reason
+            ));
+        }
         Ok(true)
     }
 }
@@ -94,6 +104,132 @@ fn programs() -> (tempfile::TempDir, DesktopApp) {
     let right = fixture(&dir.path().join("right"), b"prefix-b", &[(0x1000, "named")]);
     left.workspace.parked.push(Parked::new(1, right));
     (dir, left)
+}
+
+// Jump to a constant-return block beyond the name table's 16-byte preview.
+fn returning_function(path: &Path, offset: usize, value: u8, pad: bool) -> DesktopApp {
+    let address = 0x1000 + offset as u64;
+    let mut bytes = vec![0x90; offset + 18];
+    bytes[offset..offset + 2].copy_from_slice(&[0xeb, 0x10]);
+    bytes.extend([0xb0, value]);
+    if pad {
+        bytes.push(0x90);
+    }
+    bytes.push(0xc3);
+    let mut app = fixture(path, &bytes, &[(address, "constant")]);
+    let instruction = |delta: usize, len: usize, mnemonic: &str, operands: String| Instruction {
+        address: address + delta as u64,
+        bytes: bytes[offset + delta..offset + delta + len].to_vec(),
+        mnemonic: mnemonic.into(),
+        operands,
+    };
+    let mut body = vec![instruction(18, 2, "mov", format!("al, {value}"))];
+    if pad {
+        body.push(instruction(20, 1, "nop", String::new()));
+    }
+    body.push(instruction(20 + usize::from(pad), 1, "ret", String::new()));
+    let view = FunctionView {
+        address,
+        blocks: vec![
+            BasicBlock {
+                address,
+                instructions: vec![instruction(0, 2, "jmp", format!("{:#x}", address + 18))],
+            },
+            BasicBlock {
+                address: address + 18,
+                instructions: body,
+            },
+        ],
+        edges: vec![],
+        calls: vec![],
+        warnings: vec![],
+    };
+    app.result_scope = Some(address);
+    app.selected = Some(address);
+    crate::app::tests::show_view(&mut app, view);
+    app
+}
+
+#[test]
+fn observed_code_matches_relative_starts_beyond_the_prefix_and_jumps_to_live_pcs() {
+    let dir = tempfile::tempdir().unwrap();
+    // mov al,imm8 crosses a comparison read page on the left.
+    let mut app = returning_function(&dir.path().join("left"), 65_517, 8, false);
+    let other = returning_function(&dir.path().join("right"), 128, 9, true);
+    let entry = other.view().unwrap().address;
+    app.workspace.parked.push(Parked::new(1, other));
+    let ctx = egui::Context::default();
+    let mut view = Comparison {
+        ids: [0, 1],
+        ..Default::default()
+    };
+    view.start(&app).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view.busy() {
+        view.advance(&app, &ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let Stage::Ready(report) = &view.stage else {
+        panic!("{:?}", view.message)
+    };
+    assert_eq!(report.names[0].description(), "Moved · same prefix");
+    let observed = &report.observed;
+    assert_eq!(observed.reason, None);
+    assert_eq!(observed.unchanged, 1);
+    assert_eq!(
+        observed
+            .rows
+            .iter()
+            .map(|row| row.offset)
+            .collect::<Vec<_>>(),
+        [18, 20, 21]
+    );
+    assert_eq!(observed.rows[0].sides[0].as_ref().unwrap().bytes, [0xb0, 8]);
+    assert_eq!(observed.rows[0].sides[1].as_ref().unwrap().bytes, [0xb0, 9]);
+    assert!(observed.rows[2].sides[0].is_none());
+    assert_eq!(Arc::strong_count(app.graph.as_ref().unwrap()), 1);
+    let target = |delta: u64| Destination::Instruction {
+        function: entry,
+        pc: entry + delta,
+    };
+    assert!(view.follow(&mut app, 1, target(19), &ctx).is_err());
+    assert_eq!(app.workspace.active, 0);
+    view.follow(&mut app, 1, target(18), &ctx).unwrap();
+    assert_eq!(app.workspace.active, 1);
+    assert_eq!(app.selected, Some(entry + 18));
+    assert_eq!(app.pending_listing_scroll, Some(1));
+    // Same PC and bytes, fresh graph. Older rows may no longer navigate.
+    let replacement = app.view().unwrap().clone();
+    crate::app::tests::show_view(&mut app, replacement);
+    assert!(view.follow(&mut app, 1, target(18), &ctx).is_err());
+    view.advance(&app, &ctx);
+    let Stage::Ready(report) = &view.stage else {
+        panic!("lost independent byte report")
+    };
+    assert!(!report.deltas.is_empty());
+    assert!(report.observed.reason.is_some());
+    assert!(report.observed.rows.is_empty());
+}
+
+#[test]
+fn observed_code_declines_saved_graphs_and_instructions_that_disagree_with_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = returning_function(&dir.path().join("left"), 65_517, 8, false);
+    let b = returning_function(&dir.path().join("right"), 65_517, 8, false);
+    a.cached_graph = true;
+    let compare = |left: &DesktopApp| {
+        images::compare([image(left), image(&b)], &AtomicBool::new(false)).unwrap()
+    };
+    assert!(compare(&a).observed.reason.unwrap().contains("Refresh"));
+    a.cached_graph = false;
+    let mut wrong = a.view().unwrap().clone();
+    wrong.blocks[1].instructions[0].bytes[1] = 9;
+    crate::app::tests::show_view(&mut a, wrong);
+    let report = compare(&a);
+    assert!(report.observed.reason.unwrap().contains("retained image"));
+    assert_eq!(report.changed, 0);
+    assert!(report.observed.rows.is_empty());
 }
 
 #[test]

@@ -108,11 +108,22 @@ deleted files can no longer be protected.
    Missing names can reflect incomplete discovery. Saved analysis can supply
    names until recomputed. A truncated inventory, more than 32,768 functions
    or over 2 MiB of names on one side disables name comparison.
-5. Select a result and choose **Go to left** or **Go to right**. Function
+5. **Open functions** compares the two functions currently displayed, even
+   when they have different names or addresses. Open one function per program
+   before starting the comparison. The architectures must agree. Refresh
+   saved results first. Each side can contain up to 4,096 recovered
+   instructions. The comparison checks every instruction's bytes against
+   the retained file and pairs observed starts by signed offset from each
+   entry. It counts equal encodings and lists differing or one-sided starts.
+   A shifted block, changed relocation or incomplete walk can produce
+   differences. No unobserved instructions are inferred. Changing either
+   displayed graph invalidates this table.
+6. Select a result and choose **Go to left** or **Go to right**. Function
    entries open in Listing. Byte differences select the first byte in Hex
    only when its offset has exactly one navigable loaded address. Missing
    bytes, headers, unmapped gaps and ambiguous mappings do not create links.
-   Reopen the dialog to revisit a valid report.
+   Instruction rows select an exact observed PC in Listing and update linked
+   pseudocode when a mapping exists. Reopen the dialog to revisit a valid report.
 
 Comparison makes no annotation transfers and does not rewrite either image.
 

@@ -1,6 +1,7 @@
 //! Compare the exact two images already admitted by the worker. No container
 //! parsing, path reopen, whole-image copy or guessed function boundary.
 use super::super::*;
+use super::observed;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,6 +22,7 @@ pub(super) struct Delta {
 
 #[derive(Default)]
 pub(super) struct Report {
+    pub observed: observed::Report,
     pub changed: u64,
     pub runs: u64,
     previous: Option<(u64, bool, bool)>,
@@ -93,6 +95,7 @@ struct Inventory {
 }
 
 pub(super) struct Image {
+    observed: observed::Capture,
     protection: BinaryProtection,
     // Dropped after the retained handle, including on error or cancellation.
     _extraction: Option<EmbeddedBinary>,
@@ -140,6 +143,7 @@ impl Image {
             })
         };
         Ok(Self {
+            observed: observed::Capture::new(app, info),
             protection: protection.clone(),
             _extraction: app.project_binary.clone(),
             hash: info.sha256.clone(),
@@ -152,6 +156,9 @@ impl Image {
     // Pace name and entry capture over frames. An incomplete inventory cannot
     // prove uniqueness, so a single budget failure omits the whole name pass.
     pub fn capture(&mut self, info: &BinaryInfo) -> bool {
+        if !self.observed.capture(info, BATCH) {
+            return false;
+        }
         let Ok(inventory) = &mut self.inventory else {
             return true;
         };
@@ -206,6 +213,7 @@ impl Image {
 
     fn prepare(&mut self) -> Result<(), String> {
         self.check_length()?;
+        self.observed.prepare();
         if let Ok(inventory) = &mut self.inventory {
             inventory
                 .entries
@@ -249,6 +257,7 @@ impl Image {
             }
         }
         self.digest.update(&buffer[..len]);
+        self.observed.verify(offset, &buffer[..len]);
         if let Ok(inventory) = &mut self.inventory {
             let end = offset + len as u64;
             for (_, site) in &mut inventory.entries[inventory.index..] {
@@ -275,12 +284,12 @@ impl Image {
         Ok(len)
     }
 
-    fn finish(self) -> Result<Result<Inventory, &'static str>, String> {
+    fn finish(&self) -> Result<(), String> {
         self.check_length()?;
-        if format!("{:x}", self.digest.finalize()) != self.hash {
+        if format!("{:x}", self.digest.clone().finalize()) != self.hash {
             return Err("An input changed after analysis. Reopen it before comparing.".into());
         }
-        Ok(self.inventory)
+        Ok(())
     }
 }
 
@@ -338,7 +347,10 @@ pub(super) fn compare(
             }
         }
     }
-    match (left.finish()?, right.finish()?) {
+    left.finish()?;
+    right.finish()?;
+    report.observed = observed::compare(left.observed, right.observed, cancel)?;
+    match (left.inventory, right.inventory) {
         (Ok(a), Ok(b)) => compare_names(a, b, &mut report, cancel)?,
         (Err(reason), _) | (_, Err(reason)) => report.omitted = Some(reason),
     }
