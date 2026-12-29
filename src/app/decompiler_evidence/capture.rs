@@ -22,6 +22,8 @@ impl DesktopApp {
         let reading = entry("update_reading");
         let recursive = entry("recursive_samples");
         let constants = entry("constant_styles");
+        let callback = entry("through_constant_slot");
+        let leaf = entry("apply_bias");
         eprintln!("native decompiler check step {}", check.step);
         match check.step {
             0 => {
@@ -146,15 +148,52 @@ impl DesktopApp {
                 assert!(self.can_unpin_decompiler() && self.code.is_some());
                 assert!(self.variable_uses.ranges.is_empty() && self.selected_local.is_none());
                 self.select_instruction(check.pc);
+                self.tab = Tab::Listing;
+                self.navigate(callback, true, context);
+            }
+            15 => {
+                assert_eq!(self.view().unwrap().address, callback);
+                let call = self
+                    .view()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .find(|c| {
+                        c.inferred
+                            .is_some_and(|h| h.target == leaf && h.pointer_slot.is_some())
+                    })
+                    .expect("read-only callback");
+                assert!(call.target.is_none());
+                let pc = call.address;
+                assert_eq!(self.listing_follow_target(pc), Some(leaf));
+                self.select_instruction(pc);
+                self.follow_listing_target(leaf, context);
+            }
+            16 => {
+                assert_eq!(self.view().unwrap().address, leaf);
+                self.history_step(false, context);
+            }
+            17 => {
+                let view = self.view().unwrap();
+                assert_eq!(view.address, callback);
+                let call = view
+                    .call_at(self.selected.unwrap())
+                    .expect("call in history");
+                assert!(call.target.is_none() && call.navigation_target() == Some(leaf));
+                self.activate_decompiler_pin(reading, context);
+            }
+            18 => {
+                assert_eq!(self.view().unwrap().address, reading);
+                assert_eq!(self.selected, Some(check.pc));
                 self.tab = Tab::Graph;
                 self.project_path = Some(check.project.clone());
                 self.save_project(false, context);
             }
-            15 => {
+            19 => {
                 assert!(check.project.is_file() && !self.dirty());
                 self.open_project(check.project.clone(), context);
             }
-            16 => {
+            20 => {
                 assert!(self.cached_graph && self.saved_analysis && !self.dirty());
                 assert_eq!(self.view().unwrap().address, reading);
                 assert_eq!(self.selected, Some(check.pc));

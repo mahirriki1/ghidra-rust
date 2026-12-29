@@ -128,7 +128,12 @@ impl DesktopApp {
             let entry = pin.entry;
             let name = self.function_names(entry).map_or_else(
                 || format!("{entry:#x}"),
-                |(name, _)| format!("{} · {entry:x}", crop(name, 24)),
+                |(name, _)| {
+                    format!(
+                        "{} · {entry:x}",
+                        crate::annotation_display::preview(name, 24)
+                    )
+                },
             );
             names.push((Some(entry), name));
         }
@@ -174,6 +179,53 @@ mod tests {
         assert!(!app.can_pin_decompiler());
         app.clear_views();
         assert!(app.decompiler_tabs.pins.is_empty());
+    }
+
+    #[test]
+    fn clicking_a_pinned_tab_uses_the_entry_even_with_duplicate_visible_names() {
+        use crate::app::tests::{pointer_events, rendered_text, text_position};
+        let mut app = semantic_app();
+        for function in &mut app.info.as_mut().unwrap().functions {
+            function.name = "repeated\ntitle".into();
+        }
+        app.pin_decompiler();
+        app.select_instruction(0x1004);
+        let mut other = app.view().unwrap().clone();
+        other.address = 0x1040;
+        show_view(&mut app, other);
+        show_code(&mut app, "return;", vec![], SemanticInfo::default());
+        app.selected = Some(0x1040);
+        app.pin_decompiler();
+        app.auto_decompile = false;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let frame = |app: &mut DesktopApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(950.0, 200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_decompiler_tabs(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let output = frame(&mut app, Vec::new());
+        let titles = rendered_text(&output);
+        for label in ["repeated title · 1000", "repeated title · 1040"] {
+            assert!(titles.iter().any(|t| t == label), "{titles:?}");
+        }
+        let point = text_position(&output, "repeated title · 1000", 4);
+        frame(&mut app, pointer_events(point));
+        assert!(app.wants_decompilation(0x1000));
+        assert_eq!(app.selected, Some(0x1000));
+        assert!(app.code.is_none());
+        assert!(app.semantic.mappings.is_empty());
+        assert_eq!(app.decompiler_tabs.pins.len(), 2);
     }
 
     #[test]
