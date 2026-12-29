@@ -147,11 +147,7 @@ pub(crate) struct CachedListing(std::collections::BTreeMap<u64, Vec<u8>>);
 impl CachedListing {
     pub(crate) fn verify(&self, fresh: &[crate::model::Instruction]) -> Result<(), String> {
         for (&pc, bytes) in &self.0 {
-            if fresh
-                .binary_search_by_key(&pc, |i| i.address)
-                .ok()
-                .is_none_or(|index| fresh[index].bytes != *bytes)
-            {
+            if crate::listing_edits::instruction_at(fresh, pc).is_none_or(|i| i.bytes != *bytes) {
                 return Err(format!(
                     "Saved instruction bytes at {pc:#x} differ from the freshly decoded listing"
                 ));

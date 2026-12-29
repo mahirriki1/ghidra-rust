@@ -325,12 +325,7 @@ impl ProgramRows {
         self.runs
             .get(&address)
             .map(|&(_, owner)| owner)
-            .or_else(|| {
-                self.definitions
-                    .unit_at(address)
-                    .filter(|s| s.start == address)
-                    .and_then(|_| self.definitions.owner(address))
-            })
+            .or_else(|| self.definitions.instruction_owner(address))
     }
 }
 
@@ -427,11 +422,16 @@ impl Layout<'_> {
         let Some(evidence) = self.evidence else {
             return Row::Undefined { start, end };
         };
+        // An analyst's clear takes precedence over suggested strings and
+        // pointers, including evidence from a later scan. Keep split marks
+        // so annotations and reference destinations remain addressable.
+        if self.rows.definitions.cleared(address).is_some() {
+            let (start, end) = marks_around(evidence, address, start, end);
+            return Row::Undefined { start, end };
+        }
+        // unexpanded has clipped both ends at the nearest clear boundary.
         let admitted = |item: &crate::listing_evidence::Evidence| {
-            start <= item.start
-                && item.end <= end
-                && !(item.start == start && self.is_entry(start))
-                && !self.rows.definitions.suppresses(item.start, item.end)
+            start <= item.start && item.end <= end && !(item.start == start && self.is_entry(start))
         };
         if let Some(item) = evidence.covering(address)
             && admitted(item)
@@ -673,7 +673,7 @@ impl Layout<'_> {
             return Some(row);
         }
         let body = self.exact(Position::new(address, Rank::Body));
-        if let Some(row @ Row::Instruction { .. }) = body {
+        if let Some(row @ (Row::Instruction { .. } | Row::Defined { .. })) = body {
             return Some(row);
         }
         self.exact(Position::new(address, Rank::Function))

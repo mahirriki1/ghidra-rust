@@ -75,7 +75,7 @@ in the element size.
 | `allow_analysis` | Supply an undefined `span` to return those bytes to automatic analysis. |
 | `disassemble` | Supply a `selection` for one instruction or exact linear ranges. |
 | `function` | Supply an `entry`, a boolean `create` and a `selection`. False edits an existing body. Include its entry instruction. |
-| `remove` | Supply an `entry`. Keep retained instructions, prevent automatic promotion and preserve annotations. |
+| `remove` | Supply an `entry`. Keep unambiguous instructions, prevent automatic promotion and preserve annotations. |
 | `undo`, `redo` | Move one step in this session's bounded edit history. A committed new edit drops redo. |
 
 A selection can be `{"mode":"one","address":4096}`,

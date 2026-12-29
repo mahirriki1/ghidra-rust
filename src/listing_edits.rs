@@ -234,6 +234,13 @@ fn check_unit(info: &BinaryInfo, pc: u64, len: usize) -> Result<Span, String> {
     Ok(span)
 }
 
+pub(crate) fn instruction_at(decoded: &[Instruction], pc: u64) -> Option<&Instruction> {
+    decoded
+        .binary_search_by_key(&pc, |i| i.address)
+        .ok()
+        .map(|index| &decoded[index])
+}
+
 fn check_instructions(info: &BinaryInfo, instructions: &[Instruction]) -> Result<(), String> {
     let mut end = 0;
     let mut text = MAX_TEXT;
@@ -590,6 +597,13 @@ impl Definitions {
             .is_some_and(|s| s.start < end)
     }
 
+    /// Only an exact instruction start proves a code destination. An
+    /// immediate or displacement byte lies in the body but is not a PC.
+    pub(crate) fn instruction_owner(&self, pc: u64) -> Option<u64> {
+        self.0.units.get(&pc)?;
+        self.owner(pc)
+    }
+
     pub(crate) fn cleared(&self, pc: u64) -> Option<Span> {
         let spans = &self.0.record.cleared;
         spans
@@ -650,7 +664,7 @@ impl Definitions {
             return true;
         }
         if self.body(entry).is_some() {
-            return self.owner(pc) == Some(entry) && self.0.units.contains_key(&pc);
+            return self.instruction_owner(pc) == Some(entry);
         }
         self.owner(pc).is_none()
             && self.cleared(pc).is_none()
@@ -778,6 +792,29 @@ impl Definitions {
                     .any(|&pc| !self.allows_pc(entry, pc)))
         {
             return Err("Decompiler result conflicts with the edited listing".into());
+        }
+        Ok(())
+    }
+
+    /// A later graph or listing page may carry a different spelling, but
+    /// it cannot replace the bytes verified by SyncListing on this worker.
+    pub(crate) fn validate_live_view(
+        &self,
+        view: &FunctionView,
+        decoded: &[Instruction],
+    ) -> Result<(), String> {
+        self.validate_view(view)?;
+        if !self.0.units.is_empty() {
+            for i in view.blocks.iter().flat_map(|block| &block.instructions) {
+                if self.0.units.contains_key(&i.address)
+                    && instruction_at(decoded, i.address).is_none_or(|unit| unit.bytes != i.bytes)
+                {
+                    return Err(format!(
+                        "Instruction bytes at {:#x} differ from the verified listing",
+                        i.address
+                    ));
+                }
+            }
         }
         Ok(())
     }

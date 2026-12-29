@@ -132,6 +132,49 @@ fn invalid_selections_and_mismatched_worker_streams_never_define_partial_code() 
 }
 
 #[test]
+fn manual_instruction_navigation_requires_an_exact_start_even_before_a_graph_arrives() {
+    let mut image = info();
+    let entry = 0x1010;
+    let mut mov = one(entry);
+    mov.bytes = vec![0xb8, 42, 0, 0, 0];
+    mov.mnemonic = "mov".into();
+    mov.operands = "eax, 42".into();
+    let defined = change(
+        &Definitions::default(),
+        &image,
+        &ProjectTypes::default(),
+        Change::Function {
+            entry,
+            create: true,
+            selection: range(entry, entry + 5),
+        },
+        &[mov],
+    )
+    .unwrap();
+    image.functions = defined.functions;
+    let rows = ProgramRows::new(&image.sections, [], []).with_definitions(&defined.definitions);
+    let expansions = Expansions::default();
+    let layout = rows.layout(&image.functions, &expansions);
+    let instruction = Row::Defined {
+        start: entry,
+        end: entry + 5,
+        owner: Some(entry),
+    };
+    assert_eq!(layout.cursor(entry, None), Some(instruction));
+    assert_eq!(
+        layout.cursor(entry, Some(Rank::Function)),
+        Some(Row::Function { entry })
+    );
+    assert_eq!(rows.instruction_owner(entry), Some(entry));
+    assert_eq!(rows.instruction_owner(entry + 1), None);
+    assert_eq!(layout.cursor(entry + 1, None), None);
+    assert_eq!(
+        layout.resolve(Position::new(entry + 1, Rank::Body)),
+        Some(instruction)
+    );
+}
+
+#[test]
 fn body_edits_are_atomic_keep_unclaimed_code_and_do_not_steal_other_instructions() {
     let mut image = info();
     let types = ProjectTypes::default();
@@ -153,6 +196,10 @@ fn body_edits_are_atomic_keep_unclaimed_code_and_do_not_steal_other_instructions
     let defs = first.definitions;
     assert_eq!(defs.owner(0x1020), Some(0x1010));
     assert_eq!(defs.owner(0x1012), None);
+    let mut later = view(0x1010, stream.to_vec());
+    defs.validate_live_view(&later, &stream).unwrap();
+    later.blocks[0].instructions[1].bytes[0] ^= 1;
+    assert!(defs.validate_live_view(&later, &stream).is_err());
     assert!(!defs.allows_instruction(0x1000, 0x100f, 0x1011));
     assert!(!defs.allows_instruction(0x1010, 0x1012, 0x1013));
     assert!(
@@ -352,6 +399,111 @@ fn data_definitions_clip_gaps_override_expansion_and_block_reanalysis_and_type_g
     assert_eq!(layout.next(&manual), Some(Row::Byte { address: 0x1011 }));
     let restored = cleared.undo.unwrap().undo(image, cleared.types).unwrap();
     assert_eq!(restored.types.store().memory_at(0x1012).unwrap().0, 0x1010);
+}
+
+#[test]
+fn a_scan_cannot_redefine_cleared_code_or_hide_its_annotation_marks() {
+    let image = info();
+    let clear = change(
+        &Definitions::default(),
+        &image,
+        &ProjectTypes::default(),
+        Change::Clear(span(0x1010, 0x1020)),
+        &[],
+    )
+    .unwrap();
+    let strings = [0x1010, 0x1020].map(|address| crate::model::StringEntry {
+        address,
+        length: Some(6),
+        text: "sample".into(),
+        encoding: "ASCII".into(),
+    });
+    let mut evidence =
+        crate::listing_evidence::ListingEvidence::build(&image, None, [], &strings, None, None)
+            .unwrap();
+    assert!(evidence.add_mark(0x1013));
+    let rows = ProgramRows::new(&image.sections, [], [0x1000]).with_definitions(&clear.definitions);
+    let expansions = Expansions::default();
+    let layout = rows
+        .layout(&image.functions, &expansions)
+        .with_evidence(&evidence);
+    let row = |pc| layout.exact(Position::new(pc, Rank::Body));
+    assert_eq!(
+        row(0x1010),
+        Some(Row::Undefined {
+            start: 0x1010,
+            end: 0x1013
+        })
+    );
+    assert_eq!(
+        row(0x1013),
+        Some(Row::Undefined {
+            start: 0x1013,
+            end: 0x1020
+        })
+    );
+    assert!(matches!(row(0x1020), Some(Row::Data { .. })));
+    assert!(evidence.covering(0x1010).is_some());
+}
+
+#[test]
+fn removing_or_shrinking_an_automatic_function_preserves_the_other_offcut_stream() {
+    let mut image = info();
+    let entry = 0x100e;
+    image.functions.push(FunctionInfo {
+        address: entry,
+        name: "alternate".into(),
+    });
+    let instruction = |address, bytes: &[u8], mnemonic: &str| Instruction {
+        address,
+        bytes: bytes.into(),
+        mnemonic: mnemonic.into(),
+        operands: String::new(),
+    };
+    // One path executes four NOPs that are the immediate of the other
+    // path's MOV. Both paths reach the same final RET.
+    let other = view(
+        0x1000,
+        vec![
+            instruction(0x1000, &[0xeb, 0x0e], "JMP"),
+            instruction(0x1010, &[0xb8, 0x90, 0x90, 0x90, 0x90], "MOV"),
+            one(0x1015),
+        ],
+    );
+    let head = instruction(entry, &[0xeb, 0x01], "JMP");
+    let mut instructions = vec![head.clone()];
+    instructions.extend((0x1011..0x1015).map(|pc| instruction(pc, &[0x90], "NOP")));
+    instructions.push(one(0x1015));
+    let edited = view(entry, instructions);
+    for known in [[&edited, &other], [&other, &edited]] {
+        for (change, stream) in [
+            (Change::Remove(entry), &[][..]),
+            (
+                Change::Function {
+                    entry,
+                    create: false,
+                    selection: range(entry, 0x1010),
+                },
+                std::slice::from_ref(&head),
+            ),
+        ] {
+            let result = Definitions::default()
+                .prepare(
+                    image.clone(),
+                    Default::default(),
+                    change,
+                    stream,
+                    known.into_iter(),
+                    None,
+                )
+                .unwrap();
+            let defs = &result.definitions;
+            defs.validate_view(&other).unwrap();
+            assert!(defs.unit_at(entry).is_some());
+            assert!((0x1011..0x1015).all(|pc| defs.unit_at(pc).is_none()));
+            assert!(defs.unit_at(0x1015).is_some());
+        }
+    }
 }
 
 #[test]

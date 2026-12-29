@@ -1,6 +1,6 @@
 //! Developer-only native check on the original listing_edits.S fixture.
 
-use super::{Action, DesktopApp, Target, egui};
+use super::{Action, BuiltinId, DesktopApp, Tab, Target, egui};
 use crate::capture::ListingCheck;
 
 impl DesktopApp {
@@ -34,14 +34,16 @@ impl DesktopApp {
                 assert_eq!(self.hex.focused_span(), Some((first, 6)));
                 self.edit_hex_listing(first, 6);
             }
-            2 | 4 | 6 | 8 | 10 | 14 | 15 | 17 | 18 | 22 => {
+            2 | 4 | 6 | 10 | 12 | 14 | 19 | 20 | 22 | 23 | 27 => {
                 let draft = self.listing_edit.draft.as_mut().expect("editor open");
-                if matches!(check.step, 15 | 18) {
+                if matches!(check.step, 20 | 23) {
                     assert!(!draft.needs_preview(), "{}", draft.error);
                 }
-                if check.step == 22 {
-                    draft.array_element =
-                        crate::type_store::TypeRef::Builtin(crate::type_store::BuiltinId::UInt16);
+                if check.step == 14 {
+                    draft.select_element(BuiltinId::UInt32);
+                }
+                if check.step == 27 {
+                    draft.array_element = crate::type_store::TypeRef::Builtin(BuiltinId::UInt16);
                     draft.dimensions = "2 × 3".into();
                 }
                 if check.step == 6 {
@@ -68,27 +70,46 @@ impl DesktopApp {
             7 => {
                 assert_eq!(self.listing().len(), 4);
                 assert_eq!(self.observed_owner(second), Some(first));
-                self.open_listing_dialog(Target::function(first), Action::Remove);
+                self.go_to(&format!("{:x}", second + 1), ctx).unwrap();
+            }
+            8 => {
+                assert_eq!(self.tab, Tab::Hex);
+                assert_eq!(self.hex.focused_span(), Some((second + 1, 1)));
+                self.go_to(&format!("{second:x}"), ctx).unwrap();
             }
             9 => {
+                assert_eq!(self.tab, Tab::Listing);
+                assert_eq!(self.selected, Some(second));
+                self.open_listing_dialog(Target::function(first), Action::Remove);
+            }
+            11 => {
                 assert!(self.view().is_none());
                 assert!(self.manual_instruction(second).is_some());
                 self.open_listing_dialog(self.listing_target(second, Some(6)), Action::Clear);
             }
-            11 => {
+            13 => {
+                assert!(self.definitions.cleared(second).is_some());
+                self.open_listing_dialog(self.listing_target(second, Some(4)), Action::Data);
+            }
+            15 => {
+                assert_eq!(self.types.store().memory_at(second).unwrap().2, 4);
+                self.undo(ctx);
+            }
+            16 => {
+                assert!(self.types.store().memory_at(second).is_none());
                 assert!(self.definitions.cleared(second).is_some());
                 self.undo(ctx);
             }
-            12 => {
+            17 => {
                 assert!(self.manual_instruction(second).is_some());
                 self.undo(ctx);
             }
-            13 => {
+            18 => {
                 assert_eq!(self.view().unwrap().address, first);
                 assert_eq!(self.listing().len(), 4);
                 self.open_listing_dialog(self.listing_target(data + 4, Some(8)), Action::String);
             }
-            16 => {
+            21 => {
                 let Some((item, crate::listing_edits::data::Value::String(value))) =
                     self.manual_data.at(data + 4)
                 else {
@@ -98,43 +119,43 @@ impl DesktopApp {
                 assert_eq!(value.text, "café");
                 self.open_listing_dialog(self.listing_target(table, Some(40)), Action::Pointer);
             }
-            19 => {
+            24 => {
                 assert_eq!(self.manual_data.incoming(entry).len(), 2);
                 assert_eq!(self.pointer_destination(table + 24), None);
                 self.follow_manual_pointer(table + 8, ctx);
             }
-            20 => {
+            25 => {
                 assert_eq!(self.selected, Some(entry + 16));
                 self.history_step(false, ctx);
             }
-            21 => {
+            26 => {
                 assert_eq!(self.selected, Some(table));
                 self.open_listing_dialog(self.listing_target(data + 64, Some(12)), Action::Array);
             }
-            23 => {
+            28 => {
                 assert_eq!(self.types.store().memory_at(data + 64).unwrap().2, 12);
                 self.undo(ctx);
             }
-            24 => {
+            29 => {
                 assert!(self.types.store().memory_at(data + 64).is_none());
                 self.redo(ctx);
             }
-            25 => {
+            30 => {
                 assert_eq!(self.types.store().memory_at(data + 64).unwrap().2, 12);
                 self.navigate(first, true, ctx);
             }
-            26 => {
+            31 => {
                 assert!(self.view().is_some() && !self.decompiled().is_empty());
                 assert!(!check.project.try_exists().unwrap());
                 self.project_path = Some(check.project.clone());
                 self.embed_binary = true;
                 self.save_project(false, ctx);
             }
-            27 => {
+            32 => {
                 assert!(!self.dirty());
                 self.open_project(check.project.clone(), ctx);
             }
-            28 => {
+            33 => {
                 assert!(self.saved_analysis && self.cached_graph);
                 assert_eq!(self.manual_data.incoming(entry).len(), 2);
                 assert_eq!(self.pointer_destination(table + 8), Some(entry + 16));
@@ -142,7 +163,7 @@ impl DesktopApp {
                 assert_eq!(self.observed_owner(second), Some(first));
                 self.refresh_function(ctx);
             }
-            29 => {
+            34 => {
                 assert!(!self.saved_analysis && !self.decompiled().is_empty());
                 assert_eq!(self.listing().len(), 4);
                 let (byte, pc) = self
