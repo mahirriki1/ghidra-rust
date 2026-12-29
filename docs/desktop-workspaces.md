@@ -85,6 +85,10 @@ the stored pseudocode and project revision unchanged.
 
 Switching programs stops the previous analysis worker and cancels pending
 searches and background analysis. Completed results stay in the tab.
+The next worker starts only after the old program's worker and optional
+debug peer exit. Waiting happens in the file job, so cached views remain
+usable. If the desktop cannot confirm shutdown, save your work and restart
+before opening another worker.
 Revisiting a tab can start a fresh worker for a missing view. It verifies
 the input before using its results. Rerun an interrupted search or restart
 analysis as needed. Each tab has the existing 64 MiB function-result cache
@@ -94,8 +98,8 @@ and coverage worker consume additional memory. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
 Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
-waits for its startup reply before allowing another file operation and
-discards the late result. Wait for a file operation, project restoration
+cancels queued startup and waits for the file job to finish before allowing
+another file operation. If startup was already underway, it stops the late worker. Wait for a file operation, project restoration
 or coverage verification to finish before switching programs. End a live debug session before switching
 away from its program. Updates require a single program.
 

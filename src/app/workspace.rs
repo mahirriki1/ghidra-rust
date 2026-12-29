@@ -7,6 +7,7 @@ use std::mem::swap;
 
 mod compare;
 mod dropped;
+mod workers;
 
 const MAX_PROGRAMS: usize = 4;
 const LIMIT: &str = "Four programs are already open. Close a program first.";
@@ -22,6 +23,7 @@ pub(super) fn file_label(path: &Path, width: usize) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub(super) workers: workers::Workers,
     comparison: compare::Comparison,
     /// Paths explicitly dropped by the user. No image data or open file jobs.
     dropped: Vec<PathBuf>,
@@ -272,6 +274,7 @@ impl DesktopApp {
             .or_else(|| self.interrupted_view());
         let canceled = self.discovery_running || self.analysis_plan.is_some();
         self.cancel_search();
+        self.retire_program_worker();
         self.stop_worker();
         self.program.follow = None;
         self.listing_cursor = Default::default();
@@ -389,6 +392,7 @@ impl DesktopApp {
         if let Some(slot) = self.workspace.parked.last() {
             self.switch_to(slot.id, true, context);
         } else {
+            self.retire_program_worker();
             self.clear_binary();
             // This is the one case where the same DesktopApp survives its
             // program. Retire private data even when the next image supplies

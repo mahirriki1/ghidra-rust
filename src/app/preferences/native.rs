@@ -496,6 +496,10 @@ impl Run {
 }
 
 impl eframe::App for Run {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        eframe::App::on_exit(&mut self.app, gl);
+    }
+
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         self.new_frame = true;
         input.events = std::mem::take(&mut self.events);
@@ -520,7 +524,6 @@ impl eframe::App for Run {
             .map_err(|e| format!("{:?}: {e}. {}", self.step, self.app.status));
         if outcome.is_err() || matches!(self.step, Step::Done) {
             self.app.quit_confirmed = true;
-            self.app.stop_worker();
             if let Some(tx) = self.result.take() {
                 let _ = tx.send(outcome);
             }

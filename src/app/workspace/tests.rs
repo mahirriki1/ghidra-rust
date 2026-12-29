@@ -588,6 +588,7 @@ fn switching_during_real_graph_requests_drops_the_worker_and_rechecks_each_image
         let epoch = parked.program.worker_epoch;
         app.cycle_program(true, &ctx);
         wait_for_graph(&mut app, &ctx, entry);
+        assert!(app.workspace.workers.ready().is_ok());
         assert_eq!(app.workspace.active, i as u64);
         assert_ne!(app.worker_epoch, epoch);
         assert_eq!(app.selected, Some(entry));

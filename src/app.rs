@@ -1460,6 +1460,11 @@ impl DesktopApp {
             self.updater.open = true;
             return;
         }
+        if let Err(message) = self.workspace.workers.ready() {
+            self.status = message;
+            self.updater.open = true;
+            return;
+        }
         let Some(prepared) = self.updater.ready() else {
             return;
         };
@@ -1669,6 +1674,7 @@ impl DesktopApp {
     /// Restarting to verify a retained snapshot may carry a deferred byte origin over
     /// the disposable worker boundary. Explicit stops use `stop_worker` above.
     fn stop_worker_inner(&mut self) {
+        self.workspace.workers.cancel_start();
         self.listing_edit.stopped();
         // Reply ids restart with the next worker; nothing optional survives.
         self.cancel_upgrade();
@@ -1836,9 +1842,11 @@ impl DesktopApp {
                 .as_ref()
                 .and_then(|p| p.project.binary.clone())
         };
+        let start = self.workspace.workers.prepare();
         self.file_task(context, move || {
-            let result = worker_executable()
-                .map_err(|e| e.to_string())
+            let result = start
+                .wait()
+                .and_then(|()| worker_executable().map_err(|e| e.to_string()))
                 .and_then(|exe| {
                     WorkerClient::start_using_executable_options(
                         ctx,
@@ -3522,6 +3530,7 @@ impl DesktopApp {
         // Stopping the worker also cancels a memory search and abandons a
         // starting replacement worker with its recovery.
         self.end_memory_search(SearchState::Canceled);
+        self.retire_program_worker();
         if self.opening.is_some() {
             self.abort_worker_start();
         } else {
@@ -5737,6 +5746,9 @@ impl DesktopApp {
             }
             FileEvent::WorkerStarted { epoch, result } => {
                 if epoch != self.worker_epoch || self.opening.is_none() {
+                    if let Ok(started) = result {
+                        self.workspace.workers.retire(started.0);
+                    }
                     return;
                 }
                 match result {
@@ -10958,6 +10970,10 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_program_workers();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame = crate::performance::span("gui_frame_cpu");
         self.draw(ui);
