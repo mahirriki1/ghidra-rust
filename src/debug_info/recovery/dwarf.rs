@@ -3,7 +3,9 @@
 //! rescanning the same subtree for every nested declaration.
 use super::graph::{Bits, Dimension, Graph, Id, MAX_NODES, Member, Node, Record, Tag};
 use crate::debug_info::{DebugIndex, R, assembler_unit, encodings, g, units};
-use crate::type_store::{BuiltinId as B, EnumValue, MAX_ENUM_VALUES, MAX_FIELDS, MAX_TY_DEPTH};
+use crate::type_store::{
+    BuiltinId as B, EnumValue, MAX_ENUM_VALUES, MAX_FIELDS, MAX_FUNCTION_PARAMETERS, MAX_TY_DEPTH,
+};
 use gimli::Reader;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -65,26 +67,33 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
             while scopes.last().is_some_and(|(d, _)| *d >= meta.depth) {
                 scopes.pop();
             }
-            if !matches!(
+            let callback_arg = matches!(
                 meta.tag,
-                g::DW_TAG_structure_type
-                    | g::DW_TAG_class_type
-                    | g::DW_TAG_union_type
-                    | g::DW_TAG_namespace
-                    | g::DW_TAG_enumeration_type
-                    | g::DW_TAG_enumerator
-                    | g::DW_TAG_member
-                    | g::DW_TAG_inheritance
-                    | g::DW_TAG_variant_part
-                    | g::DW_TAG_pointer_type
-                    | g::DW_TAG_base_type
-                    | g::DW_TAG_typedef
-                    | g::DW_TAG_const_type
-                    | g::DW_TAG_volatile_type
-                    | g::DW_TAG_restrict_type
-                    | g::DW_TAG_array_type
-                    | g::DW_TAG_subrange_type
-            ) {
+                g::DW_TAG_formal_parameter | g::DW_TAG_unspecified_parameters
+            ) && matches!(graph.nodes.get(&parent), Some(Node::Callback { .. }));
+            if !callback_arg
+                && !matches!(
+                    meta.tag,
+                    g::DW_TAG_structure_type
+                        | g::DW_TAG_class_type
+                        | g::DW_TAG_union_type
+                        | g::DW_TAG_namespace
+                        | g::DW_TAG_enumeration_type
+                        | g::DW_TAG_enumerator
+                        | g::DW_TAG_member
+                        | g::DW_TAG_inheritance
+                        | g::DW_TAG_variant_part
+                        | g::DW_TAG_pointer_type
+                        | g::DW_TAG_subroutine_type
+                        | g::DW_TAG_base_type
+                        | g::DW_TAG_typedef
+                        | g::DW_TAG_const_type
+                        | g::DW_TAG_volatile_type
+                        | g::DW_TAG_restrict_type
+                        | g::DW_TAG_array_type
+                        | g::DW_TAG_subrange_type
+                )
+            {
                 continue;
             }
             // Do not stop midway through a declaration and present it as complete.
@@ -93,7 +102,10 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                     if let Some(r) = graph.records.get_mut(&id) {
                         r.problem = Some("truncated by type budget");
                     }
-                    if matches!(graph.nodes.get(&id), Some(Node::Array(..))) {
+                    if matches!(
+                        graph.nodes.get(&id),
+                        Some(Node::Array(..) | Node::Callback { .. })
+                    ) {
                         graph.nodes.remove(&id);
                     }
                 }
@@ -222,6 +234,26 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                 g::DW_TAG_base_type => {
                     scalar(&die, size(), name().as_deref(), graph.abi).map(Node::Scalar)
                 }
+                g::DW_TAG_subroutine_type => callback(&unit, &die, graph.abi, target()),
+                g::DW_TAG_formal_parameter | g::DW_TAG_unspecified_parameters => {
+                    if !graph.member_available() {
+                        return Err(TRUNCATED.into());
+                    }
+                    if let Some(Node::Callback { args, .. }) = graph.nodes.get_mut(&parent) {
+                        if meta.tag == g::DW_TAG_formal_parameter
+                            && args.len() < MAX_FUNCTION_PARAMETERS
+                            && !flag(&die, g::DW_AT_artificial)
+                            && !flag(&die, g::DW_AT_variable_parameter)
+                            && !flag(&die, g::DW_AT_is_optional)
+                            && let Some(to) = target()
+                        {
+                            args.push(to);
+                        } else {
+                            graph.nodes.remove(&parent);
+                        }
+                    }
+                    None
+                }
                 g::DW_TAG_pointer_type => {
                     let width = graph.abi.organization().pointer_size();
                     if (die.attr_value(g::DW_AT_byte_size).is_some() && size() != Some(width))
@@ -320,6 +352,49 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+fn callback(
+    unit: &Unit<'_>,
+    die: &Die<'_>,
+    abi: crate::type_store::Abi,
+    ret: Option<Id>,
+) -> Option<Node> {
+    // An unspecified parameter list in C is not a no-argument callback.
+    let prototyped = match die.attr_value(g::DW_AT_prototyped) {
+        Some(g::AttributeValue::Flag(true)) => true,
+        None => matches!(
+            unit.root().attr_value(g::DW_AT_language),
+            Some(g::AttributeValue::Language(
+                g::DW_LANG_C_plus_plus
+                    | g::DW_LANG_C_plus_plus_03
+                    | g::DW_LANG_C_plus_plus_11
+                    | g::DW_LANG_C_plus_plus_14
+                    | g::DW_LANG_C_plus_plus_17
+                    | g::DW_LANG_C_plus_plus_20
+            ))
+        ),
+        _ => false,
+    };
+    if !prototyped
+        || (die.attr_value(g::DW_AT_type).is_some() && ret.is_none())
+        || [
+            g::DW_AT_object_pointer,
+            g::DW_AT_abstract_origin,
+            g::DW_AT_specification,
+            g::DW_AT_address_class,
+        ]
+        .iter()
+        .any(|&attribute| die.attr_value(attribute).is_some())
+    {
+        return None;
+    }
+    let cc = match die.attr_value(g::DW_AT_calling_convention) {
+        None => g::DW_CC_normal,
+        Some(g::AttributeValue::CallingConvention(cc)) => cc,
+        _ => return None,
+    };
+    Node::callback(abi, cc, ret, Vec::new())
 }
 
 fn reference(unit: &Unit<'_>, offset: usize, die: &Die<'_>) -> Option<Id> {

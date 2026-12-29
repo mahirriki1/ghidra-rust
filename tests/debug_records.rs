@@ -17,7 +17,8 @@ use ghidra_rust::{
     session::Session,
     type_library::{Catalog, Decision},
     type_store::{
-        Abi, CategoryId, Composite, Kind, OpaqueTag, Ty, TypeRecord, TypeRef, sources::SourceKind,
+        Abi, BuiltinId, CategoryId, Composite, Kind, OpaqueTag, Ty, TypeRecord, TypeRef,
+        sources::SourceKind,
     },
 };
 use std::{
@@ -194,6 +195,88 @@ fn check_layout(catalog: &Catalog) {
         .unwrap();
     assert_eq!(layout.layout.size, 40);
     assert_eq!(layout.layout.align, 8);
+}
+
+fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
+    use ghidra_rust::type_store::{Convention, Field, FunctionShape};
+    fn signature(field: &Field) -> &FunctionShape {
+        let Ty::Pointer { to, .. } = &field.ty else {
+            panic!("Expected a function pointer: {field:?}");
+        };
+        let Ty::Function(shape) = to.as_ref() else {
+            panic!("Expected a function: {field:?}");
+        };
+        shape
+    }
+
+    let dispatcher = row(catalog, "Dispatcher");
+    let callbacks = structure(catalog, "Dispatcher");
+    assert_eq!(callbacks.size, 16);
+    assert_eq!(callbacks.fields.len(), 2);
+    assert_eq!(callbacks.fields[1].offset, 8);
+    let apply = signature(&callbacks.fields[0]);
+    assert_eq!(apply.convention, Convention::Default);
+    assert!(!apply.varargs);
+    assert_eq!(apply.params.len(), 3);
+    assert_eq!(apply.params[0].ty, Ty::pointer(Ty::user(dispatcher.id)));
+    let link = row(catalog, "Link");
+    assert_eq!(apply.params[1].ty, Ty::pointer(Ty::user(link.id)));
+    assert_eq!(apply.params[2].ty, apply.ret);
+    let clear = signature(&callbacks.fields[1]);
+    assert_eq!(clear.ret, Ty::builtin(BuiltinId::Void));
+    assert_eq!(clear.params, apply.params[..1]);
+    assert!(matches!(row(catalog, "MessageSink").kind, Kind::Opaque(_)));
+
+    // Selecting the table alone must remap both callback self-references
+    // and the Link / Queue cycle, even when local IDs collide.
+    data.edit_types(|edit| edit.insert(TypeRecord::new("Link", Kind::Opaque(OpaqueTag::Struct))))
+        .unwrap();
+    let mut choices = catalog.all(ROOT);
+    choices.selected = [dispatcher.id].into();
+    let plan = catalog
+        .preview(&data.types, catalog.abi(), &choices)
+        .unwrap();
+    assert_eq!(plan.changes(), 3);
+    let local = |id| plan.rows.iter().find(|r| r.incoming == id).unwrap().local;
+    let table = local(dispatcher.id);
+    let Kind::Struct(copied) = &plan.result().store().get(table).unwrap().kind else {
+        panic!("Lost callback table");
+    };
+    let callback = signature(&copied.fields[0]);
+    assert_eq!(callback.params[0].ty, Ty::pointer(Ty::user(table)));
+    assert_eq!(callback.params[1].ty, Ty::pointer(Ty::user(local(link.id))));
+    let expected = copied.clone();
+    plan.apply(&mut data).unwrap();
+    assert!(data.undo_types().unwrap());
+    assert!(data.types.store().get(table).is_none());
+    assert!(data.redo_types().unwrap());
+    assert_eq!(
+        data.types.store().get(table).unwrap().kind,
+        Kind::Struct(expected)
+    );
+}
+
+#[test]
+fn compiled_callbacks_recover_recursive_parameters_and_exclude_variadics() {
+    for (variable, abi, companion) in [
+        ("GHIDRA_RUST_TEST_RECORDS", Abi::X64Windows, true),
+        ("GHIDRA_RUST_TEST_RECORDS_DWARF", Abi::X64Windows, false),
+        ("GHIDRA_RUST_TEST_RECORDS_ELF", Abi::X64Gcc, false),
+    ] {
+        let Some(path) = fixture(variable) else {
+            continue;
+        };
+        let pdb = companion.then(|| fixture("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap());
+        let (mut client, info, summary) = open(&path, pdb.as_deref());
+        let source = if companion {
+            Source::Companion
+        } else {
+            Source::Embedded
+        };
+        let summary = summary.unwrap();
+        let catalog = recover(&mut client, &info, &summary, source, abi);
+        check_callbacks(&catalog, project(info, summary));
+    }
 }
 
 fn recover(
@@ -381,7 +464,20 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
         .unwrap();
     assert_eq!(layout.layout.align, 16);
     assert_eq!(structure(&catalog, "Counter").fields[0].offset, 8);
+    let invoke = &structure(&catalog, "Handler").fields[0].ty;
+    let Ty::Pointer { to, .. } = invoke else {
+        panic!("Expected a pointer: {invoke:?}");
+    };
+    let Ty::Function(shape) = to.as_ref() else {
+        panic!("Expected a callback: {to:?}");
+    };
+    assert_eq!(shape.ret, Ty::builtin(BuiltinId::UInt32));
+    assert_eq!(shape.params.len(), 1);
+    assert_eq!(shape.params[0].ty, shape.ret);
+    assert!(!shape.varargs);
     for name in [
+        "VarArgs",
+        "Unspecified",
         "InvalidAlignment",
         "InsideAttribute",
         "WrongBase",

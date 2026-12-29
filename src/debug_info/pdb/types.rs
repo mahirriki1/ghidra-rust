@@ -50,6 +50,13 @@ pub(super) struct Types {
     complete: bool,
 }
 
+struct Function<'a> {
+    ret: Id,
+    calling_convention: g::DwCc,
+    count: usize,
+    args: Reader<'a>,
+}
+
 impl Types {
     pub fn parse(bytes: Vec<u8>, abi: Abi) -> Option<Self> {
         if bytes.len() > MAX_TPI_BYTES
@@ -103,8 +110,8 @@ impl Types {
         (kind == LF_PROCEDURE).then_some(reader)
     }
 
-    pub fn prototype(&self, proc: &Procedure) -> Option<Prototype> {
-        let mut def = self.procedure(proc.ty)?;
+    fn function(&self, index: Id) -> Option<Function<'_>> {
+        let mut def = self.procedure(index)?;
         let ret = def.u32()?;
         let calling_convention = match (self.abi, def.u8()?) {
             (Abi::X86Windows, 7) => DW_CC_LLVM_X86_STDCALL,
@@ -124,6 +131,21 @@ impl Types {
         if args.u32()? as usize != count || args.0.len() != 4 * count || !def.0.is_empty() {
             return None;
         }
+        Some(Function {
+            ret,
+            calling_convention,
+            count,
+            args,
+        })
+    }
+
+    pub fn prototype(&self, proc: &Procedure) -> Option<Prototype> {
+        let Function {
+            ret,
+            calling_convention,
+            count,
+            mut args,
+        } = self.function(proc.ty)?;
         let mut remaining = MAX_TYPE_NODES;
         let output = self.ty(ret, 0, &mut remaining)?;
         let mut inputs = Vec::with_capacity(count);
@@ -281,6 +303,41 @@ impl Types {
                 }
             } else if let Some(node) = self.node(kind, data) {
                 graph.nodes.insert(key, node);
+            }
+        }
+        // Only follow function types referenced by a pointer or alias.
+        // Sharing an argument-list record cannot multiply the work budget.
+        let targets = graph
+            .nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Pointer(Some(to)) | Node::Alias(to) if *to >= FIRST => Some(*to),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for index in targets {
+            let Some(Function {
+                ret,
+                calling_convention,
+                count,
+                mut args,
+            }) = self.function(index)
+            else {
+                continue;
+            };
+            if graph.full() || !(0..count).all(|_| graph.member_available()) {
+                graph.notice("PDB callback budget reached. Remaining callbacks skipped.".into());
+                break;
+            }
+            let parameters = (0..count)
+                .map(|_| args.u32())
+                .collect::<Option<Vec<_>>>()
+                .ok_or("Invalid PDB callback argument list")?;
+            if !parameters.contains(&0)
+                && let Some(node) =
+                    Node::callback(self.abi, calling_convention, Some(ret), parameters)
+            {
+                graph.nodes.insert(index, node);
             }
         }
         Ok(())

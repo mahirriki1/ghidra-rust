@@ -18,6 +18,15 @@ struct Link {
     Queue *owner;
 };
 
+struct Dispatcher {
+    int (*apply)(Dispatcher *, Link *, int);
+    void (*clear)(Dispatcher *);
+};
+
+struct MessageSink {
+    int (*emit)(int, ...);
+};
+
 class Coordinates {
 public:
     short x;
@@ -77,6 +86,8 @@ struct NativeLayout {
 #endif
 static_assert(OFFSET(Packet, value) == 4, "value");
 static_assert(OFFSET(Packet, head) == 16, "pointer");
+static_assert(OFFSET(Dispatcher, clear) == sizeof(void *), "callback");
+static_assert(sizeof(Dispatcher) == 2 * sizeof(void *), "callback table");
 static_assert(sizeof(Packed) == 5, "packing");
 #if defined(__APPLE__) && defined(__x86_64__)
 static_assert(sizeof(NativeLayout) == 48, "Darwin LP64");
@@ -103,4 +114,10 @@ EXPORT unsigned int read_queue(Queue *queue) {
 
 EXPORT int plus_weight(int quantity, int weight) {
     return quantity + weight * 3;
+}
+
+EXPORT int dispatch(Dispatcher *self, Link *item, int value, MessageSink *sink) {
+    int result = self->apply(self, item, value);
+    self->clear(self);
+    return sink->emit(result, value);
 }

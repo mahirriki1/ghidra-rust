@@ -2,10 +2,12 @@
 //! Allocate local identities before translating fields. A pointer can then
 //! close a cycle. A value needs a complete, already checked layout.
 use super::{Definitions, MAX_NOTICE_BYTES, MAX_NOTICES, MAX_RECORDS};
+use crate::debug_info::{DW_CC_LLVM_X86_STDCALL, g};
 use crate::type_store::{
-    Abi, Alignment, BitField, BuiltinId as B, Composite, EnumValue, Field, Kind, Layout,
-    MAX_ALIGNMENT, MAX_BITFIELD_WIDTH, MAX_FIELD_NAME, MAX_FIELDS, MAX_NESTING, MAX_TY_DEPTH,
-    MAX_TYPE_NAME, MAX_TYPE_SIZE, OpaqueTag, Packing, Ty, TypeId, TypeRecord, TypeRef, TypeStore,
+    Abi, Alignment, BitField, BuiltinId as B, Composite, Convention, EnumValue, Field,
+    FunctionShape, Kind, Layout, MAX_ALIGNMENT, MAX_BITFIELD_WIDTH, MAX_FIELD_NAME, MAX_FIELDS,
+    MAX_NESTING, MAX_TY_DEPTH, MAX_TYPE_NAME, MAX_TYPE_SIZE, OpaqueTag, Packing, Param, Ty, TypeId,
+    TypeRecord, TypeRef, TypeStore,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -43,7 +45,37 @@ pub(in crate::debug_info) enum Node {
     Alias(Id),
     Pointer(Option<Id>),
     Array(Id, Vec<Dimension>),
-    BitField { base: Id, width: u8, first: u8 },
+    Callback {
+        ret: Option<Id>,
+        args: Vec<Id>,
+        convention: Convention,
+    },
+    BitField {
+        base: Id,
+        width: u8,
+        first: u8,
+    },
+}
+
+impl Node {
+    pub(in crate::debug_info) fn callback(
+        abi: Abi,
+        cc: g::DwCc,
+        ret: Option<Id>,
+        args: Vec<Id>,
+    ) -> Option<Self> {
+        let convention = match (abi, cc) {
+            (Abi::X86Windows, DW_CC_LLVM_X86_STDCALL) => Convention::Stdcall,
+            (Abi::X86Windows, g::DW_CC_normal) => Convention::Cdecl,
+            (_, g::DW_CC_normal) => Convention::Default,
+            _ => return None,
+        };
+        Some(Self::Callback {
+            ret,
+            args,
+            convention,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +446,32 @@ impl Types<'_> {
                 }),
             )),
             Some(Node::Alias(to)) => self.ty(*to, depth + 1),
+            Some(Node::Callback {
+                ret,
+                args,
+                convention,
+            }) => {
+                let ret = match ret {
+                    Some(to) => self.ty(*to, depth + 1)?.0,
+                    None => Ty::builtin(B::Void),
+                };
+                let mut params = Vec::with_capacity(args.len());
+                for &id in args {
+                    params.push(Param {
+                        name: String::new(),
+                        ty: self.ty(id, depth + 1)?.0,
+                    });
+                }
+                Ok((
+                    Ty::Function(Box::new(FunctionShape {
+                        ret,
+                        params,
+                        varargs: false,
+                        convention: *convention,
+                    })),
+                    None,
+                ))
+            }
             Some(Node::Pointer(target)) => {
                 let to = match target {
                     None => Ty::builtin(B::Void),
