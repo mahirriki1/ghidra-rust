@@ -29,9 +29,11 @@ impl AccessKind {
 pub struct RecoveryFact {
     pub local: usize,
     /// Byte displacement from the indicated pointer, or from its table for
-    /// TableCall. Stack facts describe a whole local, at displacement zero.
+    /// TableCall. Stack facts begin at the exact base of the verified local.
     pub offset: u32,
     pub kind: AccessKind,
+    /// Width of one operation. Taking an address has no access width, so
+    /// StackAddress records the storage extent of the named symbol.
     pub bytes: u32,
     /// An actual engine operation address. Never a synthetic source link.
     pub pc: u64,
@@ -114,7 +116,12 @@ impl SemanticInfo {
                 if !fact.pc.is_multiple_of(alignment)
                     || !executable.contains_span(fact.pc, alignment)
                     || !match fact.kind {
-                        StackUse | StackDefinition | StackAddress => {
+                        StackUse | StackDefinition => {
+                            id.storage == LocalStorage::Stack
+                                && fact.offset == 0
+                                && (1..=id.size).contains(&fact.bytes)
+                        }
+                        StackAddress => {
                             id.storage == LocalStorage::Stack
                                 && fact.offset == 0
                                 && fact.bytes == id.size

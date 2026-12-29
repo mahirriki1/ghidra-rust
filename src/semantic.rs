@@ -439,6 +439,51 @@ mod tests {
             verification: "a".repeat(64),
         }
     }
+
+    #[test]
+    fn stack_access_witnesses_cannot_claim_bytes_outside_a_verified_slot() {
+        use AccessKind::*;
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            address: 0x1000,
+            size: 8,
+            file_size: 8,
+            file_offset: 0,
+            executable: true,
+        }];
+        let make = |kind, bytes, offset| RecoveryFact {
+            local: 0,
+            offset,
+            kind,
+            bytes,
+            pc: 0x1004,
+        };
+        let mut info = SemanticInfo {
+            locals: vec![LocalVariable {
+                identity: identity(),
+                name: "samples".into(),
+                signature_parameter: None,
+            }],
+            recovery: vec![
+                make(StackDefinition, 2, 0),
+                make(StackUse, 1, 0),
+                make(StackAddress, 4, 0),
+            ],
+            ..Default::default()
+        };
+        info.validate("", 0x1000, &sections).unwrap();
+        for bad in [
+            make(StackDefinition, 0, 0),
+            make(StackUse, 5, 0),
+            make(StackDefinition, u32::MAX, 0),
+            make(StackUse, 2, 1),
+            make(StackAddress, 2, 0),
+        ] {
+            info.recovery = vec![bad];
+            assert!(info.validate("", 0x1000, &sections).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn global_names_are_distinct_mapped_utf8_spans_including_zero_fill() {
         let sections = [

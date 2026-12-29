@@ -36,7 +36,11 @@ impl Facts {
         if saved.bytes != bytes && kind.field() {
             self.invalid.insert(local);
         }
-        saved.pc = saved.pc.min(pc);
+        // Use one real operation as a witness. If widths differ, never
+        // combine a width from a later operation with an earlier PC.
+        if (pc, bytes) < (saved.pc, saved.bytes) {
+            *saved = fact;
+        }
     }
 
     fn finish(self) -> Vec<RecoveryFact> {
@@ -146,11 +150,53 @@ impl Analysis<'_> {
         .then_some(local)
     }
 
+    /// A byte buffer may have several constant header accesses *and* an
+    /// indexed one. Do not silently discard the latter and offer a partial
+    /// layout as if every observed displacement had been constant. This is
+    /// a veto only. Stop at pointer loads, calls and unrelated expressions.
+    fn reject_unknown_offsets(&self, address: VarnodeId, facts: &mut Facts) {
+        let mut pending = [address; MAX_PATH + 1];
+        let mut count = 1;
+        for _ in 0..MAX_PATH {
+            if count == 0 {
+                break;
+            }
+            count -= 1;
+            let id = pending[count];
+            if let Some(local) = self.parameter(id) {
+                facts.invalid.insert(local);
+                continue;
+            }
+            let Some(def) = self.data.vn(id).get_def() else {
+                continue;
+            };
+            let op = self.data.op(def);
+            let operands = match op.code() {
+                OpCode::Copy | OpCode::Cast | OpCode::Ptradd | OpCode::Ptrsub => 1,
+                OpCode::IntAdd | OpCode::IntSub => 2,
+                _ => continue,
+            };
+            // Each visit pops one item and queues at most two.
+            for slot in 0..operands {
+                if let Some(input) = op.get_in_option(slot)
+                    && !self.data.vn(input).is_constant()
+                {
+                    pending[count] = input;
+                    count += 1;
+                }
+            }
+        }
+    }
+
     fn field(&self, op: &PcodeOp, pc: u64, facts: &mut Facts) -> Option<()> {
         if !self.ram(op) {
             return None;
         }
-        let (input, offset) = self.origin(op.get_in_option(1)?)?;
+        let address = op.get_in_option(1)?;
+        let Some((input, offset)) = self.origin(address) else {
+            self.reject_unknown_offsets(address, facts);
+            return None;
+        };
         let local = self.parameter(input)?;
         if *facts.roots.entry(local).or_insert(input) != input {
             facts.invalid.insert(local);
@@ -201,11 +247,14 @@ impl Analysis<'_> {
         }
         let id = &self.locals.variables[local].identity;
         let vn = self.data.vn(node);
+        // The symbol may include inferred padding or a whole array.
+        // A narrower varnode at its exact base witnesses only the prefix.
         if vn.get_space().is_some_and(|s| s.get_name() == "stack")
             && vn.get_offset() == id.offset
-            && vn.get_size() == id.size as i32
+            && let Ok(bytes) = u32::try_from(vn.get_size())
+            && (1..=id.size).contains(&bytes)
         {
-            facts.add(local, 0, kind, id.size, pc);
+            facts.add(local, 0, kind, bytes, pc);
         }
     }
 }
