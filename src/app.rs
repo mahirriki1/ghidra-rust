@@ -369,6 +369,7 @@ static NO_SEMANTICS: SemanticInfo = SemanticInfo {
     tokens: Vec::new(),
     globals: Vec::new(),
     integers: Vec::new(),
+    recovery: Vec::new(),
     locals: Vec::new(),
     warnings: Vec::new(),
 };

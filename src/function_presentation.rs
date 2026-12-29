@@ -426,6 +426,7 @@ pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
         .slots::<crate::semantic::SemanticToken>(semantics.tokens.capacity())
         .slots::<crate::semantic::GlobalToken>(semantics.globals.capacity())
         .slots::<crate::semantic::IntegerToken>(semantics.integers.capacity())
+        .slots::<crate::semantic::RecoveryFact>(semantics.recovery.capacity())
         .slots::<crate::semantic::LocalVariable>(semantics.locals.capacity())
         .slots::<String>(semantics.warnings.capacity());
     for local in &semantics.locals {

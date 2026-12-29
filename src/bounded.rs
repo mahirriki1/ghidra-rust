@@ -167,6 +167,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
             8 * MAX_CODE_MAPPINGS
                 + MAX_CODE_ADDRESS_REFS
                 + 11 * crate::semantic::MAX_TOKENS
+                + 11 * crate::semantic::MAX_RECOVERY_FACTS
                 + 25 * crate::semantic::MAX_LOCALS
                 + crate::semantic::MAX_FUNCTION_RENAMES
                 + 16 * crate::signatures::MAX_PARAMETERS

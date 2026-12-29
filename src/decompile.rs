@@ -10,6 +10,8 @@ mod integers;
 mod preserved;
 #[cfg(target_os = "linux")]
 mod probe_process;
+mod recovery;
+mod stack;
 mod typed;
 
 pub(crate) use typed::{
@@ -53,6 +55,8 @@ struct Capture {
     call_walk_complete: bool,
     locals: crate::local_symbols::Locals,
     globals: globals::Globals,
+    stack: stack::Stack,
+    recovery: Vec<crate::semantic::RecoveryFact>,
     integers: integers::Integers,
     type_locks: typed::LocalLocks,
     tokens: Vec<SemanticToken>,
@@ -173,6 +177,7 @@ impl Action for CaptureAction {
             )?;
         }
         crate::local_symbols::rename(&mut locals, architecture, &self.renames)?;
+        capture.stack = stack::Stack::capture(data, architecture, &locals);
         capture.globals = globals::Globals::capture(
             data,
             architecture,
@@ -224,6 +229,15 @@ impl Action for CaptureAction {
             current = data.obank.next_in_list(id, PcodeOp::INSERT_LIST);
         }
         capture.call_walk_complete = current.is_none();
+        if capture.call_walk_complete {
+            capture.recovery = recovery::recover(
+                data,
+                architecture,
+                &capture.locals,
+                &capture.stack,
+                &capture.operations,
+            );
+        }
         Ok(result)
     }
 }
@@ -663,6 +677,7 @@ fn render_impl(
         prototype: capture.prototype.take(),
         globals,
         integers: capture.integers.finish(&text, used),
+        recovery: std::mem::take(&mut capture.recovery),
         tokens: std::mem::take(&mut capture.tokens),
         locals: std::mem::take(&mut capture.locals.variables),
         warnings: std::mem::take(&mut capture.locals.warnings),
@@ -946,6 +961,7 @@ impl Emit for LocationEmitter {
             let capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
             let local = match node {
                 Some(node) => capture.locals.nodes.get(&node.id).copied(),
+                None if op.is_some() => op.and_then(|mark| capture.stack.address(mark)),
                 None if self.declaration_overflow == 0 => {
                     self.declarations.last().copied().flatten()
                 }

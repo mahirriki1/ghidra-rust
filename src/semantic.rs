@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 mod integer;
+mod recovery;
 pub use integer::{IntegerToken, MAX_INTEGERS};
+pub use recovery::{AccessKind, MAX_RECOVERY_FACTS, RecoveryFact};
+pub(crate) use recovery::{MAX_FIELD_END, plausible_layout};
 
 pub const LOCAL_FINGERPRINT: &str = "local-storage-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 pub const SIGNATURE_LOCAL_FINGERPRINT: &str =
@@ -288,6 +291,12 @@ pub struct SemanticInfo {
     pub integers: Vec<IntegerToken>,
     #[serde(
         default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, { MAX_RECOVERY_FACTS }>"
+    )]
+    pub recovery: Vec<RecoveryFact>,
+    #[serde(
+        default,
         deserialize_with = "crate::bounded::vec::<_, _, { MAX_LOCALS }>"
     )]
     pub locals: Vec<LocalVariable>,
@@ -399,6 +408,7 @@ impl SemanticInfo {
                 previous = global.end;
             }
         }
+        self.validate_recovery(&executable)?;
         self.validate_integers(text)
     }
 }
@@ -527,6 +537,7 @@ mod tests {
             prototype_source: Default::default(),
             globals: vec![],
             integers: vec![],
+            recovery: vec![],
             tokens: vec![SemanticToken {
                 start: 0,
                 end: 2,

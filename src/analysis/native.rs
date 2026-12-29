@@ -5,6 +5,8 @@ use crate::pe_symbols::mapped_bytes;
 
 mod classes;
 mod indirect;
+#[cfg(test)]
+mod tests;
 pub(super) use indirect::Trace;
 
 #[derive(Default)]

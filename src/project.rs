@@ -989,6 +989,7 @@ fn validate_function(
     } else if !mappings.is_empty()
         || !semantics.tokens.is_empty()
         || !semantics.integers.is_empty()
+        || !semantics.recovery.is_empty()
         || !semantics.globals.is_empty()
         || !semantics.locals.is_empty()
         || !semantics.warnings.is_empty()

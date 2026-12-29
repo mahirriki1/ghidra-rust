@@ -25,6 +25,15 @@ use std::{
 /// Both retyping and selection require the whole symbol to occupy a
 /// single, exclusive range in the default byte-addressed data space.
 pub(super) fn unique_span(db: &Database, space: &SpaceRef, id: SymbolId) -> Option<(u64, u64)> {
+    if db.symbol(id).scope != db.get_global_scope()? {
+        return None;
+    }
+    exclusive_span(db, space, id)
+}
+
+/// One exact, unaliased map entry in this space. The caller must separately
+/// verify the symbol's scope (global data or the current function's frame).
+pub(super) fn exclusive_span(db: &Database, space: &SpaceRef, id: SymbolId) -> Option<(u64, u64)> {
     let sym = db.symbol(id);
     let [mapping] = sym.mapentry.as_slice() else {
         return None;
@@ -33,8 +42,7 @@ pub(super) fn unique_span(db: &Database, space: &SpaceRef, id: SymbolId) -> Opti
     let SymbolEntryKind::Map { addr, .. } = &entry.kind else {
         return None;
     };
-    if sym.scope != db.get_global_scope()?
-        || !matches!(sym.kind, SymbolKind::Base)
+    if !matches!(sym.kind, SymbolKind::Base)
         || sym.has_merge_problems()
         || entry.is_piece
         || entry.offset != 0
