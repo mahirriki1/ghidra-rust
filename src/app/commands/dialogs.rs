@@ -1,5 +1,17 @@
 use super::*;
 
+enum Target {
+    Desktop(Action),
+    Extension(String),
+}
+
+struct Row {
+    target: Target,
+    label: String,
+    keys: String,
+    available: Result<(), String>,
+}
+
 #[derive(Default)]
 pub(super) struct Dialog {
     filter: String,
@@ -80,17 +92,11 @@ impl Dialog {
         });
     }
 
-    fn matches(&self, action: Action, bindings: &Bindings) -> bool {
+    fn matches(&self, row: &Row) -> bool {
         if self.filter.is_empty() {
             return true;
         }
-        let text = format!(
-            "{} {} {}",
-            action.group(),
-            action.label(),
-            bindings.label(action)
-        )
-        .to_lowercase();
+        let text = format!("{} {}", row.label, row.keys).to_lowercase();
         self.filter
             .split_whitespace()
             .all(|part| text.contains(&part.to_lowercase()))
@@ -154,16 +160,26 @@ impl DesktopApp {
                 .iter()
                 .copied()
                 .filter(|&a| editing || a != Action::Palette)
-                .filter(|&a| dialog.matches(a, bindings))
-                .map(|a| (a, self.action_available(a)))
+                .map(|a| Row {
+                    target: Target::Desktop(a),
+                    label: format!("{}  ·  {}", a.group(), a.label()),
+                    keys: bindings.label(a),
+                    available: self.action_available(a),
+                })
                 .collect();
-            if !editing {
-                rows.sort_by_key(|(_, available)| available.is_err());
+            if !editing && let Some(catalog) = self.preferences.catalog() {
+                rows.extend(catalog.actions().map(|(key, label)| Row {
+                    target: Target::Extension(key),
+                    label,
+                    keys: String::new(),
+                    available: self.action_available(Action::SearchMemory),
+                }));
             }
-            let count = rows
-                .iter()
-                .take_while(|(_, available)| available.is_ok())
-                .count();
+            rows.retain(|row| dialog.matches(row));
+            if !editing {
+                rows.sort_by_key(|row| row.available.is_err());
+            }
+            let count = rows.iter().take_while(|row| row.available.is_ok()).count();
             let last = count.saturating_sub(1);
             dialog.selected = dialog.selected.min(last);
             if up {
@@ -185,23 +201,24 @@ impl DesktopApp {
                     if rows.is_empty() {
                         ui.weak("No matching commands");
                     }
-                    for (index, (action, available)) in rows.into_iter().enumerate() {
-                        ui.push_id(action.label(), |ui| {
+                    for (index, row) in rows.into_iter().enumerate() {
+                        ui.push_id(index, |ui| {
                             if editing {
-                                dialog.binding(ui, action);
+                                if let Target::Desktop(action) = row.target {
+                                    dialog.binding(ui, action);
+                                }
                                 return;
                             }
-                            let selected = index == dialog.selected && available.is_ok();
-                            let label = format!("{}  ·  {}", action.group(), action.label());
-                            let button = egui::Button::new(label)
+                            let selected = index == dialog.selected && row.available.is_ok();
+                            let button = egui::Button::new(&row.label)
                                 .selected(selected)
                                 .min_size(egui::vec2(ui.available_width() - 2., 24.))
-                                .shortcut_text(self.commands.bindings.label(action));
-                            let response = ui.add_enabled(available.is_ok(), button);
-                            if let Err(reason) = available {
+                                .shortcut_text(row.keys);
+                            let response = ui.add_enabled(row.available.is_ok(), button);
+                            if let Err(reason) = row.available {
                                 response.on_disabled_hover_text(reason);
                             } else if response.clicked() || (selected && enter) {
-                                next = Some(action);
+                                next = Some(row.target);
                             } else if selected && (down || up || field.changed()) {
                                 response.scroll_to_me(None);
                             }
@@ -238,7 +255,10 @@ impl DesktopApp {
             context.memory_mut(|m| m.stop_text_input());
         } else if let Some(action) = next {
             context.memory_mut(|m| m.stop_text_input());
-            self.run_action(action, context);
+            match action {
+                Target::Desktop(action) => self.run_action(action, context),
+                Target::Extension(key) => self.execute_extension(&key, context),
+            }
         } else if apply {
             context.memory_mut(|m| m.stop_text_input());
             self.save_bindings(dialog.edit.take().unwrap(), context);

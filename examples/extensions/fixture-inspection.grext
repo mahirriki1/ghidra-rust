@@ -1,0 +1,31 @@
+{
+  "api_version": 1,
+  "id": "fixture.tools",
+  "name": "Fixture tools",
+  "commands": [
+    {
+      "id": "branches",
+      "title": "Fixture branch names",
+      "search": {
+        "kind": "text",
+        "source": "names",
+        "query": "branch_loop",
+        "match_case": true
+      }
+    },
+    {
+      "id": "marker",
+      "title": "Fixture wildcard marker",
+      "search": { "kind": "hex", "pattern": "D9 6E A5 ?? B7 C8" }
+    },
+    {
+      "id": "encoded",
+      "title": "Fixture message",
+      "search": {
+        "kind": "ascii",
+        "text": "aGVsbG8gcmV2ZXJzZXI=",
+        "match_case": true
+      }
+    }
+  ]
+}

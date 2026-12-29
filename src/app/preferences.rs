@@ -18,6 +18,8 @@ struct Settings {
     shortcuts: Vec<Override>,
     #[serde(default)]
     layouts: docks::Layouts,
+    #[serde(default)]
+    extensions: extensions::Catalog,
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +28,7 @@ pub(super) struct Snapshot {
     previous: Option<Vec<u8>>,
     bindings: Bindings,
     layouts: docks::Layouts,
+    extensions: extensions::Catalog,
 }
 
 type Job = Result<Box<Snapshot>, String>;
@@ -34,6 +37,7 @@ pub(super) enum Change {
     Loaded,
     Layouts,
     Shortcuts,
+    Extensions,
 }
 
 pub(super) struct Preferences {
@@ -52,6 +56,10 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn catalog(&self) -> Option<&extensions::Catalog> {
+        self.current.as_ref().map(|s| &s.extensions)
+    }
+
     pub fn ready(&self) -> bool {
         self.current.is_some()
     }
@@ -112,6 +120,8 @@ impl Snapshot {
             settings.bindings = Bindings::from_overrides(&data.shortcuts)?;
             data.layouts.validate()?;
             settings.layouts = data.layouts;
+            data.extensions.validate()?;
+            settings.extensions = data.extensions;
         }
         Ok(Box::new(settings))
     }
@@ -124,6 +134,7 @@ impl Snapshot {
             version: VERSION,
             shortcuts: self.bindings.overrides(),
             layouts: self.layouts.clone(),
+            extensions: self.extensions.clone(),
         })
         .map_err(|e| e.to_string())?;
         if contents.len() as u64 > MAX_BYTES {
@@ -193,7 +204,7 @@ impl DesktopApp {
     pub(super) fn finish_preferences(&mut self, result: Job, change: Change) {
         match result {
             Ok(settings) => {
-                if !matches!(change, Change::Shortcuts) {
+                if matches!(change, Change::Loaded | Change::Layouts) {
                     self.docks.restore(&settings.layouts);
                 }
                 self.commands.bindings = settings.bindings.clone();
@@ -212,6 +223,18 @@ impl DesktopApp {
         };
         next.bindings = bindings;
         self.save_preferences(next, Change::Shortcuts, context);
+    }
+
+    pub(super) fn save_extensions(
+        &mut self,
+        extensions: extensions::Catalog,
+        context: &egui::Context,
+    ) {
+        let Some(mut settings) = self.preferences.current.clone() else {
+            return;
+        };
+        settings.extensions = extensions;
+        self.save_preferences(settings, Change::Extensions, context);
     }
 
     pub(super) fn edit_layouts(&mut self) {

@@ -1,0 +1,113 @@
+use super::*;
+use crate::app::tests::keyboard_app;
+
+const EXAMPLE: &str = include_str!("../../../examples/extensions/fixture-inspection.grext");
+
+fn example() -> Manifest {
+    serde_json::from_str(EXAMPLE).unwrap()
+}
+
+#[test]
+fn reviewed_commands_follow_active_search_guards_and_never_auto_run() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), EXAMPLE).unwrap();
+    let manifest = Manifest::load(file.path()).unwrap();
+    app.review_extension(Ok(Some(manifest.clone())));
+    assert!(
+        app.preferences
+            .catalog()
+            .unwrap()
+            .actions()
+            .next()
+            .is_none()
+    );
+    app.execute_extension("fixture.tools/branches", &ctx);
+    assert!(app.searches.current.is_none());
+    app.extensions = Default::default();
+    let mut catalog = Catalog::default().with(manifest).unwrap();
+    app.save_extensions(catalog.clone(), &ctx);
+    assert_eq!(app.preferences.catalog().unwrap().actions().count(), 3);
+    assert!(app.searches.current.is_none());
+    app.execute_extension("fixture.tools/branches", &ctx);
+    assert_eq!(app.tab, Tab::Search);
+    let generation = app.generation;
+    let text = app.text_search_mut().unwrap();
+    assert_eq!(text.binding.generation, generation);
+    assert_eq!(text.spec.sources, TextSources::NAMES);
+    assert_eq!(text.spec.query, "branch_loop");
+    let (sender, receiver) = mpsc::sync_channel(1);
+    app.file_job = Some(receiver);
+    app.execute_extension("fixture.tools/marker", &ctx);
+    assert!(app.text_search_mut().is_some());
+    drop(sender);
+    app.file_job = None;
+    app.execute_extension("fixture.tools/marker", &ctx);
+    let view = app.searches.current.as_ref().unwrap();
+    let id = view.id;
+    let SearchKind::Memory(search) = &view.kind else {
+        panic!("expected memory search")
+    };
+    assert!(search.session.is_some());
+    assert!(search.pattern.contains("??"));
+    catalog.entries[0].enabled = false;
+    app.save_extensions(catalog, &ctx);
+    app.execute_extension("fixture.tools/branches", &ctx);
+    assert_eq!(app.searches.current.as_ref().unwrap().id, id);
+    assert!(
+        app.preferences
+            .catalog()
+            .unwrap()
+            .actions()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn strict_extension_files_reject_unknown_operations_fields_budgets_and_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("commands.grext");
+    for bad in [
+        EXAMPLE.replace(": 1,", ": 2,"),
+        EXAMPLE.replace("branch_loop", ""),
+        EXAMPLE.replace("Fixture tools", "Fixture\\ntools"),
+        EXAMPLE.replace("fixture.tools", "../tools"),
+        EXAMPLE.replace("marker\"", "branches\""),
+        EXAMPLE.replace("D9 6E A5 ?? B7 C8", "??"),
+        EXAMPLE.replace("\"hex\"", "\"exec\""),
+        EXAMPLE.replace("\"hex\"", "\"hex\", \"script\":\"ignored\""),
+        EXAMPLE.replace("\"commands\":", "\"activate\":true, \"commands\":"),
+        format!("{EXAMPLE}{}", " ".repeat(MAX_MANIFEST as usize)),
+    ] {
+        std::fs::write(&file, &bad).unwrap();
+        assert!(Manifest::load(&file).is_err(), "{bad}");
+    }
+    let mut m = example();
+    m.commands = vec![m.commands.remove(0); MAX_COMMANDS + 1];
+    assert!(serde_json::from_slice::<Manifest>(&serde_json::to_vec(&m).unwrap()).is_err());
+}
+
+#[test]
+fn replacing_a_package_is_atomic_and_limits_include_disabled_entries() {
+    let mut catalog = Catalog::default().with(example()).unwrap();
+    let mut replacement = example();
+    replacement.commands.remove(0);
+    catalog = catalog.with(replacement).unwrap();
+    assert!(catalog.resolve("fixture.tools/branches").is_none());
+    assert_eq!(catalog.actions().count(), 2);
+    for i in 1..MAX_INSTALLED {
+        let mut m = example();
+        m.id = format!("fixture.{i}");
+        catalog = catalog.with(m).unwrap();
+    }
+    catalog.entries[0].enabled = false;
+    let mut extra = example();
+    extra.id = "over".into();
+    assert!(catalog.with(extra).is_err());
+    let restored: Catalog = serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+    restored.validate().unwrap();
+    assert!(restored.resolve("fixture.tools/marker").is_none());
+    assert!(restored.resolve("fixture.1/marker").is_some());
+}

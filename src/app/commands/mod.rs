@@ -34,6 +34,7 @@ macro_rules! actions {
 actions! {
     Palette, "View", "Command palette…", Chord::ctrl(Key::P).shifted();
     ConfigureKeys, "View", "Configure shortcuts…";
+    Extensions, "Search", "Search extensions…";
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…", Chord::ctrl(Key::O);
@@ -148,6 +149,7 @@ impl DesktopApp {
                 action,
                 Palette
                     | ConfigureKeys
+                    | Extensions
                     | Layouts
                     | ClassicLayout
                     | Open
@@ -195,7 +197,7 @@ impl DesktopApp {
             Refresh => self.graph.is_some(),
             Rediscover => self.discovery.is_some() || self.call_index.is_some(),
             Cancel => self.analysis_cancellable(),
-            ConfigureKeys | Layouts | ClassicLayout => self.preferences.ready(),
+            ConfigureKeys | Layouts | ClassicLayout | Extensions => self.preferences.ready(),
             _ => true,
         };
         enabled
@@ -211,6 +213,7 @@ impl DesktopApp {
         }
         match action {
             Palette => self.commands.dialog = Some(dialogs::Dialog::palette()),
+            Extensions => self.extensions.open = true,
             ConfigureKeys => {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
             }
@@ -366,7 +369,9 @@ impl DesktopApp {
             self.items(ui, &[PreviousFunction, NextFunction]);
             self.items(ui, &[PreviousProgram, NextProgram]);
         });
-        ui.menu_button("Search", |ui| self.items(ui, &[SearchMemory, SearchText]));
+        ui.menu_button("Search", |ui| {
+            self.items(ui, &[SearchMemory, SearchText, Extensions])
+        });
         ui.menu_button("View", |ui| {
             self.items(
                 ui,

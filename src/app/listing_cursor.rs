@@ -312,6 +312,7 @@ impl super::DesktopApp {
     pub(super) fn navigation_commands_blocked(&self) -> bool {
         self.commands.open()
             || self.docks.dialog_open()
+            || self.extensions.open
             || self.opening.is_some()
             || self.file_job.is_some()
             || self.intent.is_some()

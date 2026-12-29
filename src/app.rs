@@ -104,6 +104,7 @@ const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 mod commands;
 mod context_menu;
 mod docks;
+mod extensions;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -775,6 +776,7 @@ enum Intent {
 }
 
 enum FileEvent {
+    Extension(Result<Option<extensions::Manifest>, String>),
     PreferencesSaved(
         Result<Box<preferences::Snapshot>, String>,
         preferences::Change,
@@ -863,6 +865,7 @@ struct SignatureChange {
 
 pub struct DesktopApp {
     workspace: workspace::Workspace,
+    extensions: extensions::Manager,
     commands: commands::Commands,
     preferences: preferences::Preferences,
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1103,6 +1106,7 @@ impl DesktopApp {
     fn empty(initial_path: Option<PathBuf>) -> Self {
         Self {
             workspace: Default::default(),
+            extensions: Default::default(),
             commands: Default::default(),
             preferences: Default::default(),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -5429,6 +5433,7 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            FileEvent::Extension(result) => self.review_extension(result),
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
@@ -10454,6 +10459,7 @@ impl DesktopApp {
             self.help_dialog = None;
         }
         self.layout_dialog(&context);
+        self.extension_dialog(&context);
         self.unsaved_window(&context);
         self.analyze_window(&context);
         self.file_dialogs.show(&context);
