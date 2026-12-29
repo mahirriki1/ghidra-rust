@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
             for (i, state) in steps.iter().enumerate() {
                 println!("{:2}   +{:02x}   eax={:2}  ecx={}", i+1, state.pc, state.sum, state.counter);
             }
-            println!("The arithmetic model reproduced all 13 transitions and returned 42.");
+            println!("The arithmetic model reproduced all 13 transitions and reached eax=42 at ret.");
         }
         [mode, first, second] if mode == "compare" => {
             let a = store::load(Path::new(first))?;
