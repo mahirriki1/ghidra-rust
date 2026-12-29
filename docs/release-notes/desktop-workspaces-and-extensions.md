@@ -1,5 +1,6 @@
 - Search desktop commands with Ctrl+Shift+P, navigate the results with the
-  arrow keys and press Enter to run an available action. Configure shortcuts
+  arrow keys and press Enter to run an available action. Switch directly
+  to another open program or apply a saved layout by name. Configure shortcuts
   in View and see the current bindings in Help, the palette and menus.
 - Escape dismisses the initial analysis prompt without launching scans.
   A backdrop click or held key leaves the prompt open.

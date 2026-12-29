@@ -212,6 +212,33 @@ fn keyboard_switch_preserves_annotations_history_undo_and_widget_memory_at_ident
 }
 
 #[test]
+fn palette_switches_to_a_specific_numbered_project_with_an_identical_name() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = program("same.exe", "first");
+    app.exchange(Parked::new(1, program("same.exe", "second")), false, &ctx);
+    app.exchange(Parked::new(2, program("same.exe", "third")), false, &ctx);
+    app.run_action(commands::Action::Palette, &ctx);
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![Event::Text("switch same.exe".into())]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+    );
+    frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert!(!app.commands.open());
+    assert_eq!(app.workspace.active, 1);
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations[&0x1000].comment,
+        "second"
+    );
+    assert!(app.dirty() && app.workspace.parked.iter().all(|slot| slot.program.dirty()));
+}
+
+#[test]
 fn quitting_reviews_each_dirty_program_and_cancel_keeps_every_edit() {
     let ctx = egui::Context::default();
     let mut app = program("a", "a");

@@ -2,8 +2,9 @@
 
 ## Commands and shortcuts
 
-**View → Command palette…** (`Ctrl+Shift+P`) searches desktop actions and
-enabled [search extensions](desktop-extensions.md). Type words from the
+**View → Command palette…** (`Ctrl+Shift+P`) searches desktop actions,
+other open programs, saved layouts and enabled
+[search extensions](desktop-extensions.md). Type words from the
 group, command or shortcut in any order. Use Up and Down to move among
 available actions, Enter to run one and Escape to close. Unavailable actions
 are listed last. Hover to see why. Availability is checked again on dispatch.
@@ -41,6 +42,8 @@ right, below the central tabs, or stay hidden.
   on **Apply and save**.
 - **View → Restore classic layout** resets active placement and preserves
   the named presets. Panel minimums can constrain sizes on small windows.
+- In the palette, type `layout` and part of a saved preset's name. Run
+  **Apply layout** to make it the active arrangement across all programs.
 
 The arrangement uses fixed panel positions. There are no separate floating
 windows or draggable panel stacks.
@@ -50,7 +53,8 @@ windows or draggable panel stacks.
 Open a binary (`Ctrl+O`), open a project (`Ctrl+Shift+O`), or drop a file.
 When another program is open, its tab stays available. You can have up to
 four programs open at once. Switch via the program row or
-`Ctrl+PageUp` / `Ctrl+PageDown`. Numbers disambiguate equal filenames.
+`Ctrl+PageUp` / `Ctrl+PageDown`. For a direct switch, search for
+`switch` and a filename in the palette. Numbers disambiguate equal filenames.
 A star marks a tab with unsaved changes. When multiple programs are open,
 the save prompt includes the tab number and file path. Tabs and save
 prompts show escaped control characters in file names.

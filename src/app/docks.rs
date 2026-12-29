@@ -75,6 +75,18 @@ fn name_ok(name: &str) -> bool {
 }
 
 impl Layouts {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.saved.iter().map(|preset| preset.name.as_str())
+    }
+
+    pub fn named(&self, name: &str) -> Option<Self> {
+        let preset = self.saved.iter().find(|preset| preset.name == name)?;
+        Some(Self {
+            active: preset.layout,
+            saved: self.saved.clone(),
+        })
+    }
+
     pub fn classic(&mut self) {
         self.active = Layout::default();
     }

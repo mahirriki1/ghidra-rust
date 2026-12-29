@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Target {
     Desktop(Action),
+    Program(u64),
+    Layout(String),
     Extension(String),
 }
 
@@ -169,13 +171,31 @@ impl DesktopApp {
                     available: self.action_available(a),
                 })
                 .collect();
-            if !editing && let Some(catalog) = self.preferences.catalog() {
-                rows.extend(catalog.actions().map(|(key, label)| Row {
-                    target: Target::Extension(key),
-                    label,
+            if !editing {
+                // Dynamic rows use the same identities as their own menus.
+                // Names can be identical, and sorting changes as jobs finish.
+                if self.multiple_programs() {
+                    rows.extend(self.other_program_names().map(|(id, name)| Row {
+                        target: Target::Program(id),
+                        label: format!("Navigation  ·  Switch to program {name}"),
+                        keys: String::new(),
+                        available: self.action_available(Action::NextProgram),
+                    }));
+                }
+                rows.extend(self.preferences.layout_names().map(|name| Row {
+                    target: Target::Layout(name.to_owned()),
+                    label: format!("View  ·  Apply layout  ·  {name}"),
                     keys: String::new(),
-                    available: self.action_available(Action::SearchMemory),
+                    available: self.action_available(Action::Layouts),
                 }));
+                if let Some(catalog) = self.preferences.catalog() {
+                    rows.extend(catalog.actions().map(|(key, label)| Row {
+                        target: Target::Extension(key),
+                        label,
+                        keys: String::new(),
+                        available: self.action_available(Action::SearchMemory),
+                    }));
+                }
             }
             rows.retain(|row| dialog.matches(row));
             if !editing {
@@ -276,6 +296,8 @@ impl DesktopApp {
             context.memory_mut(|m| m.stop_text_input());
             match action {
                 Target::Desktop(action) => self.run_action(action, context),
+                Target::Program(id) => self.activate_program(id, context),
+                Target::Layout(name) => self.apply_named_layout(&name, context),
                 Target::Extension(key) => self.execute_extension(&key, context),
             }
         } else if apply {

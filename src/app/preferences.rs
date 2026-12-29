@@ -61,6 +61,12 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn layout_names(&self) -> impl Iterator<Item = &str> {
+        self.current
+            .iter()
+            .flat_map(|snapshot| snapshot.layouts.names())
+    }
+
     pub fn catalog(&self) -> Option<&extensions::Catalog> {
         self.current.as_ref().map(|s| &s.extensions)
     }
@@ -256,6 +262,22 @@ impl DesktopApp {
             let mut layouts = current.layouts.clone();
             layouts.classic();
             self.save_layouts(layouts, context);
+        }
+    }
+
+    pub(super) fn apply_named_layout(&mut self, name: &str, context: &egui::Context) {
+        if self.navigation_commands_blocked() {
+            return;
+        }
+        if let Some(layouts) = self
+            .preferences
+            .current
+            .as_ref()
+            .and_then(|s| s.layouts.named(name))
+        {
+            self.save_layouts(layouts, context);
+        } else {
+            self.status = "The selected layout is no longer available".into();
         }
     }
 

@@ -203,6 +203,47 @@ fn palette_keyboard_search_runs_one_action_and_leaves_the_listing_alone() {
 }
 
 #[test]
+fn apply_layout_by_name_uses_the_saved_preset_and_respects_file_jobs() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let layouts = serde_json::from_str(r#"{
+        "active":{"sidebar":"left","decompiler":"right","tree_below":false},
+        "saved":[
+            {"name":"Reading","layout":{"sidebar":"right","decompiler":"left","tree_below":false}},
+            {"name":"Code review","layout":{"sidebar":"hidden","decompiler":"bottom","tree_below":true}}
+        ]
+    }"#).unwrap();
+    app.save_layouts(layouts, &ctx);
+    let (_tx, rx) = mpsc::sync_channel(1);
+    app.file_job = Some(rx);
+    app.apply_named_layout("Code review", &ctx);
+    assert!(!app.docks.sidebar_hidden());
+    app.file_job = None;
+    frame(
+        &mut app,
+        &ctx,
+        tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let labels = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("review layout".into())],
+    );
+    assert!(labels.iter().any(|s| s.contains("Code review")));
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(!app.commands.open() && app.docks.sidebar_hidden());
+    assert_eq!(
+        app.preferences.layout_names().collect::<Vec<_>>(),
+        ["Reading", "Code review"]
+    );
+    assert!(!app.dirty());
+}
+
+#[test]
 fn enter_does_not_activate_a_different_row_when_context_changes() {
     let mut app = keyboard_app();
     let ctx = egui::Context::default();

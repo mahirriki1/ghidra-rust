@@ -136,6 +136,12 @@ impl DesktopApp {
         names
     }
 
+    pub(super) fn other_program_names(&self) -> impl Iterator<Item = (u64, String)> {
+        self.program_names()
+            .into_iter()
+            .filter(|(id, _)| *id != self.workspace.active)
+    }
+
     pub(super) fn program_switchable(&self) -> Result<(), String> {
         if self.navigation_commands_blocked()
             || self.updater.installing()
@@ -207,7 +213,7 @@ impl DesktopApp {
         self.activate_program(names[(index + offset) % names.len()].0, context);
     }
 
-    fn activate_program(&mut self, id: u64, context: &egui::Context) {
+    pub(super) fn activate_program(&mut self, id: u64, context: &egui::Context) {
         if let Err(message) = self.program_switchable() {
             self.status = message;
             return;
