@@ -5,6 +5,8 @@
 
 #[path = "support/debug_image.rs"]
 mod debug_image;
+#[path = "support/mixed_debug_pe.rs"]
+mod mixed_debug_pe;
 
 use ghidra_rust::{
     client::{WorkerClient, WorkerEvent},
