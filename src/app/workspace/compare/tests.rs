@@ -3,6 +3,72 @@ use crate::app::tests::keyboard_app;
 use sha2::{Digest, Sha256};
 use std::fs;
 
+#[cfg(any(windows, target_os = "linux"))]
+impl DesktopApp {
+    /// Both tabs have just reloaded a previously interrupted graph through
+    /// their own worker. The two images differ by a single immediate bit.
+    pub(in crate::app::workspace) fn check_reloaded_difference(
+        &mut self,
+        entry: u64,
+        offset: u64,
+        ctx: &egui::Context,
+    ) {
+        let mut dialog = Comparison {
+            ids: [0, 1],
+            ..Default::default()
+        };
+        dialog.start(self).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dialog.busy() {
+            dialog.advance(self, ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Stage::Ready(report) = &dialog.stage else {
+            panic!("Comparison failed: {:?}", dialog.message)
+        };
+        assert_eq!((report.changed, report.runs), (1, 1));
+        let delta = &report.deltas[0];
+        assert_eq!(delta.offset, offset);
+        assert_eq!(delta.left, [0x01]);
+        assert_eq!(delta.right, [0x21]);
+        let pair = report
+            .names
+            .iter()
+            .find(|p| p.name == "fixture_sum")
+            .unwrap();
+        assert_eq!(pair.description(), "Changed prefix");
+        assert!(report.observed.current(self, dialog.ids));
+        assert_eq!(report.observed.entries, [entry; 2]);
+        assert_eq!(report.observed.rows.len(), 1);
+        let changed = &report.observed.rows[0];
+        assert_eq!(changed.offset, 0);
+        assert!(report.observed.unchanged > 0);
+        for side in [1, 0] {
+            let site = changed.sides[side].as_ref().unwrap();
+            assert_eq!(site.address, entry);
+            dialog
+                .follow(
+                    self,
+                    side,
+                    Destination::Instruction {
+                        function: entry,
+                        pc: site.address,
+                    },
+                    ctx,
+                )
+                .unwrap();
+            assert_eq!(self.workspace.active, side as u64);
+            assert_eq!(self.selected, Some(entry));
+            assert_eq!(
+                self.view().unwrap().blocks[0].instructions[0].bytes,
+                site.bytes
+            );
+            assert!(self.client.is_none() && self.file_job.is_none());
+        }
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl DesktopApp {
     pub(in crate::app) fn start_fixture_comparison(&mut self) -> Result<(), String> {

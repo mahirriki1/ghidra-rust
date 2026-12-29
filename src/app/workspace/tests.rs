@@ -462,12 +462,15 @@ fn switching_during_real_graph_requests_drops_the_worker_and_rechecks_each_image
         assert_eq!(first.address, entry);
         assert_eq!(first.bytes, image[offset..offset + 4]);
         assert!(app.workspace.parked[0].program.client.is_none());
+        app.select_instruction(entry + 4);
+        assert_eq!(app.selected, Some(entry + 4));
     }
     // A completed view survives a second switch with no idle worker.
     app.cycle_program(true, &ctx);
     assert_eq!(app.workspace.active, 0);
     assert_eq!(app.view().unwrap().address, entry);
     assert!(app.client.is_none() && app.file_job.is_none());
+    app.check_reloaded_difference(entry, offset as u64, &ctx);
     for (path, expected) in paths.iter().zip(images) {
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
