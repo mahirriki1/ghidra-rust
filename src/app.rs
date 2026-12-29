@@ -8318,16 +8318,12 @@ impl DesktopApp {
                 id: Action::Evidence,
                 label: "Evidence",
                 tooltip: "Inspect inferred calls, variable storage and C++ virtual tables",
-                enabled: self.info.is_some(),
+                enabled: self.can_toggle_decompiler_evidence(),
                 priority: 7,
-                kind: theme::DockActionKind::Toggle(self.decompiler_evidence.open),
+                kind: theme::DockActionKind::Toggle(self.decompiler_evidence_open()),
             },
         ];
-        if self
-            .code
-            .as_ref()
-            .is_some_and(|code| self.pseudocode_folds.any(code))
-        {
+        if self.can_expand_decompiler() {
             actions.push(theme::DockAction {
                 id: Action::ExpandAll,
                 label: "Expand all",
@@ -8364,15 +8360,8 @@ impl DesktopApp {
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
             Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
             Some(Action::Pin) => self.pin_decompiler(),
-            Some(Action::Evidence) => {
-                self.decompiler_evidence.open = !self.decompiler_evidence.open
-            }
-            Some(Action::ExpandAll) => {
-                if let Some(code) = &self.code {
-                    self.pseudocode_folds.expand_all(code);
-                    self.code_text_revision = self.code_text_revision.wrapping_add(1);
-                }
-            }
+            Some(Action::Evidence) => self.toggle_decompiler_evidence(),
+            Some(Action::ExpandAll) => self.expand_decompiler(),
             Some(Action::Signature) => self.begin_signature_editor(),
             Some(Action::Warnings) | None => {}
         }

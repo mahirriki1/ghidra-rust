@@ -8,6 +8,26 @@ type DisplayKey = (u64, [u8; 32]);
 const MAX_CLOSED: usize = 1024;
 pub(super) const GUTTER: f32 = 18.0;
 
+impl DesktopApp {
+    pub(crate) fn can_expand_decompiler(&self) -> bool {
+        self.file_job.is_none()
+            && self.opening.is_none()
+            && self
+                .code
+                .as_ref()
+                .is_some_and(|code| self.pseudocode_folds.any(code))
+    }
+
+    pub(crate) fn expand_decompiler(&mut self) {
+        if self.can_expand_decompiler()
+            && let Some(code) = &self.code
+        {
+            self.pseudocode_folds.expand_all(code);
+            self.code_text_revision = self.code_text_revision.wrapping_add(1);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Folds {
     closed: BTreeSet<(DisplayKey, usize)>,
@@ -177,6 +197,34 @@ mod tests {
         }
         let hostile = format!("f() {}\n x();\n{}", "{".repeat(129), "}".repeat(129));
         assert!(source(&hostile).folds().is_empty());
+    }
+
+    #[test]
+    fn decompiler_actions_expand_only_the_current_render_and_recheck_availability() {
+        use crate::app::tests::{semantic_app, show_code};
+        let mut app = semantic_app();
+        let first = "a() {\n  first();\n}";
+        let second = "b() {\n  second();\n}";
+        show_code(&mut app, first, vec![], SemanticInfo::default());
+        assert!(!app.can_expand_decompiler());
+        assert!(app.pseudocode_folds.toggle(app.code.as_ref().unwrap(), 0));
+        assert!(app.can_expand_decompiler());
+        show_code(&mut app, second, vec![], SemanticInfo::default());
+        let revision = app.code_text_revision;
+        app.expand_decompiler();
+        assert_eq!(app.code_text_revision, revision);
+        show_code(&mut app, first, vec![], SemanticInfo::default());
+        assert!(app.can_expand_decompiler());
+        app.expand_decompiler();
+        assert!(!app.can_expand_decompiler());
+        assert!(!app.decompiler_evidence_open());
+        app.toggle_decompiler_evidence();
+        assert!(app.decompiler_evidence_open());
+        app.toggle_decompiler_evidence();
+        app.info = None;
+        assert!(!app.can_toggle_decompiler_evidence());
+        app.toggle_decompiler_evidence();
+        assert!(!app.decompiler_evidence_open());
     }
 
     #[test]

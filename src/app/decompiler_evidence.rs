@@ -41,6 +41,20 @@ enum Action {
 }
 
 impl DesktopApp {
+    pub(crate) fn can_toggle_decompiler_evidence(&self) -> bool {
+        self.info.is_some() && self.opening.is_none() && self.file_job.is_none()
+    }
+
+    pub(crate) fn decompiler_evidence_open(&self) -> bool {
+        self.decompiler_evidence.open
+    }
+
+    pub(crate) fn toggle_decompiler_evidence(&mut self) {
+        if self.can_toggle_decompiler_evidence() {
+            self.decompiler_evidence.open = !self.decompiler_evidence.open;
+        }
+    }
+
     pub(super) fn show_decompiler_evidence(&mut self, ui: &mut egui::Ui) {
         if !self.decompiler_evidence.open {
             return;
