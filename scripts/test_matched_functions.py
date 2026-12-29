@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 
@@ -58,6 +59,8 @@ class MatchedFunctions(unittest.TestCase):
     def test_cached_failed_unstable_or_incomplete_outputs_cannot_compare(self):
         rows = self.runs()
         other = copy.deepcopy(rows)
+        for row in other:
+            row["repeat"] = 2
         other[1]["evidence"][0]["c_sha256"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "unstable"):
             matched.compare(rows + other)
@@ -70,6 +73,51 @@ class MatchedFunctions(unittest.TestCase):
         self.ghidra["sha256"] = "b" * 64
         with self.assertRaisesRegex(ValueError, "input"):
             self.java_evidence()
+
+    def test_reports_cannot_mix_launch_pairs_or_memory_modes(self):
+        rows = self.runs()
+        rows[0]["repeat"] = 2
+        with self.assertRaisesRegex(ValueError, "unpaired"):
+            matched.compare(rows)
+        rows[0]["repeat"] = 1
+        rows[1]["resources"] = {}
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            matched.compare(rows)
+
+    def test_trusted_input_is_staged_separately_and_requires_bounded_explicit_entries(self):
+        self.path.write_bytes(b"trusted local test bytes")
+        args = SimpleNamespace(input=self.path, kind="pe", addresses="0x140001000,140002000")
+        binary, entries, kind = matched.stage_input(args, self.path.parent)
+        self.assertEqual((entries, kind), ([0x140001000, 0x140002000], "pe"))
+        self.assertEqual(binary.read_bytes(), self.path.read_bytes())
+        self.assertFalse(self.path.samefile(binary))
+        for bad in ("10,10", "-1", "8000000000000000", "1,2,3,4,5,6,7,8,9", None):
+            args.addresses = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                matched.stage_input(args, self.path.parent)
+
+    def test_both_tools_receive_the_same_ordered_entries_without_auto_analysis(self):
+        base = self.path.parent
+        for tool in matched.TOOLS:
+            folder = base / tool
+            folder.mkdir()
+            cmd, env, stdin = matched.commands(folder, tool, "rust.exe", ["java"], self.path,
+                                               "pe", self.sha, [0x30, 0x10])
+            self.assertEqual(env["HOME"], str(folder))
+            if tool == "rust":
+                self.assertEqual(cmd, ["rust.exe", "--binary", self.path, "--no-debug-info"])
+                commands = [json.loads(line)["command"] for line in stdin.read_bytes().splitlines()]
+                self.assertEqual(commands, [dict(kind="info"), dict(kind="function", address=48),
+                                            dict(kind="function", address=16)])
+            else:
+                self.assertIn("-noanalysis", cmd)
+                self.assertIn("-readOnly", cmd)
+                self.assertEqual(cmd[cmd.index("-loader-loadLibraries") + 1], "false")
+                index = cmd.index("-postScript")
+                self.assertEqual(cmd[index+1:index+6], ["MatchedFunctions.java", folder / "output.json",
+                                                         self.sha, "30", "10"])
+                self.assertEqual((folder / "scripts" / matched.SCRIPT.name).read_bytes(),
+                                 matched.SCRIPT.read_bytes())
 
     def test_repeated_or_overlapping_instructions_fail_even_if_both_tools_agree(self):
         for pc in (16, 17):

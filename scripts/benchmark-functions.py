@@ -71,7 +71,9 @@ def commands(run, tool, rust, java, binary, kind, sha, entries):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GHIDRA_", "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"))}
     env.update(TMP=str(run), TEMP=str(run), TMPDIR=str(run), XDG_CONFIG_HOME=str(run),
-               XDG_CACHE_HOME=str(run), HOME=str(run), USERPROFILE=str(run))
+               XDG_CACHE_HOME=str(run), XDG_DATA_HOME=str(run), HOME=str(run), USERPROFILE=str(run))
+    if windows:
+        env.update(APPDATA=str(run), LOCALAPPDATA=str(run))
     stdin = run / "commands"
     if tool == "rust":
         steps = [{"kind": "info"}] + [{"kind": "function", "address": a} for a in entries]
@@ -160,21 +162,22 @@ def evidence(address, pairs, text):
 
 def rust_export(path, sha, entries, kind):
     with path.open("rb") as stream:
-        def reply(i):
+        def reply(i, kind):
             line = stream.readline(MAX_REPLY + 2)
             require(line.endswith(b"\n") and len(line) <= MAX_REPLY + 1, "missing or oversized API reply")
             row = json.loads(line)
-            require(row["api_version"] == 1 and row["id"] == i and "result" in row, f"failed API request {i}")
+            require(row["api_version"] == 1 and row["id"] == i and "result" in row
+                    and row["result"]["kind"] == kind, f"failed API request {i}")
             return row["result"]
 
-        opened = reply(1)
+        opened = reply(1, "info")
         info = opened["info"]
         require(not opened["use_debug_info"] and info["sha256"] == sha and info["architecture"] == "x86-64"
                 and info["format"].lower() == kind, "unexpected Rust input or analysis settings")
         del opened, info
         results = []
         for i, address in enumerate(entries, 2):
-            analysis = reply(i)["analysis"]
+            analysis = reply(i, "function")["analysis"]
             view = analysis["view"]
             require(view["address"] == address and not view["warnings"] and not analysis["cache_hit"]
                     and analysis["graph_origin"] == analysis["decompiled_origin"] == "computed",
@@ -182,7 +185,8 @@ def rust_export(path, sha, entries, kind):
             pairs = []
             for block in view["blocks"]:
                 for r in block["instructions"]:
-                    require(isinstance(r["bytes"], list) and len(r["bytes"]) <= 15, "invalid instruction")
+                    require(isinstance(r["bytes"], list) and 1 <= len(r["bytes"]) <= 15
+                            and all(type(b) is int and 0 <= b <= 255 for b in r["bytes"]), "invalid instruction")
                     pairs.append((r["address"], bytes(r["bytes"])))
             results.append(evidence(address, pairs, analysis["text"]))
         require(not stream.read(1), "unexpected extra API reply")
@@ -205,7 +209,11 @@ def java_export(path, sha, entries):
 
 def compare(runs):
     by_tool = {t: [r for r in runs if r["tool"] == t] for t in TOOLS}
-    require(len(runs) == 2 * len(by_tool["rust"]) == 2 * len(by_tool["ghidra"]), "unpaired runs")
+    rounds = len(by_tool["rust"])
+    require(rounds and len(runs) == 2 * rounds == 2 * len(by_tool["ghidra"])
+            and all([r["repeat"] for r in rows] == list(range(1, rounds + 1)) for rows in by_tool.values()),
+            "unpaired runs")
+    require(all(("resources" in r) == ("resources" in runs[0]) for r in runs), "mixed measurement modes")
     for tool, rows in by_tool.items():
         require(rows and all(row["evidence"] == rows[0]["evidence"] for row in rows),
                 f"{tool}: unstable listing or pseudocode")

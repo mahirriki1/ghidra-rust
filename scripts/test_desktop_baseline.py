@@ -292,6 +292,33 @@ class DesktopResourceTests(unittest.TestCase):
                 resources.summarize(modified, events, 17)
 
 
+class StagedBuildTests(unittest.TestCase):
+    def test_staging_copies_a_verified_build_and_detects_substitutions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            executable = folder / ("ghidra-rust.exe" if desktop.WINDOWS else "ghidra-rust")
+            executable.write_bytes(b"trusted local executable placeholder")
+            meta = dict(git_commit="a" * 40, worktree_dirty=False, rustc="rustc 1.98.1",
+                        executable_sha256=desktop.digest(executable), build_flags_sha256="b" * 64,
+                        harness_sha256=desktop.protocol_hash())
+            staged = folder / "before"
+            with patch.object(desktop, "build_info", return_value=(executable, meta)) as build:
+                desktop.stage(staged)
+                with self.assertRaisesRegex(ValueError, "new staging directory"):
+                    desktop.stage(staged)
+                build.assert_called_once()
+            executable.write_bytes(b"a later build")
+            saved, provenance = desktop.staged(staged)
+            self.assertEqual(provenance, meta)
+            self.assertNotEqual(executable.read_bytes(), saved.read_bytes())
+            with patch.object(desktop, "protocol_hash", return_value="c" * 64):
+                with self.assertRaisesRegex(ValueError, "protocol differs"):
+                    desktop.staged(staged)
+            saved.write_bytes(b"unverified replacement")
+            with self.assertRaisesRegex(ValueError, "executable changed"):
+                desktop.staged(staged)
+
+
 class DesktopComparisonTests(unittest.TestCase):
     def setUp(self):
         self.base = report()
