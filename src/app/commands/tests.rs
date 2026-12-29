@@ -91,6 +91,42 @@ fn configure_dialog_captures_only_the_next_key_and_applies_the_valid_draft() {
 }
 
 #[test]
+fn reopening_a_scrolled_palette_reveals_the_action_enter_will_run() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    let visible = |output: egui::FullOutput, needle: &str| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                if text.galley.text().contains(needle)
+                && shape.clip_rect.contains(text.pos + 0.5 * text.galley.size()))
+        })
+    };
+    app.run_action(Action::Palette, &ctx);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::NONE));
+    for _ in 0..20 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert!(visible(draw(&mut app, &ctx, vec![]), "About Ghidra Rust"));
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    frame(&mut app, &ctx, vec![]);
+    app.run_action(Action::Palette, &ctx);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert!(visible(draw(&mut app, &ctx, vec![]), "Configure shortcuts"));
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert!(visible(draw(&mut app, &ctx, vec![]), "Restore defaults"));
+}
+
+#[test]
 fn palette_keyboard_search_runs_one_action_and_leaves_the_listing_alone() {
     let mut app = keyboard_app();
     let ctx = egui::Context::default();

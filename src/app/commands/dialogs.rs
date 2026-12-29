@@ -150,7 +150,8 @@ impl DesktopApp {
                     .char_limit(96)
                     .hint_text("Search actions or shortcuts"),
             );
-            if std::mem::take(&mut dialog.focus) || up || down {
+            let opened = std::mem::take(&mut dialog.focus);
+            if opened || up || down {
                 field.request_focus();
             }
             if field.changed() {
@@ -205,39 +206,44 @@ impl DesktopApp {
                 .get(selected_index)
                 .map(|row| row.target.clone());
             let max_height = (context.content_rect().height() * 0.55).clamp(90., 390.);
-            ScrollArea::vertical()
+            let mut list = ScrollArea::vertical()
                 .id_salt(("command-list", editing))
                 .max_height(max_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if rows.is_empty() {
-                        ui.weak("No matching commands");
-                    }
-                    for (index, row) in rows.into_iter().enumerate() {
-                        let id = ui.scope_id().with(&row.target);
-                        ui.push_id(id, |ui| {
-                            if editing {
-                                if let Target::Desktop(action) = row.target {
-                                    dialog.binding(ui, action);
-                                }
-                                return;
+                .auto_shrink([false, false]);
+            // The scroll widget persists across dialog instances. A fresh
+            // query starts at the top, where Enter will act on the first row.
+            if opened || field.changed() {
+                list = list.vertical_scroll_offset(0.);
+            }
+            list.show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.weak("No matching commands");
+                }
+                for (index, row) in rows.into_iter().enumerate() {
+                    let id = ui.scope_id().with(&row.target);
+                    ui.push_id(id, |ui| {
+                        if editing {
+                            if let Target::Desktop(action) = row.target {
+                                dialog.binding(ui, action);
                             }
-                            let selected = index == selected_index && row.available.is_ok();
-                            let button = egui::Button::new(&row.label)
-                                .selected(selected)
-                                .min_size(egui::vec2(ui.available_width() - 2., 24.))
-                                .shortcut_text(row.keys);
-                            let response = ui.add_enabled(row.available.is_ok(), button);
-                            if let Err(reason) = row.available {
-                                response.on_disabled_hover_text(reason);
-                            } else if response.clicked() || (selected && enter) {
-                                next = Some(row.target);
-                            } else if selected && (down || up || field.changed()) {
-                                response.scroll_to_me(None);
-                            }
-                        });
-                    }
-                });
+                            return;
+                        }
+                        let selected = index == selected_index && row.available.is_ok();
+                        let button = egui::Button::new(&row.label)
+                            .selected(selected)
+                            .min_size(egui::vec2(ui.available_width() - 2., 24.))
+                            .shortcut_text(row.keys);
+                        let response = ui.add_enabled(row.available.is_ok(), button);
+                        if let Err(reason) = row.available {
+                            response.on_disabled_hover_text(reason);
+                        } else if response.clicked() || (selected && enter) {
+                            next = Some(row.target);
+                        } else if selected && (down || up || previous.is_none()) {
+                            response.scroll_to_me(None);
+                        }
+                    });
+                }
+            });
             if let Some(error) = &dialog.error {
                 ui.colored_label(theme::WARNING, error);
             }
