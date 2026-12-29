@@ -872,6 +872,8 @@ pub(crate) fn address_sinks(
             .map(str::to_owned)
             .collect(),
         "AArch64" => (0..31).map(|n| format!("x{n}")).collect(),
+        // Do not infer address materialization into unverified register sinks.
+        crate::architecture::RV64 => return Ok(Vec::new()),
         _ => return Err("Unsupported address analysis architecture".into()),
     };
     let translator = program
@@ -1175,6 +1177,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         "x86" => Ok((1, 4)),
         "x86-64" => Ok((1, 8)),
         "AArch64" => Ok((4, 8)),
+        crate::architecture::RV64 if info.format == "ELF" => Ok((2, 8)),
         _ => Err("Unsupported data analysis architecture".into()),
     }
 }

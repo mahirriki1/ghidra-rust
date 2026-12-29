@@ -1065,6 +1065,12 @@ impl LoadedProgram {
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
             );
         }
+        if target.name == crate::architecture::RV64 {
+            warning(
+                &mut info.warnings,
+                "Experimental RV64 LP64D ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported.",
+            );
+        }
         info.source_identity = FileIdentity::from_file(&file);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
         let snapshot = Arc::from(bytes.as_slice());
@@ -1169,7 +1175,7 @@ impl LoadedProgram {
         {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
-        let debug = if debug_options.enabled {
+        let debug = if debug_options.enabled && target.name != crate::architecture::RV64 {
             {
                 let companion = debug_options
                     .companion_path

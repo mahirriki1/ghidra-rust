@@ -34,12 +34,50 @@ fn name(b: &mut [u8], at: usize, value: &str) {
 }
 
 pub fn elf(symbols: bool) -> (Vec<u8>, u64) {
+    linked_elf(&code(), 183, 0, &SYMBOLS, symbols)
+}
+
+#[allow(dead_code)] // Used by the RV64 tests only.
+pub fn rv64_elf(symbols: bool) -> (Vec<u8>, u64) {
+    let mut text = Vec::new();
+    for line in include_str!("../fixtures/rv64gc.S").lines() {
+        let mut words = line.split_ascii_whitespace();
+        match words.next() {
+            Some(".2byte") => text.extend(
+                u16::from_str_radix(&words.next().unwrap()[2..], 16)
+                    .unwrap()
+                    .to_le_bytes(),
+            ),
+            Some(".4byte") => text.extend(
+                u32::from_str_radix(&words.next().unwrap()[2..], 16)
+                    .unwrap()
+                    .to_le_bytes(),
+            ),
+            _ => {}
+        }
+    }
+    linked_elf(
+        &text,
+        243,
+        5,
+        &[("rv_entry", 0), ("rv_increment", 22)],
+        symbols,
+    )
+}
+
+fn linked_elf(
+    text: &[u8],
+    machine: u16,
+    flags: u32,
+    names: &[(&str, u64)],
+    symbols: bool,
+) -> (Vec<u8>, u64) {
     let base = 0x401000;
-    let text = code();
     let mut b = vec![0; 0x600];
     b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     p16(&mut b, 16, 2);
-    p16(&mut b, 18, 183);
+    p16(&mut b, 18, machine);
+    p32(&mut b, 48, flags);
     p32(&mut b, 20, 1);
     p64(&mut b, 24, base);
     p64(&mut b, 32, 64);
@@ -58,11 +96,11 @@ pub fn elf(symbols: bool) -> (Vec<u8>, u64) {
     p64(&mut b, 96, text.len() as u64);
     p64(&mut b, 104, text.len() as u64);
     p64(&mut b, 112, 0x100);
-    b[0x100..0x100 + text.len()].copy_from_slice(&text);
+    b[0x100..0x100 + text.len()].copy_from_slice(text);
     let shnames = "\0.text\0.symtab\0.strtab\0.shstrtab\0";
     name(&mut b, 0x380, shnames);
     let mut str_at = 1;
-    for (i, (symbol, offset)) in SYMBOLS.iter().enumerate() {
+    for (i, (symbol, offset)) in names.iter().enumerate() {
         let at = 0x200 + (i + 1) * 24;
         p32(&mut b, at, str_at as u32);
         b[at + 4] = 0x12;
@@ -80,7 +118,11 @@ pub fn elf(symbols: bool) -> (Vec<u8>, u64) {
             0,
             0,
             0x200,
-            if symbols { 120 } else { 24 },
+            if symbols {
+                24 * (names.len() as u64 + 1)
+            } else {
+                24
+            },
             3,
             8,
             24,

@@ -375,6 +375,9 @@ impl Walk {
             if instruction.address != address
                 || instruction.length == 0
                 || (alignment == 4 && instruction.length != 4)
+                || (alignment == 2
+                    && (instruction.length != instruction.bytes.len()
+                        || !crate::architecture::rv_instruction(&instruction.bytes)))
                 || !executable(sections, address, instruction.length)
             {
                 warning(

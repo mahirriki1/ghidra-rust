@@ -3,6 +3,21 @@
 use object::read::macho::MachHeader;
 use object::{Architecture, BinaryFormat, Object};
 
+/// Only ELF LP64D with the compressed instruction flag is admitted. The
+/// display name is also used by validated worker and project metadata.
+pub(crate) const RV64: &str = "RISC-V 64";
+const RV_LANGUAGE: &str = "RISCV:LE:64:default:gcc";
+
+/// Check the length prefix even on cached and worker-supplied encodings.
+/// Encodings of 48 bits or longer are outside the supported subset.
+pub(crate) fn rv_instruction(bytes: &[u8]) -> bool {
+    match bytes {
+        [first, _] => first & 3 != 3 && bytes != [0, 0],
+        [first, _, _, _] => first & 3 == 3 && first & 31 != 31,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
     pub name: &'static str,
@@ -52,8 +67,17 @@ impl Target {
                 };
                 ("AArch64", language)
             }
+            Architecture::Riscv64 if image.is_64() => {
+                let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+                    return Err("Unsupported architecture variant: RISC-V requires ELF".into());
+                };
+                if e_flags != (object::elf::EF_RISCV_FLOAT_ABI_DOUBLE | object::elf::EF_RISCV_RVC) {
+                    return Err(format!("Unsupported architecture variant: RV64 requires LP64D ELF with RVC and no additional flags (found {e_flags:#x})."));
+                }
+                (RV64, RV_LANGUAGE)
+            }
             Architecture::Arm => return Err("ARM/Thumb is not supported yet: instruction-mode context and interworking require additional loader support.".into()),
-            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, and little-endian AArch64 (64-bit ABI).")),
+            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, little-endian AArch64 (64-bit ABI), and RV64 LP64D ELF with RVC.")),
         };
         let (pointer_bytes, instruction_alignment) = properties(name).expect("supported name");
         Ok(Self {
@@ -81,6 +105,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "x86" => Some((4, 1)),
         "x86-64" => Some((8, 1)),
         "AArch64" => Some((8, 4)),
+        RV64 => Some((8, 2)),
         _ => None,
     }
 }
@@ -88,6 +113,8 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
     if language.starts_with("AARCH64:") {
         4
+    } else if language == RV_LANGUAGE {
+        2
     } else {
         1
     }
@@ -162,6 +189,32 @@ mod tests {
         }
         assert!(Abi::for_container("x86-64", BinaryFormat::MachO).is_err());
         assert!(Abi::for_container("x86", BinaryFormat::Coff).is_err());
+    }
+
+    #[test]
+    fn rv64_requires_exact_lp64d_rvc_flags_and_rejects_unsupported_widths() {
+        let (mut bytes, _) = fixtures::rv64_elf(true);
+        let selected = target(&bytes).unwrap();
+        assert_eq!(selected.language, "RISCV:LE:64:default:gcc");
+        assert_eq!(selected.instruction_alignment, 2);
+        assert_eq!(selected.pointer_bytes, 8);
+        assert!(selected.type_abi().is_err());
+        for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
+            bytes[48..52].copy_from_slice(&flags.to_le_bytes());
+            assert!(target(&bytes).unwrap_err().contains("LP64D"));
+        }
+        assert!(rv_instruction(&[0x82, 0x80]));
+        assert!(rv_instruction(&[0x67, 0x80, 0, 0]));
+        for unsupported in [
+            &[][..],
+            &[0, 0],
+            &[0x67, 0x80],
+            &[0x82, 0x80, 0, 0],
+            &[0x1f, 0, 0, 0],
+            &[0x1f, 0, 0, 0, 0, 0],
+        ] {
+            assert!(!rv_instruction(unsupported));
+        }
     }
 
     #[test]
