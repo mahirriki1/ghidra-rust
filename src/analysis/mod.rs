@@ -1137,7 +1137,7 @@ impl LoadedProgram {
             |address| crate::call_analysis::code_address(&info, address),
         );
         if info.format == "ELF" {
-            no_return.add_startup_slots(
+            no_return.add_slots(
                 crate::elf_startup::libc_start_slots(&snapshot, &info.architecture)
                     .into_iter()
                     .filter(|&slot| {
@@ -1147,7 +1147,12 @@ impl LoadedProgram {
                     }),
             );
         }
-        if no_return.incomplete || !crate::no_return::mark_engine(&mut program, &no_return) {
+        if !upx_packed {
+            no_return.inspect_elf(&program, &info, &snapshot);
+        }
+        let marked = crate::no_return::mark_engine(&mut program, &no_return);
+        let wrappers = no_return.mark_wrappers(&mut program, &info.functions);
+        if no_return.incomplete || !marked || !wrappers {
             warning(
                 &mut info.warnings,
                 "No-return recognition is incomplete; some calls that never return keep a fallthrough.",
@@ -1401,12 +1406,15 @@ impl LoadedProgram {
         let crate::decompile::Render {
             text,
             mappings,
-            semantics,
+            mut semantics,
             calls,
             caller,
             calls_complete,
             ..
         } = reference;
+        self.no_return
+            .exceptions
+            .annotate_decompilation(address, &mut semantics);
         let published = Published {
             text,
             mappings,
@@ -2422,11 +2430,15 @@ impl LoadedProgram {
             }
             let target_owns = target_owned
                 && self.debug.state(address).status == crate::debug_info::Status::Verified;
+            let mut semantics = render.semantics;
+            self.no_return
+                .exceptions
+                .annotate_decompilation(address, &mut semantics);
             return Inner::Candidate {
                 render: Box::new(Published {
                     text: render.text,
                     mappings: render.mappings,
-                    semantics: render.semantics,
+                    semantics,
                     calls: render.calls,
                     calls_complete: render.calls_complete,
                 }),
@@ -3220,6 +3232,7 @@ impl LoadedProgram {
 
     /// Replaces the inventory, journaling the change for the next publication.
     fn set_inventory(&mut self, functions: Vec<FunctionInfo>) {
+        self.no_return.mark_wrappers(&mut self.program, &functions);
         self.inventory.record(&self.info.functions, &functions);
         self.info.functions = functions;
         self.debug_inventory_digest = None;
@@ -3268,6 +3281,7 @@ impl LoadedProgram {
                 crate::performance::event("inventory_extended", discovered.added.len() as u64);
                 let mut added = discovered.added;
                 added.sort_unstable_by_key(|function| function.address);
+                self.no_return.mark_wrappers(&mut self.program, &added);
                 for function in &added {
                     self.inventory.insert(function);
                 }
@@ -3353,10 +3367,8 @@ impl LoadedProgram {
             &space_name,
             self.target.pointer_bytes as u32,
         )
-        .with_addresses(sinks);
-        if self.target.name == "AArch64" {
-            data = data.with_propagation();
-        }
+        .with_addresses(sinks)
+        .with_propagation();
         // The published inventory plus functions this pass names. Borrowed, so a
         // batch does not copy every name of a large inventory.
         let published = &self.info.functions;
@@ -3615,7 +3627,8 @@ impl LoadedProgram {
     }
 
     fn resolve_import_thunks(&mut self, entry: u64) -> Result<(), String> {
-        if self.pe_imports.is_empty() {
+        let elf_marks = self.no_return.needs_elf_call_marks(&self.info.functions);
+        if self.pe_imports.is_empty() && !elf_marks {
             return Ok(());
         }
         let mut pending = VecDeque::from([entry]);
@@ -3648,6 +3661,15 @@ impl LoadedProgram {
             ) else {
                 continue;
             };
+            if elf_marks {
+                self.no_return.mark_elf_calls(
+                    &mut self.program,
+                    address,
+                    &self.info.functions,
+                    &recovered.calls,
+                );
+                return Ok(());
+            }
             // Naming uses every bounded decoded call, including those omitted
             // from the displayed graph by its separate block limit.
             no_return_targets.extend(
@@ -3980,6 +4002,7 @@ fn select_functions(
 /// bounded MSVC backend for `?`-decorated names.
 fn symbol_format(container: &str) -> crate::symbol_names::SymbolFormat {
     match container {
+        "ELF" => crate::symbol_names::SymbolFormat::Elf,
         "Mach-O" => crate::symbol_names::SymbolFormat::MachO,
         "PE" => crate::symbol_names::SymbolFormat::Pe,
         _ => crate::symbol_names::SymbolFormat::Other,
@@ -5453,6 +5476,76 @@ pub(crate) mod tests {
                 .iter()
                 .any(|w| w.contains("unresolved targets"))
         );
+    }
+
+    #[test]
+    fn nested_tables_require_a_reached_jump_and_one_unambiguous_record() {
+        use crate::switch_analysis::{Recovered, Table};
+        // jmp rax; jmp rcx; ret; ret. Only the first jump is initially
+        // reachable. A table for a RET must not manufacture a successor.
+        let bytes = [0xff, 0xe0, 0xff, 0xe1, 0xc3, 0xc3];
+        let program =
+            Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            address: 0x1000,
+            size: bytes.len() as u64,
+            file_offset: 0,
+            file_size: bytes.len() as u64,
+            executable: true,
+        }];
+        let bounds = Bounds {
+            tail_entry: None,
+            sections: &sections,
+            is_function: &|_| false,
+            pe_ranges: &[],
+        };
+        let table = |branch, target| Table {
+            branch,
+            targets: vec![target],
+            partial: false,
+        };
+        for duplicate in [false, true] {
+            for reversed in [false, true] {
+                let mut tables = vec![
+                    table(0x1000, 0x1002),
+                    table(0x1002, 0x1004),
+                    table(0x1004, 0x1005),
+                ];
+                if duplicate {
+                    tables.push(table(0x1002, 0x1005));
+                }
+                if reversed {
+                    tables.reverse();
+                }
+                let mut walk =
+                    Walk::new(&program, &sections, 0x1000, &Arc::default(), None).unwrap();
+                let mut remaining = MAX_INSTRUCTIONS;
+                walk.run(&program, &bounds, &mut remaining, None);
+                assert!(walk.apply(
+                    Recovered {
+                        tables,
+                        truncated: false
+                    },
+                    &sections
+                ));
+                walk.run(&program, &bounds, &mut remaining, None);
+                let view = walk.finish(None).unwrap().view;
+                let entries: Vec<_> = view.blocks.iter().map(|b| b.address).collect();
+                let expected: &[u64] = if duplicate {
+                    &[0x1000, 0x1002]
+                } else {
+                    &[0x1000, 0x1002, 0x1004]
+                };
+                assert_eq!(entries, expected);
+                let inner = view.edges.iter().find(|e| e.source == 0x1002).unwrap();
+                assert_eq!(inner.target, (!duplicate).then_some(0x1004));
+                assert_eq!(
+                    inner.evidence,
+                    (!duplicate).then_some(EdgeEvidence::EngineJumpTable)
+                );
+            }
+        }
     }
 
     #[test]

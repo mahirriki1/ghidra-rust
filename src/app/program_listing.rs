@@ -987,6 +987,8 @@ impl DesktopApp {
                         cursor == Some(row.position()),
                         displayed == Some(owner) && self.semantic.addresses.contains(&start),
                     );
+                    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                    self.paint_live_pc(ui, rect, owner, start);
                     let call = view.calls.iter().find(|call| call.address == start);
                     let callee = call
                         .and_then(|call| call.target)

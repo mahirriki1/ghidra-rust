@@ -201,8 +201,11 @@ fn detach_keeps_attached_process_alive() {
     assert!(matches!(attached.status, Status::Paused(_)), "{attached:?}");
     assert_eq!(attached.pid, Some(child.id()));
     assert!(session.request(Command::Terminate).is_err());
+    trace_session::record_attached(&session, child.id());
     session.request(Command::Detach).unwrap();
     assert_eq!(wait(&session).message, "Detached");
+    assert!(!session.recording().active);
+    assert_eq!(session.recording().trace.unwrap().stops.len(), 1);
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
 }
@@ -352,6 +355,93 @@ fn relaunch_rebinds_breakpoints_and_rejects_a_replaced_image() {
 
 #[path = "support/live_tools.rs"]
 mod live_tools;
+#[path = "support/trace_session.rs"]
+mod trace_session;
+
+#[test]
+#[ignore = "requires local GDB and permission to trace the child"]
+fn record_export_and_verify_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let session = LiveSession::start(launch(path.to_str().unwrap(), &["policies"])).unwrap();
+    trace_session::record(&session, &path);
+}
+
+#[test]
+#[ignore = "requires local GDB and permission to trace the child"]
+fn recorded_loop_distinguishes_taken_and_fallthrough_steps() {
+    use ghidra_rust::{
+        analysis::LoadedProgram, debugger::trace::coverage, headless::CancellationToken,
+        session::BinaryProtection,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two_iterations");
+    assert!(
+        process::Command::new("gcc")
+            .args(["-nostdlib", "-no-pie", "tests/fixtures/debug_trace.S", "-o"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let session = LiveSession::start(launch(path.to_str().unwrap(), &[])).unwrap();
+    let start = wait(&session);
+    let code = &start.view.as_ref().unwrap().listing;
+    let (entry, body, jump, exit) = (
+        code[0].address,
+        code[1].address,
+        code[2].address,
+        code[3].address,
+    );
+    session
+        .request(Command::StartRecording(Default::default()))
+        .unwrap();
+    wait(&session);
+    for expected in [body, jump, body, jump, exit] {
+        session.request(Command::Step).unwrap();
+        let stop = wait(&session);
+        assert!(
+            matches!(stop.status, Status::Paused(r) if r.rip == expected),
+            "{stop:?}"
+        );
+    }
+    session.request(Command::Resume).unwrap();
+    assert_eq!(wait(&session).message, "Exited with status 0");
+    let recording = session.recording();
+    let trace = recording.trace.unwrap();
+    assert_eq!(trace.stops.len(), 6);
+    let info = LoadedProgram::open(path.to_str().unwrap()).unwrap().info;
+    let bound = BinaryProtection::open(&path)
+        .unwrap()
+        .bind_snapshot(&info)
+        .unwrap();
+    let result = coverage::analyze_with_executable(
+        &trace,
+        &bound,
+        None,
+        &CancellationToken::default(),
+        std::path::Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+    )
+    .unwrap();
+    assert_eq!(result.functions, [(entry, 6)].into(), "{result:?}");
+    assert_eq!(result.instructions[&jump], 2);
+    assert_eq!(result.blocks[&(entry, body)], 4);
+    assert_eq!(result.branches[&(jump, body)], 1);
+    assert_eq!(result.branches[&(jump, exit)], 1);
+    assert_eq!(result.branch_to[2], Some(body));
+    assert_eq!(result.branch_to[4], Some(exit));
+    assert_eq!(result.branch_to[5], None);
+}
+
+#[test]
+#[ignore = "requires local GDB and permission to trace the child"]
+fn recording_stops_without_resuming() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let session = LiveSession::start(launch(path.to_str().unwrap(), &["policies"])).unwrap();
+    wait(&session);
+    trace_session::stop(&session);
+}
 #[test]
 #[ignore = "requires local debugger fixture"]
 fn preview_and_watch_live_edits() {
@@ -545,6 +635,11 @@ fn skip_once_log_and_interrupted_cursor_are_session_scoped() {
     let id = logs.breakpoints[0].id;
     assert!(logs.breakpoints[0].rule.as_ref().unwrap().log);
     inspect(Inspect::BreakSymbol("watch_here".into()));
+    second
+        .request(Command::StartRecording(Default::default()))
+        .unwrap();
+    wait(&second);
+    assert!(second.recording().active);
     second.request(Command::Resume).unwrap();
     let stopped = wait(&second).view.unwrap();
     assert_eq!(stopped.frames[0].function, "watch_here");
@@ -555,6 +650,12 @@ fn skip_once_log_and_interrupted_cursor_are_session_scoped() {
     );
     second.request(Command::Resume).unwrap();
     assert_eq!(wait(&second).message, "Exited with status 51");
+    let ended = second.recording();
+    assert!(!ended.active);
+    let trace = ended.trace.unwrap();
+    assert_eq!(trace.stops.len(), 2, "auto-continued logpoint stays hidden");
+    assert_eq!(trace.stops[1].rip, stopped.listing[0].address);
+    assert!(!trace.stops[1].stepped_from_previous);
     assert!(second.can_relaunch());
 }
 

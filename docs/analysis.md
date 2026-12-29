@@ -76,9 +76,53 @@ still inspect the listing, graph, strings, and bytes.
 
 Recognized calls such as `exit`, `abort`, and `ExitProcess` show
 **[no return]** and end their graph block. Recognition uses original symbols,
-verified import stubs, or supported import slots. Analyst labels and custom
-wrappers supply no evidence. Other branches can still reach subsequent code.
+verified import stubs, or supported import slots. Other branches can still
+reach subsequent code. Analyst labels never establish return behavior.
 [Name lists and policy](../data/no-return/README.md)
+
+For x86-64 ELF, a direct call can also show **[no return]** for a short
+wrapper. Hover the call for the terminal import address or slot.
+A supported unwind range must describe a single straight-line body ending in
+a call to an imported `exit`, `abort`, `stack_chk_fail`, `assert_fail`
+or `fortify_fail` after name normalization. The call can use a named stub
+or a verified import slot. Earlier transfers, extra calls,
+exception personalities and unresolved targets disqualify the wrapper. The
+worker checks at most 128 bytes and 32 instructions per candidate, with a
+1,024-instruction budget per image. This inference never creates an entry.
+
+For binaries compiled with `-fno-plt`, the worker recognizes selected
+terminal imports through an aligned, file-backed global offset table slot
+on a page protected by GNU RELRO. The loader must bind a strong function
+import through one unambiguous `R_X86_64_GLOB_DAT` relocation. This also
+covers `__cxa_throw` and `_Unwind_Resume` at the call site. The worker
+applies a function-local no-return override to at most 4,096 decoded
+call sites per image, including calls to wrappers that have no symbol
+yet. A slot never becomes a code entry. Writable
+pointers, unsupported relocations and weak symbols supply no such evidence.
+
+## ELF exception metadata
+
+The x86-64 ELF reader recognizes ordinary `zR` and common `zPLR` frame
+records with PC-relative four-byte code ranges. For `zPLR` it accepts the
+indirect PC-relative personality plus PC-relative LSDA used by PIE builds,
+or the four-byte absolute pair used by non-PIE GCC. It never executes a
+personality or resolves catch types.
+
+An orange **E** edge marks a possible exception transfer from a protected call
+to a decoded landing pad within the same frame. A throw can have an **E**
+edge without normal fallthrough. Discovery follows these edges and indexes
+direct calls in handlers. The graph warns about partial exception coverage.
+The Decompiler warning menu flags functions where pseudocode can omit
+handlers. Inspect the graph for these paths.
+Register constants stay within each block in these functions.
+
+The worker accepts file-backed `.gcc_except_table` records with implicit
+landing-pad base and ULEB128 call sites. It requires ordered, disjoint
+ranges and a complete call inside a protected range. Unsupported or
+malformed tables provide no edges. Overlapping or invalid frame records
+can disable frame evidence for the image. Each metadata section is limited
+to 16 MiB. The open-time scan shares 131,072 records across frames and call
+sites and retains up to 2,048 landing-pad records per frame.
 
 ## Stripped ELF startup
 
@@ -112,17 +156,30 @@ Hover the evidence marker in Functions to see why an entry was admitted.
 
 The worker can recover jump-table destinations through the engine's flow
 analysis. Accepted destinations appear as `S` edges and let discovery examine
-calls inside cases. Unknown computed jumps remain unresolved. Switch
-destinations alone do not create functions.
+calls inside cases. If an outer case leads to another switch, the worker
+keeps the inner table until it decodes the matching indirect jump. For
+a stripped x86-64 ELF tail destination with frame evidence, it can use
+tables from the calling function's engine analysis before admitting the
+destination. The same complete walk and overlap checks still apply. Unknown
+computed jumps remain unresolved. Switch destinations alone do not create
+functions.
 
 ## Direct data accesses
 
 Discovery records reads and writes to concrete, file-backed addresses. This
 includes x86 absolute/RIP-relative accesses and AArch64 literal loads.
-AArch64 also carries known register values within a basic block, as in
-`ADRP; ADD; LDR`. In the **Data references** view, `Read*` and `Write*`
-identify this evidence. Values loaded through pointers are not followed.
-Accesses must fit within one file-backed section.
+On all supported architectures, `Read*` and `Write*` in **Data references**
+indicate a pointer derived from register values set by earlier instructions.
+This covers AArch64 `ADRP; ADD; LDR` and x86 base-plus-index addressing
+when the inputs are known. The full access must fit in one file-backed section.
+
+Values can cross basic blocks on complete walks. At joins, all incoming
+paths must agree on the register range and value. A loop can keep an invariant
+pointer. A changing value is discarded before references are recorded. Calls
+clear register knowledge, unsupported instructions act as barriers and a load
+never supplies a known pointer. The worker falls back to block-local values
+when flow is incomplete or the propagation budget runs out. It tracks at most
+128 values and retains up to 16,384 p-code operations per function.
 
 ## Imports and exports
 
@@ -148,7 +205,7 @@ Discovery can record concrete pointer-width addresses formed by instructions,
 such as x86 `LEA` and AArch64 `ADR` or `ADRP; ADD`. It reports these as
 **Address** references without a read/write width. Targets must be file-backed
 and at or above `0x1000`. Some constants can match an address by coincidence.
-AArch64 rows marked `Address*` used values carried within a basic block.
+Rows marked `Address*` use the same register propagation as reads and writes.
 
 ## References and progress
 
@@ -182,9 +239,10 @@ The ARM64 PE reader follows Microsoft's exception-handling format.
 [Ghidra reference analysis](https://github.com/NationalSecurityAgency/ghidra/blob/9a723ce99952771b8368329503aa589ae233e916/Ghidra/Features/Base/src/main/java/ghidra/program/util/SymbolicPropogator.java) ·
 [ARM64 exception handling](https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling?view=msvc-170)
 
-Cross-block propagation, exceptions, inferred no-return wrappers, and
-complete stripped recovery remain outside the current coverage. The
-Decompiler and Function Graph can report different amounts of recovered flow.
+Stripped cold fragments, cross-frame exception edges, multi-hop no-return inference
+and indirect calls through loaded pointers can still be missed. Decompiler
+and Function Graph coverage can differ. The [correctness corpus](analysis-correctness.md)
+checks specific cases against source, symbols and decoded instruction addresses.
 
 ## Per-function session results
 
@@ -648,9 +706,12 @@ After clearing all assignments, saves use version 7 if the project has ever
 issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.
-When you open an otherwise compatible x86-64 project from before the
-direct-call fix, the app recomputes pseudocode and its instruction links
-on demand. Validated function graphs and discovery results stay available.
+Projects saved before the switch, no-return and symbol updates need new
+graphs, pseudocode and discovery results on all architectures. Inferred
+wrappers and exception paths use optional fields so earlier readers can
+skip them. For projects with those updates but without the x86-64 direct-call
+fix, the app refreshes only x86-64 pseudocode and its instruction links on
+demand. Validated graphs and discovery results stay available.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
 back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
@@ -681,6 +742,7 @@ autosave or Ghidra/IDA project import.
 | Operation | Main limit |
 | --- | --- |
 | Binary / project / annotation JSON | 128 MiB / 224 MiB / 8 MiB |
+| Debugger trace | 4,096 stops / 32 MiB expanded records / 64 MiB on disk |
 | Function inventory | 262,144 entries, with a separate name budget |
 | Single function walk / graph | 2,048 instruction attempts / 128 displayed blocks |
 | Discovery batch | 128 seeds / 16,384 decode attempts |
@@ -694,9 +756,11 @@ autosave or Ghidra/IDA project import.
 
 Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs
 limit resources and leave filesystem and network access available. Use
-trusted Windows inputs. SQLite parses projects in the desktop process on
-both platforms. Use trusted projects even when the embedded binary's hash
-matches. [Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md)
+trusted Windows inputs. SQLite parses projects and debugger traces in the
+desktop process on both platforms. Use trusted files even when a binary
+hash matches. The debugger runs programs with your permissions.
+[Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md) ·
+[Trace files](tracing.md#format-and-limits)
 
 The implementation defines the authoritative bounds and compatibility rules.
 [Worker limits](../src/model.rs) · [Project validation](../src/project.rs) ·

@@ -234,7 +234,9 @@ try {
     Assert-X64Executable $bundledHeadless
     Assert-NoTestHooks $bundledDesktop
     Assert-NoTestHooks $bundledHeadless
-    foreach ($relative in @('README.md', 'LICENSE', 'NOTICE', 'docs/releases.md', 'docs/windows.md', 'docs/linux.md', 'docs/crypto-signatures.md', 'docs/architectures.md', 'docs/headless.md')) {
+    foreach ($relative in @('README.md', 'LICENSE', 'NOTICE', 'docs/releases.md', 'docs/windows.md', 'docs/linux.md',
+                            'docs/crypto-signatures.md', 'docs/architectures.md', 'docs/headless.md',
+                            'docs/analysis.md', 'docs/tracing.md')) {
         Copy-BundleFile (Join-Path $repository $relative) (Join-Path $bundle $relative)
     }
     $images = Join-Path $repository 'docs/images'
@@ -353,6 +355,17 @@ try {
                 }
                 # Vendored verbatim from the official Boost URL above.
                 $fallbackPath = Join-Path $PSScriptRoot 'licenses/BSL-1.0.txt'
+            } elseif ($directoryName -ceq 'iced-x86-1.22.0' -and $codeLicense -ceq 'MIT' -and
+                      $package.source -ceq 'registry+https://github.com/rust-lang/crates.io-index' -and
+                      $package.repository -ceq 'https://github.com/icedland/iced') {
+                # The crate omits its workspace's copyright and license text.
+                # The revision comes from this published crate's .cargo_vcs_info.
+                $fallback = [ordered]@{
+                    license = 'MIT'
+                    source = 'https://github.com/icedland/iced/blob/cae65b1e90451f22c65f580d4acc752c8a486754/LICENSE.txt'
+                    file = 'LICENSE-MIT.txt'
+                }
+                $fallbackPath = Join-Path $PSScriptRoot 'licenses/iced-x86-1.22.0-MIT.txt'
             } else {
                 throw "No license text supplied by $directoryName; unsupported fallback expression: '$($package.license)'"
             }

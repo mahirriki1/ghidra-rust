@@ -86,6 +86,7 @@ pub(super) fn compare(left: &Entry, right: &Entry, sort: SortState) -> Ordering 
 pub(super) enum TypeFilter {
     All,
     Projects,
+    Traces,
     Annotations,
     Pe,
 }
@@ -103,6 +104,9 @@ impl TypeFilter {
             FileDialogKind::OpenAnnotations | FileDialogKind::SaveAnnotations => {
                 &[Self::Annotations, Self::All]
             }
+            FileDialogKind::OpenTrace
+            | FileDialogKind::CompareTrace
+            | FileDialogKind::ExportTrace => &[Self::Traces, Self::All],
         }
     }
 
@@ -110,6 +114,7 @@ impl TypeFilter {
         match self {
             Self::All => "All files",
             Self::Projects => "Projects (*.grproj)",
+            Self::Traces => "Traces (*.grtrace)",
             Self::Annotations => "Annotations (*.json)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
         }
@@ -119,6 +124,7 @@ impl TypeFilter {
         match self {
             Self::All => &[],
             Self::Projects => &["grproj"],
+            Self::Traces => &["grtrace"],
             Self::Annotations => &["json"],
             Self::Pe => &["exe", "dll", "sys"],
         }

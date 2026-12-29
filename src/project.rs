@@ -4,7 +4,7 @@
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
-    BinaryInfo, CodeMapping, CryptoMatch, EdgeKind, FunctionView, MAX_CRYPTO_MATCHES,
+    BinaryInfo, CodeMapping, CryptoMatch, EdgeEvidence, EdgeKind, FunctionView, MAX_CRYPTO_MATCHES,
     MAX_DECOMPILED_BYTES, MAX_GRAPH_BLOCKS, MAX_GRAPH_CALLS, MAX_GRAPH_EDGES,
     MAX_GRAPH_INSTRUCTIONS, MAX_INSTRUCTION_BYTES, MAX_PROJECT_STRINGS, MAX_SECTIONS, MAX_WARNINGS,
     SectionInfo, StringEntry, validate_functions,
@@ -38,8 +38,9 @@ const VERSION: i64 = ASSIGNMENTS_VERSION;
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = 128 * 1024 * 1024;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -655,16 +656,18 @@ impl ProjectData {
         } else {
             crate::signatures::state_digest(&session.signatures)
         };
-        // The previous engine differs only in x86-64 call effects. The
-        // earlier pre-Mach-O exception still excludes projects with applied types.
-        let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT
+        // Only the immediately preceding engine has the same graph, symbol
+        // and discovery rules. Earlier flow versions may reuse image scans only.
+        let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
+        let scans_compatible = graph_compatible
+            || body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
-        let engine_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
         let compatible =
             version >= 4
-                && engine_compatible
+                && graph_compatible
                 && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
                 && body.semantics.locals.iter().all(|v| {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
@@ -698,7 +701,7 @@ impl ProjectData {
             data.mappings.clear();
             data.semantics = Default::default();
         }
-        if !engine_compatible {
+        if !scans_compatible {
             data.strings.clear();
             data.crypto.clear();
             data.strings_truncated = false;
@@ -710,7 +713,7 @@ impl ProjectData {
         if compatible && previous_engine && data.info.architecture == "x86-64" {
             data.clear_decompiled_results();
         }
-        // A different engine or discovery format discards only saved discovery.
+        // Discovery also has its own format version.
         if let Some(discovery) = discovery
             && compatible
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
@@ -945,17 +948,12 @@ fn validate_function(
     Ok(())
 }
 
-/// An embedded project's live guard protects its private extracted image. Also
-/// reject the original pathname and any chosen destination containing the same
-/// binary bytes; this never follows or automatically opens the saved source hint.
-pub(crate) fn protect_binary_destination(
-    destination: &Path,
-    info: &BinaryInfo,
-) -> Result<(), String> {
+/// An embedded project's guard protects the extracted image. Also reserve the
+/// original pathname, without following or opening that saved hint.
+pub(crate) fn protect_original_path(destination: &Path, hint: &Path) -> Result<(), String> {
     #[cfg(windows)]
     crate::windows::validate_local_path(destination)
-        .map_err(|e| format!("Cannot save project: {e}"))?;
-    let hint = Path::new(&info.path);
+        .map_err(|e| format!("Cannot save file: {e}"))?;
     #[cfg(not(windows))]
     let same_hint = hint.is_absolute() && hint == destination;
     #[cfg(windows)]
@@ -965,8 +963,17 @@ pub(crate) fn protect_binary_destination(
             .trim_start_matches(r"\\?\")
             .eq_ignore_ascii_case(destination.to_string_lossy().trim_start_matches(r"\\?\"));
     if same_hint {
-        return Err("Cannot save a project over the original input binary pathname".into());
+        return Err("Cannot save over the original input binary pathname".into());
     }
+    Ok(())
+}
+
+/// Replace-capable saves also check the contents of a chosen destination.
+pub(crate) fn protect_binary_destination(
+    destination: &Path,
+    info: &BinaryInfo,
+) -> Result<(), String> {
+    protect_original_path(destination, Path::new(&info.path))?;
     match fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.is_file() && metadata.len() == info.file_len => {
             let file = session::open_regular_file(destination, MAX_BINARY as u64)?;
@@ -1277,7 +1284,14 @@ pub(crate) fn validate_view(
             }
         }
     }
-    if view.calls.iter().any(|call| call.no_return.is_some()) {
+    if view.calls.iter().any(|call| call.no_return.is_some())
+        || view.edges.iter().any(|edge| {
+            matches!(
+                edge.evidence,
+                Some(EdgeEvidence::ExceptionLandingPad { .. })
+            )
+        })
+    {
         use crate::model::NoReturnEvidence;
         let (pointer_bytes, _) = crate::architecture::properties(&info.architecture)
             .ok_or("Unknown architecture for no-return evidence")?;
@@ -1295,11 +1309,29 @@ pub(crate) fn validate_view(
                     .map(|instruction| (instruction.address, block.address))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        let outgoing = view
-            .edges
-            .iter()
-            .map(|edge| edge.source)
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut outgoing = std::collections::BTreeSet::new();
+        let mut exceptional = std::collections::BTreeSet::new();
+        for edge in &view.edges {
+            if let Some(EdgeEvidence::ExceptionLandingPad { call }) = edge.evidence {
+                if info.format != "ELF"
+                    || info.architecture != "x86-64"
+                    || sites.get(&call) != Some(&1)
+                    || terminals.get(&call) != Some(&edge.source)
+                    || edge.kind != EdgeKind::Branch
+                    || !edge.target.is_some_and(|target| {
+                        target != call
+                            && target > view.address
+                            && blocks.contains(&target)
+                            && instructions.contains(&target)
+                    })
+                    || !exceptional.insert(call)
+                {
+                    return Err("Invalid exception landing pad or owning call".into());
+                }
+            } else {
+                outgoing.insert(edge.source);
+            }
+        }
         for call in &view.calls {
             let Some(evidence) = call.no_return else {
                 continue;
@@ -1319,6 +1351,17 @@ pub(crate) fn validate_view(
                         );
                     }
                 }
+                NoReturnEvidence::InferredWrapper { callee } => {
+                    if info.format != "ELF"
+                        || info.architecture != "x86-64"
+                        || !crate::call_analysis::code_address(info, callee)
+                        || !call.target.is_some_and(|wrapper| {
+                            wrapper != callee && crate::call_analysis::code_address(info, wrapper)
+                        })
+                    {
+                        return Err("Invalid inferred no-return wrapper".into());
+                    }
+                }
                 NoReturnEvidence::ImportSlot { slot } => {
                     if !info
                         .sections
@@ -1335,7 +1378,7 @@ pub(crate) fn validate_view(
         if !blocks.contains(&edge.source) {
             return Err("Graph edge source is not a basic block".into());
         }
-        if edge.evidence.is_some() {
+        if edge.evidence == Some(EdgeEvidence::EngineJumpTable) {
             // Switch evidence describes an engine-established code
             // destination, so preserve the worker's aligned executable-backed
             // rule when validating both live replies and cached projects.
@@ -1397,7 +1440,7 @@ fn sql_error(error: rusqlite::Error) -> String {
     format!("Invalid project database: {error}")
 }
 
-fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
+pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sql_error)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
@@ -1471,7 +1514,7 @@ fn read_blob(db: &Connection, key: &str, maximum: usize) -> Result<Option<Vec<u8
     .map_err(sql_error)
 }
 
-fn immutable_uri(path: &Path) -> Result<String, String> {
+pub(crate) fn immutable_uri(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("Private snapshot path is not UTF-8")?;
     #[cfg(windows)]
     let path = path
@@ -2011,17 +2054,18 @@ mod tests {
             loaded.data.types.assignment_digest(),
             data.types.assignment_digest()
         );
-        let db = Connection::open(&path).unwrap();
-        rewrite_json(&db, "body", |value| {
-            value["engine"] = LEGACY_ENGINE_FINGERPRINT.into()
-        });
-        drop(db);
-        let loaded = ProjectData::load(&path).unwrap();
-        assert!(!loaded.cache_compatible && loaded.data.decompiled.is_none());
-        assert_eq!(
-            loaded.data.types.assignment_digest(),
-            data.types.assignment_digest()
-        );
+        for engine in [FLOW_V1_ENGINE_FINGERPRINT, LEGACY_ENGINE_FINGERPRINT] {
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |value| value["engine"] = engine.into());
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap();
+            assert!(!loaded.cache_compatible && loaded.data.view.is_none());
+            assert!(loaded.data.decompiled.is_none() && loaded.data.function_results.is_empty());
+            assert_eq!(
+                loaded.data.types.assignment_digest(),
+                data.types.assignment_digest()
+            );
+        }
         data.edit_types(|edit| {
             edit.set_local_type(variable.clone(), None)?;
             edit.set_memory_type(0x2000, None)
@@ -2692,6 +2736,7 @@ mod tests {
         // previous release's format, which carries no address evidence.
         for fingerprint in [
             "discovery-v0",
+            "discovery-v1-calls-v1-data-v1-switch-v1-patterns-v2-noreturn-v1-pointers-v1-addresses-v1",
             "discovery-v1-calls-v1-data-v1-switch-v1-patterns-v2-noreturn-v1-pointers-v1",
         ] {
             let mut other = (**data.discovery.as_ref().unwrap()).clone();
@@ -2783,6 +2828,78 @@ mod tests {
             loaded.data.view.unwrap().calls[0].no_return,
             Some(NoReturnEvidence::NamedTarget)
         );
+        // An exception path can leave a throwing call even if normal return
+        // is impossible. It must belong to this exact site and local block.
+        let mut throwing = data.clone();
+        let graph = throwing.view.as_mut().unwrap();
+        graph.blocks.push(crate::model::BasicBlock {
+            address: 0x1005,
+            instructions: vec![crate::model::Instruction {
+                address: 0x1005,
+                bytes: vec![0xc3],
+                mnemonic: "RET".into(),
+                operands: String::new(),
+            }],
+        });
+        let exception = crate::model::Edge {
+            source: 0x1000,
+            target: Some(0x1005),
+            kind: EdgeKind::Branch,
+            evidence: Some(EdgeEvidence::ExceptionLandingPad { call: 0x1000 }),
+        };
+        graph.edges.push(exception.clone());
+        let mut record = serde_json::to_value(&exception).unwrap();
+        assert_eq!(record["exception_call"], 0x1000);
+        assert!(record.get("evidence").is_none());
+        record["evidence"] = serde_json::json!("EngineJumpTable");
+        assert!(serde_json::from_value::<crate::model::Edge>(record).is_err());
+        throwing.save(&path, &protection, true).unwrap();
+        assert_eq!(
+            ProjectData::load(&path).unwrap().data.view.unwrap().edges[0].evidence,
+            exception.evidence
+        );
+        for (format, source, target, kind, pc) in [
+            ("PE", 0x1000, Some(0x1005), EdgeKind::Branch, 0x1000),
+            ("ELF", 0x1005, Some(0x1005), EdgeKind::Branch, 0x1000),
+            ("ELF", 0x1000, None, EdgeKind::Branch, 0x1000),
+            ("ELF", 0x1000, Some(0x1006), EdgeKind::Branch, 0x1000),
+            ("ELF", 0x1000, Some(0x1005), EdgeKind::True, 0x1000),
+            ("ELF", 0x1000, Some(0x1005), EdgeKind::Branch, 0x1001),
+        ] {
+            let mut forged = throwing.clone();
+            forged.info.format = format.into();
+            forged.view.as_mut().unwrap().edges[0] = crate::model::Edge {
+                source,
+                target,
+                kind,
+                evidence: Some(EdgeEvidence::ExceptionLandingPad { call: pc }),
+            };
+            assert!(forged.validate().is_err());
+        }
+        throwing.view.as_mut().unwrap().edges.push(exception);
+        assert!(throwing.validate().is_err());
+        let mut inferred = data.clone();
+        let evidence = NoReturnEvidence::InferredWrapper { callee: 0x100d };
+        inferred.view.as_mut().unwrap().calls[0].no_return = Some(evidence);
+        inferred.save(&path, &protection, true).unwrap();
+        assert_eq!(
+            ProjectData::load(&path).unwrap().data.view.unwrap().calls[0].no_return,
+            Some(evidence)
+        );
+        for (format, wrapper, callee) in [
+            ("PE", Some(0x1008), 0x100d),
+            ("ELF", None, 0x100d),
+            ("ELF", Some(0x1008), 0x1008),
+            ("ELF", Some(0x1008), 0x100e),
+            ("ELF", Some(u64::MAX), 0x100d),
+        ] {
+            let mut forged = inferred.clone();
+            forged.info.format = format.into();
+            let call = &mut forged.view.as_mut().unwrap().calls[0];
+            call.target = wrapper;
+            call.no_return = Some(NoReturnEvidence::InferredWrapper { callee });
+            assert!(forged.validate().is_err());
+        }
         let legacy: CallSite = serde_json::from_str(r#"{"address":4096,"target":4104}"#).unwrap();
         assert_eq!(legacy.no_return, None);
         let mut invalid = data.clone();
@@ -3272,24 +3389,65 @@ mod tests {
     }
 
     #[test]
-    fn cache_exceptions_are_pinned_to_the_reviewed_engine_versions() {
-        // Revisit both exceptions on the next engine change.
-        assert_eq!(
-            ENGINE_FINGERPRINT,
-            "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27"
-        );
+    fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
+        // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
             ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
             PREVIOUS_ENGINE_FINGERPRINT
         );
         assert_eq!(
-            PREVIOUS_ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
+            PREVIOUS_ENGINE_FINGERPRINT
+                .replace("switch-v2-noreturn-v2", "switch-v1-noreturn-v1")
+                .replace("-symbols-v2", ""),
+            FLOW_V1_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            FLOW_V1_ENGINE_FINGERPRINT.replace("-macho-sections-v1", ""),
             LEGACY_ENGINE_FINGERPRINT
         );
+        let directory = tempfile::tempdir().unwrap();
+        for (engine, format, architecture) in [
+            (LEGACY_ENGINE_FINGERPRINT, "ELF", "x86-64"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "ELF", "x86-64"),
+            (LEGACY_ENGINE_FINGERPRINT, "PE", "x86"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "PE", "x86"),
+            (FLOW_V1_ENGINE_FINGERPRINT, "Mach-O", "x86-64"),
+            (LEGACY_ENGINE_FINGERPRINT, "Mach-O", "x86-64"),
+        ] {
+            let (mut data, protection) = sample(directory.path());
+            data.info.format = format.into();
+            data.info.architecture = architecture.into();
+            data.function_results.push(additional_function());
+            data.discovery = Some(Arc::new(discovered(&data)));
+            data.crypto.push(CryptoMatch {
+                address: 0x1000,
+                algorithm: "sample".into(),
+                signature: "cached".into(),
+                length: 4,
+            });
+            let path = directory.path().join("previous.grproj");
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |body| body["engine"] = engine.into());
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap();
+            assert!(!loaded.cache_compatible);
+            assert!(loaded.data.view.is_none());
+            assert!(loaded.data.decompiled.is_none() && loaded.data.mappings.is_empty());
+            assert!(loaded.data.function_results.is_empty() && loaded.data.discovery.is_none());
+            assert_eq!(
+                loaded.data.crypto.is_empty(),
+                engine == LEGACY_ENGINE_FINGERPRINT && format == "Mach-O"
+            );
+            assert_eq!(
+                loaded.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+        }
     }
 
     #[test]
-    fn previous_engines_keep_graphs_and_only_refresh_x64_decompilation() {
+    fn previous_engine_keeps_graphs_and_only_refresh_x64_decompilation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("previous.grproj");
         for (format, architecture) in [
@@ -3302,28 +3460,35 @@ mod tests {
             data.info.format = format.into();
             data.info.architecture = architecture.into();
             data.function_results.push(additional_function());
+            data.semantics.warnings.push("old output".into());
+            data.function_results[0]
+                .semantics
+                .warnings
+                .push("also old".into());
             data.discovery = Some(Arc::new(discovered(&data)));
             data.save(&path, &protection, true).unwrap();
-            for engine in [PREVIOUS_ENGINE_FINGERPRINT, LEGACY_ENGINE_FINGERPRINT] {
-                let db = Connection::open(&path).unwrap();
-                rewrite_json(&db, "body", |body| body["engine"] = engine.into());
-                drop(db);
-                let loaded = ProjectData::load(&path).unwrap();
-                assert!(loaded.cache_compatible);
-                assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
-                assert_eq!(
-                    loaded.data.session.annotations[&0x1000].comment,
-                    "saved note"
-                );
-                assert_eq!(loaded.data.selected_address, Some(0x1000));
-                let other = &loaded.data.function_results[0];
-                assert_eq!(other.view.address, 0x1008);
-                let refresh = architecture == "x86-64";
-                assert_eq!(loaded.data.decompiled.is_none(), refresh);
-                assert_eq!(loaded.data.mappings.is_empty(), refresh);
-                assert_eq!(other.decompiled.is_none(), refresh);
-                assert_eq!(other.mappings.is_empty(), refresh);
-            }
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |body| {
+                body["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
+            });
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap();
+            assert!(loaded.cache_compatible);
+            assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+            assert_eq!(
+                loaded.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+            assert_eq!(loaded.data.selected_address, Some(0x1000));
+            let other = &loaded.data.function_results[0];
+            assert_eq!(other.view.address, 0x1008);
+            let refresh = architecture == "x86-64";
+            assert_eq!(loaded.data.decompiled.is_none(), refresh);
+            assert_eq!(loaded.data.mappings.is_empty(), refresh);
+            assert_eq!(other.decompiled.is_none(), refresh);
+            assert_eq!(other.mappings.is_empty(), refresh);
+            assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
+            assert_eq!(other.semantics.warnings.is_empty(), refresh);
         }
     }
 

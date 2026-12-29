@@ -27,6 +27,7 @@ use crate::model::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolFormat {
     Other,
+    Elf,
     MachO,
     Pe,
 }
@@ -122,9 +123,31 @@ fn demangle_inner(raw: &str, format: SymbolFormat) -> DemangleOutcome {
     if !name.starts_with("_R") && !name.starts_with("_Z") {
         return DemangleOutcome::Plain;
     }
+    // GNU ELF version and stub suffixes are not part of the mangling.
+    // Preserve the decoration in display text, including @ versus @@.
+    let (name, suffix) = if format == SymbolFormat::Elf
+        && let Some(at) = name.find('@')
+    {
+        let (base, suffix) = name.split_at(at);
+        let version = suffix
+            .strip_suffix(PLT_SUFFIX)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(suffix);
+        let version = version.strip_prefix("@@").unwrap_or(&version[1..]);
+        if version.is_empty()
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return DemangleOutcome::Omitted(NameOmission::Invalid);
+        }
+        (base, suffix)
+    } else {
+        (name, "")
+    };
     let mut output = CappedName::new();
     if let Ok(symbol) = rustc_demangle::try_demangle(name) {
-        let result = write!(&mut output, "{symbol:#}");
+        let result = write!(&mut output, "{symbol:#}{suffix}");
         return output.finish(result, DemangleBackend::Rust);
     }
     let options =
@@ -137,6 +160,11 @@ fn demangle_inner(raw: &str, format: SymbolFormat) -> DemangleOutcome {
         .no_return_type()
         .recursion_limit(SYMBOL_DEMANGLE_RECURSION_LIMIT);
     let result = symbol.structured_demangle(&mut output, &options);
+    let result = if suffix.is_empty() {
+        result
+    } else {
+        result.and_then(|()| output.write_str(suffix))
+    };
     output.finish(result, DemangleBackend::Itanium)
 }
 
@@ -624,6 +652,29 @@ mod tests {
         for name in ["_ZN4demo3foo17h0123456789abcdefE", "_RNvC4demo3foo"] {
             assert_eq!(display(name, SymbolFormat::Other), "demo::foo");
         }
+    }
+
+    #[test]
+    fn elf_versions_and_stub_suffixes_stay_visible_after_demangling() {
+        for (raw, expected) in [
+            ("_ZN4demo3fooEi@@API_2.1", "demo::foo@@API_2.1"),
+            ("_ZN4demo3fooEi@plt", "demo::foo@plt"),
+            ("_RNvC4demo3foo@API_1@plt", "demo::foo@API_1@plt"),
+            ("_ZN4demo3foo17h0123456789abcdefE@LIB_2", "demo::foo@LIB_2"),
+        ] {
+            assert_eq!(display(raw, SymbolFormat::Elf), expected);
+        }
+        for suffix in ["@", "@@", "@@@X", "@A@B", "@bad version"] {
+            assert_eq!(
+                demangle(&format!("_RNvC4demo3foo{suffix}"), SymbolFormat::Elf),
+                DemangleOutcome::Omitted(NameOmission::Invalid)
+            );
+        }
+        let long = "x".repeat(MAX_SYMBOL_DISPLAY_BYTES);
+        assert_eq!(
+            demangle(&format!("_ZN4demo3fooEi@{long}"), SymbolFormat::Elf),
+            DemangleOutcome::Omitted(NameOmission::OutputLimit)
+        );
     }
 
     #[test]

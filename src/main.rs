@@ -1,4 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#[cfg(all(
+    feature = "desktop-profile",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod desktop_profile;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -81,6 +87,12 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
+    #[cfg(all(
+        feature = "desktop-profile",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    let _profile = desktop_profile::subscribe();
     let size = egui::vec2(1440.0, 920.0);
     let minimum = egui::vec2(1000.0, 640.0);
     let placement = ghidra_rust::window_chrome::initial_placement(size, minimum);

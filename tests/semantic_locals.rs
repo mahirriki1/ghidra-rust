@@ -99,37 +99,58 @@ fn local_storage_identity_renames_all_and_only_its_tokens_across_reanalysis() {
         .expect("Recovered local with declaration and uses");
     let rename = LocalRename {
         identity: local.identity.clone(),
-        name: "verified_local_value".into(),
+        // Keep the width fixed: a longer name can legitimately reflow a
+        // for-loop header, obscuring this byte-for-byte token comparison.
+        name: "v".repeat(local.name.len()),
     };
     let (renamed, second) = decompile(&mut program, branch, vec![rename.clone()]);
     assert!(second.warnings.is_empty(), "{:?}", second.warnings);
-    // A long identifier may wrap the for-loop header. Check both the
-    // semantic spans and the entire output, allowing the printer to reflow.
-    let mut expected = original.clone();
-    let mut expected_uses = 0;
-    for token in first
-        .tokens
-        .iter()
-        .rev()
-        .filter(|t| matches!(t.kind, TokenKind::Local { local: Some(i) } if i == index))
-    {
-        expected.replace_range(token.start..token.end, &rename.name);
-        expected_uses += 1;
-    }
-    let mut observed_uses = 0;
-    for token in &second.tokens {
-        if let TokenKind::Local { local: Some(i) } = token.kind
-            && second.locals[i].identity == rename.identity
+    // Compare the entire printed output after replacing precisely the captured
+    // variable spans. No identifier matching or edits to strings/comments.
+    let expected = |name: &str| {
+        let mut output = original.clone();
+        for token in first
+            .tokens
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.kind, TokenKind::Local { local: Some(i) } if i == index))
         {
-            assert_eq!(&renamed[token.start..token.end], rename.name);
-            observed_uses += 1;
+            output.replace_range(token.start..token.end, name);
         }
-    }
-    assert_eq!(observed_uses, expected_uses);
-    assert_eq!(
-        renamed.split_ascii_whitespace().collect::<Vec<_>>(),
-        expected.split_ascii_whitespace().collect::<Vec<_>>()
+        output
+    };
+    assert_eq!(renamed, expected(&rename.name));
+    // Exercise reflow too. Every token other than those of this identity
+    // must survive a long rename, even if a space becomes a line break.
+    let long = LocalRename {
+        name: "verified_local_value".into(),
+        ..rename.clone()
+    };
+    let (wrapped, after) = decompile(&mut program, branch, vec![long.clone()]);
+    assert!(after.warnings.is_empty(), "{:?}", after.warnings);
+    assert!(
+        wrapped
+            .split_whitespace()
+            .eq(expected(&long.name).split_whitespace()),
+        "long rename changed tokens: {wrapped}"
     );
+    assert_eq!(after.tokens.len(), first.tokens.len());
+    // Reflow must also preserve the original storage identity at every use.
+    let uses = |text: &str, info: &SemanticInfo, name: &str| {
+        let mut count = 0;
+        for token in &info.tokens {
+            if let TokenKind::Local { local: Some(i) } = token.kind
+                && info.locals[i].identity == rename.identity
+            {
+                assert_eq!(&text[token.start..token.end], name);
+                count += 1;
+            }
+        }
+        count
+    };
+    let expected_uses = uses(&original, &first, &local.name);
+    assert_eq!(uses(&renamed, &second, &rename.name), expected_uses);
+    assert_eq!(uses(&wrapped, &after, &long.name), expected_uses);
     decompile(&mut program, main, vec![]);
     assert_eq!(
         decompile(&mut program, branch, vec![rename.clone()]).0,

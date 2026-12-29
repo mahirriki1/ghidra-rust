@@ -117,6 +117,8 @@ pub(super) fn run(
     }
     let mut cursor = None;
     let mut inspector = inspect::Inspector::default();
+    let mut recorder = Recorder::default();
+    let mut signal_stop = false;
     gdb.stop = Some(stop);
     loop {
         if let Some(stop) = gdb.stop.take() {
@@ -130,6 +132,7 @@ pub(super) fn run(
                 && let Some(id) = field(&stop, "bkptno").and_then(|v| v.parse::<u32>().ok())
                 && inspector.log_hit(id, regs.rip)
             {
+                recorder.interrupt();
                 let pc = regs.rip;
                 shared.output(format!("Logpoint #{id} · RIP {pc:#x}\n").as_bytes());
                 if !shared.state.lock().unwrap().pending {
@@ -152,12 +155,17 @@ pub(super) fn run(
                 let restart = gdb.pid.and_then(|pid| inspector.plan(pid));
                 *shared.restart.lock().unwrap() = restart;
             }
-            shared.publish(
-                Status::Paused(regs),
-                gdb.pid,
-                message,
-                Some(inspector.view()),
+            let view = inspector.view();
+            signal_stop = field(&stop, "reason") == Some("signal-received");
+            recorder.stopped(
+                &mut gdb,
+                &shared,
+                regs,
+                &view,
+                &message,
+                field(&stop, "reason") == Some("end-stepping-range"),
             );
+            shared.publish(Status::Paused(regs), gdb.pid, message, Some(view));
         }
         let (rev, cmd) = match rx.try_recv() {
             Ok(request) => request,
@@ -173,7 +181,12 @@ pub(super) fn run(
         if !matches!(cmd, Command::Inspect(_)) {
             inspector.cancel_preview();
         }
+        recorder.command(&cmd);
         let command = match cmd {
+            Command::StartRecording(_) | Command::StopRecording => {
+                recorder.control(&mut gdb, &shared, cmd);
+                continue;
+            }
             Command::Inspect(action) => {
                 let snapshot = shared.state.lock().unwrap().clone();
                 let Status::Paused(regs) = snapshot.status else {
@@ -231,7 +244,14 @@ pub(super) fn run(
                 }
                 "-exec-continue"
             }
-            Command::Step => "-exec-step-instruction",
+            Command::Step => {
+                // Delivery of a pending signal can transfer control to a
+                // handler before the instruction at the recorded RIP runs.
+                if signal_stop {
+                    recorder.interrupt();
+                }
+                "-exec-step-instruction"
+            }
             Command::Next => "-exec-next-instruction",
             Command::Finish => "-exec-finish",
             Command::Resume => "-exec-continue",
@@ -255,6 +275,7 @@ pub(super) fn run(
             }
             Ok(_) => shared.publish(Status::Running, gdb.pid, "Running".into(), None),
             Err(e) if gdb.stop.is_none() && cmd != Command::Pause => {
+                recorder.interrupt();
                 if let Some(id) = cursor.take() {
                     gdb.send(&format!("-break-delete {id}"))?;
                 }
@@ -267,7 +288,7 @@ pub(super) fn run(
                 );
             }
             Err(e) if gdb.stop.is_none() => return Err(e),
-            Err(_) => {}
+            Err(_) => recorder.interrupt(),
         }
     }
 }

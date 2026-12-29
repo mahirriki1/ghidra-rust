@@ -3,6 +3,9 @@ use crate::analysis::LoadedProgram;
 use crate::model::{Request, Response, WorkerRequest, WorkerResponse};
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+#[cfg(worker_sla)]
+mod languages;
+
 /// The worker's role, chosen by its host on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
@@ -136,6 +139,8 @@ fn protocol<R: Read>(
     role: Role,
     bound_inputs: bool,
 ) -> Result<(), String> {
+    #[cfg(worker_sla)]
+    let languages = std::cell::OnceCell::new();
     let mut loaded: Option<LoadedProgram> = None;
     let mut peer = PeerState::default();
     let mut last_id = 0;
@@ -230,6 +235,10 @@ fn protocol<R: Read>(
                 Request::Open { path, debug } => {
                     // An unsuccessful replacement must never leave a previous image active.
                     loaded = None;
+                    #[cfg(worker_sla)]
+                    if bound_inputs && enforce_limits {
+                        languages.get_or_init(languages::install);
+                    }
                     let mut program = LoadedProgram::open_with_companion_policy(
                         &path,
                         &debug,

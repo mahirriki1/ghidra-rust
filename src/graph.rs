@@ -148,7 +148,7 @@ struct RoutedEdge {
     points: Vec<Pos2>,
     /// Route and label extent, so off-screen edges are rejected cheaply.
     bounds: Rect,
-    kind: EdgeKind,
+    color: Color32,
     label: String,
     label_position: Pos2,
     unresolved: bool,
@@ -177,9 +177,12 @@ enum Reveal {
     Entry,
 }
 
+pub(crate) type BlockCounts = Arc<BTreeMap<(u64, u64), u64>>;
+
 pub struct GraphCanvas {
     live_pc: Option<u64>,
-    stop_counts: Arc<BTreeMap<(u64, u64), u32>>,
+    stop_counts: Option<BlockCounts>,
+    recorded: bool,
     function: u64,
     /// Geometry without comment rows, reused while the function has none.
     base: Arc<GraphGeometry>,
@@ -237,15 +240,20 @@ impl GraphCanvas {
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-    pub(crate) fn set_debug_stops(
-        &mut self,
-        pc: Option<(u64, u64)>,
-        counts: Arc<BTreeMap<(u64, u64), u32>>,
-    ) {
+    pub(crate) fn set_debug_stops(&mut self, pc: Option<(u64, u64)>, counts: BlockCounts) {
         self.live_pc = pc
             .filter(|(owner, _)| *owner == self.function)
             .map(|(_, pc)| pc);
+        self.stop_counts = Some(counts);
+        self.recorded = false;
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    pub(crate) fn set_recorded_stops(&mut self, counts: Option<BlockCounts>) {
+        // Never mark a historical instruction as the live execution point.
+        self.live_pc = None;
         self.stop_counts = counts;
+        self.recorded = true;
     }
 
     pub fn new(view: &FunctionView) -> Self {
@@ -257,7 +265,8 @@ impl GraphCanvas {
         Self {
             function: view.address,
             live_pc: None,
-            stop_counts: Default::default(),
+            stop_counts: None,
+            recorded: false,
             layout: geometry.clone(),
             base: geometry,
             zoom: 1.0,
@@ -394,18 +403,19 @@ impl GraphCanvas {
                     .frame_when_inactive(false),
             )
             .ui(ui, |ui| {
-                for (kind, label) in [
-                    (EdgeKind::True, "T: true"),
-                    (EdgeKind::False, "F: false"),
-                    (EdgeKind::Branch, "B: branch"),
-                    (EdgeKind::Branch, "S: recovered switch"),
-                    (EdgeKind::Unknown, "?: unresolved"),
+                for (color, label) in [
+                    (theme::EDGE_TRUE, "T: true"),
+                    (theme::ERROR, "F: false"),
+                    (theme::BLUE, "B: branch"),
+                    (theme::BLUE, "S: recovered switch"),
+                    (theme::ACCENT, "E: exception landing pad"),
+                    (theme::WARNING, "?: unresolved"),
                 ] {
-                    ui.colored_label(edge_color(kind), label);
+                    ui.colored_label(color, label);
                 }
             })
             .0
-            .on_hover_text("T true · F false · B branch\nS recovered switch · ? unresolved");
+            .on_hover_text("T true · F false · B branch\nS recovered switch · E exception landing pad · ? unresolved");
             let warnings = graph_notes(view).collect::<Vec<_>>();
             if !warnings.is_empty() {
                 theme::warning_menu(ui, warnings.len(), |ui| {
@@ -521,7 +531,7 @@ impl GraphCanvas {
                 continue;
             }
             let points: Vec<_> = edge.points.iter().copied().map(screen).collect();
-            let stroke = Stroke::new(1.5, edge_color(edge.kind));
+            let stroke = Stroke::new(1.5, edge.color);
             for pair in points.windows(2) {
                 // Clip before making dashes: a long off-screen edge must not
                 // allocate thousands of invisible paint shapes when zoomed in.
@@ -638,12 +648,20 @@ impl GraphCanvas {
                 );
             }
             if zoom >= HEADER_TEXT_ZOOM
-                && let Some(count) = self.stop_counts.get(&(view.address, node.address))
+                && let Some(counts) = &self.stop_counts
+                && let Some(count) = counts.get(&(view.address, node.address))
             {
+                let unit = if self.recorded {
+                    "recorded"
+                } else if *count == 1 {
+                    "stop"
+                } else {
+                    "stops"
+                };
                 node_painter.text(
                     header.right_center() - vec2(8. * zoom, 0.),
                     Align2::RIGHT_CENTER,
-                    format!("{count} stop{}", if *count == 1 { "" } else { "s" }),
+                    format!("{count} {unit}"),
                     FontId::monospace(12. * zoom),
                     theme::ACCENT,
                 );
@@ -1235,19 +1253,22 @@ impl GraphGeometry {
             let Some(source) = positions.get(&edge.source) else {
                 continue;
             };
-            let (label, color_kind) = match edge.kind {
-                EdgeKind::True => ("T", EdgeKind::True),
-                EdgeKind::False => ("F", EdgeKind::False),
+            let (label, color, offset) = match edge.kind {
+                EdgeKind::True => ("T", theme::EDGE_TRUE, -24.0),
+                EdgeKind::False => ("F", theme::ERROR, 24.0),
                 EdgeKind::Branch if edge.evidence == Some(EdgeEvidence::EngineJumpTable) => {
-                    ("S", EdgeKind::Branch)
+                    ("S", theme::BLUE, 0.0)
                 }
-                EdgeKind::Branch => ("B", EdgeKind::Branch),
-                EdgeKind::Unknown => ("?", EdgeKind::Unknown),
-            };
-            let offset = match edge.kind {
-                EdgeKind::True => -24.0,
-                EdgeKind::False => 24.0,
-                _ => 0.0,
+                EdgeKind::Branch
+                    if matches!(
+                        edge.evidence,
+                        Some(EdgeEvidence::ExceptionLandingPad { .. })
+                    ) =>
+                {
+                    ("E", theme::ACCENT, 24.0)
+                }
+                EdgeKind::Branch => ("B", theme::BLUE, 0.0),
+                EdgeKind::Unknown => ("?", theme::WARNING, 0.0),
             };
             let start = source.center_bottom() + vec2(offset, 0.0);
             let (points, label, unresolved) =
@@ -1341,11 +1362,7 @@ impl GraphGeometry {
             edges.push(RoutedEdge {
                 points,
                 bounds: edge_bounds,
-                kind: if unresolved {
-                    EdgeKind::Unknown
-                } else {
-                    color_kind
-                },
+                color: if unresolved { theme::WARNING } else { color },
                 label,
                 label_position,
                 unresolved,
@@ -1445,15 +1462,6 @@ fn graph_notes(view: &FunctionView) -> impl Iterator<Item = &str> {
             (instructions > MAX_GRAPH_INSTRUCTIONS)
                 .then_some("Graph preview limited to 2048 instructions"),
         )
-}
-
-fn edge_color(kind: EdgeKind) -> Color32 {
-    match kind {
-        EdgeKind::True => theme::EDGE_TRUE,
-        EdgeKind::False => theme::ERROR,
-        EdgeKind::Branch => theme::BLUE,
-        EdgeKind::Unknown => theme::WARNING,
-    }
 }
 
 fn dashed_line(painter: &egui::Painter, start: Pos2, end: Pos2, stroke: Stroke) {
@@ -1568,6 +1576,7 @@ mod tests {
             "F: false",
             "B: branch",
             "S: recovered switch",
+            "E: exception landing pad",
             "?: unresolved",
         ] {
             assert!(texts.contains(&label.into()), "{label}");

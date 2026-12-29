@@ -119,9 +119,7 @@ fn legacy_macho_projects_migrate_exact_stub_additions_and_keep_annotations() {
             )
             .unwrap();
         let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        body["engine"] = ghidra_rust::project::ENGINE_FINGERPRINT
-            .replace("-macho-sections-v1-preserved-rax-v1", "")
-            .into();
+        body["engine"] = common::LEGACY_MACHO_ENGINE.into();
         db.execute(
             "UPDATE project_data SET value=?1 WHERE key='body'",
             [serde_json::to_vec(&body).unwrap()],

@@ -12,6 +12,8 @@ fn names(path: &Path) -> BTreeMap<String, String> {
     let object = object::File::parse(bytes.as_slice()).unwrap();
     let format = if object.format() == object::BinaryFormat::MachO {
         SymbolFormat::MachO
+    } else if object.format() == object::BinaryFormat::Elf {
+        SymbolFormat::Elf
     } else if object.format() == object::BinaryFormat::Coff
         || object.format() == object::BinaryFormat::Pe
     {
@@ -34,6 +36,16 @@ fn names(path: &Path) -> BTreeMap<String, String> {
             match demangle(raw, format) {
                 DemangleOutcome::Display(name) => {
                     assert_eq!(raw, before);
+                    if format == SymbolFormat::Elf {
+                        // Verify both native compilers' manglings with linker
+                        // decoration, including Unicode and overloads.
+                        let decorated = format!("{raw}@@FIXTURE_1.0");
+                        let DemangleOutcome::Display(display) = demangle(&decorated, format) else {
+                            panic!("lost ELF symbol {decorated}");
+                        };
+                        assert_eq!(display.text, format!("{}@@FIXTURE_1.0", name.text));
+                        assert_eq!(display.backend, name.backend);
+                    }
                     Some((before, name.text))
                 }
                 _ => None,

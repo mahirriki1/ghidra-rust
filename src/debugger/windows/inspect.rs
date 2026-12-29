@@ -516,6 +516,7 @@ impl Debugger {
         shared: &Shared,
         message: String,
         error: Option<io::Error>,
+        recording: Option<(&mut Recorder, bool)>,
     ) -> Result<()> {
         let tid = self.selected;
         let context = self.context(tid)?;
@@ -600,16 +601,15 @@ impl Debugger {
         self.tools = tools;
         let view = Arc::new(view);
         self.last = Some(view.clone());
-        shared.publish(
-            Status::Paused(X64Registers {
-                rip: c.Rip,
-                rsp: c.Rsp,
-                rax: c.Rax,
-            }),
-            Some(self.pid),
-            message,
-            Some(view),
-        );
+        let regs = X64Registers {
+            rip: c.Rip,
+            rsp: c.Rsp,
+            rax: c.Rax,
+        };
+        if let Some((recorder, step)) = recording {
+            recorder.stopped(self, shared, regs, &view, &message, step);
+        }
+        shared.publish(Status::Paused(regs), Some(self.pid), message, Some(view));
         Ok(())
     }
 }
@@ -665,6 +665,35 @@ impl Debugger {
         (rows, true)
     }
 }
+impl capture::Source for Debugger {
+    fn trace_binary(&self) -> std::result::Result<crate::session::BinaryProtection, String> {
+        let main = self
+            .modules
+            .get(&self.main)
+            .ok_or("Main module unavailable")?;
+        let stamp = main.stamp.ok_or("Main module identity unavailable")?;
+        let path = std::path::Path::new(&main.name);
+        if !path.is_absolute() {
+            return Err("Main module path unavailable".into());
+        }
+        // Require a local file with the original CREATE_PROCESS_DEBUG_EVENT
+        // identity, size and timestamp. Never open a path from the listing.
+        let binary = crate::session::BinaryProtection::open(path)?;
+        if ImageStamp::read(binary.retained_file()).map_err(|e| e.to_string())? != stamp {
+            return Err("Main module changed since launch".into());
+        }
+        Ok(binary)
+    }
+
+    fn trace_identity(&self) -> Option<(u32, FileIdentity)> {
+        Some((self.pid, self.modules.get(&self.main)?.stamp?.identity))
+    }
+
+    fn trace_instruction(&mut self, rip: u64) -> Option<Instruction> {
+        self.listing(rip).into_iter().next()
+    }
+}
+
 impl Access for Debugger {
     fn read_register(&mut self, name: &str) -> Result<u64> {
         register(&self.context(self.selected)?.0, name)

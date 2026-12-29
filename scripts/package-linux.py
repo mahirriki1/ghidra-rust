@@ -119,6 +119,14 @@ def collect_notices(metadata, application, bundle):
                 license_id, source, original = "Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0.txt", ROOT / "LICENSE"
             elif plain and "BSL-1.0" in choices:
                 license_id, source, original = "BSL-1.0", "https://www.boost.org/LICENSE_1_0.txt", ROOT / "scripts/licenses/BSL-1.0.txt"
+            elif (name == "iced-x86-1.22.0" and code_license == "MIT"
+                  and entry["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                  and entry["repository"] == "https://github.com/icedland/iced"):
+                # The crate omits the workspace license. Keep this copyright
+                # notice specific to the published version's .cargo_vcs_info.
+                license_id = "MIT"
+                source = "https://github.com/icedland/iced/blob/cae65b1e90451f22c65f580d4acc752c8a486754/LICENSE.txt"
+                original = ROOT / "scripts/licenses/iced-x86-1.22.0-MIT.txt"
             else:
                 raise ValueError(f"No code license text in {name}; unsupported fallback: {package.get('license')!r}")
             filename = f"LICENSE-{license_id}.txt"
@@ -343,7 +351,9 @@ def main():
         for staged in (bundled_binary, bundled_headless):
             assert_refuses_test_hooks(staged)
         write_json(bundle / "HEADLESS-BUILD-INFO.json", build_info(bundled_headless, compiler, headless=True))
-        for relative in ("README.md", "LICENSE", "NOTICE", "docs/releases.md", "docs/crypto-signatures.md", "docs/architectures.md", "docs/headless.md"):
+        for relative in ("README.md", "LICENSE", "NOTICE", "docs/releases.md",
+                         "docs/crypto-signatures.md", "docs/architectures.md", "docs/headless.md",
+                         "docs/analysis.md", "docs/tracing.md"):
             copy_file(package_file(ROOT, relative), bundle / relative)
         for relative in ("docs/linux.md", "docs/windows.md"):
             if (ROOT / relative).exists():

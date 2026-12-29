@@ -134,7 +134,7 @@ pub const MAX_FUNCTION_ADMISSIONS: usize = MAX_DATA_REFERENCES;
 /// Independent cursor/rebuild limits, shared by all pointer recovery phases.
 pub const MAX_POINTER_STEPS: usize = MAX_PATTERN_CURSOR_STEPS;
 
-/// Compact p-code operations retained per function for block-local propagation.
+/// Compact p-code operations retained per function for register propagation.
 pub const MAX_DATA_RETAINED_OPERATIONS: usize = 16_384;
 /// Register/unique byte ranges with known constant values at any point.
 pub const MAX_DATA_TRACKED_VALUES: usize = 128;
@@ -154,7 +154,7 @@ pub enum DataProvenance {
     #[default]
     InstructionLocal,
     /// The pointer depends on register constants established by earlier
-    /// instructions of the same basic block (AArch64 only).
+    /// instructions, including values agreed on by incoming paths.
     Propagated,
 }
 
@@ -821,26 +821,124 @@ pub enum EdgeKind {
 pub enum EdgeEvidence {
     /// A destination of a switch table recovered by engine flow analysis.
     EngineJumpTable,
+    /// A local handler reached on unwinding the indicated call.
+    ExceptionLandingPad { call: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(into = "EdgeRecord", try_from = "EdgeRecord")]
 pub struct Edge {
     pub source: u64,
     pub target: Option<u64>,
     pub kind: EdgeKind,
     /// Absent in projects saved before switch recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EdgeEvidence>,
 }
 
+// Like CallRecord, preserve the original discriminants on disk. An older
+// reader can ignore the additional field before dropping incompatible flow.
+#[derive(Serialize, Deserialize)]
+struct EdgeRecord {
+    source: u64,
+    target: Option<u64>,
+    kind: EdgeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<EdgeEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exception_call: Option<u64>,
+}
+
+impl From<Edge> for EdgeRecord {
+    fn from(edge: Edge) -> Self {
+        let (evidence, exception_call) = match edge.evidence {
+            Some(EdgeEvidence::ExceptionLandingPad { call }) => (None, Some(call)),
+            evidence => (evidence, None),
+        };
+        Self {
+            source: edge.source,
+            target: edge.target,
+            kind: edge.kind,
+            evidence,
+            exception_call,
+        }
+    }
+}
+
+impl TryFrom<EdgeRecord> for Edge {
+    type Error = &'static str;
+
+    fn try_from(record: EdgeRecord) -> Result<Self, Self::Error> {
+        let evidence = match (record.evidence, record.exception_call) {
+            (None, Some(call)) => Some(EdgeEvidence::ExceptionLandingPad { call }),
+            (Some(EdgeEvidence::ExceptionLandingPad { .. }), _) | (Some(_), Some(_)) => {
+                return Err("Invalid or conflicting edge evidence");
+            }
+            (evidence, None) => evidence,
+        };
+        Ok(Self {
+            source: record.source,
+            target: record.target,
+            kind: record.kind,
+            evidence,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(into = "CallRecord", try_from = "CallRecord")]
 pub struct CallSite {
     pub address: u64,
     pub target: Option<u64>,
-    /// Why the call never returns; its block then has no successor. Absent
-    /// in projects saved before no-return analysis.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Why this call has no normal return. A local exception landing pad
+    /// can still be reachable. Absent in projects predating this analysis.
     pub no_return: Option<NoReturnEvidence>,
+}
+
+// Old project readers deserialize calls before comparing cache fingerprints.
+// Keep their tagged enum unchanged and add a separate, ignorable field for
+// wrapper evidence. They can then discard stale graphs and retain annotations.
+#[derive(Serialize, Deserialize)]
+struct CallRecord {
+    address: u64,
+    target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_return: Option<NoReturnEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_return_via: Option<u64>,
+}
+
+impl From<CallSite> for CallRecord {
+    fn from(call: CallSite) -> Self {
+        let (no_return, no_return_via) = match call.no_return {
+            Some(NoReturnEvidence::InferredWrapper { callee }) => (None, Some(callee)),
+            evidence => (evidence, None),
+        };
+        Self {
+            address: call.address,
+            target: call.target,
+            no_return,
+            no_return_via,
+        }
+    }
+}
+
+impl TryFrom<CallRecord> for CallSite {
+    type Error = &'static str;
+
+    fn try_from(record: CallRecord) -> Result<Self, Self::Error> {
+        let no_return = match (record.no_return, record.no_return_via) {
+            (None, Some(callee)) => Some(NoReturnEvidence::InferredWrapper { callee }),
+            (Some(NoReturnEvidence::InferredWrapper { .. }), _) | (Some(_), Some(_)) => {
+                return Err("Invalid or conflicting no-return evidence");
+            }
+            (evidence, None) => evidence,
+        };
+        Ok(Self {
+            address: record.address,
+            target: record.target,
+            no_return,
+        })
+    }
 }
 
 /// The identity that establishes a call never returns.
@@ -849,8 +947,10 @@ pub struct CallSite {
 pub enum NoReturnEvidence {
     /// The target is a named no-return function or import stub.
     NamedTarget,
-    /// The call reads, directly or through an exact thunk, the import address
-    /// table slot of a named no-return import (or a verified ELF startup slot).
+    /// Single-path x86-64 ELF wrapper ending in a named terminal import.
+    InferredWrapper { callee: u64 },
+    /// The call reaches a verified PE or ELF no-return slot directly,
+    /// through an exact thunk or via a single-path x86-64 ELF wrapper.
     ImportSlot { slot: u64 },
 }
 
@@ -860,6 +960,11 @@ impl NoReturnEvidence {
             Self::NamedTarget => {
                 "Does not return: original function/import identity matches the no-return list"
                     .into()
+            }
+            Self::InferredWrapper { callee } => {
+                format!(
+                    "Inferred no return from a straight-line wrapper ending at import {callee:#x}"
+                )
             }
             Self::ImportSlot { slot } => {
                 format!("Does not return: named import through slot {slot:#x}")
@@ -1264,6 +1369,22 @@ pub struct WorkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapper_evidence_is_additive_for_previous_call_readers() {
+        let record = CallSite {
+            address: 0x1000,
+            target: Some(0x1100),
+            no_return: Some(NoReturnEvidence::InferredWrapper { callee: 0x1200 }),
+        };
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["no_return_via"], 0x1200);
+        assert!(json.get("no_return").is_none());
+        let decoded: CallSite = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(decoded.no_return, record.no_return);
+        json["no_return"] = serde_json::json!({"kind": "named_target"});
+        assert!(serde_json::from_value::<CallSite>(json).is_err());
+    }
 
     #[test]
     fn escaped_length_matches_serde_json() {

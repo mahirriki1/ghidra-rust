@@ -2,6 +2,12 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     windows_icon_resource();
+    println!("cargo:rustc-check-cfg=cfg(worker_sla)");
+    #[cfg(target_os = "linux")]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        prepare_worker_languages();
+        println!("cargo:rustc-cfg=worker_sla");
+    }
     println!("cargo:rerun-if-env-changed=GHIDRA_RUST_EMBEDDED_NOTICES");
     println!("cargo:rerun-if-changed=LICENSE");
     println!("cargo:rerun-if-changed=NOTICE");
@@ -115,4 +121,38 @@ fn push_resource(res: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8
     res.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     res.extend_from_slice(data);
     res.resize(res.len().next_multiple_of(4), 0);
+}
+
+// The engine accepts both XZ and zlib inside an SLA. Move XZ decoding out
+// of cold worker startup without shipping a separate language directory.
+#[cfg(target_os = "linux")]
+fn prepare_worker_languages() {
+    use ghidra_decompiler::{embedded_languages::EMBEDDED_FILES, slaformat};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut table = String::from("&[\n");
+    for file in EMBEDDED_FILES {
+        assert_eq!(
+            std::path::Path::new(file.path).file_name().unwrap(),
+            file.path
+        );
+        if !file.path.ends_with(".sla") || file.path == "AARCH64BE.sla" {
+            continue;
+        }
+        let raw = slaformat::decompress_sla(file.data).unwrap().unwrap();
+        let mut data = Vec::new();
+        slaformat::write_sla_header(&mut data);
+        data.extend(miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+        assert!(
+            slaformat::decompress_sla(&data).unwrap().as_deref() == Some(raw.as_slice()),
+            "repacked language differs: {}",
+            file.path
+        );
+        fs::write(out.join(file.path), data).unwrap();
+        table.push_str(&format!(
+            "({0:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", {0:?})) as &[u8]),\n",
+            file.path
+        ));
+    }
+    table.push(']');
+    fs::write(out.join("worker_sla.rs"), table).unwrap();
 }

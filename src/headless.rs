@@ -1814,7 +1814,7 @@ fn exchange(
 
 /// [`exchange`] bounded by an absolute deadline (never later than the
 /// worker timeout after sending).
-fn exchange_until(
+pub(crate) fn exchange_until(
     worker: &mut WorkerClient,
     request: Request,
     deadline: Instant,

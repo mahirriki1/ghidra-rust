@@ -35,7 +35,7 @@ use crate::session::{Annotation, BinaryProtection, Session};
 use crate::signature_ui::{DraftParameter, SignatureAction, SignatureEditor};
 use crate::signatures::{self, FunctionSignature};
 use crate::table_sort::{SortKey, TableSort, tsv_row};
-use crate::theme;
+use crate::theme::{self, icons::Icon};
 use crate::xrefs::{
     AccessFilter, CallDirection, CallRow, DataRow, TargetKind, TargetSet, XrefTarget,
 };
@@ -104,6 +104,8 @@ const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 mod context_menu;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+mod debug_trace;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
 mod listing_cursor;
@@ -513,6 +515,27 @@ struct Pending {
     result: Option<ResultBinding>,
 }
 
+impl Pending {
+    fn new(
+        id: u64,
+        request: Request,
+        started: Instant,
+        origin: RequestOrigin,
+        result: Option<ResultBinding>,
+    ) -> Self {
+        Self {
+            id,
+            request,
+            started,
+            selection: origin.selection,
+            revision: origin.revision,
+            byte_origin: origin.byte_origin,
+            bytes: origin.bytes,
+            result,
+        }
+    }
+}
+
 /// Whether a user request arriving while `pending` runs queues behind it
 /// instead of restarting the worker: bounded background work, including the
 /// Program listing's bodies and byte pages.
@@ -827,10 +850,14 @@ enum Intent {
 }
 
 enum FileEvent {
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    Trace {
+        binding: crate::debugger::live_panel::timeline::Binding,
+        result: Result<Option<crate::debugger::live_panel::timeline::FileResult>, String>,
+    },
     WorkerStarted {
         epoch: u64,
-        options: crate::debug_info::DebugOptions,
-        result: Result<Box<WorkerClient>, String>,
+        result: Result<Box<(WorkerClient, Pending)>, String>,
     },
     DebugChosen {
         generation: u64,
@@ -1053,6 +1080,9 @@ pub struct DesktopApp {
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
+    sidebar_hidden: bool,
+    recent_only: bool,
+    recent_functions: Vec<u64>,
     function_filter: String,
     function_dock: FunctionDock,
     /// Flat Imports and Exports filters, indexed by `linkage_ui::Table`.
@@ -1251,6 +1281,9 @@ impl DesktopApp {
             data_location: None,
             code_selection: None,
             history_index: 0,
+            sidebar_hidden: false,
+            recent_only: false,
+            recent_functions: Vec::new(),
             function_filter: String::new(),
             function_dock: FunctionDock::Functions,
             linkage_filters: [String::new(), String::new()],
@@ -1503,6 +1536,8 @@ impl DesktopApp {
         self.name_edit.clear();
         self.comment_edit.clear();
         self.history.clear();
+        self.recent_only = false;
+        self.recent_functions.clear();
         self.data_location = None;
         self.code_selection = None;
         self.comment_owners.clear();
@@ -1734,6 +1769,7 @@ impl DesktopApp {
             skip,
         };
         let ctx = context.clone();
+        let origin = self.request_origin();
         let source = if preserve {
             self.project_binary.clone()
         } else {
@@ -1753,18 +1789,23 @@ impl DesktopApp {
                         enabled,
                     )
                 })
-                .map(Box::new);
-            let result = result.map(|mut client| {
-                if let Some(source) = source {
-                    client.retain_source(Arc::new(source));
-                }
-                client
-            });
-            FileEvent::WorkerStarted {
-                epoch,
-                options,
-                result,
-            }
+                .and_then(|mut client| {
+                    if let Some(source) = source {
+                        client.retain_source(Arc::new(source));
+                    }
+                    // Start loading while the GUI paints its first frame. A
+                    // cancelled job drops both the worker and its private
+                    // response queue. The deadline starts at dispatch.
+                    let request = Request::Open {
+                        path: path.to_string_lossy().into_owned(),
+                        debug: options,
+                    };
+                    let started = Instant::now();
+                    let id = client.send(request.clone())?;
+                    let pending = Pending::new(id, request, started, origin, None);
+                    Ok(Box::new((client, pending)))
+                });
+            FileEvent::WorkerStarted { epoch, result }
         });
     }
 
@@ -1962,27 +2003,22 @@ impl DesktopApp {
             Ok(id) => {
                 self.sent_intent =
                     (!matches!(intent, ScheduledAction::Ordinary)).then_some((id, intent));
-                let _context = crate::performance::context(id);
-                crate::performance::event("generation", self.generation);
-                crate::performance::event("epoch", self.worker_epoch);
-                crate::performance::event("selection", self.selection_generation);
-                crate::performance::event("annotation_revision", self.revision);
-                self.pending = Some(Pending {
-                    id,
-                    request,
-                    started,
-                    selection: origin.selection,
-                    revision: origin.revision,
-                    byte_origin: origin.byte_origin,
-                    bytes: origin.bytes,
-                    result,
-                });
+                self.install_pending(Pending::new(id, request, started, origin, result));
             }
             Err(error) => {
                 self.stop_worker();
                 self.status = error;
             }
         }
+    }
+
+    fn install_pending(&mut self, pending: Pending) {
+        let _context = crate::performance::context(pending.id);
+        crate::performance::event("generation", self.generation);
+        crate::performance::event("epoch", self.worker_epoch);
+        crate::performance::event("selection", self.selection_generation);
+        crate::performance::event("annotation_revision", self.revision);
+        self.pending = Some(pending);
     }
 
     /// The exact local-name override records the engine receives for `function`.
@@ -2602,6 +2638,9 @@ impl DesktopApp {
     fn adopt_graph(&mut self, graph: Shared<PreparedGraph>, origin: ResultOrigin) {
         let _adoption = crate::performance::span("function_result_adopt_graph");
         let address = graph.address();
+        self.recent_functions.retain(|&entry| entry != address);
+        self.recent_functions.insert(0, address);
+        self.recent_functions.truncate(32);
         self.graph_preparation.cancel();
         self.canvas = Some(GraphCanvas::with_geometry(graph.view(), graph.geometry()));
         self.cached_graph = origin == ResultOrigin::Saved;
@@ -5441,33 +5480,23 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
-            FileEvent::WorkerStarted {
-                epoch,
-                options,
-                result,
-            } => {
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            FileEvent::Trace { binding, result } => {
+                if binding == self.trace_binding() {
+                    self.live_debugger.history.finish_file(result);
+                } else {
+                    self.status = "Desktop selection changed during the trace operation".into();
+                }
+            }
+            FileEvent::WorkerStarted { epoch, result } => {
                 if epoch != self.worker_epoch || self.opening.is_none() {
                     return;
                 }
                 match result {
-                    Ok(mut client) => {
-                        let opening = self.opening.as_ref().unwrap();
-                        let source = if opening.preserve {
-                            self.project_binary.as_ref()
-                        } else {
-                            self.opening_project
-                                .as_ref()
-                                .and_then(|p| p.project.binary.as_ref())
-                        };
-                        if let Some(binary) = source {
-                            client.retain_source(Arc::new(binary.clone()));
-                        }
-                        let path = opening.path.to_string_lossy().into_owned();
-                        self.client = Some(*client);
-                        self.send_direct(Request::Open {
-                            path,
-                            debug: options,
-                        });
+                    Ok(started) => {
+                        let (client, pending) = *started;
+                        self.client = Some(client);
+                        self.install_pending(pending);
                     }
                     Err(error) => {
                         self.stop_worker();
@@ -5806,6 +5835,22 @@ impl DesktopApp {
                     .clicked();
             });
         });
+        // The first Open queued a graph while the function inventory was
+        // being digested. Give that job a nonblocking poll after layout so
+        // the worker can build the graph while the prompt is painted.
+        if first_open
+            && !self.updater.installing()
+            && self.client.is_some()
+            && self.pending.is_none()
+            && self.view().is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
+            && self.results.poll_inputs()
+        {
+            self.dispatch_queued(context);
+        }
         if analyze {
             self.analyze_prompt = None;
             self.start_auto_analysis();
@@ -7087,16 +7132,70 @@ impl DesktopApp {
                     ui.close();
                 }
             });
+            // Paint inside the unused part of the title bar so dragging still
+            // works across the filename on borderless Windows windows.
+            let mut title = ui.available_rect_before_wrap();
+            title.set_height(ui.spacing().interact_size.y);
+            if cfg!(windows) {
+                title.max.x -= 116.;
+            }
+            if title.width() >= 95. {
+                let file = self
+                    .info
+                    .as_ref()
+                    .and_then(|info| std::path::Path::new(&info.path).file_name());
+                let label = file.map_or_else(
+                    || "Ghidra Rust".into(),
+                    |name| format!("{} — Ghidra Rust", crop(&name.to_string_lossy(), 45)),
+                );
+                ui.painter()
+                    .with_clip_rect(title.intersect(ui.clip_rect()))
+                    .text(
+                        title.right_center(),
+                        egui::Align2::RIGHT_CENTER,
+                        label,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        theme::TEXT,
+                    );
+            }
             crate::window_chrome::menu_bar_controls(ui);
         });
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
             let spacing = ui.spacing().item_spacing.x;
-            if ui.button("Open…").clicked() {
+            if Icon::Sidebar
+                .button(
+                    ui,
+                    if self.sidebar_hidden {
+                        "Show sidebar"
+                    } else {
+                        "Hide sidebar"
+                    },
+                    true,
+                    !self.sidebar_hidden,
+                )
+                .clicked()
+            {
+                self.sidebar_hidden = !self.sidebar_hidden;
+            }
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            {
+                ui.separator();
+                self.live_debugger
+                    .workspaces(ui, !self.navigation_commands_blocked());
+            }
+            ui.separator();
+            if Icon::Open.button(ui, "Open binary…", true, false).clicked() {
                 self.request_intent(Intent::OpenDialog, &context);
             }
-            if ui
-                .add_enabled(loaded && self.file_job.is_none(), egui::Button::new("Save"))
+            if Icon::Save
+                .button(
+                    ui,
+                    "Save project (Ctrl+S)",
+                    loaded && self.file_job.is_none(),
+                    false,
+                )
                 .clicked()
             {
                 self.save_project(false, &context);
@@ -7124,7 +7223,9 @@ impl DesktopApp {
                     .hint_text("Go to address")
                     .char_limit(512),
             );
-            if ui.button("Go").clicked()
+            if Icon::Go
+                .button(ui, "Go to address (Enter)", true, false)
+                .clicked()
                 || (entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 // The typed query stays in place when it is rejected.
@@ -7135,8 +7236,8 @@ impl DesktopApp {
                 }
             }
             ui.separator();
-            if ui
-                .add_enabled(loaded, egui::Button::new("Annotate"))
+            if Icon::Annotate
+                .button(ui, "Annotate", loaded, false)
                 .clicked()
             {
                 self.annotations_open = true;
@@ -7144,19 +7245,64 @@ impl DesktopApp {
             if self.dirty() {
                 ui.colored_label(theme::WARNING, "Unsaved");
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(info) = &self.info {
-                    let name = std::path::Path::new(&info.path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    ui.label(RichText::new(crop(&name, 45)).strong());
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            let reserve = self.live_debugger.control_width();
+            #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
+            let reserve = 0.;
+            let width = ui.available_size_before_wrap().x - reserve - 12.;
+            if width > 85.
+                && let Some(view) = self.view()
+            {
+                let entry = view.address;
+                let section = self.info.as_ref().and_then(|info| {
+                    info.sections.iter().take(512).find(|s| {
+                        entry
+                            .checked_sub(s.address)
+                            .is_some_and(|offset| offset < s.size)
+                    })
+                });
+                let name = self
+                    .function_names(entry)
+                    .map_or_else(|| format!("{entry:08x}"), |(label, _)| crop(label, 64));
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 22.), egui::Sense::hover());
+                let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let mut start = rect.left_center() + egui::vec2(8., 0.);
+                if width > 150.
+                    && let Some(section) = section
+                {
+                    start.x = p
+                        .text(
+                            start,
+                            egui::Align2::LEFT_CENTER,
+                            format!("{} / ", crop(&section.name, 12)),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            theme::MUTED,
+                        )
+                        .right();
                 }
-            });
+                p.text(
+                    start,
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::TextStyle::Monospace.resolve(ui.style()),
+                    theme::TEXT,
+                );
+            }
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            self.live_debugger
+                .controls(ui, !self.navigation_commands_blocked());
         });
     }
 
     fn navigation_panel(&mut self, ui: &mut egui::Ui) {
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        if self
+            .live_debugger
+            .session_sidebar(ui, !self.navigation_commands_blocked())
+        {
+            return;
+        }
         let tree_height = (ui.available_height() * 0.36).clamp(160.0, 450.0);
         egui::Panel::top("symbol-tree-dock")
             .default_size(tree_height)
@@ -7464,7 +7610,12 @@ impl DesktopApp {
                 Some(table) => self.linkage.flat_header(ui, table, worker),
                 None => {
                     ui.weak(if filtered {
-                        self.filtered_functions.len().to_string()
+                        if self.recent_only {
+                            self.recent_rows().len()
+                        } else {
+                            self.filtered_functions.len()
+                        }
+                        .to_string()
                     } else {
                         format!("Filtering… {}", self.filtered_functions.len())
                     });
@@ -7502,19 +7653,44 @@ impl DesktopApp {
         }
     }
 
+    fn recent_rows(&self) -> Vec<usize> {
+        let Some(info) = &self.info else {
+            return Vec::new();
+        };
+        // Both the inventory and the unsorted filter result are address ordered.
+        self.recent_functions
+            .iter()
+            .filter_map(|&entry| {
+                info.functions
+                    .binary_search_by_key(&entry, |f| f.address)
+                    .ok()
+            })
+            .filter(|i| self.filtered_functions.binary_search(i).is_ok())
+            .collect()
+    }
+
     fn function_list(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .add(
-                TextEdit::singleline(&mut self.function_filter)
-                    .id(egui::Id::unique("function-filter"))
-                    .hint_text("Filter name or address")
-                    .desired_width(f32::INFINITY)
-                    .char_limit(256),
-            )
-            .changed()
-        {
-            self.restart_filter();
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.recent_only, "Recent")
+                .on_hover_text("Show only recently viewed functions, newest first")
+                .clicked()
+            {
+                self.recent_only = !self.recent_only;
+            }
+            if ui
+                .add(
+                    TextEdit::singleline(&mut self.function_filter)
+                        .id(egui::Id::unique("function-filter"))
+                        .hint_text("Filter name or address")
+                        .desired_width(f32::INFINITY)
+                        .char_limit(256),
+                )
+                .changed()
+            {
+                self.restart_filter();
+            }
+        });
         let Some(info) = &self.info else {
             return;
         };
@@ -7522,13 +7698,20 @@ impl DesktopApp {
         let digits = context_menu::function_digits(info);
         let name_x = (digits + 2) as f32 * glyph;
         let sort = &mut self.table_sorts.functions;
-        let (_, clicked) = theme::sortable_column_header(
-            ui,
-            "function-list-header",
-            &[("Address", 0.0), ("Name", name_x)],
-            0.0,
-            sort.applied(),
-        );
+        let (_, clicked) = if self.recent_only {
+            (
+                theme::column_header(ui, &[("Address", 0.0), ("Name", name_x)], 0.0),
+                None,
+            )
+        } else {
+            theme::sortable_column_header(
+                ui,
+                "function-list-header",
+                &[("Address", 0.0), ("Name", name_x)],
+                0.0,
+                sort.applied(),
+            )
+        };
         if let Some(column) = clicked {
             sort.click(column);
         }
@@ -7558,7 +7741,13 @@ impl DesktopApp {
         let mut menu_chosen = None;
         let displayed = self.view().map(|view| view.address);
         let reveal = self.table_sorts.functions.take_reveal();
-        let rows = self.table_sorts.functions.rows(&self.filtered_functions);
+        let recent;
+        let rows = if self.recent_only {
+            recent = self.recent_rows();
+            recent.as_slice()
+        } else {
+            self.table_sorts.functions.rows(&self.filtered_functions)
+        };
         let reveal = reveal
             .then(|| {
                 displayed.and_then(|address| {
@@ -7569,7 +7758,7 @@ impl DesktopApp {
             .flatten();
         theme::rows::<()>(
             ui,
-            "function-list",
+            ("function-list", self.recent_only),
             rows.len(),
             theme::ROW_HEIGHT,
             0.0,
@@ -7977,7 +8166,7 @@ impl DesktopApp {
             actions.push(theme::DockAction {
                 id: Action::Warnings,
                 label: "Warnings",
-                tooltip: "Names not applied",
+                tooltip: "Decompiler warnings",
                 enabled: true,
                 priority: 2,
                 kind: theme::DockActionKind::Warnings(warnings),
@@ -9193,7 +9382,9 @@ impl DesktopApp {
                     false,
                 )
                 .on_hover_text(match (over_kind, propagated, size) {
-                    (true, true, _) => "* Address from register constants in this block.",
+                    (true, true, _) => {
+                        "* Address from register constants carried from earlier instructions."
+                    }
                     (true, false, None) => "Address taken",
                     _ => "Click to open the source instruction",
                 });
@@ -9593,6 +9784,26 @@ impl DesktopApp {
         }
     }
 
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    fn paint_live_pc(&self, ui: &egui::Ui, rect: egui::Rect, owner: u64, pc: u64) {
+        // Use the same verified instruction as the graph. Browsing a live
+        // address or a recorded stop is never evidence of current execution.
+        if !self.live_debugger.history.open && self.debug_follow.active == Some((owner, pc)) {
+            let p = ui.painter();
+            let c = rect.left_center();
+            p.rect_filled(rect, 0, theme::WARNING.gamma_multiply(0.12));
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c - egui::vec2(0., 5.),
+                    c + egui::vec2(6., 0.),
+                    c + egui::vec2(0., 5.),
+                ],
+                theme::WARNING,
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+
     fn main_panel(&mut self, ui: &mut egui::Ui) {
         self.main_tabs(ui);
     }
@@ -9734,10 +9945,19 @@ impl DesktopApp {
                             xref_menu_items(ui, &targets, Some(view.address), &mut xrefs);
                         };
                         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-                        canvas.set_debug_stops(
-                            self.debug_follow.active,
-                            self.debug_follow.blocks.clone(),
-                        );
+                        if self.live_debugger.history.open {
+                            let counts = if self.cached_graph {
+                                None
+                            } else {
+                                self.live_debugger.history.recorded_blocks(self.generation)
+                            };
+                            canvas.set_recorded_stops(counts);
+                        } else {
+                            canvas.set_debug_stops(
+                                self.debug_follow.active,
+                                self.debug_follow.blocks.clone(),
+                            );
+                        }
                         if let Some(action) = canvas.show_selected(
                             ui,
                             view,
@@ -9846,6 +10066,8 @@ impl DesktopApp {
                             self.selected == Some(instruction.address),
                             self.semantic.addresses.contains(&instruction.address),
                         );
+                        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                        self.paint_live_pc(ui, rect, entry, instruction.address);
                         let call = view
                             .calls
                             .iter()
@@ -10474,6 +10696,11 @@ impl DesktopApp {
                     ui.add(egui::Label::new(RichText::new(identity).weak()).truncate())
                         .on_hover_text(identity);
                 }
+                #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+                if wide && let Some(snapshot) = self.live_debugger.snapshot()
+                    && let Some(pid) = snapshot.pid && !self.live_debugger.history.open {
+                    ui.weak(format!("PID {pid}"));
+                }
                 if wide && let Some(offset) = self.location_file_offset() {
                     theme::status_token(ui, &format!("file({offset:#x})"));
                 }
@@ -10569,7 +10796,7 @@ impl DesktopApp {
         if debugging {
             // Reserve the full-height decompiler first so the debugger can
             // span navigation and listing without covering either pane.
-            let remaining = ui.available_width() - left.max;
+            let remaining = ui.available_width() - if self.sidebar_hidden { 0. } else { left.max };
             egui::Panel::right("decompiler-dock-v2")
                 .default_size((ui.available_width() - 260.) * 0.48)
                 .size_range(right(remaining))
@@ -10585,12 +10812,14 @@ impl DesktopApp {
                 }
             }
         }
-        egui::Panel::left("navigation-dock-v2")
-            .default_size(260.0)
-            .size_range(left)
-            .resizable(true)
-            .frame(theme::view_frame())
-            .show(ui, |ui| self.navigation_panel(ui));
+        if !self.sidebar_hidden {
+            egui::Panel::left("navigation-dock-v2")
+                .default_size(260.0)
+                .size_range(left)
+                .resizable(true)
+                .frame(theme::view_frame())
+                .show(ui, |ui| self.navigation_panel(ui));
+        }
         if !debugging {
             egui::Panel::right("decompiler-dock-v2")
                 .default_size(ui.available_width() * 0.48)
@@ -10648,6 +10877,8 @@ impl DesktopApp {
                 .filter(|_| self.project_binary.is_none())
                 .map(BinaryProtection::path),
         );
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        self.trace_actions(&context);
         self.release_menu(&context);
         self.handle_shortcuts(&context);
         // After every click, window and shortcut of this frame: one that
@@ -10667,10 +10898,27 @@ impl eframe::App for DesktopApp {
             !self.decompiled().is_empty(),
         );
         frame.finish(0);
+        #[cfg(all(
+            feature = "capture",
+            feature = "performance",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        if desktop_benchmark::tick(self, ui.ctx(), _frame) {
+            return;
+        }
         #[cfg(feature = "capture")]
         self.capture_tick(ui.ctx());
     }
 }
+
+#[cfg(all(
+    feature = "capture",
+    feature = "performance",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod desktop_benchmark;
 
 #[cfg(feature = "capture")]
 impl DesktopApp {
@@ -10837,6 +11085,9 @@ impl DesktopApp {
         let busy = self.pending.is_some()
             || self.opening.is_some()
             || !self.queue.is_empty()
+            // The first displayed pseudocode can still be awaiting cache admission.
+            || self.preparing_baseline.is_some()
+            || self.upgrade.is_some()
             || self.file_job.is_some()
             || self.analysis_plan.is_some()
             || self.discovery_running
@@ -10862,6 +11113,9 @@ impl DesktopApp {
                 _ => Tab::Listing,
             };
             self.navigate(address, true, context);
+            // Cached navigation may complete immediately without another
+            // worker event to advance the capture scenario.
+            context.request_repaint();
             return;
         }
         if !busy
@@ -10872,6 +11126,7 @@ impl DesktopApp {
             if let Some(canvas) = &mut self.canvas {
                 canvas.reveal_instruction(address);
             }
+            context.request_repaint();
             return;
         }
         if !busy && std::mem::take(&mut capture.updates) {
@@ -12923,11 +13178,9 @@ mod tests {
         let pos = text_position(&output, "Read*", 0) + egui::vec2(6.0, 5.0);
         frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
         let output = frame(&mut app, vec![]);
-        assert!(
-            rendered_text(&output)
-                .iter()
-                .any(|text| text.contains("* Address from register constants in this block."))
-        );
+        assert!(rendered_text(&output).iter().any(|text| {
+            text.contains("* Address from register constants carried from earlier instructions.")
+        }));
         frame(&mut app, pointer_events(pos));
         assert_eq!(app.selected, Some(0x1004));
         assert!(app.tab == Tab::Listing);
@@ -14786,6 +15039,37 @@ mod tests {
     }
 
     #[test]
+    fn recent_functions_follow_adopted_views_and_respect_filter_and_close() {
+        let mut app = keyboard_app();
+        for address in [0x1040, 0x1000, 0x1040] {
+            let view = FunctionView {
+                address,
+                blocks: vec![],
+                edges: vec![],
+                calls: vec![],
+                warnings: vec![],
+            };
+            let graph = app.results.admit_graph(
+                None,
+                PreparedGraph::new(view),
+                ResultOrigin::Computed,
+                None,
+            );
+            app.adopt_graph(graph, ResultOrigin::Computed);
+        }
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.recent_rows(), [1, 0]);
+        app.function_filter = "entry".into();
+        app.rebuild_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.recent_rows(), [0]);
+        app.recent_only = true;
+        app.clear_binary();
+        assert!(!app.recent_only);
+        assert!(app.recent_functions.is_empty());
+    }
+
+    #[test]
     fn toolbar_go_shares_resolution_and_keeps_rejected_text() {
         let context = egui::Context::default();
         theme::install(&context);
@@ -14856,8 +15140,9 @@ mod tests {
 
         // The Go button uses the same resolver, including operator names.
         app.address = "a-b".into();
-        let output = frame(&mut app, vec![]);
-        frame(&mut app, pointer_events(text_position(&output, "Go", 1)));
+        frame(&mut app, vec![]);
+        let go = context.read_response(field).unwrap().rect.right_center() + egui::vec2(14., 0.);
+        frame(&mut app, pointer_events(go));
         assert_eq!((app.tab, app.selected), (Tab::Listing, Some(0x10a0)));
         assert_eq!(app.result_scope, Some(0x10a0));
         assert_eq!(
@@ -20769,9 +21054,7 @@ mod tests {
                 )
                 .unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            body["engine"] = crate::project::ENGINE_FINGERPRINT
-                .replace("-macho-sections-v1-preserved-rax-v1", "")
-                .into();
+            body["engine"] = crate::architecture::fixtures::LEGACY_MACHO_ENGINE.into();
             db.execute(
                 "UPDATE project_data SET value=?1 WHERE key='body'",
                 [serde_json::to_vec(&body).unwrap()],
@@ -22437,6 +22720,76 @@ mod tests {
         app.file_job = Some(rx);
         app.poll_files(&context);
         assert!(app.debug_path.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_during_first_paint_preserves_dispatch_time_and_rejects_stale_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("sample");
+        assert!(
+            std::process::Command::new("gcc")
+                .args(["-O0", "-g", "tests/fixtures/sample.c", "-o"])
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let context = egui::Context::default();
+        let mut app = DesktopApp::empty(None);
+        let start = |app: &mut DesktopApp| {
+            app.start_open(binary.clone(), false, None, &context);
+            app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap()
+        };
+        let stale = start(&mut app);
+        let mut current = start(&mut app);
+        app.apply_file_event(stale, &context);
+        assert!(app.client.is_none() && app.pending.is_none() && app.opening.is_some());
+
+        // Without running a UI pass, the new worker must already be able
+        // to return Open. Consume that reply here, then adopt it normally.
+        let FileEvent::WorkerStarted {
+            result: Ok(job), ..
+        } = &mut current
+        else {
+            panic!("worker failed to start");
+        };
+        let (client, pending) = job.as_mut();
+        let started = pending.started;
+        let reply = loop {
+            match client.poll() {
+                Some(WorkerEvent::Reply(reply)) => break reply,
+                Some(WorkerEvent::Failed(error)) => panic!("{error}"),
+                None => {
+                    assert!(started.elapsed() < DEADLINE, "Open waited for the UI");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert!(matches!(reply.response, Response::Opened { .. }));
+        app.apply_file_event(current, &context);
+        let pending = app.pending.as_ref().unwrap();
+        assert_eq!((pending.id, pending.started), (reply.id, started));
+        app.receive_worker_reply(*reply, &context);
+        assert!(
+            app.info.is_some() && app.opening.is_none(),
+            "{}",
+            app.status
+        );
+
+        // The first-open prompt can send the initial graph without waiting
+        // for the next poll_worker, but only with a completed cache binding.
+        let deadline = Instant::now() + DEADLINE;
+        while app.pending.is_none() {
+            context
+                .run_ui(egui::RawInput::default(), |_| app.analyze_window(&context))
+                .textures_delta
+                .clear();
+            assert!(Instant::now() < deadline, "initial graph was never sent");
+        }
+        let graph = app.pending.as_ref().unwrap();
+        assert!(matches!(graph.request, Request::Graph { .. }));
+        assert!(app.results.current(graph.result.as_ref()));
     }
 
     fn receive_worker_start(app: &mut DesktopApp, context: &egui::Context) {
