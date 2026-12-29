@@ -111,8 +111,10 @@ deleted files can no longer be protected.
    pair, with up to 4,096 displayed ranges. Each side previews the first 16
    bytes of a range. Insertions can make many later offsets differ.
 4. **Function names** pairs exact, case-sensitive names in the two loaded
-   inventories. Filter by prefix. A duplicate on either side excludes that
-   name. Common generated names, `entry`, `_start`, and names with control
+   inventories. Combine a name prefix with **Changed bytes**, **Moved**,
+   **Left only** or **Right only**. A function can appear under both changed
+   and moved. A duplicate on either side excludes that name.
+   Common generated names, `entry`, `_start`, and names with control
    characters or directional overrides are omitted. Each entry
    preview stops at 16 bytes, a section boundary or the next known function,
    whichever comes first. The comparison uses the shorter shared prefix.

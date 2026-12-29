@@ -1,4 +1,5 @@
 use super::*;
+use images::NameFilter;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum Page {
@@ -13,6 +14,7 @@ enum Page {
 pub(super) struct Table {
     page: Page,
     prefix: String,
+    names: NameFilter,
     moved_only: bool,
     row: usize,
     reveal: bool,
@@ -55,7 +57,8 @@ impl Table {
         }
         let observed = &report.observed;
         let prefixes = &report.prefixes;
-        let (count, base) = if self.page == Page::Instructions {
+        let mut name_rows = &[][..];
+        let count = if self.page == Page::Instructions {
             if let Some(reason) = observed.reason {
                 ui.label(reason);
                 return None;
@@ -67,7 +70,7 @@ impl Table {
                 observed.rows.len()
             ));
             ui.weak("Only recovered instruction starts at equal entry-relative offsets are compared. Insertions can shift later rows.");
-            (observed.rows.len(), 0)
+            observed.rows.len()
         } else if self.page == Page::Prefixes {
             if prefixes.different_isa {
                 ui.label("Entry byte comparison requires the same architecture.");
@@ -86,16 +89,30 @@ impl Table {
                 ));
             });
             ui.weak("Equal 16-byte prefixes at known entries, including unnamed ones. Code beyond the prefix can differ.");
-            (
-                if self.moved_only {
-                    moved
-                } else {
-                    prefixes.pairs.len()
-                },
-                0,
-            )
+            if self.moved_only {
+                moved
+            } else {
+                prefixes.pairs.len()
+            }
         } else if self.page == Page::Names {
             ui.label("Exact inventory names only. Prefixes compare up to 16 entry bytes, never whole functions.");
+            ui.horizontal_wrapped(|ui| {
+                for (filter, label) in [
+                    (NameFilter::All, "All names"),
+                    (NameFilter::Changed, "Changed bytes"),
+                    (NameFilter::Moved, "Moved"),
+                    (NameFilter::LeftOnly, "Left only"),
+                    (NameFilter::RightOnly, "Right only"),
+                ] {
+                    if ui
+                        .selectable_value(&mut self.names, filter, label)
+                        .changed()
+                    {
+                        self.row = 0;
+                        self.reveal = true;
+                    }
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(
@@ -109,16 +126,17 @@ impl Table {
                     self.row = 0;
                     self.reveal = true;
                 }
-                ui.weak(format!("{} duplicate names excluded", report.ambiguous));
+                name_rows = report.name_rows(self.names, &self.prefix);
+                ui.weak(format!(
+                    "{} matching · {} duplicate names excluded",
+                    name_rows.len(),
+                    report.ambiguous
+                ));
             });
-            let first = report
-                .names
-                .partition_point(|p| p.name.as_str() < self.prefix.as_str());
-            let n = report.names[first..].partition_point(|p| p.name.starts_with(&self.prefix));
-            (n, first)
+            name_rows.len()
         } else {
             ui.weak("Compared at equal file offsets. A length change can shift later bytes.");
-            (report.deltas.len(), 0)
+            report.deltas.len()
         };
         if count == 0 {
             ui.label(match self.page {
@@ -215,7 +233,7 @@ impl Table {
                             preview(&pair.bytes),
                         ]
                     } else if self.page == Page::Names {
-                        let pair = &report.names[base + row];
+                        let pair = &report.names[name_rows[row]];
                         let addr = |site: &images::Site| format!("{:x}", site.address);
                         [
                             pair.name.clone(),
@@ -234,7 +252,8 @@ impl Table {
                     };
                     let response = theme::row_response(
                         ui,
-                        ui.scope_id().with((self.page, base + row)),
+                        ui.scope_id()
+                            .with((self.page, name_rows.get(row).copied().unwrap_or(row))),
                         rect,
                         self.row == row,
                         false,
@@ -290,7 +309,7 @@ impl Table {
                     Some(Destination::Function(pair.addresses[side])),
                 )
             } else if self.page == Page::Names {
-                let pair = &report.names[base + self.row];
+                let pair = &report.names[name_rows[self.row]];
                 let site = if side == 0 { &pair.left } else { &pair.right };
                 site.as_ref().map_or((&[][..], None), |site| {
                     (
@@ -414,11 +433,12 @@ mod tests {
     use egui::{Event, Key, Modifiers};
 
     #[test]
-    fn entry_byte_page_filters_and_navigates_exact_entry_pairs() {
+    fn switching_byte_and_name_filters_navigates_only_the_displayed_rows() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut table = Table::default();
-        let mut report = Report::default();
+        let mut report = super::super::tests::name_fixture();
+        assert!(report.prefixes.pairs.is_empty());
         for addresses in [[0x1000, 0x2010], [0x1010, 0x2100], [0x1100, 0x1100]] {
             let mut bytes = [0x90; 16];
             bytes[0] = 0x55;
@@ -453,7 +473,6 @@ mod tests {
             let center = out
                 .shapes
                 .iter()
-                .rev()
                 .find_map(|s| match &s.shape {
                     egui::epaint::Shape::Text(t) if t.galley.text() == label => {
                         Some(t.pos + 0.5 * t.galley.size())
@@ -480,6 +499,19 @@ mod tests {
         assert!(matches!(
             click(&mut table, "Go to right"),
             Some((1, Destination::Function(0x2100)))
+        ));
+        assert!(click(&mut table, "Function names").is_none());
+        assert!(click(&mut table, "Changed bytes").is_none());
+        frame(&mut table, vec![arrow(true), arrow(false)]);
+        assert!(matches!(
+            click(&mut table, "Go to right"),
+            Some((1, Destination::Function(0x1030)))
+        ));
+        assert!(click(&mut table, "Right only").is_none());
+        assert!(click(&mut table, "Go to left").is_none());
+        assert!(matches!(
+            click(&mut table, "Go to right"),
+            Some((1, Destination::Function(0x1020)))
         ));
     }
 }

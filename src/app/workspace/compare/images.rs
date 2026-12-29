@@ -28,12 +28,66 @@ pub(super) struct Report {
     previous: Option<(u64, bool, bool)>,
     pub deltas: Vec<Delta>,
     pub names: Vec<Pair>,
+    filters: NameIndex,
     pub prefixes: Prefixes,
     pub ambiguous: usize,
     pub omitted: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum NameFilter {
+    #[default]
+    All,
+    Changed,
+    Moved,
+    LeftOnly,
+    RightOnly,
+}
+
+/// Monotonic indices into the exact-name inventory. Store no additional
+/// names or bytes. At most two rows per input entry, even when a function
+/// both moved and changed its entry bytes.
+#[derive(Default)]
+struct NameIndex {
+    all: Vec<usize>,
+    changed: Vec<usize>,
+    moved: Vec<usize>,
+    left: Vec<usize>,
+    right: Vec<usize>,
+}
+
 impl Report {
+    fn add_name(&mut self, pair: Pair) {
+        let row = self.names.len();
+        self.filters.all.push(row);
+        match pair.observation() {
+            Observation::Pair { moved, changed } => {
+                if changed {
+                    self.filters.changed.push(row);
+                }
+                if moved {
+                    self.filters.moved.push(row);
+                }
+            }
+            Observation::Left => self.filters.left.push(row),
+            Observation::Right => self.filters.right.push(row),
+        }
+        self.names.push(pair);
+    }
+
+    pub fn name_rows(&self, filter: NameFilter, prefix: &str) -> &[usize] {
+        let rows = match filter {
+            NameFilter::All => &self.filters.all,
+            NameFilter::Changed => &self.filters.changed,
+            NameFilter::Moved => &self.filters.moved,
+            NameFilter::LeftOnly => &self.filters.left,
+            NameFilter::RightOnly => &self.filters.right,
+        };
+        let start = rows.partition_point(|&i| self.names[i].name.as_str() < prefix);
+        let rest = &rows[start..];
+        &rest[..rest.partition_point(|&i| self.names[i].name.starts_with(prefix))]
+    }
+
     fn difference(&mut self, offset: u64, left: Option<u8>, right: Option<u8>) {
         self.changed += 1;
         let sides = (left.is_some(), right.is_some());
@@ -70,21 +124,38 @@ pub(super) struct Site {
     pub bytes: Vec<u8>,
 }
 
+enum Observation {
+    Pair { moved: bool, changed: bool },
+    Left,
+    Right,
+}
+
 impl Pair {
-    pub fn description(&self) -> &'static str {
+    fn observation(&self) -> Observation {
         match (&self.left, &self.right) {
             (Some(a), Some(b)) => {
                 let len = a.bytes.len().min(b.bytes.len());
-                match (a.address == b.address, a.bytes[..len] == b.bytes[..len]) {
-                    (true, true) => "Same entry prefix",
-                    (false, true) => "Moved · same prefix",
-                    (true, false) => "Changed prefix",
-                    (false, false) => "Moved · changed prefix",
+                Observation::Pair {
+                    moved: a.address != b.address,
+                    changed: a.bytes[..len] != b.bytes[..len],
                 }
             }
-            (Some(_), None) => "Left only",
-            (None, Some(_)) => "Right only",
+            (Some(_), None) => Observation::Left,
+            (None, Some(_)) => Observation::Right,
             (None, None) => unreachable!(),
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self.observation() {
+            Observation::Pair { moved, changed } => match (moved, changed) {
+                (false, false) => "Same entry prefix",
+                (true, false) => "Moved · same prefix",
+                (false, true) => "Changed prefix",
+                (true, true) => "Moved · changed prefix",
+            },
+            Observation::Left => "Left only",
+            Observation::Right => "Right only",
         }
     }
 }
@@ -390,10 +461,13 @@ fn compare_names(
         }
     }
     for (name, (left, right, duplicate)) in names {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Comparison canceled".into());
+        }
         if duplicate {
             report.ambiguous += 1;
         } else {
-            report.names.push(Pair { name, left, right });
+            report.add_name(Pair { name, left, right });
         }
     }
     Ok(())

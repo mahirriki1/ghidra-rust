@@ -336,6 +336,81 @@ fn byte_comparison_spans_pages_clips_entry_prefixes_and_preserves_unmatched_tail
     assert_eq!(report.names[1].description(), "Right only");
 }
 
+pub(super) fn name_fixture() -> Report {
+    let dir = tempfile::tempdir().unwrap();
+    let original = [0x90; 128];
+    let mut updated = original;
+    updated[0x11] = 0x55;
+    updated[0x30] = 0xc3;
+    // After the closest known entry on the left. A longer preview on the
+    // right cannot establish whether this byte changed in "clipped".
+    updated[0x54] = 0x50;
+    let left = fixture(
+        &dir.path().join("one"),
+        &original,
+        &[
+            (0x1000, "alpha"),
+            (0x1010, "delta_one"),
+            (0x1020, "delta_two"),
+            (0x1030, "moved"),
+            (0x1040, "gone"),
+            (0x1050, "clipped"),
+            (0x1054, "FUN_1054"),
+            (0x1060, "ambiguous"),
+            (0x1070, "ambiguous"),
+        ],
+    );
+    let right = fixture(
+        &dir.path().join("two"),
+        &updated,
+        &[
+            (0x1000, "alpha"),
+            (0x1010, "delta_one"),
+            (0x1020, "new"),
+            (0x1030, "delta_two"),
+            (0x1040, "moved"),
+            (0x1050, "clipped"),
+            (0x1058, "FUN_1058"),
+            (0x1060, "ambiguous"),
+        ],
+    );
+    images::compare([image(&left), image(&right)], &AtomicBool::new(false)).unwrap()
+}
+
+#[test]
+fn name_filters_combine_prefixes_with_movement_and_observed_byte_changes() {
+    use images::NameFilter::*;
+    let report = name_fixture();
+    let names = |filter, prefix: &str| {
+        report
+            .name_rows(filter, prefix)
+            .iter()
+            .map(|&i| report.names[i].name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(report.ambiguous, 1);
+    assert_eq!(
+        names(All, ""),
+        [
+            "alpha",
+            "clipped",
+            "delta_one",
+            "delta_two",
+            "gone",
+            "moved",
+            "new"
+        ]
+    );
+    assert_eq!(names(Changed, ""), ["delta_one", "delta_two"]);
+    assert_eq!(names(Moved, ""), ["delta_two", "moved"]);
+    assert_eq!(names(Changed, "delta_t"), ["delta_two"]);
+    assert_eq!(names(Moved, "delta"), ["delta_two"]);
+    assert!(names(All, "Delta").is_empty());
+    assert!(names(Changed, "clipped").is_empty());
+    assert_eq!(names(LeftOnly, ""), ["gone"]);
+    assert_eq!(names(RightOnly, ""), ["new"]);
+}
+
 #[test]
 fn exact_entry_windows_pair_moved_unnamed_code_and_veto_short_uniform_and_repeated_bytes() {
     let dir = tempfile::tempdir().unwrap();

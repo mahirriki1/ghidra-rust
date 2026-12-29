@@ -23,6 +23,8 @@
   The check-extension example validates a package offline and can print one
   selected command as a read-only headless v1 search request.
 - Compare open programs at equal file offsets or by unique inventory names.
+  Filter names by changed entry bytes, moved addresses or names present
+  on only one side.
   Byte counts include the full verified images. The table shows at most
   4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish
   function equivalence. Compare stripped or renamed builds by unique,
