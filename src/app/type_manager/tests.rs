@@ -326,6 +326,56 @@ fn json_sidecars_cannot_acknowledge_unsaved_type_edits() {
 }
 
 #[test]
+fn pasting_an_overlong_enum_value_blocks_apply_until_corrected() {
+    let ctx = context();
+    let mut app = keyboard_app();
+    app.begin_type_manager();
+    app.type_manager
+        .as_mut()
+        .unwrap()
+        .act(Action::New(New::Enum), false);
+    settle(&ctx, &mut app);
+    let revision = app.revision;
+    // The first 64 characters spell 7, but the entire paste spells 73.
+    let prefix = format!("{:064}", 7);
+    click(&ctx, &mut app, "0");
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            key_event(Key::A, Modifiers::COMMAND),
+            Event::Paste(format!("{prefix}3")),
+        ],
+    );
+    click(&ctx, &mut app, "Apply");
+    settle(&ctx, &mut app);
+    assert!(app.types.pristine() && !app.dirty());
+    assert_eq!(app.revision, revision);
+    let manager = app.type_manager.as_ref().unwrap();
+    assert!(manager.checks.error.is_some());
+    assert!(matches!(
+        &manager.draft,
+        Draft::Record(r) if matches!(&r.kind, Kind::Enum { values, .. } if values[0].value == 0)
+    ));
+
+    // A deliberate edit at the exact limit can still be applied.
+    click(&ctx, &mut app, "Reset value");
+    click(&ctx, &mut app, "0");
+    frame(
+        &ctx,
+        &mut app,
+        vec![key_event(Key::A, Modifiers::COMMAND), Event::Paste(prefix)],
+    );
+    click(&ctx, &mut app, "Apply");
+    settle(&ctx, &mut app);
+    assert_eq!(app.revision, revision + 1);
+    assert!(matches!(
+        &app.types.store().records().next().unwrap().kind,
+        Kind::Enum { values, .. } if values[0].value == 7
+    ));
+}
+
+#[test]
 fn enum_text_keeps_focus_when_the_layout_preview_is_invalidated() {
     let ctx = context();
     let mut app = keyboard_app();

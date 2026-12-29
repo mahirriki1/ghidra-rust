@@ -5,6 +5,8 @@
   set offsets and size manually.
 - Create enums, typedefs, function types and forward declarations. Build
   nested types with pointers and arrays, including pointers to the draft.
+- Reject enum values longer than 64 characters so pasting a long number
+  cannot silently save a different value.
 - Check layouts and dependent types before applying changes. Undo and redo
   project type changes independently of annotations. Save definitions in
   the project file. Annotation JSON does not contain project types.

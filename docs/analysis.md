@@ -604,6 +604,8 @@ significant bit. Only an unnamed computed bitfield may have width zero.
   types and categories. Define an opaque structure or union in place to
   preserve references to its ID. **Uses** and **Used by** link directly
   related project definitions, including pointers and function parameters.
+- Enter enum values in decimal or `0x`-prefixed hexadecimal. Inputs longer
+  than 64 characters block **Apply** until you correct or reset the value.
 - **Apply** validates the draft and its dependents together. An invalid
   layout leaves the project untouched. **Revert** discards a draft after
   confirmation. Before deleting a type, remove assignments and references

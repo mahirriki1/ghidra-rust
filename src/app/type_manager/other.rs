@@ -171,7 +171,12 @@ fn hex_value(value: i64, size: u8, signed: bool) -> String {
     format!("0x{raw:0width$X}")
 }
 
+const MAX_ENUM_VALUE_CHARS: usize = 64;
+
 fn parse_value(input: &str, size: u8, signed: bool) -> Result<i64, &'static str> {
+    if input.chars().count() > MAX_ENUM_VALUE_CHARS {
+        return Err("An enum value can contain at most 64 characters.");
+    }
     let input = input.trim();
     let negative = input.starts_with('-');
     let input = input.strip_prefix('-').unwrap_or(input);
@@ -250,7 +255,8 @@ fn enumeration(
                 .add(
                     TextEdit::singleline(input)
                         .desired_width(202.0)
-                        .char_limit(64)
+                        // Keep one extra character so a long paste cannot become a valid prefix.
+                        .char_limit(MAX_ENUM_VALUE_CHARS + 1)
                         .font(egui::TextStyle::Monospace),
                 )
                 .on_hover_text("Decimal or 0x hex. Signed hex uses two’s complement.")
@@ -481,6 +487,9 @@ mod tests {
 
     #[test]
     fn invalid_enum_edits_never_wrap_or_truncate() {
+        // Check length before trimming, even when only the prefix fits.
+        assert!(parse_value(&format!("{:064} ", 7), 8, false).is_err());
+        assert!(parse_value(&format!("0x{:080x}", 7), 8, false).is_err());
         for bad in ["", "-", "0x", "1.5", "-+1", "0x+1", "-129", "128", "0x100"] {
             assert!(parse_value(bad, 1, true).is_err(), "{bad}");
         }
