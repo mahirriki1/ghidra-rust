@@ -33,26 +33,44 @@ impl Pdb {
         types::valid_type_index(index)
     }
 
-    pub(super) fn open(binary: &Arc<[u8]>, info: &BinaryInfo, path: &Path) -> Option<DebugIndex> {
-        let codeview = crate::pe::codeview(binary, &info.sections)?;
-        let (bytes, file) = companion::snapshot(path)?;
-        let msf = Msf::parse(&bytes)?;
-        let header = msf.prefix(INFO, 28)?;
-        if !matches!(u32_at(&header, 0)?, 20000404 | 20091201 | 20140508)
-            || u32_at(&header, 8)? != codeview.age
-            || header.get(12..28)? != codeview.guid
-        {
-            return None;
+    pub(super) fn open(
+        binary: &Arc<[u8]>,
+        info: &BinaryInfo,
+        path: &Path,
+    ) -> Result<DebugIndex, &'static str> {
+        // Report the first failed check without reproducing any untrusted
+        // path, symbol name or other arbitrary bytes from either file.
+        let codeview = crate::pe::codeview(binary, &info.sections)
+            .ok_or("The PE image has no unambiguous RSDS CodeView record.")?;
+        let (bytes, file) = companion::snapshot(path)
+            .ok_or("The selected PDB could not be read as a bounded local file.")?;
+        let msf = Msf::parse(&bytes).ok_or("Invalid or unsupported MSF 7 PDB directory.")?;
+        let header = msf
+            .prefix(INFO, 28)
+            .ok_or("Missing or truncated PDB information stream.")?;
+        if !matches!(u32_at(&header, 0), Some(20000404 | 20091201 | 20140508)) {
+            return Err("Unsupported PDB information stream version.");
+        }
+        if header[12..28] != codeview.guid {
+            return Err("The PDB GUID does not match the PE CodeView GUID.");
+        }
+        if u32_at(&header, 8) != Some(codeview.age) {
+            return Err("The PDB age does not match the PE CodeView age.");
         }
         let dbi = match msf.size(DBI) {
             None | Some(0) => None,
             Some(_) => {
-                let header = msf.prefix(DBI, 64)?;
-                if u32_at(&header, 0)? != u32::MAX
-                    || u32_at(&header, 8)? != codeview.age
-                    || u16_at(&header, 58)? != codeview.machine
-                {
-                    return None;
+                let header = msf
+                    .prefix(DBI, 64)
+                    .ok_or("Truncated PDB debug information stream.")?;
+                if u32_at(&header, 0) != Some(u32::MAX) {
+                    return Err("Unsupported PDB debug information stream signature.");
+                }
+                if u32_at(&header, 8) != Some(codeview.age) {
+                    return Err("The PDB debug stream age does not match the PE CodeView age.");
+                }
+                if u16_at(&header, 58) != Some(codeview.machine) {
+                    return Err("The PDB machine type does not match the PE architecture.");
                 }
                 msf.stream(DBI, MAX_DBI_BYTES)
             }
@@ -70,8 +88,10 @@ impl Pdb {
             sha256: format!("{:x}", Sha256::digest(&bytes)),
             identity: crate::model::FileIdentity::from_file(&file),
         };
-        source.validate().ok()?;
-        let abi = crate::project::type_abi(info).ok()?;
+        source
+            .validate()
+            .map_err(|_| "Invalid PDB source identity.")?;
+        let abi = crate::project::type_abi(info).map_err(|_| "Unsupported PE type ABI.")?;
         let types = msf
             .stream(TPI, types::MAX_TPI_BYTES)
             .and_then(|data| Types::parse(data, abi));
@@ -112,7 +132,7 @@ impl Pdb {
                 .filter(|p| pdb.has_prototype(p))
                 .count();
         let summary = DebugSummary {
-            state: source.pdb_state()?,
+            state: source.pdb_state().ok_or("Missing PDB identity.")?,
             format: DebugFormat::Pdb,
             status: if partial {
                 DebugStatus::Partial
@@ -123,7 +143,7 @@ impl Pdb {
             source: Some(source),
             names,
         };
-        Some(DebugIndex {
+        Ok(DebugIndex {
             summary: Some(summary),
             pdb: Some(pdb),
             companion_file: Some(file),

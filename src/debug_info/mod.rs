@@ -536,8 +536,8 @@ impl DebugIndex {
         binary: &Arc<[u8]>,
         info: &crate::model::BinaryInfo,
         path: &std::path::Path,
-    ) -> Self {
-        pdb::Pdb::open(binary, info, path).unwrap_or_else(|| Self::build(binary, info))
+    ) -> Result<Self, &'static str> {
+        pdb::Pdb::open(binary, info, path)
     }
 
     pub fn with_companion(

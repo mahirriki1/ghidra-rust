@@ -39,20 +39,19 @@ impl Work {
             }
             let n = if c.is_ascii_alphanumeric() || c == b'_' {
                 split_name(line).0.len()
-            } else if c == b'\''
-                && line.as_bytes().get(2) == Some(&b'\'')
-                && line.as_bytes()[1].is_ascii_graphic()
-                && line.as_bytes()[1] != b'\\'
+            } else if line.starts_with("...")
+                || (c == b'\''
+                    && line.as_bytes().get(2) == Some(&b'\'')
+                    && line.as_bytes()[1].is_ascii_graphic()
+                    && line.as_bytes()[1] != b'\\')
             {
-                3
-            } else if line.starts_with("...") {
                 3
             } else if ["<<", ">>", "&&", "||", "<=", ">=", "==", "!=", "++", "--"]
                 .iter()
                 .any(|op| line.starts_with(op))
             {
                 2
-            } else if b"{}()[];,=:*+-/%|&^~<>!".contains(&c) {
+            } else if b"{}()[];,=?:*+-/%|&^~<>!".contains(&c) {
                 1
             } else {
                 return Err("Unsupported preprocessing token. Strings, token pasting and stringification are unavailable".into());
@@ -142,8 +141,20 @@ impl Macros {
             );
         };
         let model = abi.organization();
+        set("__CHAR_BIT__", 8);
+        set("__ORDER_LITTLE_ENDIAN__", 1234);
+        set("__ORDER_BIG_ENDIAN__", 4321);
+        set("__BYTE_ORDER__", 1234);
         set("__SIZEOF_POINTER__", model.pointer_size());
+        set("__SIZEOF_SIZE_T__", model.pointer_size());
+        set("__SIZEOF_PTRDIFF_T__", model.pointer_size());
+        set("__SIZEOF_WCHAR_T__", model.wchar_size());
+        set("__SIZEOF_SHORT__", model.short_size());
+        set("__SIZEOF_INT__", model.int_size());
         set("__SIZEOF_LONG__", model.long_size());
+        set("__SIZEOF_LONG_LONG__", model.long_long_size());
+        set("__SIZEOF_FLOAT__", model.float_size());
+        set("__SIZEOF_DOUBLE__", model.double_size());
         set("__SIZEOF_LONG_DOUBLE__", model.long_double().0);
         if model.long_size() == 8 {
             set("__LP64__", 1);
@@ -168,7 +179,11 @@ impl Macros {
         match abi {
             X86Gcc | X86Darwin => set("__i386__", 1),
             X64Gcc | X64Darwin => set("__x86_64__", 1),
-            Aarch64Apple | Aarch64Default => set("__aarch64__", 1),
+            Aarch64Apple => {
+                set("__aarch64__", 1);
+                set("__arm64__", 1);
+            }
+            Aarch64Default => set("__aarch64__", 1),
             X86Windows => set("_M_IX86", 600),
             X64Windows => {
                 set("_M_X64", 100);

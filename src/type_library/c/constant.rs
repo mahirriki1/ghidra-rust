@@ -137,6 +137,18 @@ impl Integer {
         Ok(Self { value, ..self })
     }
 
+    /// The usual arithmetic conversions also apply to the two alternatives
+    /// in an integer conditional, including the unevaluated alternative.
+    pub(super) fn common(self, rhs: Self) -> Self {
+        let bits = self.bits.max(rhs.bits);
+        let unsigned = (self.bits == bits && self.unsigned) || (rhs.bits == bits && rhs.unsigned);
+        Self {
+            value: 0,
+            bits,
+            unsigned,
+        }
+    }
+
     pub(super) fn binary(self, op: &str, rhs: Self) -> Result<Self, String> {
         if matches!(op, "<<" | ">>") {
             if !(0..self.bits as i128).contains(&rhs.value) || self.value < 0 {
@@ -150,13 +162,8 @@ impl Integer {
                 self.value >> rhs.value
             });
         }
-        let bits = self.bits.max(rhs.bits);
-        let unsigned = (self.bits == bits && self.unsigned) || (rhs.bits == bits && rhs.unsigned);
-        let common = Self {
-            value: 0,
-            bits,
-            unsigned,
-        };
+        let common = self.common(rhs);
+        let Self { bits, unsigned, .. } = common;
         let a = common.cast(self.value)?.value;
         let b = common.cast(rhs.value)?.value;
         let result = match op {

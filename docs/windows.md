@@ -183,8 +183,10 @@ mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
 
 The [debug record fixtures](../tests/fixtures/README.md#debug-records)
-exercise a local MSVC PDB, a PE DLL with DWARF and cross-linked ELF and
-Mach-O images. Clang compiles freestanding C++ declarations. The Rust
+exercise a local MSVC PDB, a PE DLL with DWARF, Clang/LLD x86 and ARM64
+PE/PDB pairs, and cross-linked ELF and Mach-O images. These tests parse
+the files in a native x64 worker. They never run the cross-compiled images.
+Clang compiles freestanding C++ declarations. The Rust
 toolchain's `rust-lld.exe` links the non-Windows images. These checks run
 the Windows analysis worker and never execute the fixture images.
 Use **Analysis → Load PDB…** with the matching DLL and PDB to

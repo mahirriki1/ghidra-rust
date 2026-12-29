@@ -127,7 +127,9 @@ fn structure<'a>(catalog: &'a Catalog, name: &str) -> &'a Composite {
 
 fn check_layout(catalog: &Catalog) {
     let packet = structure(catalog, "Packet");
-    assert_eq!(packet.size, 40);
+    let pointer = catalog.abi().organization().pointer_size();
+    let size = if pointer == 4 { 36 } else { 40 };
+    assert_eq!(packet.size, size);
     assert_eq!(
         packet
             .fields
@@ -141,7 +143,7 @@ fn check_layout(catalog: &Catalog) {
             ("point", 8),
             ("flags", 12),
             ("head", 16),
-            ("bytes", 24)
+            ("bytes", 16 + pointer)
         ]
     );
     assert_eq!(
@@ -153,6 +155,7 @@ fn check_layout(catalog: &Catalog) {
     };
     assert!(matches!(**element, Ty::Array { count: 5, .. }));
     let link = structure(catalog, "Link");
+    assert_eq!(link.size, 3 * pointer);
     assert_eq!(link.fields[1].ty, packet.fields[5].ty);
     assert_eq!(
         link.fields[2].ty,
@@ -187,14 +190,14 @@ fn check_layout(catalog: &Catalog) {
     assert_eq!(packed.fields[1].offset, 1);
     let envelope = structure(catalog, "Envelope");
     assert_eq!(envelope.fields[0].ty, Ty::user(row(catalog, "Header").id));
-    assert_eq!(envelope.fields[1].offset, 8);
+    assert_eq!(envelope.fields[1].offset, pointer);
     let layout = catalog
         .store()
         .layouts(catalog.abi())
         .record(TypeRef::User(row(catalog, "Packet").id))
         .unwrap();
-    assert_eq!(layout.layout.size, 40);
-    assert_eq!(layout.layout.align, 8);
+    assert_eq!(layout.layout.size, size);
+    assert_eq!(layout.layout.align, pointer);
 }
 
 fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
@@ -211,11 +214,19 @@ fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
 
     let dispatcher = row(catalog, "Dispatcher");
     let callbacks = structure(catalog, "Dispatcher");
-    assert_eq!(callbacks.size, 16);
+    let pointer = catalog.abi().organization().pointer_size();
+    assert_eq!(callbacks.size, 2 * pointer);
     assert_eq!(callbacks.fields.len(), 2);
-    assert_eq!(callbacks.fields[1].offset, 8);
+    assert_eq!(callbacks.fields[1].offset, pointer);
     let apply = signature(&callbacks.fields[0]);
-    assert_eq!(apply.convention, Convention::Default);
+    assert_eq!(
+        apply.convention,
+        if catalog.abi() == Abi::X86Windows {
+            Convention::Cdecl
+        } else {
+            Convention::Default
+        }
+    );
     assert!(!apply.varargs);
     assert_eq!(apply.params.len(), 3);
     assert_eq!(apply.params[0].ty, Ty::pointer(Ty::user(dispatcher.id)));
@@ -254,6 +265,29 @@ fn check_callbacks(catalog: &Catalog, mut data: ProjectData) {
         data.types.store().get(table).unwrap().kind,
         Kind::Struct(expected)
     );
+}
+
+#[test]
+fn clang_pdb_records_use_the_pe_machine_for_pointer_width_and_callback_storage() {
+    for (variable, abi) in [
+        ("GHIDRA_RUST_TEST_RECORDS_X86", Abi::X86Windows),
+        ("GHIDRA_RUST_TEST_RECORDS_ARM64", Abi::Aarch64Windows),
+    ] {
+        let Some(path) = fixture(variable) else {
+            continue;
+        };
+        let pdb = path.with_extension("pdb");
+        let (mut client, info, debug) = open(&path, Some(&pdb));
+        let summary = debug.unwrap_or_else(|| panic!("{abi:?}: {:?}", info.warnings));
+        assert_eq!(summary.format, DebugFormat::Pdb);
+        assert!(
+            summary.names.iter().any(|n| n.name == "plus_weight"),
+            "{summary:?}"
+        );
+        let catalog = recover(&mut client, &info, &summary, Source::Companion, abi);
+        check_layout(&catalog);
+        check_callbacks(&catalog, project(info, summary));
+    }
 }
 
 #[test]
@@ -464,6 +498,10 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
         .unwrap();
     assert_eq!(layout.layout.align, 16);
     assert_eq!(structure(&catalog, "Counter").fields[0].offset, 8);
+    assert_eq!(
+        structure(&catalog, "Rows").fields[0].ty,
+        Ty::array(Ty::array(Ty::builtin(BuiltinId::UInt32), 3), 2)
+    );
     let invoke = &structure(&catalog, "Handler").fields[0].ty;
     let Ty::Pointer { to, .. } = invoke else {
         panic!("Expected a pointer: {invoke:?}");
@@ -483,6 +521,11 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
         "WrongBase",
         "Indirect",
         "ExtraOp",
+        "Swapped",
+        "ColumnMajor",
+        "BadArraySize",
+        "BadMemberSize",
+        "AmbiguousBits",
     ] {
         assert!(
             matches!(row(&catalog, name).kind, Kind::Opaque(_)),
@@ -961,14 +1004,18 @@ fn pdb_requires_explicit_selection_and_both_identity_fields() {
     // location cannot authorize an implicit PDB load.
     assert!(open(&binary, None).2.is_none());
     let rsds = bytes.windows(4).position(|s| s == b"RSDS").unwrap();
-    for offset in [4, 20] {
+    for (offset, reason) in [(4, "PE CodeView GUID"), (20, "PE CodeView age")] {
         bytes[rsds + offset] ^= 0x40;
         let altered = dir.path().join(format!("changed-{offset}.dll"));
         std::fs::write(&altered, &bytes).unwrap();
         bytes[rsds + offset] ^= 0x40;
         let (mut client, info, debug) = open(&altered, Some(&pdb));
         assert!(debug.is_none());
-        assert!(info.warnings.iter().any(|s| s.contains("CodeView")));
+        assert!(
+            info.warnings.iter().any(|s| s.contains(reason)),
+            "{:?}",
+            info.warnings
+        );
         let address = info.functions[0].address;
         assert!(matches!(
             request(&mut client, Request::Graph { address }),
@@ -978,7 +1025,9 @@ fn pdb_requires_explicit_selection_and_both_identity_fields() {
     let short = dir.path().join("truncated.pdb");
     let bytes = std::fs::read(pdb).unwrap();
     std::fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
-    assert!(open(&binary, Some(&short)).2.is_none());
+    let (_, info, summary) = open(&binary, Some(&short));
+    assert!(summary.is_none());
+    assert!(info.warnings.iter().any(|s| s.contains("MSF 7")));
 }
 
 #[test]
@@ -1014,10 +1063,15 @@ fn real_pdb_stream_failures_preserve_only_verified_evidence() {
         std::fs::write(&damaged, data).unwrap();
         damaged
     };
-    for offset in [dbi + 8, dbi + 58] {
+    for (offset, reason) in [(dbi + 8, "debug stream age"), (dbi + 58, "machine type")] {
         let damaged = damaged(offset);
         let (client, info, summary) = open(&path, Some(&damaged));
         assert!(summary.is_none());
+        assert!(
+            info.warnings.iter().any(|s| s.contains(reason)),
+            "{:?}",
+            info.warnings
+        );
         let protection = client.protection().bind_snapshot(&info).unwrap();
         let alias = damaged.with_extension("json");
         std::fs::hard_link(&damaged, &alias).unwrap();

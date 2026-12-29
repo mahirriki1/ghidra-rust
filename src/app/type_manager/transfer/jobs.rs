@@ -184,17 +184,18 @@ impl DesktopApp {
         let Some(state) = manager.transfer.as_mut() else {
             return;
         };
-        if state.binding != Some(self.transfer_binding())
-            || state.debug_binding.as_ref().is_some_and(|(epoch, b)| {
-                self.client.is_none()
-                    || self.worker_epoch != *epoch
-                    || self.debug_type_binding(b.source).as_ref().ok() != Some(b)
-            })
-        {
+        if state.binding != Some(self.transfer_binding()) {
             manager.transfer = None;
-            manager.checks.error = Some(
-                "Project, selection or debug source changed. Start a new type preview.".into(),
-            );
+            manager.checks.error =
+                Some("Project or selection changed. Start a new type preview.".into());
+        } else if state.debug_binding.as_ref().is_some_and(|(epoch, b)| {
+            self.client.is_none()
+                || self.worker_epoch != *epoch
+                || self.debug_type_binding(b.source).as_ref().ok() != Some(b)
+        }) {
+            manager.transfer = None;
+            manager.checks.error =
+                Some("The debug source changed. Start a new type preview.".into());
         } else if state.waiting.is_some_and(|(epoch, id)| {
             epoch != self.worker_epoch || self.pending.as_ref().is_none_or(|p| p.id != id)
         }) {

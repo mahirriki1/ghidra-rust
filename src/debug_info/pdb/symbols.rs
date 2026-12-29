@@ -228,8 +228,9 @@ impl Symbols<'_> {
                 }
                 if position == end {
                     scopes.pop();
-                    if scopes.is_empty() {
-                        let (address, proc) = active.take()?;
+                    if scopes.is_empty()
+                        && let Some((address, proc)) = active.take()
+                    {
                         self.records
                             .entry(address)
                             .and_modify(|v| *v = None)
@@ -275,6 +276,15 @@ impl Symbols<'_> {
                     let offset = record.u32()?;
                     let section = record.u16()?;
                     record.take(1)?;
+                    // Even a function missing from the code inventory has a
+                    // scope. A damaged end can hide a folded procedure or
+                    // make an inline parameter look like caller evidence.
+                    if end < data.len() - stream.0.len() || end >= data.len() {
+                        return None;
+                    }
+                    frame = None;
+                    saw_frame = false;
+                    scopes.push((end, if id_based { S_PROC_ID_END } else { S_END }));
                     let Some(address) = self.address(section, offset, size) else {
                         continue;
                     };
@@ -282,13 +292,7 @@ impl Symbols<'_> {
                         self.records.insert(address, None);
                         continue;
                     };
-                    if end < data.len() - stream.0.len() || end >= data.len() {
-                        return None;
-                    }
                     self.charge(name.len())?;
-                    frame = None;
-                    saw_frame = false;
-                    scopes.push((end, if id_based { S_PROC_ID_END } else { S_END }));
                     active = Some((
                         address,
                         Procedure {
@@ -308,9 +312,10 @@ impl Symbols<'_> {
                     let size = record.u32()?;
                     record.take(18)?;
                     let flags = record.u32()?;
-                    // Dynamic frames, inline assembler, naked, inlined or
-                    // optimized procedures and non-RSP bases are ineligible.
-                    frame = (!saw_frame && flags & 0x0010_0889 == 0 && (flags >> 16 & 3) <= 1)
+                    // Require the explicit RSP parameter base and exclude
+                    // alloca, inline assembly, naked and inlined procedures.
+                    // MSVC sets the speed preference (bit 20) even at /Od.
+                    frame = (!saw_frame && flags & 0x0889 == 0 && (flags >> 16 & 3) == 1)
                         .then_some(size);
                     saw_frame = true;
                     proc.homes.clear();
@@ -358,7 +363,7 @@ impl Symbols<'_> {
                 _ => (),
             }
         }
-        active.is_none().then_some(())
+        (scopes.is_empty() && active.is_none()).then_some(())
     }
 
     fn publics(&mut self, data: &[u8]) -> Option<()> {
@@ -516,6 +521,44 @@ mod tests {
         assert!(read(&crossing).is_none());
         data[terminator + 2..terminator + 4].copy_from_slice(&S_END.to_le_bytes());
         assert!(read(&data).is_none());
+    }
+
+    #[test]
+    fn procedures_outside_the_inventory_still_have_checked_scopes() {
+        let mut data = 4_u32.to_le_bytes().to_vec();
+        let known = begin_function(&mut data, S_GPROC32);
+        close(&mut data, known, S_END);
+        let skipped = begin_function(&mut data, S_LPROC32);
+        data[skipped + 32] = 16;
+        let end = data.len();
+        close(&mut data, skipped, S_END);
+        assert_eq!(read(&data).unwrap().len(), 1);
+        data[end + 2..end + 4].copy_from_slice(&S_INLINESITE_END.to_le_bytes());
+        assert!(read(&data).is_none());
+    }
+
+    #[test]
+    fn regrel_candidates_require_an_explicit_fixed_rsp_base_even_with_a_speed_hint() {
+        for flags in [0x114200_u32, 0x104200, 0x124200, 0x114201, 0x114a00] {
+            let mut data = 4_u32.to_le_bytes().to_vec();
+            let outer = begin_function(&mut data, S_GPROC32);
+            let mut frame = [0; 26];
+            frame[22..].copy_from_slice(&flags.to_le_bytes());
+            record(&mut data, S_FRAMEPROC, &frame);
+            record(
+                &mut data,
+                S_REGREL32,
+                b"\x08\0\0\0\x74\0\0\0\x4f\x01count\0",
+            );
+            close(&mut data, outer, S_END);
+            let parsed = read(&data).unwrap();
+            let homes = &parsed[&0x1000].homes;
+            if flags == 0x114200 {
+                assert_eq!(homes[&0], Some((0x74, "count".into())));
+            } else {
+                assert!(homes.is_empty(), "{flags:x}");
+            }
+        }
     }
 
     #[test]

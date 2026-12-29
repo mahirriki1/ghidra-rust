@@ -517,7 +517,7 @@ that can be reused opens directly, as does a reopened project view.
 Saving while optional work runs saves the inferred view shown at that moment.
 
 Projects bind pseudocode to the active debug rules and source. Embedded
-DWARF uses `debug-dwarf-v8`. The `debug-pdb-v1` key also covers the PDB GUID,
+DWARF uses `debug-dwarf-v8`. The `debug-pdb-v2` key also covers the PDB GUID,
 age and file SHA-256. A changed debug state invalidates saved pseudocode.
 Graphs, discovery, annotations and imported definitions stay available.
 
@@ -538,7 +538,9 @@ Graphs, discovery, annotations and imported definitions stay available.
 
 The worker requires a single bounded RSDS CodeView record, a matching
 GUID and age in a PDB 7 (MSF 7) information stream, and matching age and
-machine in the debug information stream (DBI) when present. The desktop
+machine in the debug information stream (DBI) when present. A rejection
+reports the first failed check, such as a GUID or age mismatch, unsupported
+directory, or inconsistent DBI machine type. The desktop
 or headless controller independently verifies the selected file's digest.
 These checks establish correspondence. They cannot authenticate a publisher.
 
@@ -572,8 +574,11 @@ For Mach-O the worker checks the adjacent
 `<binary>.dSYM/Contents/Resources/DWARF/<name>` file. Use **Analysis → Load
 debug info…** to choose another dSYM bundle or companion file. A companion
 must match the binary's nonzero LC_UUID, architecture and baseline CPU
-subtype (arm64 or x86-64) and be at most 128 MiB. A universal companion
-requires exactly one matching slice.
+subtype (arm64 or x86-64) and be at most 128 MiB. Only the x86-64 LIB64
+capability bit may differ between images. Both inputs must have
+one UUID command. The worker checks at most 16,384 load commands and
+4 MiB of command data per image. A universal companion may have up to
+64 aligned, non-overlapping slices with exactly one match.
 
 - The desktop resolves candidates off the GUI thread and rejects links,
   directories, and special files. On Linux the worker gets a read-only bind

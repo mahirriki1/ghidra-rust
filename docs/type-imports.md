@@ -87,10 +87,12 @@ and 24 on Windows x86. Repeated inclusion respects `#pragma once`.
 The preprocessor supports comments, backslash line splices, include guards,
 object macros, simple nonvariadic function macros on one logical line,
 `#undef`, `#pragma pack` and integer `#if` expressions with `defined`,
-`#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif`. The ABI supplies
-pointer, `long` and `long double` sizes, architecture and platform macros.
-Examples include `_WIN32`, `_WIN64`, `_M_X64`, `__APPLE__`, `__LP64__`
-and `__SIZEOF_POINTER__`. ELF uses Linux target definitions. No host
+`#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif`. In `#if` and `#elif`,
+the operators `&&`, `||` and `?:` evaluate only the required operands.
+The ABI supplies scalar sizes, little-endian byte order, architecture
+and platform macros. Examples include `_WIN32`, `_WIN64`, `_M_X64`,
+`__APPLE__`, `__LP64__`, `__BYTE_ORDER__`, `__SIZEOF_WCHAR_T__` and
+`__SIZEOF_POINTER__`. ELF uses Linux target definitions. No host
 environment or compiler version is assumed.
 
 Stringification, token pasting, computed includes, include probes and
@@ -128,8 +130,9 @@ generated names and inferred alignments before embedding a recovered
 layout in another record.
 
 Incomplete or unrepresentable layouts may remain opaque declarations.
-Examples include dynamic member locations, virtual bases, unsupported
-encodings and invalid overlaps. Methods and static members add no data
+Examples include dynamic member locations, virtual bases, reversed byte
+order, conflicting bit locations, inconsistent field or array sizes and
+invalid overlaps. Methods and static members add no data
 fields. Recovery does not reconstruct source-level C++ behavior.
 The worker bounds a review to 65,536 type nodes, 12,288 member and callback
 parameter entries, 2,048 named or generated records, 64 notices and the
@@ -201,7 +204,13 @@ hover. The Windows collection is version `1.1.0`. The others are `1.0.0`.
 | Linux (glibc) | Linux ELF | Buffers, time and sockets. i386 uses default 32-bit time and file offsets. |
 | ELF | Linux ELF | 32- and 64-bit file, program and section headers, symbols and relocations |
 | Mach-O | Supported Darwin layouts | Mach headers, segments, sections and symbols |
-| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers and callbacks |
+| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers, directories and callbacks |
+
+The PE collection includes import thunks, bound and delayed imports,
+resources, TLS and the CLR header. Unqualified names such as
+`IMAGE_THUNK_DATA` and `IMAGE_TLS_DIRECTORY` follow the program's bitness.
+Encoded addresses and RVAs remain integers. The models do not follow
+offsets or variable-length tails, and bit flags may share a raw word.
 
 These are selected analysis models. Opaque handles share pointer storage.
 They omit SDK macros, implementations and proprietary headers. Verify any

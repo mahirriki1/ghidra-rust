@@ -268,7 +268,11 @@ impl Types {
                 data.u32()?;
                 let bytes = data.size()?;
                 data.name()?;
-                Node::Array(element, vec![Dimension::Bytes(bytes)])
+                Node::Array {
+                    element,
+                    dimensions: vec![Dimension::Bytes(bytes)],
+                    bytes: None,
+                }
             }
             LF_BITFIELD => Node::BitField {
                 base: data.u32()?,
@@ -454,6 +458,7 @@ impl Types {
                             name,
                             ty,
                             offset,
+                            bytes: None,
                             alignment: None,
                             bits: None,
                             base,

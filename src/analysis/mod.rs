@@ -1183,12 +1183,17 @@ impl LoadedProgram {
         {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
+        let mut pdb_rejection = None;
         let debug = if debug_options.enabled {
             if info.format == "PE"
                 && allow_pdb
                 && let Some(path) = &debug_options.companion_path
             {
                 crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+                    .unwrap_or_else(|reason| {
+                        pdb_rejection = Some(reason);
+                        crate::debug_info::DebugIndex::build(&snapshot, &info)
+                    })
             } else if info.format == "Mach-O" {
                 let companion = debug_options
                     .companion_path
@@ -1219,13 +1224,11 @@ impl LoadedProgram {
                 .and_then(|s| s.source.as_ref())
                 .is_none()
         {
+            let reason = pdb_rejection
+                .unwrap_or("UUID, architecture, file format, or file validation did not match.");
             warning(
                 &mut info.warnings,
-                if info.format == "PE" {
-                    "Debug companion rejected: PE CodeView GUID, age, architecture or PDB stream validation failed."
-                } else {
-                    "Debug companion rejected: UUID, architecture, file format, or file validation did not match."
-                },
+                format!("Debug companion rejected: {reason}"),
             );
         }
         if let Some(summary) = &debug.summary {

@@ -87,7 +87,8 @@ tests/fixtures/type_import/ are original Ghidra Rust declarations distributed
 under the Apache License, Version 2.0 (see LICENSE). They describe public C,
 glibc, ELF, Mach-O and Windows names and layouts. No proprietary SDK header
 or archive is redistributed. Windows layout references include windows-sys
-0.61.2 and the following Microsoft Learn documentation.
+0.61.2, the PE disk structures in object 0.37.3 and the following Microsoft
+Learn documentation.
 
 https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types
 https://learn.microsoft.com/en-us/windows/win32/api/guiddef/ns-guiddef-guid

@@ -17,7 +17,7 @@ pub(crate) fn codeview(bytes: &[u8], sections: &[SectionInfo]) -> Option<CodeVie
     }
     let directory = headers.image.directory(rva, size)?;
     let mut found = None;
-    for record in directory.chunks_exact(ENTRY) {
+    for record in directory.as_chunks::<ENTRY>().0 {
         if u32_at(record, 12)? != object::pe::IMAGE_DEBUG_TYPE_CODEVIEW {
             continue;
         }

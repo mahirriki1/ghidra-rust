@@ -48,7 +48,7 @@ impl Standard {
             Self::Elf => "ELF32 and ELF64 headers, sections, symbols and relocations.",
             Self::MachO => "Mach headers, segments, load commands and symbols.",
             Self::Windows => {
-                "Handles, files, processes, memory, exceptions, debug events, PE headers, windows and callbacks."
+                "Handles, files, processes, memory, exceptions, debug events, PE headers and directories, windows and callbacks."
             }
         }
     }

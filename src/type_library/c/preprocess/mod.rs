@@ -147,7 +147,7 @@ impl Unit<'_> {
                     break;
                 }
             }
-            let line = tokens::strip_comments(&joined, &mut comment).map_err(|s| fail(s))?;
+            let line = tokens::strip_comments(&joined, &mut comment).map_err(fail)?;
             let line = line.trim_ascii();
             if let Some(directive) = line.strip_prefix('#') {
                 self.directives = self
