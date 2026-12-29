@@ -386,6 +386,8 @@ mod tests {
         invalid(|r| r.tables[0].base_table = Some(1));
         invalid(|r| r.tables[0].address += 1);
         invalid(|r| r.tables[0].rtti = 0x11fc);
+        invalid(|r| r.tables[0].rtti = 0x1000); // table prefix
+        invalid(|r| r.tables[0].rtti = 0x1014); // last four bytes of a slot
         invalid(|r| r.methods.push(0x2000));
         invalid(|r| r.methods[0] = 0x2002);
         invalid(|r| r.methods[0] = 0x1000);
@@ -394,6 +396,22 @@ mod tests {
             r.methods.push(0x2000);
             r.tables[1].end = 3;
         });
+        // Multiple address points can share one locator, but naming it
+        // twice must not create two contradictory classes.
+        let mut shared = report.clone();
+        let mut alias = shared.tables[0].clone();
+        alias.address = 0x1028;
+        alias.end = 3;
+        shared.tables.push(alias);
+        shared.methods.push(0x2001);
+        shared.validate(&p.info).unwrap();
+        for at in [0x1044, 0x103c, 0x1028] {
+            let mut bad = shared.clone();
+            bad.tables[1].rtti = at;
+            assert!(bad.validate(&p.info).is_err());
+        }
+        shared.tables[1].name = "sample::Other".into();
+        assert!(shared.validate(&p.info).is_err());
     }
 
     #[test]

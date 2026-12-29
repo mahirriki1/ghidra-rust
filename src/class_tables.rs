@@ -19,10 +19,11 @@ pub enum TableAbi {
 }
 
 impl TableAbi {
-    pub(crate) fn rtti_bytes(self, width: u64) -> u64 {
+    pub(crate) fn rtti_bytes(self, width: u64, has_base: bool) -> u64 {
         match (self, width) {
             (Self::Msvc, 8) => 24,
             (Self::Msvc, 4) => 20,
+            (Self::Itanium, 8) if has_base => 24,
             (Self::Itanium, 8) => 16,
             _ => 0,
         }
@@ -116,7 +117,6 @@ impl ClassReport {
         use TableAbi::*;
         let (width, _) = crate::architecture::properties(&info.architecture)
             .ok_or("Unknown architecture for class tables")?;
-        let rtti_bytes = self.abi.rtti_bytes(width);
         let prefix = match self.abi {
             Msvc if info.format == "PE" => width,
             Itanium if info.format == "ELF" && info.architecture == "x86-64" => 16,
@@ -136,8 +136,10 @@ impl ClassReport {
                 && crate::semantic::mapped_data_span(&info.sections, address, length)
         };
         let mut previous_end = 0;
+        let mut spans = Vec::with_capacity(self.tables.len() * 2);
         for (i, table) in self.tables.iter().enumerate() {
             let slots = self.slots(i).ok_or("Invalid virtual table slot range")?;
+            let rtti_bytes = self.abi.rtti_bytes(width, table.base_table.is_some());
             if let Some(index) = table.base_table {
                 let root = self.tables.get(index).ok_or("Missing base table")?;
                 if self.truncated
@@ -147,7 +149,6 @@ impl ClassReport {
                     || table.subobject_offset != 0
                     || root.name == table.name
                     || root.rtti == table.rtti
-                    || self.abi == Itanium && !backed(table.rtti, 24)
                 {
                     return Err("Inconsistent single-base relationship".into());
                 }
@@ -177,6 +178,26 @@ impl ClassReport {
                 return Err("Invalid virtual table evidence".into());
             }
             previous_end = base.checked_add(length).ok_or("Table address overflow")?;
+            spans.push((base, previous_end, None));
+            spans.push((
+                table.rtti,
+                table
+                    .rtti
+                    .checked_add(rtti_bytes)
+                    .ok_or("RTTI address overflow")?,
+                Some((
+                    table.name.as_str(),
+                    table.subobject_offset,
+                    table.base_table,
+                )),
+            ));
+        }
+        // The same locator can be referenced by multiple address points.
+        // Its class and displacement must agree, and its bytes cannot also
+        // be a method slot, a table prefix or another partial RTTI record.
+        spans.sort_unstable_by_key(|span| span.0);
+        if spans.windows(2).any(|p| p[0].1 > p[1].0 && p[0] != p[1]) {
+            return Err("Conflicting table and RTTI records".into());
         }
         if self.tables.last().map_or(0, |t| t.end) != self.methods.len() {
             return Err("Unowned candidate method slots".into());

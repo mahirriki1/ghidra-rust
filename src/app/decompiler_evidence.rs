@@ -15,12 +15,20 @@ pub(super) struct Panel {
     classes: bool,
     report: Option<(u64, ClassReport)>,
     selected: Option<usize>,
+    slot: Option<usize>,
+    reveal_slot: bool,
 }
 
 impl Panel {
     pub(super) fn receive(&mut self, generation: u64, report: ClassReport) {
-        self.selected = None;
+        self.select(None, None);
         self.report = Some((generation, report));
+    }
+
+    fn select(&mut self, table: Option<usize>, slot: Option<usize>) {
+        self.selected = table;
+        self.slot = slot;
+        self.reveal_slot = slot.is_some();
     }
 
     fn report(&self, generation: u64) -> Option<&ClassReport> {
@@ -34,11 +42,11 @@ impl Panel {
 #[derive(Clone, Copy)]
 enum Action {
     Scan,
-    Select(usize),
+    Select(usize, Option<usize>),
     Tables,
     Method(u64),
     Inferred(u64, IndirectTarget),
-    Slot(u64, u64),
+    Inspect(u64, u64, Option<usize>),
     Site(u64),
     Local(usize),
     Draft(usize, u64),
@@ -96,16 +104,19 @@ impl DesktopApp {
             Some(Action::Scan) if self.can_request_tables() => {
                 self.request(Request::ClassTables, &context)
             }
-            Some(Action::Select(index)) => {
+            Some(Action::Select(index, slot)) => {
                 self.decompiler_evidence.classes = true;
-                self.decompiler_evidence.selected = Some(index);
+                self.decompiler_evidence.select(Some(index), slot);
             }
-            Some(Action::Tables) => self.decompiler_evidence.selected = None,
+            Some(Action::Tables) => self.decompiler_evidence.select(None, None),
             Some(Action::Method(target)) if self.function_names(target).is_some() => {
                 self.navigate(target, true, &context)
             }
             Some(Action::Inferred(pc, hint)) => self.follow_decompiler_hint(pc, hint, &context),
-            Some(Action::Slot(slot, width)) => self.inspect_table_bytes(slot, width, &context),
+            Some(Action::Inspect(address, width, slot)) => {
+                self.decompiler_evidence.slot = slot;
+                self.inspect_table_bytes(address, width, &context);
+            }
             Some(Action::Local(local)) => self.select_evidence_local(local),
             Some(Action::Draft(local, revision)) => self.begin_recovered_structure(local, revision),
             Some(Action::Site(pc)) if self.listing().contains(pc) => {
@@ -231,7 +242,7 @@ impl DesktopApp {
                                         ))
                                         .clicked()
                                 {
-                                    action = Some(Action::Select(table));
+                                    action = Some(Action::Select(table, Some(index)));
                                 }
                                 let label = hint.label(self.reference_name(hint.target));
                                 if ui
@@ -318,7 +329,8 @@ impl DesktopApp {
             && !self.results.preparing()
     }
 
-    fn class_browser(&self, ui: &mut egui::Ui, height: f32) -> Option<Action> {
+    fn class_browser(&mut self, ui: &mut egui::Ui, height: f32) -> Option<Action> {
+        let reveal = std::mem::take(&mut self.decompiler_evidence.reveal_slot);
         let panel = &self.decompiler_evidence;
         let Some(report) = panel.report(self.generation) else {
             let scanning = self
@@ -372,29 +384,45 @@ impl DesktopApp {
                         .on_hover_text("RTTI connects this class to a separate primary table for one non-virtual base")
                         .clicked()
                 {
-                    action = Some(Action::Select(base));
+                    action = Some(Action::Select(base, None));
                 }
                 if ui
                     .link(format!("RTTI {:#x}", table.rtti))
                     .on_hover_text(abi)
                     .clicked()
                 {
-                    action = Some(Action::Slot(table.rtti, report.abi.rtti_bytes(width)));
+                    action = Some(Action::Inspect(table.rtti, report.abi.rtti_bytes(width, table.base_table.is_some()), None));
                 }
             });
             ui.weak("Candidate slots · select a slot to inspect its bytes");
             let slots = report.slots(index)?;
+            // A following click may come from any slot, including one far
+            // outside the first virtualized row range. Reveal it once so
+            // that scrolling away remains possible.
+            let browse = if reveal && let Some(slot) = panel.slot.filter(|&slot| slot < slots.len())
+            {
+                let stride = row_height + ui.spacing().item_spacing.y;
+                let centered = (slot as f32 + 0.5) * stride - height / 2.0;
+                browse.vertical_scroll_offset(
+                    centered.clamp(0.0, (slots.len() as f32 * stride - height).max(0.0)),
+                )
+            } else {
+                browse
+            };
             browse.show_rows(ui, row_height, slots.len(), |ui, rows| {
                 for slot in rows {
                     let target = slots[slot];
                     let address = table.address + slot as u64 * width;
                     ui.horizontal(|ui| {
                         if ui
-                            .link(format!("+{:#x}", slot as u64 * width))
+                            .selectable_label(
+                                panel.slot == Some(slot),
+                                format!("+{:#x}", slot as u64 * width),
+                            )
                             .on_hover_text(format!("Slot {slot} at {address:#x}"))
                             .clicked()
                         {
-                            action = Some(Action::Slot(address, width));
+                            action = Some(Action::Inspect(address, width, Some(slot)));
                         }
                         if let Some(name) = self.reference_name(target) {
                             if ui
@@ -442,7 +470,7 @@ impl DesktopApp {
                         ))
                         .clicked()
                     {
-                        action = Some(Action::Select(index));
+                        action = Some(Action::Select(index, None));
                     }
                 }
             });
