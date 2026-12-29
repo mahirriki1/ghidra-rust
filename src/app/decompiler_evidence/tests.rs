@@ -130,18 +130,42 @@ fn a_linked_call_reveals_its_exact_slot_even_when_all_methods_share_the_same_tar
 fn completion_of_a_decompiler_capture_cannot_close_a_changed_project() {
     let context = egui::Context::default();
     let mut app = semantic_app();
-    let event = |generation| FileEvent::DecompilerCaptured {
-        generation,
+    let event = |binding| FileEvent::DecompilerCaptured {
+        binding,
         result: Ok(()),
     };
-    let generation = app.generation;
-    app.apply_file_event(event(generation.wrapping_sub(1)), &context);
-    assert!(app.info.is_some() && !app.quit_confirmed);
+    let checked = app.capture_binding();
+    use crate::capture::ViewBinding;
+    for stale in [
+        ViewBinding {
+            generation: checked.generation.wrapping_sub(1),
+            ..checked
+        },
+        ViewBinding {
+            selection: checked.selection.wrapping_sub(1),
+            ..checked
+        },
+        ViewBinding {
+            pc: Some(0x1008),
+            ..checked
+        },
+        ViewBinding {
+            revision: checked.revision.wrapping_sub(1),
+            ..checked
+        },
+        ViewBinding {
+            result_revision: checked.result_revision.wrapping_sub(1),
+            ..checked
+        },
+    ] {
+        app.apply_file_event(event(stale), &context);
+        assert!(app.info.is_some() && !app.quit_confirmed);
+    }
     app.revision = app.saved_revision.wrapping_add(1);
-    app.apply_file_event(event(generation), &context);
+    app.apply_file_event(event(app.capture_binding()), &context);
     assert!(app.info.is_some() && !app.quit_confirmed);
     app.revision = app.saved_revision;
-    app.apply_file_event(event(generation), &context);
+    app.apply_file_event(event(checked), &context);
     assert!(app.info.is_none() && app.quit_confirmed);
 }
 

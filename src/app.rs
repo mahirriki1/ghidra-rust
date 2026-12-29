@@ -875,7 +875,7 @@ enum Intent {
 enum FileEvent {
     #[cfg(feature = "capture")]
     DecompilerCaptured {
-        generation: u64,
+        binding: crate::capture::ViewBinding,
         result: Result<(), String>,
     },
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -5575,8 +5575,8 @@ impl DesktopApp {
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
             #[cfg(feature = "capture")]
-            FileEvent::DecompilerCaptured { generation, result } => {
-                if generation == self.generation
+            FileEvent::DecompilerCaptured { binding, result } => {
+                if binding == self.capture_binding()
                     && self.revision == self.saved_revision
                     && self.client.is_none()
                 {
@@ -11335,6 +11335,16 @@ impl DesktopApp {
         false
     }
 
+    fn capture_binding(&self) -> crate::capture::ViewBinding {
+        crate::capture::ViewBinding {
+            generation: self.generation,
+            selection: self.selection_generation,
+            pc: self.selected,
+            revision: self.revision,
+            result_revision: self.result_revision,
+        }
+    }
+
     fn capture_tick(&mut self, context: &egui::Context) {
         use std::sync::{Mutex, OnceLock};
         static CAPTURE: OnceLock<Mutex<Option<crate::capture::Capture>>> = OnceLock::new();
@@ -11370,9 +11380,9 @@ impl DesktopApp {
             || self.results.preparing()
             || self.deferred_restore.is_some()
             || self.info.is_none();
-        if !busy && let Some((generation, path, image)) = capture.decompiler_frame() {
+        if !busy && let Some((binding, path, image)) = capture.decompiler_frame() {
             *guard = None;
-            if generation == self.generation && self.revision == self.saved_revision {
+            if binding == self.capture_binding() && self.revision == self.saved_revision {
                 let worker = self.client.take();
                 self.file_task(context, move || {
                     let result =
@@ -11382,14 +11392,14 @@ impl DesktopApp {
                                 crate::capture::save_decompiler_frame(&path, &image)
                                     .map_err(|e| e.to_string())
                             });
-                    FileEvent::DecompilerCaptured { generation, result }
+                    FileEvent::DecompilerCaptured { binding, result }
                 });
             }
             return;
         }
         if !busy && let Some(check) = &mut capture.decompiler_check {
             if self.capture_decompiler_check(check, context) {
-                capture.decompiler_checked(self.generation);
+                capture.decompiler_checked(self.capture_binding());
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;

@@ -93,23 +93,19 @@ impl Capture {
         })
     }
 
-    pub(crate) fn decompiler_checked(&mut self, generation: u64) {
+    pub(crate) fn decompiler_checked(&mut self, binding: ViewBinding) {
         self.decompiler_check = None;
         self.decompiler_frame = Some(DecompilerFrame {
-            generation,
+            binding,
             image: Arc::default(),
         });
     }
 
     pub(crate) fn decompiler_frame(
         &self,
-    ) -> Option<(u64, std::path::PathBuf, Arc<egui::ColorImage>)> {
+    ) -> Option<(ViewBinding, std::path::PathBuf, Arc<egui::ColorImage>)> {
         let frame = self.decompiler_frame.as_ref()?;
-        Some((
-            frame.generation,
-            self.path.clone(),
-            frame.image.get()?.clone(),
-        ))
+        Some((frame.binding, self.path.clone(), frame.image.get()?.clone()))
     }
 
     /// Hand a reopened decompiler fixture back to the desktop for normal
@@ -153,8 +149,19 @@ impl Capture {
     }
 }
 
+/// Quitting after an automated check is permitted only for the same
+/// displayed function, selection, project and annotation state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewBinding {
+    pub(crate) generation: u64,
+    pub(crate) selection: u64,
+    pub(crate) pc: Option<u64>,
+    pub(crate) revision: u64,
+    pub(crate) result_revision: u64,
+}
+
 struct DecompilerFrame {
-    generation: u64,
+    binding: ViewBinding,
     image: Arc<OnceLock<Arc<egui::ColorImage>>>,
 }
 
