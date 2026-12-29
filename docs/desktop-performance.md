@@ -94,6 +94,12 @@ Compare on the same host and OS. The sampled load is the fraction of
 all system CPU time in use during each launch, including the workload.
 Record any competing work and repeat noisy runs when the machine is quiet.
 
+To verify local fixture reproducibility before measuring, set
+`GHIDRA_RUST_TEST_PERF_FIXTURES=1` for
+`python -I -B -m unittest discover -s scripts -p test_desktop_baseline.py`.
+This opt-in test builds each input in two different temporary directories
+and compares both the image SHA-256 and linker symbol addresses.
+
 ## Workload
 
 Each round launches a fresh desktop on two inputs in order. Linux uses

@@ -3,10 +3,12 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -290,6 +292,29 @@ class DesktopResourceTests(unittest.TestCase):
             modified[index] = change
             with self.subTest(index=index, change=change), self.assertRaises(ValueError):
                 resources.summarize(modified, events, 17)
+
+
+@unittest.skipUnless(os.environ.get("GHIDRA_RUST_TEST_PERF_FIXTURES") == "1",
+                     "opt in to native builds of the generated benchmark fixtures")
+class NativeFixtureTests(unittest.TestCase):
+    def test_rebuilt_images_and_symbols_match_across_temporary_directories(self):
+        def build_all():
+            inputs = {}
+            for case in desktop.LARGE_CASES:
+                for standalone in ([True] if desktop.WINDOWS else [False, True]):
+                    with tempfile.TemporaryDirectory() as folder:
+                        binary, symbols = desktop.fixtures.build(Path(folder), case, freestanding=standalone)
+                        entries = tuple(symbols[k] for k in ("main", "branch_loop", "search_wildcard_marker"))
+                        self.assertEqual(len(set(entries)), 3)
+                        self.assertGreater(min(entries), 0)
+                        self.assertGreater(binary.stat().st_size, desktop.fixtures.PAYLOAD[case])
+                        inputs[case, standalone] = desktop.digest(binary), entries
+            return inputs
+
+        before = build_all()
+        # A seconds-resolution linker timestamp can hide changes in rapid builds.
+        time.sleep(1.1)
+        self.assertEqual(before, build_all())
 
 
 class StagedBuildTests(unittest.TestCase):
