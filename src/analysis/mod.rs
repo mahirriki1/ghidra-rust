@@ -20,6 +20,7 @@ pub(crate) mod linkage;
 mod listing;
 #[doc(hidden)]
 pub mod managed;
+mod native;
 mod patterns;
 mod pointers;
 mod search;
@@ -98,6 +99,8 @@ pub struct LoadedProgram {
     /// Instructions decoded from established functions in this worker.
     coverage: Coverage,
     pointers: Option<pointers::PointerRecovery>,
+    /// Derived exclusively from the current worker's immutable snapshot.
+    native: native::Image,
     /// Calls that never return, from the image's own symbols and imports.
     no_return: Arc<crate::no_return::NoReturnIndex>,
     /// Original symbols and display names derived at open, before any replay.
@@ -333,6 +336,7 @@ fn clip(
         mappings.retain(|mapping| mapping.end <= end);
         semantics.tokens.retain(|token| token.end <= end);
         semantics.globals.retain(|token| token.end <= end);
+        semantics.integers.retain(|token| token.end <= end);
         text.push_str(crate::decompile::TRUNCATION_TRAILER);
     }
 }
@@ -1094,6 +1098,7 @@ impl LoadedProgram {
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = crate::pe::parse(&bytes, &info.sections)?;
         pe_time.finish(0);
+        let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
         let mut program =
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1285,6 +1290,7 @@ impl LoadedProgram {
         }
         Ok(Self {
             macho_legacy,
+            native,
             program,
             target,
             snapshot,
@@ -2785,6 +2791,7 @@ impl LoadedProgram {
             &mut remaining,
             &mut SwitchBudget::new(),
             self.definitions.clone(),
+            true,
         )?;
         if self.debug.active() {
             self.debug_calls.retain(|(entry, _)| *entry != address);
@@ -2808,7 +2815,7 @@ impl LoadedProgram {
         switches: &mut SwitchBudget,
     ) -> Result<FunctionView, String> {
         self.check_active_entry(address)?;
-        self.graph_recovery_budgeted(address, remaining, switches, self.definitions.clone())
+        self.graph_recovery_budgeted(address, remaining, switches, self.definitions.clone(), true)
             .map(|recovered| recovered.view)
     }
 
@@ -2818,44 +2825,31 @@ impl LoadedProgram {
         remaining: &mut usize,
         switches: &mut SwitchBudget,
         definitions: crate::listing_edits::Definitions,
+        capture_hints: bool,
     ) -> Result<cfg::GraphRecovery, String> {
         let functions = &self.info.functions;
         if !functions.is_sorted_by_key(|function| function.address) {
             return Err("Function inventory is not ordered by address".into());
         }
         let is_function = |candidate| function_at(functions, candidate).is_some();
-        let recovered = if self.upx_packed || !is_function(address) {
-            recover_graph_budgeted(
-                &self.program,
-                &Bounds {
-                    definitions: &definitions,
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                &self.no_return,
-                None,
-            )?
-        } else {
-            recover_graph_switched(
-                &mut self.program,
-                &Bounds {
-                    definitions: &definitions,
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                switches,
-                &self.no_return,
-                None,
-            )?
-        };
+        let (mut recovered, trace) = recover_displayed(
+            &mut self.program,
+            &Bounds {
+                definitions: &definitions,
+                tail_entry: None,
+                sections: &self.info.sections,
+                is_function: &is_function,
+                pe_ranges: &self.pe_ranges,
+            },
+            address,
+            remaining,
+            (!self.upx_packed && is_function(address)).then_some(switches),
+            &self.no_return,
+            capture_hints && !self.upx_packed,
+        )?;
+        if let Some(trace) = trace {
+            self.annotate_indirect(&mut recovered.view, trace);
+        }
         Ok(recovered)
     }
 
@@ -2964,6 +2958,7 @@ impl LoadedProgram {
                 | Request::StringsWithOptions { .. }
                 | Request::Crypto
                 | Request::SymbolNames { .. }
+                | Request::ClassTables
                 | Request::Linkage { .. }
         ) {
             self.result_epoch = self.result_epoch.wrapping_add(1);
@@ -2981,6 +2976,9 @@ impl LoadedProgram {
                     binding,
                     crate::project::type_abi(&self.info)?,
                 )?,
+            }),
+            Request::ClassTables => Ok(Response::ClassTables {
+                report: self.class_tables()?,
             }),
             request @ Request::SearchMemory { .. } => self.search_memory(request),
             Request::Disassemble { selection } => self.disassemble_selection(selection),
@@ -4384,7 +4382,7 @@ pub(crate) mod tests {
         assert!(!segments.contains(b"__TEXT", 0x100001000, 8));
     }
 
-    fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
         let mut image = elf_fixture();
         image[18..20].copy_from_slice(&183u16.to_le_bytes());
         let (mut info, target) = metadata_with_target(Path::new("synthetic"), &image).unwrap();
@@ -4399,6 +4397,7 @@ pub(crate) mod tests {
         }];
         LoadedProgram {
             macho_legacy: None,
+            native: Default::default(),
             program: Program::from_raw_bytes(bytes.clone(), target.language, 0x1000).unwrap(),
             target,
             snapshot: Arc::from(bytes),
@@ -4436,7 +4435,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
         let mut loaded = raw_aarch64(bytes.clone());
         loaded.target = crate::architecture::Target {
             name: "x86-64",
@@ -4448,6 +4447,56 @@ pub(crate) mod tests {
         loaded.info.architecture = "x86-64".into();
         loaded.program = Program::from_raw_bytes(bytes, loaded.target.language, 0x1000).unwrap();
         loaded
+    }
+
+    #[test]
+    fn indirect_evidence_is_block_local_and_identical_in_graph_and_listing() {
+        // Original x64 instructions. The callee is a known, returning leaf.
+        let test = |prefix: &[u8], between: &[u8], known: bool| {
+            let mut code = prefix.to_vec();
+            code.extend([0x48, 0xb8, 0x20, 0x10, 0, 0, 0, 0, 0, 0]); // mov rax, 1020h
+            code.extend_from_slice(between);
+            let site = 0x1000 + code.len() as u64;
+            code.extend([0xff, 0xd0, 0xc3]); // call rax; ret
+            code.resize(0x20, 0x90);
+            code.push(0xc3);
+            let mut loaded = raw_x86(code);
+            loaded.info.functions = vec![FunctionInfo {
+                name: "caller".into(),
+                address: 0x1000,
+            }];
+            if known {
+                loaded.info.functions.push(FunctionInfo {
+                    name: "leaf".into(),
+                    address: 0x1020,
+                });
+            }
+            let graph = loaded.graph(0x1000).unwrap();
+            let listing = loaded.listing(&[0x1000], ListingLimits::default()).unwrap();
+            let listing = listing[0].view.as_ref().unwrap();
+            assert_eq!(
+                serde_json::to_value(&graph.calls).unwrap(),
+                serde_json::to_value(&listing.calls).unwrap()
+            );
+            let call = graph
+                .calls
+                .iter()
+                .find(|call| call.address == site)
+                .unwrap();
+            assert!(call.target.is_none() && call.no_return.is_none());
+            call.inferred
+        };
+        assert_eq!(
+            test(&[], &[], true),
+            Some(IndirectTarget {
+                target: 0x1020,
+                pointer_slot: None
+            })
+        );
+        assert_eq!(test(&[], &[], false), None);
+        assert_eq!(test(&[], &[0xb0, 0x20], true), None); // alias write, even to the same low byte
+        assert_eq!(test(&[], &[0xff, 0xd1], true), None); // possible clobber by another call
+        assert_eq!(test(&[0x85, 0xc9, 0x74, 0x0a], &[], true), None); // one path bypasses the mov
     }
 
     fn bulk_functions(loaded: &mut LoadedProgram, names: impl Iterator<Item = (u64, String)>) {
@@ -5439,6 +5488,7 @@ pub(crate) mod tests {
         };
         info.functions = function_list(&program, &mut info, &BTreeSet::new()).unwrap();
         let mut loaded = LoadedProgram {
+            native: Default::default(),
             macho_legacy: None,
             target: crate::architecture::Target::for_image(
                 &object::File::parse(elf_fixture().as_slice()).unwrap(),

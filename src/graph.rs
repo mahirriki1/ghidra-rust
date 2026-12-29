@@ -222,10 +222,8 @@ pub enum GraphAction {
 fn instruction_action(view: &FunctionView, address: u64, double_clicked: bool) -> GraphAction {
     if double_clicked
         && let Some(target) = view
-            .calls
-            .iter()
-            .find(|call| call.address == address)
-            .and_then(|call| call.target)
+            .call_at(address)
+            .and_then(|call| call.navigation_target())
     {
         return GraphAction::Navigate(target);
     }
@@ -1887,11 +1885,13 @@ mod tests {
         let mut view = fixture();
         view.calls = vec![
             CallSite {
+                inferred: None,
                 address: 0x401149,
                 target: Some(0x402000),
                 no_return: None,
             },
             CallSite {
+                inferred: None,
                 address: 0x40115d,
                 target: None,
                 no_return: None,
@@ -1911,6 +1911,30 @@ mod tests {
             instruction_action(&view, 0x401146, true),
             GraphAction::Select(0x401146)
         );
+        assert_eq!(
+            instruction_action(&view, 0x40115d, true),
+            GraphAction::Select(0x40115d)
+        );
+        view.calls[1].inferred = Some(crate::model::IndirectTarget {
+            target: 0x402000,
+            pointer_slot: None,
+        });
+        assert_eq!(
+            instruction_action(&view, 0x40115d, false),
+            GraphAction::Select(0x40115d)
+        );
+        assert_eq!(
+            instruction_action(&view, 0x40115d, true),
+            GraphAction::Navigate(0x402000)
+        );
+        assert_eq!(view.calls[1].target, None);
+        let mut conflicting = view.calls[1].clone();
+        conflicting.target = Some(0x403000);
+        assert_eq!(conflicting.navigation_target(), None);
+        let encoded = serde_json::to_vec(&conflicting).unwrap();
+        assert!(serde_json::from_slice::<CallSite>(&encoded).is_err());
+        conflicting.inferred = None;
+        view.calls.push(conflicting);
         assert_eq!(
             instruction_action(&view, 0x40115d, true),
             GraphAction::Select(0x40115d)
@@ -2035,11 +2059,13 @@ mod tests {
             }],
             calls: vec![
                 CallSite {
+                    inferred: None,
                     address: late_call,
                     target: Some(0x30_0000),
                     no_return: None,
                 },
                 CallSite {
+                    inferred: None,
                     address: late_call + 4,
                     target: None,
                     no_return: None,

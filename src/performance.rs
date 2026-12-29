@@ -435,6 +435,7 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
         Linkage { .. } => "linkage",
         SearchMemory { .. } => "search_memory",
         Listing { .. } => "listing",
+        ClassTables => "class_tables",
     }
 }
 

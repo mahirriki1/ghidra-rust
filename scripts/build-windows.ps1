@@ -25,6 +25,7 @@ $previousRecordsX86 = $env:GHIDRA_RUST_TEST_RECORDS_X86
 $previousRecordsArm64 = $env:GHIDRA_RUST_TEST_RECORDS_ARM64
 $previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
 $previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
+$previousDecompilerFixtures = $env:GHIDRA_RUST_TEST_DECOMPILER_PE
 $previousPrototypeClang = $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG
 $previousPrototypeLink = $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK
 Push-Location $root
@@ -167,6 +168,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Linking the DWARF 5 ELF fixture failed.' }
         $env:GHIDRA_RUST_TEST_X64_MACHO = $darwin
         $env:GHIDRA_RUST_TEST_RECORDS_ELF = $elf
+        & "$PSScriptRoot\build-decompiler-fixtures.ps1" -FixtureDirectory $fixtureDir -Vcvars $vcvars
+        $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $fixtureDir
     }
 
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = & python "$PSScriptRoot/embed-notices.py" --target $target
@@ -202,6 +205,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Release debug declaration tests failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test windows_worker
         if ($LASTEXITCODE -ne 0) { throw 'Windows release worker/project test failed.' }
+        & cargo test --release --locked --target $target --features test-hooks --test decompiler_native
+        if ($LASTEXITCODE -ne 0) { throw 'Windows release decompiler fixtures failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test aarch64
         if ($LASTEXITCODE -ne 0) { throw 'AArch64 release worker/project test failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test headless
@@ -229,6 +234,7 @@ try {
     $env:GHIDRA_RUST_TEST_RECORDS_ARM64 = $previousRecordsArm64
     $env:GHIDRA_RUST_TEST_X64_MACHO = $previousDarwin
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
+    $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $previousDecompilerFixtures
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $previousPrototypeClang

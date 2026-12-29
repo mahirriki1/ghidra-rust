@@ -16,6 +16,12 @@ binding before moving a key to another command. **Restore defaults** resets
 the whole draft. Use **Apply** to keep changes or **Cancel** to abandon them.
 `F1`, menu hints and the palette show the active keyboard settings.
 
+Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` or `Ctrl+Shift+Z`) act on the current
+program's edit history. Rebinding or clearing Redo frees both of its default
+keys. Restoring it requires both to be available. The type manager follows
+the same settings for its own eligible steps. A listing edit dialog or
+pending listing change blocks workspace navigation.
+
 Text editors keep their own shortcuts. Desktop commands ignore repeating
 key presses and yield to dialogs, open popups and file jobs. Listing
 movement, debugger stepping and other local controls stay with their views.
@@ -65,13 +71,17 @@ duplicate paths in the group. **Clear pending** forgets unopened choices
 without changing the files themselves. Save operations also protect the
 pending files. Clear the list if one has moved or cannot be read.
 
-Program selection, filters, navigation history, annotations, undo, analysis
+Program selection, filters, navigation history, annotations, undo, redo, analysis
 results, search state and decompiler pins belong to their tab. A failed or
 canceled new open returns you to your previous work. To pin the current
 function, choose **View → Pin decompiler tab**. A program can keep eight
 pins. Activating one follows the exact function and restores a prior
 instruction only if it still belongs to the recovered view. Pins can
 survive result eviction because they retain only navigation addresses.
+When the decompiler is visible, **View → Show decompiler evidence** and
+**View → Expand all pseudocode** use the same controls as the pane header.
+Changes to a constant's display share the tab's edit history and leave
+the stored pseudocode and project revision unchanged.
 
 Switching programs stops the previous analysis worker and cancels pending
 searches and background analysis. Completed results stay in the tab.
@@ -94,7 +104,8 @@ exit, every dirty program gets a save, discard or cancel decision. Cancel
 keeps even the tabs you had elected to discard earlier in the same quit
 attempt. A save that already finished stays on disk. Saving also checks
 other open inputs, their aliases, loaded project and annotation files,
-and retained recording inputs. Close an obsolete tab if its moved or
+and retained recording inputs. Type-library exports use these same checks.
+Close an obsolete tab if its moved or
 deleted files can no longer be protected.
 
 ## Compare programs

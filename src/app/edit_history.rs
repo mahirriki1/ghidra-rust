@@ -76,6 +76,8 @@ impl DesktopApp {
             index += 1;
             if edit.listing.is_some() || edit.types.is_some() {
                 after_conflict
+            } else if edit.integer.is_some() {
+                true
             } else if edit.signature.is_some() {
                 !signatures_changed
             } else if edit.local.is_some() {
@@ -166,6 +168,8 @@ impl DesktopApp {
             "listing edit"
         } else if edit.types.is_some() {
             "type edit"
+        } else if edit.integer.is_some() {
+            "constant display"
         } else if edit.signature.is_some() {
             "signature edit"
         } else if edit.local.is_some() {
@@ -202,6 +206,12 @@ impl DesktopApp {
         let Some(mut edit) = self.edit_stack_mut(redo).pop_back() else {
             return;
         };
+        if let Some(change) = edit.integer.take() {
+            edit.integer = Some(self.integer_formats.restore(change));
+            self.record_inverse(edit, redo);
+            self.integer_format_changed();
+            return;
+        }
         if let Some((function, before)) = edit.signature.clone() {
             edit.from_redo = redo;
             if let Err(error) = self.stage_signature(function, before, Some(edit.clone()), context)

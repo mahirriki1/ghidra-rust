@@ -2,10 +2,11 @@
 //! the ordered listing index, graph geometry, line ranges, and highlighting.
 //! Camera, selection, scroll requests and egui ids are deliberately absent.
 
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::graph::GraphGeometry;
-use crate::highlight::HighlightedCode;
+use crate::highlight::{Fold, HighlightedCode, MAX_FOLDS};
 use crate::model::{CodeMapping, FunctionView, Instruction, MAX_DECOMPILED_BYTES, SectionInfo};
 use crate::result_store::{Bytes, Retained};
 use crate::semantic::SemanticInfo;
@@ -303,6 +304,8 @@ pub struct PreparedDecompilation {
 struct PreparedSource {
     text: String,
     lines: Box<[(usize, usize)]>,
+    folds: Box<[Fold]>,
+    digest: [u8; 32],
     highlighted: HighlightedCode,
 }
 
@@ -339,6 +342,7 @@ impl PreparedDecompilation {
             .plus(text.capacity())
             .slots::<CodeMapping>(mappings.len())
             .slots::<(usize, usize)>(text.len().min(MAX_CODE_LINES))
+            .slots::<Fold>(text.len().min(MAX_FOLDS))
             .plus(HighlightedCode::estimated_bytes(text))
             .add_total(semantic_bytes(semantics));
         for mapping in mappings {
@@ -360,7 +364,7 @@ impl PreparedDecompilation {
         let highlighted = HighlightedCode::new(&text);
         highlighting.finish(text.len() as u64);
         let mut offset = 0;
-        let lines = text
+        let lines: Box<[_]> = text
             .split_inclusive('\n')
             .take(MAX_CODE_LINES)
             .map(|line| {
@@ -369,11 +373,15 @@ impl PreparedDecompilation {
                 range
             })
             .collect();
+        let folds = highlighted.folds(&text, &lines);
+        let digest = Sha256::digest(text.as_bytes()).into();
         Self {
             address,
             source: Arc::new(PreparedSource {
                 text,
                 lines,
+                folds,
+                digest,
                 highlighted,
             }),
             mappings: mappings.into(),
@@ -426,6 +434,16 @@ impl PreparedDecompilation {
     pub fn highlighted(&self) -> &HighlightedCode {
         &self.source.highlighted
     }
+
+    pub(crate) fn folds(&self) -> &[Fold] {
+        &self.source.folds
+    }
+
+    /// Presentation preferences only. Matching text never restores a
+    /// selection or supplies a missing instruction or token identity.
+    pub(crate) fn display_key(&self) -> (u64, [u8; 32]) {
+        (self.address, self.source.digest)
+    }
 }
 
 impl Retained for PreparedDecompilation {
@@ -437,6 +455,7 @@ impl Retained for PreparedDecompilation {
             .plus(self.source.text.capacity())
             .slots::<CodeMapping>(self.mappings.len())
             .slots::<(usize, usize)>(self.source.lines.len())
+            .slots::<Fold>(self.source.folds.len())
             .add_total(self.source.highlighted.retained_bytes())
             .add_total(semantic_bytes(&self.semantics));
         for mapping in self.mappings.iter() {
@@ -451,6 +470,8 @@ pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
     let mut bytes = Bytes::of::<()>()
         .slots::<crate::semantic::SemanticToken>(semantics.tokens.capacity())
         .slots::<crate::semantic::GlobalToken>(semantics.globals.capacity())
+        .slots::<crate::semantic::IntegerToken>(semantics.integers.capacity())
+        .slots::<crate::semantic::RecoveryFact>(semantics.recovery.capacity())
         .slots::<crate::semantic::LocalVariable>(semantics.locals.capacity())
         .slots::<String>(semantics.warnings.capacity());
     for local in &semantics.locals {

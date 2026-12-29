@@ -15,14 +15,19 @@
 //! `GHIDRA_RUST_CAPTURE_LISTING_PROJECT=<new.grproj>` for the listing editor.
 //! Optionally pass `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL=<fixture>` to
 //! save an external project and explicitly answer the Locate Binary dialog.
+//! Use `GHIDRA_RUST_CAPTURE_DECOMPILER=<new.grproj>` with the decompiler
+//! fixture to check pseudocode navigation, evidence, edits and project reopen.
 use eframe::egui;
 use std::io::Write;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Capture {
     path: std::path::PathBuf,
     pub cache_check: Option<CacheCheck>,
     pub listing_check: Option<ListingCheck>,
+    pub decompiler_check: Option<DecompilerCheck>,
+    decompiler_frame: Option<DecompilerFrame>,
     delay: Duration,
     pub goto: Option<u64>,
     pub select: Option<u64>,
@@ -64,6 +69,14 @@ impl Capture {
                     step: 0,
                 }
             }),
+            decompiler_frame: None,
+            decompiler_check: std::env::var_os("GHIDRA_RUST_CAPTURE_DECOMPILER").map(|project| {
+                DecompilerCheck {
+                    project: project.into(),
+                    step: 0,
+                    pc: 0,
+                }
+            }),
             cache_check: std::env::var("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
                 .ok()
                 .map(|value| {
@@ -100,7 +113,23 @@ impl Capture {
         })
     }
 
-    /// Requests a frame once the app has stayed idle, then saves it and exits.
+    pub(crate) fn decompiler_checked(&mut self, binding: ViewBinding) {
+        self.decompiler_check = None;
+        self.decompiler_frame = Some(DecompilerFrame {
+            binding,
+            image: Arc::default(),
+        });
+    }
+
+    pub(crate) fn decompiler_frame(
+        &self,
+    ) -> Option<(ViewBinding, std::path::PathBuf, Arc<egui::ColorImage>)> {
+        let frame = self.decompiler_frame.as_ref()?;
+        Some((frame.binding, self.path.clone(), frame.image.get()?.clone()))
+    }
+
+    /// Hand a reopened decompiler fixture back to the desktop for normal
+    /// shutdown. A direct process exit skips the extracted image's destructor.
     pub fn tick(&mut self, context: &egui::Context, idle: bool) {
         context.request_repaint_after(Duration::from_millis(100));
         if !idle {
@@ -111,9 +140,21 @@ impl Capture {
         if !self.requested && since.elapsed() >= self.delay {
             self.requested = true;
             let path = self.path.clone();
+            let frame = self
+                .decompiler_frame
+                .as_ref()
+                .map(|frame| frame.image.clone());
+            let repaint = context.clone();
             context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                 egui::ScreenshotCallback::new(move |image| {
-                    if let Err(error) = write_ppm(&path, &image) {
+                    if let Some(frame) = frame {
+                        let _ = frame.set(image);
+                        repaint.request_repaint();
+                        return;
+                    }
+                    if let Err(error) =
+                        std::fs::File::create(&path).and_then(|file| write_ppm(file, &image))
+                    {
                         eprintln!("capture failed: {error}");
                     }
                     crate::performance::event("capture_exit", 0);
@@ -128,9 +169,39 @@ impl Capture {
     }
 }
 
-fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+/// Quitting after an automated check is permitted only for the same
+/// displayed function, selection, project and annotation state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewBinding {
+    pub(crate) generation: u64,
+    pub(crate) selection: u64,
+    pub(crate) pc: Option<u64>,
+    pub(crate) revision: u64,
+    pub(crate) result_revision: u64,
+}
+
+struct DecompilerFrame {
+    binding: ViewBinding,
+    image: Arc<OnceLock<Arc<egui::ColorImage>>>,
+}
+
+pub(crate) fn save_decompiler_frame(
+    path: &std::path::Path,
+    image: &egui::ColorImage,
+) -> std::io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(directory)?;
+    write_ppm(output.as_file_mut(), image)?;
+    output.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn write_ppm(file: impl Write, image: &egui::ColorImage) -> std::io::Result<()> {
     let [width, height] = image.size;
-    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut file = std::io::BufWriter::new(file);
     write!(file, "P6\n{width} {height}\n255\n")?;
     for pixel in &image.pixels {
         file.write_all(&[pixel.r(), pixel.g(), pixel.b()])?;
@@ -170,4 +241,33 @@ pub struct PdbCheck {
     pub pc: u64,
     pub epoch: u64,
     pub digest: String,
+}
+
+pub struct DecompilerCheck {
+    pub project: std::path::PathBuf,
+    pub step: u8,
+    pub pc: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decompiler_capture_never_replaces_an_existing_destination_or_its_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("fixture");
+        let alias = dir.path().join("alias");
+        std::fs::write(&existing, b"original").unwrap();
+        std::fs::hard_link(&existing, &alias).unwrap();
+        let pixel = egui::ColorImage::filled([1, 1], egui::Color32::from_rgb(1, 2, 3));
+        for path in [&existing, &alias] {
+            assert!(save_decompiler_frame(path, &pixel).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), b"original");
+        }
+        let fresh = dir.path().join("frame.ppm");
+        save_decompiler_frame(&fresh, &pixel).unwrap();
+        assert_eq!(std::fs::read(fresh).unwrap(), b"P6\n1 1\n255\n\x01\x02\x03");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 }

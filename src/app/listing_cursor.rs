@@ -236,7 +236,7 @@ pub(super) fn follow_target(
     let instruction = listing.get(listing.position(pc)?)?;
     let target = match unique(
         view.calls.iter().filter(|call| call.address == pc),
-        |call| call.target,
+        |call| call.navigation_target(),
     ) {
         Some(target) => target?,
         None => {
@@ -557,6 +557,7 @@ mod tests {
 
     fn call(address: u64, target: Option<u64>) -> CallSite {
         CallSite {
+            inferred: None,
             address,
             target,
             no_return: None,
@@ -1218,6 +1219,26 @@ mod tests {
         h.frame(vec![key(egui::Key::Enter, true)]);
         h.frame(vec![key(egui::Key::Enter, true)]);
         assert_eq!(history(&h.app), after);
+    }
+
+    #[test]
+    fn indirect_navigation_uses_exact_call_history_and_does_not_create_a_direct_edge() {
+        let mut app = branch_app();
+        let mut view = branch_view();
+        view.calls[0].target = None;
+        view.calls[0].inferred = Some(crate::model::IndirectTarget {
+            target: 0x1040,
+            pointer_slot: None,
+        });
+        fixture::show_view(&mut app, view);
+        let mut h = Harness::new(app, 1.0, egui::vec2(700.0, 400.0));
+        h.click(0x1001);
+        assert!(h.app.view().unwrap().calls[0].target.is_none());
+        assert_eq!(h.app.listing_follow_target(0x1001), Some(0x1040));
+        h.keys(&[egui::Key::Enter]);
+        assert_eq!(history(&h.app), [0x1001, 0x1040]);
+        h.app.history_step(false, &h.context);
+        assert_eq!(h.app.selected, Some(0x1001));
     }
 
     #[test]

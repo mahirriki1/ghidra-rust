@@ -280,6 +280,68 @@ fn keyboard_switch_preserves_annotations_history_undo_and_widget_memory_at_ident
 }
 
 #[test]
+fn redo_belongs_to_the_program_and_the_listing_editor_blocks_workspace_commands() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = program("same.exe", "left");
+    frame(&mut app, &ctx, key(Key::Z));
+    assert!(app.can_redo_edit());
+    app.exchange(Parked::new(1, program("same.exe", "right")), false, &ctx);
+    assert!(!app.can_redo_edit());
+    frame(&mut app, &ctx, key(Key::Z));
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    let mut alternate = key(Key::Z);
+    for event in &mut alternate {
+        if let Event::Key { modifiers, .. } = event {
+            modifiers.shift = true;
+        }
+    }
+    frame(&mut app, &ctx, alternate);
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations[&0x1000].comment,
+        "right"
+    );
+    frame(&mut app, &ctx, key(Key::Z));
+    app.edit_annotation(
+        0x1000,
+        Annotation {
+            comment: "new right".into(),
+            ..Default::default()
+        },
+    );
+    assert!(!app.can_redo_edit());
+    frame(&mut app, &ctx, key(Key::PageUp));
+    assert_eq!(app.workspace.active, 0);
+    assert!(app.can_redo_edit());
+    app.run_action(commands::Action::EditListing, &ctx);
+    assert!(app.listing_edit.active());
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, key(Key::PageDown));
+    frame(&mut app, &ctx, key(Key::Y));
+    assert_eq!(app.workspace.active, 0);
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    frame(
+        &mut app,
+        &ctx,
+        vec![key_event(Key::Escape, Modifiers::NONE)],
+    );
+    frame(&mut app, &ctx, vec![]);
+    assert!(!app.listing_edit.active());
+    frame(&mut app, &ctx, key(Key::Y));
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations[&0x1000].comment,
+        "left"
+    );
+    frame(&mut app, &ctx, key(Key::PageDown));
+    assert_eq!(app.workspace.active, 1);
+    assert!(!app.can_redo_edit());
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations[&0x1000].comment,
+        "new right"
+    );
+}
+
+#[test]
 fn palette_switches_to_a_specific_numbered_project_with_an_identical_name() {
     let ctx = egui::Context::default();
     theme::install(&ctx);

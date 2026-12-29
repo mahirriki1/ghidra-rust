@@ -93,6 +93,7 @@ impl LoadedProgram {
                     &mut budget,
                     &mut SwitchBudget::new(),
                     preview,
+                    false,
                 )?;
                 let mut decoded: Vec<_> = recovered
                     .view

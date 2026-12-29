@@ -23,7 +23,10 @@ prefixes only. An entire instruction must fit in executable file-backed
 bytes. An address can satisfy alignment without being a proven boundary.
 
 This slice supports static inspection, ordinary direct flow, inferred
-pseudocode and untyped projects. The ELF flags cannot establish the complete
+pseudocode and untyped projects. Manual disassembly and code-only listing
+edits use the same alignment and span checks. A saved length alone cannot
+validate an instruction. Reopen uses the worker's original-byte decode.
+The ELF flags cannot establish the complete
 ISA extension set. Long encodings, other float ABIs, RV32, uncompressed-only
 images, additional ELF flags, GP initialization, relocation processing for
 RISC-V, register address synthesis, ABI-specific debug info, type and signature

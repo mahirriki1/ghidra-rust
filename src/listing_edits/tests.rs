@@ -93,6 +93,60 @@ fn change(
 }
 
 #[test]
+fn indirect_call_invalidation_covers_the_exact_pointer_span_and_target() {
+    let mut image = info();
+    image.functions.push(FunctionInfo {
+        address: 0x1060,
+        name: "target".into(),
+    });
+    let mut caller = view(
+        0x1000,
+        vec![Instruction {
+            address: 0x1000,
+            bytes: vec![0xff, 0x10],
+            mnemonic: "CALL".into(),
+            operands: "[RAX]".into(),
+        }],
+    );
+    caller.calls.push(crate::model::CallSite {
+        address: 0x1000,
+        target: None,
+        no_return: None,
+        inferred: Some(crate::model::IndirectTarget {
+            target: 0x1060,
+            pointer_slot: Some(0x2008),
+        }),
+    });
+    let changed = |image: &BinaryInfo, pc| {
+        let scope = Scope::changed(
+            &Definitions::default(),
+            &Change::Clear(span(pc, pc + 1)),
+            &[],
+        )
+        .unwrap();
+        scope
+            .impact(
+                image,
+                &image.functions,
+                std::iter::once(&caller),
+                std::iter::empty(),
+                None,
+            )
+            .graphs
+            .contains(&0x1000)
+    };
+    assert!(!changed(&image, 0x2007));
+    assert!(changed(&image, 0x2008));
+    assert!(changed(&image, 0x200f));
+    assert!(!changed(&image, 0x2010));
+    assert!(changed(&image, 0x1060));
+    assert!(!changed(&image, 0x1061));
+    image.architecture = "x86".into();
+    assert!(changed(&image, 0x200b));
+    assert!(!changed(&image, 0x200c));
+}
+
+#[test]
 fn edit_before_an_omitted_call_retires_its_partial_graph_and_evidence_only() {
     use crate::model::{CallReference, CallSite};
     let mut image = info();
@@ -160,6 +214,7 @@ fn edit_before_an_omitted_call_retires_its_partial_graph_and_evidence_only() {
     // Calls for navigation can also survive outside the graph's blocks,
     // even when this project has never had a discovery pass.
     clipped.calls.push(CallSite {
+        inferred: None,
         address: 0x1020,
         target: Some(0x1080),
         no_return: None,

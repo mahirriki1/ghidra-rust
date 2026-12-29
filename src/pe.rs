@@ -5,6 +5,7 @@ use crate::model::{MAX_FUNCTIONS, SectionInfo};
 
 mod arm64;
 mod codeview;
+mod import_writes;
 mod linkage;
 
 pub(crate) use crate::linkage::MAX_IMPORTS;
@@ -17,6 +18,7 @@ pub(crate) const MAX_NAME_BYTES: usize = 256;
 pub(crate) struct PeMetadata {
     pub functions: BTreeMap<u64, String>,
     pub imports: BTreeMap<u64, String>,
+    pub import_writes: import_writes::ImportWrites,
     pub function_ranges: Vec<(u64, u64)>,
     pub functions_truncated: bool,
     pub warnings: Vec<String>,
@@ -250,7 +252,10 @@ pub(crate) fn parse(bytes: &[u8], sections: &[SectionInfo]) -> Result<Option<PeM
     let is64 = headers.is64;
     let machine = headers.machine;
     let directory = |index| headers.directory(index);
-    let mut metadata = PeMetadata::default();
+    let mut metadata = PeMetadata {
+        import_writes: import_writes::ImportWrites::from_headers(&headers),
+        ..Default::default()
+    };
     if let Some(entry) = u32_at(header, 16).and_then(|rva| image.function_address(rva, None)) {
         metadata.function(entry, "entry".into());
     }

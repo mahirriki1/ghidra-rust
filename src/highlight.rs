@@ -14,6 +14,16 @@ use eframe::egui::{Color32, FontId, TextFormat, text::LayoutJob, text::LayoutSec
 // into millions of spans or tens of MiB of span metadata.
 const MAX_SYNTAX_SPANS: usize = 65_536;
 
+pub(crate) const MAX_FOLDS: usize = 4096;
+
+/// The braces stay visible. Only the complete source rows between them
+/// can be hidden. This index carries no machine-address information.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fold {
+    pub first: usize,
+    pub last: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Plain,
@@ -59,6 +69,49 @@ pub struct HighlightedCode {
 }
 
 impl HighlightedCode {
+    pub(crate) fn folds(&self, text: &str, lines: &[(usize, usize)]) -> Box<[Fold]> {
+        // A plain-text fallback after exhaustion cannot distinguish braces
+        // in strings or comments. Do not attempt to fold that render.
+        if self.spans.len() <= 1 || self.source_len != text.len() {
+            return Box::default();
+        }
+        let mut stack = Vec::new();
+        let mut folds = Vec::new();
+        let mut braces = 0;
+        for span in self.spans.iter().filter(|s| s.kind == Kind::Plain) {
+            for (index, ch) in text[span.range.clone()].match_indices(['{', '}']) {
+                braces += 1;
+                if braces > 8 * MAX_FOLDS {
+                    return Box::default();
+                }
+                let offset = span.range.start + index;
+                let line = lines.partition_point(|&(_, end)| end <= offset);
+                if ch == "{" {
+                    if stack.len() == 128 {
+                        return Box::default();
+                    }
+                    stack.push(line);
+                } else {
+                    let Some(first) = stack.pop() else {
+                        return Box::default();
+                    };
+                    if line < lines.len() && line > first + 1 {
+                        if folds.len() == MAX_FOLDS {
+                            return Box::default();
+                        }
+                        folds.push(Fold { first, last: line });
+                    }
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Box::default();
+        }
+        folds.sort_unstable_by_key(|fold| (fold.first, std::cmp::Reverse(fold.last)));
+        folds.dedup_by_key(|fold| fold.first);
+        folds.into()
+    }
+
     /// Allocation capacity of the span cache, excluding the source text.
     pub fn retained_bytes(&self) -> Option<usize> {
         crate::result_store::Bytes::of::<Self>()
@@ -205,6 +258,17 @@ impl HighlightedCode {
             format.background = theme::CURRENT_LINE;
         });
         job
+    }
+
+    /// Underline symbol uses over the machine selection, retaining both
+    /// indications and the original syntax foreground at intersections.
+    pub(crate) fn overlay_uses(job: &mut LayoutJob, range: Range<usize>, uses: &[Range<usize>]) {
+        Self::overlay_ranges(job, range, uses, |format| {
+            if format.background == Color32::TRANSPARENT {
+                format.background = theme::RELATED;
+            }
+            format.underline = eframe::egui::Stroke::new(1.0, theme::ACCENT);
+        });
     }
 
     fn overlay_ranges(
@@ -690,6 +754,34 @@ mod tests {
             cursor = end;
         }
         assert_eq!(cursor, line.end);
+    }
+
+    #[test]
+    fn variable_uses_overlay_a_partial_selection_without_losing_syntax_or_utf8() {
+        let text = "é = field + 12;";
+        let code = HighlightedCode::new(text);
+        let mut job = code.selected_line_job(text, 0..text.len(), 13.0, &[0..2, 5..7]);
+        let before = job.clone();
+        HighlightedCode::overlay_uses(&mut job, 0..text.len(), &[0..2, 5..10]);
+        assert_eq!(job.text, text);
+        for section in &job.sections {
+            let start = section.byte_range.start.0;
+            let end = section.byte_range.end.0;
+            let original = before
+                .sections
+                .iter()
+                .find(|item| item.byte_range.contains(&section.byte_range.start))
+                .unwrap();
+            assert_eq!(section.format.color, original.format.color);
+            assert!(text.get(start..end).is_some());
+            assert_eq!(
+                section.format.underline.width > 0.0,
+                start < 2 || (5..10).contains(&start)
+            );
+            if start < 2 || (5..7).contains(&start) {
+                assert_eq!(section.format.background, theme::CURRENT_LINE);
+            }
+        }
     }
 
     #[test]

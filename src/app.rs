@@ -101,6 +101,7 @@ use crate::listing_edits::HISTORY_LIMIT;
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
 mod commands;
+mod constant_display;
 mod context_menu;
 mod docks;
 mod extensions;
@@ -110,6 +111,7 @@ use commands::Action as Command;
 mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_trace;
+mod decompiler_evidence;
 mod decompiler_tabs;
 mod edit_history;
 #[path = "app/graph_preparation.rs"]
@@ -121,7 +123,9 @@ mod managed_upgrade;
 mod program_cursor;
 mod program_listing;
 mod project_restore;
+mod pseudocode_folds;
 mod type_manager;
+mod variable_uses;
 mod workspace;
 pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
 
@@ -291,6 +295,8 @@ static NO_SEMANTICS: SemanticInfo = SemanticInfo {
     prototype: None,
     tokens: Vec::new(),
     globals: Vec::new(),
+    integers: Vec::new(),
+    recovery: Vec::new(),
     locals: Vec::new(),
     warnings: Vec::new(),
 };
@@ -313,6 +319,19 @@ fn code_text(code: &Option<Shared<PreparedDecompilation>>) -> &str {
 
 fn code_lines(code: &Option<Shared<PreparedDecompilation>>) -> &[(usize, usize)] {
     code.as_deref().map_or(&[], |code| code.lines())
+}
+
+/// The painter and occurrence navigation share the same character limit.
+/// All stored mark offsets still address the original UTF-8 source.
+fn decompiler_line_len(line: &str) -> usize {
+    const MAX_GLYPHS: usize = 2000;
+    if line.len() <= MAX_GLYPHS {
+        line.len()
+    } else {
+        line.char_indices()
+            .nth(MAX_GLYPHS)
+            .map_or(line.len(), |(at, _)| at)
+    }
 }
 
 /// Hit-test one unwrapped line by glyph, since the nearest insertion caret
@@ -474,6 +493,7 @@ fn queues_behind(pending: &Pending) -> bool {
         Request::DiscoverBatch { .. }
             | Request::SyncFunctions { .. }
             | Request::SymbolNames { .. }
+            | Request::ClassTables
             | Request::Linkage { .. }
             | Request::SearchMemory { .. }
             | Request::Listing { .. }
@@ -765,6 +785,7 @@ fn request_task(request: &Request) -> &'static str {
         Request::Crypto => "Scanning constants",
         Request::SymbolNames { .. } => "Reading symbol names",
         Request::Linkage { .. } => "Reading imports and exports",
+        Request::ClassTables => "Checking C++ class and virtual-table evidence",
         Request::SearchMemory { .. } => "Searching memory",
         Request::Listing { .. } => "Loading listing",
     }
@@ -789,6 +810,11 @@ enum FileEvent {
         preferences::Change,
     ),
     TypeTransfer(Box<type_manager::TransferReply>),
+    #[cfg(feature = "capture")]
+    DecompilerCaptured {
+        binding: crate::capture::ViewBinding,
+        result: Result<(), String>,
+    },
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -852,6 +878,7 @@ struct Edit {
     function_name: Option<String>,
     local: Option<(LocalIdentity, Option<LocalRename>)>,
     signature: Option<(u64, Option<FunctionSignature>)>,
+    integer: Option<constant_display::Change>,
 }
 
 struct SignatureReplay {
@@ -993,6 +1020,10 @@ pub struct DesktopApp {
     cached_crypto: bool,
     semantic: SemanticSelection,
     decompiler_tabs: decompiler_tabs::Tabs,
+    decompiler_evidence: decompiler_evidence::Panel,
+    variable_uses: variable_uses::Uses,
+    pseudocode_folds: pseudocode_folds::Folds,
+    integer_formats: constant_display::Formats,
     selected_local: Option<usize>,
     /// A verified data symbol in this exact render. The instruction
     /// selection still follows the code mapping under the clicked byte.
@@ -1261,6 +1292,10 @@ impl DesktopApp {
             cached_crypto: false,
             semantic: SemanticSelection::default(),
             decompiler_tabs: Default::default(),
+            decompiler_evidence: Default::default(),
+            variable_uses: Default::default(),
+            pseudocode_folds: Default::default(),
+            integer_formats: Default::default(),
             selected_local: None,
             selected_global: None,
             decompiler_rename_context: false,
@@ -1476,6 +1511,10 @@ impl DesktopApp {
         self.manual_code = Vec::new();
         self.manual_data = Default::default();
         self.listing_edit.reset();
+        self.decompiler_evidence = Default::default();
+        self.pseudocode_folds = Default::default();
+        self.integer_formats = Default::default();
+        self.clear_variable_uses();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -2425,6 +2464,7 @@ impl DesktopApp {
     }
 
     fn focus_hex(&mut self) {
+        self.clear_variable_uses();
         self.decompiler_rename_context = false;
         self.selected_local = None;
         self.selected_global = None;
@@ -2677,6 +2717,8 @@ impl DesktopApp {
     /// Only navigation or an explicit choice in another pane moves input
     /// focus. A refresh must not retarget T or L to an old address.
     fn clear_decompilation(&mut self) {
+        self.clear_variable_uses();
+        self.code_text_revision = self.code_text_revision.wrapping_add(1);
         self.cancel_upgrade();
         self.pending_type_refresh = None;
         self.code = None;
@@ -2745,6 +2787,8 @@ impl DesktopApp {
 
     /// Shows one indivisible decompilation for the displayed graph.
     fn adopt_decompilation(&mut self, code: Shared<PreparedDecompilation>, origin: ResultOrigin) {
+        self.clear_variable_uses();
+        self.code_text_revision = self.code_text_revision.wrapping_add(1);
         let _adoption = crate::performance::span("function_result_adopt_decompilation");
         self.pending_type_refresh = None;
         self.selected_local = None;
@@ -2801,6 +2845,7 @@ impl DesktopApp {
     }
 
     fn set_selected_address(&mut self, address: u64) {
+        self.clear_variable_uses();
         self.string_focus = None;
         self.linkage_focus = false;
         self.selected_call = None;
@@ -2839,13 +2884,16 @@ impl DesktopApp {
         self.selected_call_byte = self
             .selected_call
             .and_then(|_| self.semantics().token_at(byte).map(|token| token.start));
+        self.update_variable_uses(Some(byte));
         let Some(primary) = self.semantic.select_code(byte) else {
             self.semantic.addresses.clear();
             self.semantic.ranges.clear();
             self.pending_code_scroll = None;
             self.pending_comment_scroll = None;
             self.pending_listing_scroll = None;
-            self.status = "This source location has no machine instruction mapping".into();
+            self.report_mapping_notice(
+                "This source location has no machine instruction mapping".into(),
+            );
             return;
         };
         self.program.cursor = None;
@@ -2855,8 +2903,9 @@ impl DesktopApp {
         self.editor_address = None;
         self.pending_listing_scroll = self.listing().position(primary);
         if self.pending_listing_scroll.is_none() {
-            self.status =
-                format!("Selected instruction {primary:#x} is outside the current bounded CFG");
+            self.report_mapping_notice(format!(
+                "Selected instruction {primary:#x} is outside the current bounded CFG"
+            ));
         }
         if let Some(canvas) = &mut self.canvas {
             canvas.reveal_instruction(primary);
@@ -3789,6 +3838,11 @@ impl DesktopApp {
                 self.dispatch_queued(context);
                 return;
             }
+            if matches!(pending.request, Request::ClassTables) {
+                self.status = crop(&message, 4096);
+                self.dispatch_queued(context);
+                return;
+            }
             if matches!(pending.request, Request::Linkage { .. }) {
                 // The worker answered in protocol; only this table is lost.
                 self.fail_linkage();
@@ -4658,6 +4712,9 @@ impl DesktopApp {
             (Request::Linkage { cursor, digest }, Response::Linkage { summary, page }) => {
                 self.receive_linkage(cursor, digest, summary, page, context);
             }
+            (Request::ClassTables, Response::ClassTables { report }) => {
+                self.decompiler_evidence.receive(self.generation, report);
+            }
             (Request::SearchMemory { binding, .. }, Response::MemorySearch(page)) => {
                 self.receive_memory_page(binding, page);
             }
@@ -4785,6 +4842,9 @@ impl DesktopApp {
                 validate_strings(strings, MAX_STRING_RESULTS, &ranges()?)
             }
             Response::Crypto { matches, .. } => validate_crypto(matches, &ranges()?),
+            Response::ClassTables { report } => {
+                report.validate(self.info.as_ref().ok_or("No binary is open")?)
+            }
             Response::Listing { outcomes, .. } => {
                 let info = self.info.as_ref().ok_or("No binary is open")?;
                 let mapped = ranges()?;
@@ -5365,9 +5425,14 @@ impl DesktopApp {
             .calls
             .iter()
             .filter_map(|call| {
-                let function = function_at(&self.info.as_ref()?.functions, call.target?)?;
+                let function =
+                    function_at(&self.info.as_ref()?.functions, call.navigation_target()?)?;
                 let name = function_display(self.session.as_ref(), symbols, function).0;
-                Some((call.address, crate::graph::row_prefix(name)))
+                let mut label = crate::graph::row_prefix(name);
+                if call.inferred.is_some() {
+                    label.insert_str(0, "? ");
+                }
+                Some((call.address, label))
             })
             .collect();
         if comments.is_empty() && call_names.is_empty() {
@@ -5656,6 +5721,19 @@ impl DesktopApp {
             FileEvent::Extension(result) => self.review_extension(result),
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
+            #[cfg(feature = "capture")]
+            FileEvent::DecompilerCaptured { binding, result } => {
+                if binding == self.capture_binding()
+                    && self.revision == self.saved_revision
+                    && self.client.is_none()
+                {
+                    self.clear_binary();
+                    result.expect("save the decompiler frame and reap its worker");
+                    eprintln!("native decompiler check passed");
+                    crate::performance::event("capture_exit", 0);
+                    self.execute_intent(Intent::Quit, context);
+                }
+            }
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {
@@ -7727,6 +7805,7 @@ impl DesktopApp {
         if self.comment_rows_key == Some(key) {
             return;
         }
+        self.pseudocode_folds.invalidate();
         let listing = listing_of(&self.graph);
         let lines = code_lines(&self.code);
         self.comment_rows = if let Some(session) = &self.session {
@@ -7780,6 +7859,9 @@ impl DesktopApp {
             })
             .max()
             .unwrap_or(0);
+        if let Some(code) = &self.code {
+            self.code_chars += self.integer_formats.extra_width(code);
+        }
         self.comment_owners.retain(|pc, _| {
             self.history.iter().any(|place| place.address() == *pc)
                 || self
@@ -8060,6 +8142,8 @@ impl DesktopApp {
             Auto,
             Signature,
             Pin,
+            Evidence,
+            ExpandAll,
             Warnings,
         }
         let warnings = &semantics_of(&self.code).warnings;
@@ -8108,7 +8192,25 @@ impl DesktopApp {
                 priority: 3,
                 kind: theme::DockActionKind::Toggle(self.auto_decompile),
             },
+            theme::DockAction {
+                id: Action::Evidence,
+                label: "Evidence",
+                tooltip: "Inspect inferred calls, variable storage and C++ virtual tables",
+                enabled: self.can_toggle_decompiler_evidence(),
+                priority: 7,
+                kind: theme::DockActionKind::Toggle(self.decompiler_evidence_open()),
+            },
         ];
+        if self.can_expand_decompiler() {
+            actions.push(theme::DockAction {
+                id: Action::ExpandAll,
+                label: "Expand all",
+                tooltip: "Expand this function's collapsed pseudocode blocks",
+                enabled: true,
+                priority: 6,
+                kind: theme::DockActionKind::Button,
+            });
+        }
         if !warnings.is_empty() {
             actions.push(theme::DockAction {
                 id: Action::Warnings,
@@ -8127,15 +8229,22 @@ impl DesktopApp {
             &actions,
         );
         match action {
-            Some(Action::Copy) => context.copy_text(self.decompiled().to_owned()),
+            Some(Action::Copy) => {
+                if let Some(code) = &self.code {
+                    context.copy_text(self.integer_formats.copy(code, 0..code.text().len()));
+                }
+            }
             Some(Action::Refresh) => self.refresh_decompilation(&context),
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
             Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
             Some(Action::Pin) => self.pin_decompiler(),
+            Some(Action::Evidence) => self.toggle_decompiler_evidence(),
+            Some(Action::ExpandAll) => self.expand_decompiler(),
             Some(Action::Signature) => self.begin_signature_editor(),
             Some(Action::Warnings) | None => {}
         }
         self.show_decompiler_tabs(ui);
+        self.show_decompiler_evidence(ui);
         self.update_comment_rows();
         if let Some(error) = &self.signature_error {
             ui.colored_label(theme::WARNING, error);
@@ -8146,9 +8255,15 @@ impl DesktopApp {
         if let Some(view) = graph_view(&self.graph) {
             let entry = view.address;
             let (name, raw) = self.function_names(entry).unwrap_or(("function", None));
-            let response = ui
-                .horizontal(|ui| function_title(ui, name, raw, entry))
+            let (response, step) = ui
+                .horizontal(|ui| {
+                    let step = self.variable_use_controls(ui);
+                    (function_title(ui, name, raw, entry), step)
+                })
                 .inner;
+            if let Some(forward) = step {
+                self.step_variable_use(forward);
+            }
             response.context_menu(|ui| {
                 if ui.button("Edit signature…").clicked() {
                     self.begin_signature_editor();
@@ -8240,18 +8355,30 @@ impl DesktopApp {
             .pending_comment_scroll
             .take()
             .and_then(|address| self.comment_rows.comment_rows.get(&address).copied());
+        let mut reveal = comment_target.or(code_target);
+        let mut toggle = None;
+        let mut gutter = 0.0;
+        if let Some(code) = self.code.as_deref() {
+            reveal = self
+                .pseudocode_folds
+                .prepare(code, &self.comment_rows, reveal);
+            if !code.folds().is_empty() {
+                gutter = pseudocode_folds::GUTTER;
+            }
+        }
         let glyph = theme::glyph_width(ui);
         theme::rows::<()>(
             ui,
             ("decompiler-text", self.view().map(|view| view.address)),
-            self.comment_rows.rows.len(),
+            self.pseudocode_folds.count(&self.comment_rows),
             CODE_ROW_HEIGHT,
-            self.code_chars as f32 * glyph + 12.0,
-            comment_target.or(code_target),
+            self.code_chars as f32 * glyph + gutter + 12.0,
+            reveal,
             |ui, display_row, rect| {
+                let display_row = self.pseudocode_folds.row(display_row);
                 let builder = egui::UiBuilder::new()
                     .id_salt(("code-row", display_row, self.code_text_revision))
-                    .max_rect(rect.with_min_x(rect.left() + 6.0))
+                    .max_rect(rect.with_min_x(rect.left() + gutter + 6.0))
                     .layout(egui::Layout::left_to_right(egui::Align::Center));
                 ui.scope_builder(builder, |ui| {
                     let index = match self.comment_rows.rows[display_row] {
@@ -8292,18 +8419,25 @@ impl DesktopApp {
                     let Some(code) = self.code.as_deref() else {
                         return;
                     };
+                    let hidden = self
+                        .pseudocode_folds
+                        .control(ui, rect, code, index, &mut toggle);
                     let (start, end) = code.lines()[index];
                     let line = code.text()[start..end].trim_end_matches(['\n', '\r']);
-                    let visible = line
-                        .char_indices()
-                        .nth(2000)
-                        .map_or(line.len(), |(at, _)| at);
+                    let visible = decompiler_line_len(line);
                     let mut job = code.highlighted().selected_line_job(
                         code.text(),
                         start..start + visible,
                         13.0,
                         &self.semantic.ranges,
                     );
+                    crate::highlight::HighlightedCode::overlay_uses(
+                        &mut job,
+                        start..start + visible,
+                        &self.variable_uses.ranges,
+                    );
+                    let projection = self.integer_formats.layout(code, start, &mut job);
+                    let display_len = job.text.len();
                     if visible < line.len() {
                         job.append(
                             "…",
@@ -8311,6 +8445,17 @@ impl DesktopApp {
                             egui::TextFormat {
                                 font_id: egui::FontId::monospace(13.0),
                                 color: theme::TEXT,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    if let Some(count) = hidden {
+                        job.append(
+                            &format!("  … {count} hidden"),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(13.0),
+                                color: theme::MUTED,
                                 ..Default::default()
                             },
                         );
@@ -8327,10 +8472,10 @@ impl DesktopApp {
                     {
                         pointer_byte = decompiler_byte_at(
                             &galley,
-                            &line[..visible],
+                            &galley.text()[..display_len],
                             pointer.x - response.rect.left(),
                         )
-                        .map(|at| start + at);
+                        .map(|at| start + projection.source(at));
                         if let Some(target) =
                             pointer_byte.and_then(|byte| self.decompiler_call_target(byte))
                         {
@@ -8381,7 +8526,15 @@ impl DesktopApp {
             },
         );
         self.finish_menu(menu_opened, menu_chosen, &context);
-        if let Some(target) = navigate {
+        if let Some(index) = toggle
+            && let Some(code) = &self.code
+        {
+            if self.pseudocode_folds.toggle(code, index) {
+                self.code_text_revision = self.code_text_revision.wrapping_add(1);
+            } else {
+                self.status = "Collapse limit reached. Expand a block first.".into();
+            }
+        } else if let Some(target) = navigate {
             self.navigate(target, true, &context);
         } else if let Some(address) = edit_comment {
             self.open_comment(address);
@@ -8902,6 +9055,7 @@ impl DesktopApp {
     /// selection, and so the Back/Forward departure point, stays where it was;
     /// tokens chosen in code views no longer apply.
     fn select_linkage(&mut self, item: crate::linkage_ui::LinkageItem) {
+        self.clear_variable_uses();
         self.string_focus = None;
         self.selected_call = None;
         self.selected_call_byte = None;
@@ -9827,80 +9981,85 @@ impl DesktopApp {
                 let mut xrefs = None;
                 if let Some(view) = graph_view(&self.graph) {
                     if !view.calls.is_empty() {
-                        egui::CollapsingHeader::new(format!(
-                            "{} direct / unresolved calls",
-                            view.calls.len()
-                        ))
-                        .show(ui, |ui| {
-                            ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                                for call in view.calls.iter().take(256) {
-                                    if let Some(target) = call.target {
-                                        let (name, raw) = self
-                                            .function_names(target)
-                                            .map_or((None, None), |(name, raw)| (Some(name), raw));
-                                        let evidence = call.no_return.map_or_else(
-                                            || "Direct call".into(),
-                                            |e| e.description(),
-                                        );
-                                        let label = format!(
-                                            "{:x} → {:x}{}{}",
-                                            call.address,
-                                            target,
-                                            name.map_or(String::new(), |name| format!(
-                                                "  {}",
-                                                crop(name, 80)
-                                            )),
-                                            if call.no_return.is_some() {
-                                                " [no return]"
-                                            } else {
-                                                ""
-                                            }
-                                        );
-                                        if ui
-                                            .add(egui::Button::new(label).truncate())
-                                            .on_hover_text(match name {
-                                                Some(name) => {
-                                                    format!("{}\n{evidence}", name_hover(name, raw))
+                        egui::CollapsingHeader::new(format!("{} call sites", view.calls.len()))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                                    for call in view.calls.iter().take(256) {
+                                        if let Some(target) = call.navigation_target() {
+                                            let (name, raw) = self
+                                                .function_names(target)
+                                                .map_or((None, None), |(name, raw)| {
+                                                    (Some(name), raw)
+                                                });
+                                            let evidence = call
+                                                .inferred
+                                                .map(IndirectTarget::description)
+                                                .or_else(|| call.no_return.map(|e| e.description()))
+                                                .unwrap_or_else(|| "Direct call".into());
+                                            let label = format!(
+                                                "{:x} → {:x}{}{}",
+                                                call.address,
+                                                target,
+                                                name.map_or(String::new(), |name| format!(
+                                                    "  {}",
+                                                    crop(name, 80)
+                                                )),
+                                                if call.inferred.is_some() {
+                                                    " [inferred]"
+                                                } else if call.no_return.is_some() {
+                                                    " [no return]"
+                                                } else {
+                                                    ""
                                                 }
-                                                None => evidence,
-                                            })
-                                            .clicked()
-                                        {
-                                            navigate = Some(target);
-                                        }
-                                    } else {
-                                        ui.weak(format!(
-                                            "{:x} → unresolved{}",
-                                            call.address,
-                                            if call.no_return.is_some() {
-                                                " [no return]"
-                                            } else {
-                                                ""
+                                            );
+                                            if ui
+                                                .add(egui::Button::new(label).truncate())
+                                                .on_hover_text(match name {
+                                                    Some(name) => {
+                                                        format!(
+                                                            "{}\n{evidence}",
+                                                            name_hover(name, raw)
+                                                        )
+                                                    }
+                                                    None => evidence,
+                                                })
+                                                .clicked()
+                                            {
+                                                navigate = Some(target);
                                             }
-                                        ))
-                                        .on_hover_text(
-                                            call.no_return.map_or_else(
+                                        } else {
+                                            ui.weak(format!(
+                                                "{:x} → unresolved{}",
+                                                call.address,
+                                                if call.no_return.is_some() {
+                                                    " [no return]"
+                                                } else {
+                                                    ""
+                                                }
+                                            ))
+                                            .on_hover_text(call.no_return.map_or_else(
                                                 || "Unresolved indirect call".into(),
                                                 |e| e.description(),
-                                            ),
-                                        );
+                                            ));
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
                     }
                     if let Some(canvas) = &mut self.canvas {
                         let call_index = self.call_index.as_deref();
                         let info = self.info.as_ref();
                         let menu = |ui: &mut egui::Ui, pc: Option<u64>| {
-                            let call = pc.and_then(|pc| {
-                                view.calls
-                                    .iter()
-                                    .find(|call| call.address == pc)
-                                    .and_then(|call| call.target)
-                            });
-                            if let Some(target) = call
-                                && ui.button(format!("Go to {target:x}")).clicked()
+                            let call = pc.and_then(|pc| view.call_at(pc));
+                            if let Some(call) = call
+                                && let Some(target) = call.navigation_target()
+                                && ui
+                                    .button(if call.inferred.is_some() {
+                                        format!("Go to inferred target {target:x}")
+                                    } else {
+                                        format!("Go to {target:x}")
+                                    })
+                                    .clicked()
                             {
                                 navigate = Some(target);
                                 ui.close();
@@ -10039,13 +10198,13 @@ impl DesktopApp {
                         );
                         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
                         self.paint_live_pc(ui, rect, entry, instruction.address);
-                        let call = view
-                            .calls
-                            .iter()
-                            .find(|call| call.address == instruction.address);
+                        let call = view.call_at(instruction.address);
                         let callee = call
-                            .and_then(|call| call.target)
+                            .and_then(CallSite::navigation_target)
                             .and_then(|target| self.function_names(target));
+                        let inferred = call.and_then(|call| call.inferred);
+                        let suggestion =
+                            inferred.map(|hint| hint.label(callee.map(|(name, _)| name)));
                         let columns = theme::listing_columns(
                             rect.width(),
                             glyph,
@@ -10062,7 +10221,9 @@ impl DesktopApp {
                                 bytes: &instruction.bytes,
                                 mnemonic: &instruction.mnemonic,
                                 operands: &instruction.operands,
-                                callee: callee.map(|(name, _)| name),
+                                callee: suggestion
+                                    .as_deref()
+                                    .or_else(|| callee.map(|(name, _)| name)),
                                 comment: self
                                     .annotation_browser
                                     .comments
@@ -10096,6 +10257,9 @@ impl DesktopApp {
                                 crate::annotation_display::preview(&note.label, 80),
                                 crate::annotation_display::preview(&note.comment, 400)
                             ));
+                        }
+                        if let Some(hint) = inferred {
+                            hover.push(hint.description());
                         }
                         if let Some(evidence) = call.and_then(|call| call.no_return) {
                             hover.push(evidence.description());
@@ -10972,6 +11136,16 @@ impl DesktopApp {
         false
     }
 
+    fn capture_binding(&self) -> crate::capture::ViewBinding {
+        crate::capture::ViewBinding {
+            generation: self.generation,
+            selection: self.selection_generation,
+            pc: self.selected,
+            revision: self.revision,
+            result_revision: self.result_revision,
+        }
+    }
+
     fn capture_tick(&mut self, context: &egui::Context) {
         use std::sync::{Mutex, OnceLock};
         static CAPTURE: OnceLock<Mutex<Option<crate::capture::Capture>>> = OnceLock::new();
@@ -11012,6 +11186,30 @@ impl DesktopApp {
         if let Some(check) = &mut capture.listing_check {
             if self.capture_listing_check(check, context, busy) {
                 capture.listing_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if !busy && let Some((binding, path, image)) = capture.decompiler_frame() {
+            *guard = None;
+            if binding == self.capture_binding() && self.revision == self.saved_revision {
+                let worker = self.client.take();
+                self.file_task(context, move || {
+                    let result =
+                        worker
+                            .map_or(Ok(()), WorkerClient::stop_and_wait)
+                            .and_then(|()| {
+                                crate::capture::save_decompiler_frame(&path, &image)
+                                    .map_err(|e| e.to_string())
+                            });
+                    FileEvent::DecompilerCaptured { binding, result }
+                });
+            }
+            return;
+        }
+        if !busy && let Some(check) = &mut capture.decompiler_check {
+            if self.capture_decompiler_check(check, context) {
+                capture.decompiler_checked(self.capture_binding());
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;
@@ -15273,6 +15471,7 @@ mod tests {
                 blocks: vec![],
                 edges: vec![],
                 calls: vec![CallSite {
+                    inferred: None,
                     address: 0x1004,
                     target: Some(0x1040),
                     no_return: None,
@@ -16106,6 +16305,7 @@ mod tests {
         let mut app = semantic_app();
         edit_view(&mut app, |view| {
             view.calls = vec![CallSite {
+                inferred: None,
                 address: 0x1004,
                 target: Some(0x1040),
                 no_return: None,

@@ -885,14 +885,57 @@ impl TryFrom<EdgeRecord> for Edge {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "CallRecord", try_from = "CallRecord")]
 pub struct CallSite {
     pub address: u64,
+    /// Direct machine call only. No discovery or ABI decision may promote
+    /// a display-time indirect target to an established direct edge.
     pub target: Option<u64>,
+    pub inferred: Option<IndirectTarget>,
     /// Why this call has no normal return. A local exception landing pad
     /// can still be reachable. Absent in projects predating this analysis.
     pub no_return: Option<NoReturnEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectTarget {
+    pub target: u64,
+    /// None for a constant established entirely in registers.
+    pub pointer_slot: Option<u64>,
+}
+
+impl IndirectTarget {
+    pub fn label(self, name: Option<&str>) -> String {
+        name.map_or_else(
+            || format!("? {:#x}", self.target),
+            |name| format!("? {}", crate::annotation_display::preview(name, 128)),
+        )
+    }
+
+    pub fn description(self) -> String {
+        match self.pointer_slot {
+            Some(slot) => format!(
+                "Inferred indirect call to {:#x} through read-only slot {slot:#x}",
+                self.target
+            ),
+            None => format!(
+                "Inferred indirect call to {:#x} from a constant in this block",
+                self.target
+            ),
+        }
+    }
+}
+
+impl CallSite {
+    pub fn navigation_target(&self) -> Option<u64> {
+        match (self.target, self.inferred, self.no_return) {
+            (Some(target), None, _) => Some(target),
+            (None, Some(hint), None) => Some(hint.target),
+            _ => None,
+        }
+    }
 }
 
 // Old project readers deserialize calls before comparing cache fingerprints.
@@ -902,6 +945,8 @@ pub struct CallSite {
 struct CallRecord {
     address: u64,
     target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inferred: Option<IndirectTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_return: Option<NoReturnEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -917,6 +962,7 @@ impl From<CallSite> for CallRecord {
         Self {
             address: call.address,
             target: call.target,
+            inferred: call.inferred,
             no_return,
             no_return_via,
         }
@@ -927,6 +973,13 @@ impl TryFrom<CallRecord> for CallSite {
     type Error = &'static str;
 
     fn try_from(record: CallRecord) -> Result<Self, Self::Error> {
+        if record.inferred.is_some()
+            && (record.target.is_some()
+                || record.no_return.is_some()
+                || record.no_return_via.is_some())
+        {
+            return Err("Conflicting indirect call evidence");
+        }
         let no_return = match (record.no_return, record.no_return_via) {
             (None, Some(callee)) => Some(NoReturnEvidence::InferredWrapper { callee }),
             (Some(NoReturnEvidence::InferredWrapper { .. }), _) | (Some(_), Some(_)) => {
@@ -937,6 +990,7 @@ impl TryFrom<CallRecord> for CallSite {
         Ok(Self {
             address: record.address,
             target: record.target,
+            inferred: record.inferred,
             no_return,
         })
     }
@@ -985,6 +1039,16 @@ pub struct FunctionView {
     pub calls: Vec<CallSite>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_WARNINGS }>")]
     pub warnings: Vec<String>,
+}
+
+impl FunctionView {
+    /// A menu or double-click must never choose the first of conflicting
+    /// records. Duplicate identical records do not change the destination.
+    pub(crate) fn call_at(&self, pc: u64) -> Option<&CallSite> {
+        let mut calls = self.calls.iter().filter(|call| call.address == pc);
+        let first = calls.next()?;
+        calls.all(|other| first == other).then_some(first)
+    }
 }
 
 /// Identity of one Program-listing request: the binary generation and a
@@ -1208,6 +1272,8 @@ pub enum Request {
         cursor: crate::search::SearchCursor,
         remaining_results: usize,
     },
+    /// Read-only C++ class and virtual-table evidence from the current image.
+    ClassTables,
     /// One page of the import/export table derived from the immutable snapshot.
     Linkage {
         cursor: usize,
@@ -1390,6 +1456,9 @@ pub enum Response {
     SymbolNames {
         page: SymbolNamePage,
     },
+    ClassTables {
+        report: crate::class_tables::ClassReport,
+    },
     Linkage {
         summary: crate::linkage::LinkageSummary,
         page: crate::linkage::LinkagePage,
@@ -1425,6 +1494,7 @@ mod tests {
     #[test]
     fn wrapper_evidence_is_additive_for_previous_call_readers() {
         let record = CallSite {
+            inferred: None,
             address: 0x1000,
             target: Some(0x1100),
             no_return: Some(NoReturnEvidence::InferredWrapper { callee: 0x1200 }),

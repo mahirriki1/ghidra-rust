@@ -7,6 +7,7 @@ pub mod brand;
 pub mod call_analysis;
 #[cfg(feature = "capture")]
 mod capture;
+pub mod class_tables;
 pub mod client;
 mod code_pointers;
 pub mod crypto;

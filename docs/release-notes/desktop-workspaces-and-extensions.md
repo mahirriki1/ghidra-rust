@@ -8,14 +8,16 @@
   order and save up to 12 named layouts. The classic dark arrangement remains
   the default. Preferences and extensions stay outside analyst projects.
 - Keep up to four binaries or projects open. Ctrl+PageUp and Ctrl+PageDown
-  switch programs with separate history, annotations, undo and cached results.
+  switch programs with separate history, annotations, undo, redo and cached results.
   Ctrl+W closes the current program. Quitting reviews each dirty program.
   Switching interrupts unfinished analysis and searches. Drop up to four
   files together to open the first and choose when to open the others.
 - Pin up to eight functions per program in the decompiler. Revisiting a pin
   follows its entry through normal navigation and can recompute evicted data.
+  Decompiler evidence and expansion commands use the header controls.
+  Changing how a constant is displayed can be undone and redone in its tab.
 - Check open inputs and their aliases across tabs before publishing projects,
-  annotations, desktop preferences or trace exports. Coverage verification
+  annotations, type libraries, desktop preferences or trace exports. Coverage verification
   and active debugging must finish before leaving their program.
 - Install reviewed JSON search extensions with Search → Search extensions.
   API v1 adds named memory and loaded-text searches to the command palette.
@@ -35,6 +37,7 @@
   to 4,096 instructions from a current worker graph. The comparison checks
   their bytes against the retained file and can select a differing instruction.
 - Inspect experimental little-endian RV64 LP64D ELF images with the RVC flag.
+  Manual disassembly checks 16-bit and 32-bit instruction spans on this target.
   Other RISC-V ABIs, type or signature editing and DWARF recovery remain
   unsupported for this target.
 - The opt-in fixture-replay example records a fixed local Windows x64

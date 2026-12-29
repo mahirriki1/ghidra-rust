@@ -27,7 +27,8 @@ use crate::function_presentation::{Listing, PreparedGraph};
 use crate::function_results::ResultBinding;
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
 use crate::model::{
-    FunctionView, ListingBinding, ListingOutcome, MAX_LISTING_FUNCTIONS, Request, function_at,
+    CallSite, FunctionView, ListingBinding, ListingOutcome, MAX_LISTING_FUNCTIONS, Request,
+    function_at,
 };
 use crate::program_listing::{
     AddressScale, BodySource, ByteCache, CachedBody, Expansions, ListingCache, MAX_BYTE_PAGES,
@@ -1013,10 +1014,12 @@ impl DesktopApp {
                     );
                     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
                     self.paint_live_pc(ui, rect, owner, start);
-                    let call = view.calls.iter().find(|call| call.address == start);
+                    let call = view.call_at(start);
                     let callee = call
-                        .and_then(|call| call.target)
+                        .and_then(CallSite::navigation_target)
                         .and_then(|target| self.function_names(target));
+                    let inferred = call.and_then(|call| call.inferred);
+                    let suggestion = inferred.map(|hint| hint.label(callee.map(|(name, _)| name)));
                     let elided = theme::listing_cells(
                         ui,
                         rect,
@@ -1027,7 +1030,9 @@ impl DesktopApp {
                             bytes: &instruction.bytes,
                             mnemonic: &instruction.mnemonic,
                             operands: &instruction.operands,
-                            callee: callee.map(|(name, _)| name),
+                            callee: suggestion
+                                .as_deref()
+                                .or_else(|| callee.map(|(name, _)| name)),
                             comment: self
                                 .annotation_browser
                                 .comments
@@ -1063,6 +1068,9 @@ impl DesktopApp {
                             crate::annotation_display::preview(&note.label, 80),
                             crate::annotation_display::preview(&note.comment, 400)
                         ));
+                    }
+                    if let Some(hint) = inferred {
+                        hover.push(hint.description());
                     }
                     if let Some(evidence) = call.and_then(|call| call.no_return) {
                         hover.push(evidence.description());

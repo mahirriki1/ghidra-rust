@@ -5,10 +5,14 @@
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
+mod entry_stack;
 mod globals;
+mod integers;
 mod preserved;
 #[cfg(target_os = "linux")]
 mod probe_process;
+mod recovery;
+mod stack;
 mod typed;
 
 pub(crate) use typed::{
@@ -52,6 +56,9 @@ struct Capture {
     call_walk_complete: bool,
     locals: crate::local_symbols::Locals,
     globals: globals::Globals,
+    stack: stack::Stack,
+    recovery: Vec<crate::semantic::RecoveryFact>,
+    integers: integers::Integers,
     type_locks: typed::LocalLocks,
     tokens: Vec<SemanticToken>,
     prototype: Option<crate::signatures::InferredSignature>,
@@ -131,6 +138,7 @@ impl Action for CaptureAction {
             self.inner.as_deref_mut().expect("Installed action"),
             &self.executable,
             &self.abi,
+            !self.probe,
         );
         let result = analysis.perform(data, architecture)?;
         engine.finish(0);
@@ -175,6 +183,7 @@ impl Action for CaptureAction {
             )?;
         }
         crate::local_symbols::rename(&mut locals, architecture, &self.renames)?;
+        capture.stack = stack::Stack::capture(data, architecture, &locals);
         capture.globals = globals::Globals::capture(
             data,
             architecture,
@@ -193,6 +202,7 @@ impl Action for CaptureAction {
         for _ in 0..MAX_CAPTURED_OPS {
             let Some(id) = current else { break };
             let operation = data.op(id);
+            capture.integers.observe(data, operation);
             let address = operation.get_addr();
             let pc = address.get_offset();
             if !address.is_invalid()
@@ -225,6 +235,16 @@ impl Action for CaptureAction {
             current = data.obank.next_in_list(id, PcodeOp::INSERT_LIST);
         }
         capture.call_walk_complete = current.is_none();
+        if capture.call_walk_complete {
+            capture.recovery = recovery::recover(
+                data,
+                architecture,
+                &capture.locals,
+                &capture.stack,
+                &analysis.entry_stores,
+                &capture.operations,
+            );
+        }
         Ok(result)
     }
 }
@@ -663,12 +683,16 @@ fn render_impl(
     if capture.truncated {
         text.push_str(TRUNCATION_TRAILER);
     }
+    let globals = capture
+        .globals
+        .finish(&text, sections, capture.tokens.len());
+    let used = capture.tokens.len() + globals.len();
     let semantics = SemanticInfo {
         prototype_source: Default::default(),
         prototype: capture.prototype.take(),
-        globals: capture
-            .globals
-            .finish(&text, sections, capture.tokens.len()),
+        globals,
+        integers: capture.integers.finish(&text, used),
+        recovery: std::mem::take(&mut capture.recovery),
         tokens: std::mem::take(&mut capture.tokens),
         locals: std::mem::take(&mut capture.locals.variables),
         warnings: std::mem::take(&mut capture.locals.warnings),
@@ -930,7 +954,16 @@ impl Emit for LocationEmitter {
         }
         let start = self.text.len();
         self.token(text, op)?;
-        if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len() {
+        if highlight == SyntaxHighlight::ConstColor && self.text.len() - start == text.len() {
+            if let Some(node) = node {
+                self.capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .integers
+                    .emit(start, text, node);
+            }
+        } else if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len()
+        {
             self.capture
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -943,6 +976,7 @@ impl Emit for LocationEmitter {
             let capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
             let local = match node {
                 Some(node) => capture.locals.nodes.get(&node.id).copied(),
+                None if op.is_some() => op.and_then(|mark| capture.stack.address(mark)),
                 None if self.declaration_overflow == 0 => {
                     self.declarations.last().copied().flatten()
                 }

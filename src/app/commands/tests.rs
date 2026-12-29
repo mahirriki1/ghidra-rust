@@ -48,6 +48,61 @@ fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
 }
 
 #[test]
+fn debug_companion_actions_respect_format_worker_and_dialog_state() {
+    let mut app = keyboard_app();
+    assert!(app.action_available(Action::LoadPdb).is_err());
+    app.info.as_mut().unwrap().format = "PE".into();
+    assert!(app.action_available(Action::LoadPdb).is_ok());
+    assert!(app.action_available(Action::UnloadPdb).is_err());
+    assert!(app.action_available(Action::DebugInfo).is_err());
+    let (_tx, rx) = mpsc::sync_channel(1);
+    app.file_job = Some(rx);
+    assert!(app.action_available(Action::LoadPdb).is_err());
+    app.file_job = None;
+    app.info.as_mut().unwrap().format = "Mach-O".into();
+    assert!(app.action_available(Action::LoadPdb).is_err());
+    assert!(app.action_available(Action::DebugInfo).is_ok());
+}
+
+#[test]
+fn evidence_action_uses_the_header_state_and_respects_hidden_panes() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    assert!(!app.decompiler_evidence_open());
+    assert!(app.action_available(Action::ExpandDecompiler).is_err());
+    frame(
+        &mut app,
+        &ctx,
+        tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("decompiler evidence".into())],
+    );
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(app.decompiler_evidence_open());
+    assert!(!app.commands.open());
+    app.toggle_decompiler_evidence();
+    let hidden = serde_json::from_str(
+        r#"{
+        "active":{"sidebar":"left","decompiler":"hidden","tree_below":false},
+        "saved":[]
+    }"#,
+    )
+    .unwrap();
+    app.save_layouts(hidden, &ctx);
+    assert!(app.action_available(Action::Evidence).is_err());
+    app.run_action(Action::Evidence, &ctx);
+    assert!(!app.decompiler_evidence_open());
+    assert!(app.status.contains("Layouts"));
+}
+
+#[test]
 fn rv64_unsupported_actions_do_not_restart_or_mutate_the_program() {
     let ctx = egui::Context::default();
     let mut app = keyboard_app();

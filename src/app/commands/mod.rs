@@ -79,6 +79,8 @@ actions! {
     Sidebar, "View", "Toggle sidebar";
     PinDecompiler, "Decompiler", "Pin decompiler tab";
     UnpinDecompiler, "Decompiler", "Unpin decompiler tab";
+    ExpandDecompiler, "Decompiler", "Expand all pseudocode";
+    Evidence, "Decompiler", "Show decompiler evidence";
     AutoDecompile, "Decompiler", "Automatic decompilation";
     DebugInfo, "Analysis", "Load debug info…";
     LoadPdb, "Analysis", "Load PDB…";
@@ -204,6 +206,11 @@ impl DesktopApp {
             SearchMemory | SearchText => self.search_available(),
             SearchResults => self.searches.current.is_some(),
             ToggleGraph => matches!(self.tab, Tab::Graph | Tab::Listing),
+            ExpandDecompiler | Evidence if self.docks.decompiler_hidden() => {
+                return Err("Show the decompiler in Layouts first".into());
+            }
+            ExpandDecompiler => self.can_expand_decompiler(),
+            Evidence => self.can_toggle_decompiler_evidence(),
             PinDecompiler => self.can_pin_decompiler(),
             UnpinDecompiler => self.can_unpin_decompiler(),
             DebugInfo => {
@@ -288,6 +295,8 @@ impl DesktopApp {
             Sidebar => self.docks.toggle_sidebar(),
             Layouts => self.edit_layouts(),
             ClassicLayout => self.restore_classic_layout(context),
+            ExpandDecompiler => self.expand_decompiler(),
+            Evidence => self.toggle_decompiler_evidence(),
             PinDecompiler => self.pin_decompiler(),
             UnpinDecompiler => self.unpin_decompiler(),
             AutoDecompile => self.auto_decompile = !self.auto_decompile,
@@ -358,6 +367,7 @@ impl DesktopApp {
             }
             let selected = match action {
                 Annotations => self.annotations_open,
+                Evidence => self.decompiler_evidence_open(),
                 AutoDecompile => self.auto_decompile,
                 UseDebugInfo => self.use_debug_info && self.debug_info_supported(),
                 _ => action.tab() == Some(self.tab),
@@ -446,6 +456,8 @@ impl DesktopApp {
                     AutoDecompile,
                     PinDecompiler,
                     UnpinDecompiler,
+                    ExpandDecompiler,
+                    Evidence,
                 ],
             );
             #[cfg(feature = "test-hooks")]

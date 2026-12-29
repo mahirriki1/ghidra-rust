@@ -1101,6 +1101,7 @@ mod tests {
         // `next` calls `third`; its view is cached, not displayed.
         let mut next = view(0x1040, 2);
         next.calls.push(crate::model::CallSite {
+            inferred: None,
             address: 0x1044,
             target: Some(0x1080),
             no_return: None,

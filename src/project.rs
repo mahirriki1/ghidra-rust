@@ -1162,13 +1162,16 @@ fn validate_function(
     }
     if let Some(text) = decompiled {
         validate_mappings(text, mappings, &info.sections)?;
-        semantics.validate(
+        semantics.validate_in_image(
             text,
             view.ok_or("Semantic cache has no function")?.address,
             &info.sections,
+            Some(&info.architecture),
         )?;
     } else if !mappings.is_empty()
         || !semantics.tokens.is_empty()
+        || !semantics.integers.is_empty()
+        || !semantics.recovery.is_empty()
         || !semantics.globals.is_empty()
         || !semantics.locals.is_empty()
         || !semantics.warnings.is_empty()
@@ -1513,7 +1516,10 @@ pub(crate) fn validate_view(
             }
         }
     }
-    if view.calls.iter().any(|call| call.no_return.is_some())
+    if view
+        .calls
+        .iter()
+        .any(|call| call.no_return.is_some() || call.inferred.is_some())
         || view.edges.iter().any(|edge| {
             matches!(
                 edge.evidence,
@@ -1523,10 +1529,39 @@ pub(crate) fn validate_view(
     {
         use crate::model::NoReturnEvidence;
         let (pointer_bytes, _) = crate::architecture::properties(&info.architecture)
-            .ok_or("Unknown architecture for no-return evidence")?;
+            .ok_or("Unknown architecture for call evidence")?;
         let mut sites = std::collections::BTreeMap::<u64, usize>::new();
         for call in &view.calls {
             *sites.entry(call.address).or_default() += 1;
+        }
+        if view.calls.iter().any(|call| call.inferred.is_some()) {
+            let fallthrough: std::collections::BTreeMap<_, _> = view
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .map(|i| (i.address, i.address.checked_add(i.bytes.len() as u64)))
+                .collect();
+            for call in &view.calls {
+                let Some(hint) = call.inferred else { continue };
+                if call.target.is_some()
+                    || call.no_return.is_some()
+                    || sites[&call.address] != 1
+                    || !matches!(fallthrough.get(&call.address), Some(Some(end)) if *end != hint.target && *end > call.address)
+                    || crate::model::function_at(&info.functions, hint.target).is_none()
+                    || !crate::call_analysis::code_address(info, hint.target)
+                    || hint.pointer_slot.is_some_and(|slot| {
+                        !slot.is_multiple_of(pointer_bytes)
+                            || !ranges.backs_span(slot, pointer_bytes)
+                            || !crate::semantic::mapped_data_span(
+                                &info.sections,
+                                slot,
+                                pointer_bytes,
+                            )
+                    })
+                {
+                    return Err("Invalid inferred indirect call site, target or slot".into());
+                }
+            }
         }
         let terminals = view
             .blocks
@@ -3078,6 +3113,124 @@ mod tests {
     }
 
     #[test]
+    fn decompiler_evidence_roundtrips_and_rejects_stale_or_forged_sites() {
+        use crate::semantic::{AccessKind, IntegerToken, LocalVariable, RecoveryFact};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.semantics.locals.push(LocalVariable {
+            identity: typed_local(),
+            name: "reading".into(),
+            signature_parameter: None,
+        });
+        data.semantics.integers.push(IntegerToken {
+            start: 24,
+            end: 25,
+            bytes: 4,
+            value: 0,
+        });
+        let base = RecoveryFact {
+            local: 0,
+            kind: AccessKind::FieldRead,
+            offset: 0,
+            bytes: 1,
+            pc: 0x1000,
+        };
+        data.semantics.recovery.extend([
+            base,
+            RecoveryFact {
+                offset: 4,
+                bytes: 4,
+                pc: 0x1004,
+                ..base
+            },
+        ]);
+        let path = directory.path().join("evidence.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let restored = ProjectData::load(&path).unwrap();
+        assert!(restored.cache_compatible);
+        assert_eq!(restored.data.semantics, data.semantics);
+
+        let check = |architecture: &str, pc: u64| {
+            let mut code = data.semantics.clone();
+            code.recovery[1].pc = pc;
+            code.validate_in_image(
+                data.decompiled.as_deref().unwrap(),
+                0x1000,
+                &data.info.sections,
+                Some(architecture),
+            )
+        };
+        check("AArch64", 0x1004).unwrap();
+        assert!(check("AArch64", 0x1005).is_err()); // unaligned
+        assert!(check("AArch64", 0x100c).is_err()); // incomplete instruction
+        assert!(check("x86", 0x1004).is_err()); // incompatible pointer width
+        for change in [
+            ("recovery", "pc", 0x2000),
+            ("recovery", "local", 1),
+            ("recovery", "bytes", 8),
+            ("integers", "value", 1),
+            ("integers", "end", 26),
+        ] {
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| {
+                v["semantics"][change.0][0][change.1] = change.2.into();
+            });
+            drop(db);
+            assert!(ProjectData::load(&path).is_err(), "{change:?}");
+        }
+    }
+
+    #[test]
+    fn indirect_navigation_roundtrips_but_cannot_introduce_code_or_conflicting_edges() {
+        use crate::model::{BasicBlock, CallSite, IndirectTarget, Instruction, NoReturnEvidence};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.info.functions.push(FunctionInfo {
+            address: 0x1008,
+            name: "destination".into(),
+        });
+        let view = data.view.as_mut().unwrap();
+        view.blocks.push(BasicBlock {
+            address: 0x1000,
+            instructions: vec![Instruction {
+                address: 0x1000,
+                bytes: vec![0xff, 0xd0],
+                mnemonic: "CALL".into(),
+                operands: "RAX".into(),
+            }],
+        });
+        view.calls.push(CallSite {
+            address: 0x1000,
+            target: None,
+            no_return: None,
+            inferred: Some(IndirectTarget {
+                target: 0x1008,
+                pointer_slot: None,
+            }),
+        });
+        let path = directory.path().join("indirect.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let view = ProjectData::load(&path).unwrap().data.view.unwrap();
+        assert_eq!(view.calls[0].navigation_target(), Some(0x1008));
+        assert!(view.calls[0].target.is_none());
+        let ranges = MappedRanges::new(&data.info.sections).unwrap();
+        let invalid = |edit: fn(&mut CallSite)| {
+            let mut bad = view.clone();
+            edit(&mut bad.calls[0]);
+            assert!(validate_view(&bad, &ranges, &data.info).is_err());
+        };
+        invalid(|call| call.address = 0x1001);
+        invalid(|call| call.no_return = Some(NoReturnEvidence::NamedTarget));
+        invalid(|call| call.target = Some(0x1008));
+        invalid(|call| call.inferred.as_mut().unwrap().target = 0x1007);
+        invalid(|call| call.inferred.as_mut().unwrap().pointer_slot = Some(0x1008));
+        let mut duplicate = view.clone();
+        duplicate.calls.push(view.calls[0].clone());
+        assert!(validate_view(&duplicate, &ranges, &data.info).is_err());
+    }
+
+    #[test]
     fn no_return_evidence_roundtrips_and_rejects_inconsistent_graphs() {
         use crate::model::{CallSite, NoReturnEvidence};
         let directory = tempfile::tempdir().unwrap();
@@ -3094,6 +3247,7 @@ mod tests {
         }];
         view.edges.clear();
         view.calls = vec![CallSite {
+            inferred: None,
             address: 0x1000,
             target: Some(0x1008),
             no_return: Some(NoReturnEvidence::NamedTarget),
@@ -3311,11 +3465,13 @@ mod tests {
         ];
         view.calls = vec![
             CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x9000),
                 no_return: None,
             },
             CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x1008),
                 no_return: None,
@@ -3466,6 +3622,7 @@ mod tests {
             .unwrap()
             .calls
             .push(crate::model::CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x9000),
                 no_return: None,

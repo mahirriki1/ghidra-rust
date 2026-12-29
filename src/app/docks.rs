@@ -166,6 +166,10 @@ impl Docks {
         }
     }
 
+    pub(super) fn decompiler_hidden(&self) -> bool {
+        self.current.decompiler == Decompiler::Hidden
+    }
+
     pub fn sidebar_hidden(&self) -> bool {
         self.current.sidebar == Sidebar::Hidden
     }

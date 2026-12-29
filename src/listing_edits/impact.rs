@@ -100,6 +100,8 @@ impl Scope {
                         .saturating_add(MAX_INSTRUCTION_BYTES as u64),
                 )
         };
+        let pointer_bytes =
+            crate::architecture::properties(&info.architecture).map(|(bytes, _)| bytes);
         let mut complete = BTreeSet::new();
         for view in views.clone() {
             let partial = !view.warnings.is_empty();
@@ -117,7 +119,14 @@ impl Scope {
                     .filter_map(|e| e.target)
                     .any(|pc| self.contains(pc))
                 || view.calls.iter().any(|call| {
-                    self.contains(call.address) || partial && may_be_cut(view.address, call.address)
+                    self.contains(call.address)
+                        || partial && may_be_cut(view.address, call.address)
+                        || call.inferred.is_some_and(|hint| {
+                            self.contains(hint.target)
+                                || hint.pointer_slot.is_some_and(|slot| {
+                                    pointer_bytes.is_none_or(|n| self.overlaps(slot, n))
+                                })
+                        })
                 })
             {
                 result.graphs.insert(view.address);

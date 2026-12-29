@@ -28,6 +28,8 @@ pub(super) struct Analysis<'a> {
     action: &'a mut dyn Action,
     executable: &'a ExecutableRanges,
     x64: bool,
+    capture_stores: bool,
+    pub(super) entry_stores: super::entry_stack::EntryStores,
 }
 
 impl<'a> Analysis<'a> {
@@ -35,10 +37,13 @@ impl<'a> Analysis<'a> {
         action: &'a mut dyn Action,
         executable: &'a ExecutableRanges,
         language: &str,
+        capture_stores: bool,
     ) -> Self {
         Self {
             action,
             executable,
+            capture_stores,
+            entry_stores: Default::default(),
             x64: matches!(
                 language,
                 "x86:LE:64:default:gcc" | "x86:LE:64:default:windows"
@@ -52,6 +57,7 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn perform(&mut self, data: &mut Funcdata, arch: &mut Architecture) -> Result<i32> {
+        self.entry_stores = Default::default();
         if !self.x64 {
             return self.action.perform(data, arch);
         }
@@ -76,6 +82,10 @@ impl<'a> Analysis<'a> {
                     .is_none_or(|hook| hook.base().status != STATUS_BREAKSTARTHIT)
             {
                 return Ok(status);
+            }
+            if self.capture_stores {
+                self.entry_stores =
+                    super::entry_stack::EntryStores::capture(data, arch, self.executable);
             }
             refine_calls(data, arch, self.executable);
         }

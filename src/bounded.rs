@@ -142,7 +142,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
     const GRAPH: usize = 5 * MAX_GRAPH_BLOCKS
         + INSTRUCTION * MAX_GRAPH_INSTRUCTIONS
         + 7 * MAX_GRAPH_EDGES
-        + 5 * MAX_GRAPH_CALLS
+        + 11 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
         "opened" => {
@@ -186,6 +186,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
             8 * MAX_CODE_MAPPINGS
                 + MAX_CODE_ADDRESS_REFS
                 + 11 * crate::semantic::MAX_TOKENS
+                + 11 * crate::semantic::MAX_RECOVERY_FACTS
                 + 25 * crate::semantic::MAX_LOCALS
                 + crate::semantic::MAX_FUNCTION_RENAMES
                 + 16 * crate::signatures::MAX_PARAMETERS
@@ -206,6 +207,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         "strings" => 9 * MAX_STRING_RESULTS,
         "crypto" => 9 * MAX_CRYPTO_MATCHES,
         "symbol_names" => 7 * MAX_SYMBOL_NAME_PAGE_RECORDS + 10,
+        "class_tables" => 13 * crate::class_tables::MAX_TABLES + crate::class_tables::MAX_METHODS,
         // The widest record: a tag, eleven scalar fields and nothing nested.
         "linkage" => {
             25 * crate::linkage::MAX_LINKAGE_PAGE_RECORDS + crate::linkage::MAX_LINKAGE_GAPS + 32
@@ -353,6 +355,43 @@ mod tests {
     struct Pair {
         #[serde(deserialize_with = "vec::<_, _, 2>")]
         values: Vec<u8>,
+    }
+
+    #[test]
+    fn class_table_replies_fit_preflight_and_have_one_shared_slot_limit() {
+        use crate::class_tables::{
+            ClassReport, MAX_CLASS_NAME, MAX_METHODS, MAX_TABLES, TableAbi, VirtualTable,
+        };
+        let mut report = ClassReport::empty(TableAbi::Msvc);
+        for i in 0..MAX_TABLES {
+            report.tables.push(VirtualTable {
+                address: 0x3000 + i as u64 * 256,
+                rtti: 0x30000 + i as u64 * 32,
+                subobject_offset: 0,
+                name: format!("C{i:0width$}", width = MAX_CLASS_NAME - 1),
+                base_table: (i > 0).then_some(0),
+                end: (i + 1) * MAX_METHODS / MAX_TABLES,
+            });
+        }
+        report.methods = vec![0x1000; MAX_METHODS];
+        let reply = WorkerResponse {
+            id: 2,
+            response: Response::ClassTables {
+                report: report.clone(),
+            },
+        };
+        let line = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(check_reply(&line).unwrap().kind, "class_tables");
+        serde_json::from_slice::<WorkerResponse>(&line).unwrap();
+        let reject = |edit: fn(&mut ClassReport)| {
+            let mut value = report.clone();
+            edit(&mut value);
+            let encoded = serde_json::to_vec(&value).unwrap();
+            assert!(serde_json::from_slice::<ClassReport>(&encoded).is_err());
+        };
+        reject(|r| r.methods.push(0x1001));
+        reject(|r| r.tables.push(r.tables[0].clone()));
+        reject(|r| r.tables[0].name.push('a'));
     }
 
     /// The largest legal managed replies pass the shape preflight; one

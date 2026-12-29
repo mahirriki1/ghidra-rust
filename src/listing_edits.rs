@@ -773,7 +773,11 @@ impl Definitions {
                             .is_none_or(|end| !self.allows_instruction(entry, i.address, end))
                     })
             })
-            || view.calls.iter().any(|c| !self.allows_pc(entry, c.address))
+            || view.calls.iter().any(|c| {
+                !self.allows_pc(entry, c.address)
+                    || c.inferred
+                        .is_some_and(|hint| !self.allows_entry(hint.target))
+            })
         {
             return Err(format!(
                 "Function {entry:#x} conflicts with the edited listing"

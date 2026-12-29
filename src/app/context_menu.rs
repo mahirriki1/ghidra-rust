@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 
 use eframe::egui;
 
+use super::constant_display::{Format, integer};
 use super::listing_commands::{Action, Target};
 use super::{DesktopApp, Tab, code_lines, graph_view, hex, semantics_of};
 use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
@@ -65,6 +66,7 @@ pub(super) enum MenuCommand {
     ShowHex,
     Rename,
     SetType,
+    Integer(Option<Format>),
     Comment,
     Xrefs(XrefTarget),
     CopyAddress,
@@ -278,6 +280,7 @@ impl DesktopApp {
             }
             MenuSource::Code { entry, .. } => {
                 let code = self.code.as_ref().filter(|c| c.address() == entry)?;
+                binding.rows = (self.code_text_revision, 0);
                 binding.code = Some(Arc::downgrade(code));
                 binding.graph = self.graph.as_ref().map(Arc::downgrade);
             }
@@ -572,6 +575,14 @@ impl DesktopApp {
                 _ => {}
             },
             MenuCommand::Rename => self.menu_rename(source),
+            MenuCommand::Integer(format) => {
+                if let MenuSource::Code {
+                    byte: Some(byte), ..
+                } = source
+                {
+                    self.set_integer_format(byte, format);
+                }
+            }
             MenuCommand::Comment => match source {
                 MenuSource::Instruction { pc, .. } => self.open_comment(pc),
                 MenuSource::FunctionRow(address) => {
@@ -603,6 +614,8 @@ impl DesktopApp {
                 if let Some(TokenKind::Call { target }) = self.menu_token(source).map(|t| &t.kind) {
                     let target = *target;
                     self.navigate(target, true, context);
+                } else if let Some((pc, hint)) = self.menu_indirect(source) {
+                    self.follow_decompiler_hint(pc, hint, context);
                 }
             }
             MenuSource::FunctionRow(address) | MenuSource::TreeFunction(address) => {
@@ -750,6 +763,48 @@ impl DesktopApp {
         self.semantics().global_at(byte).copied()
     }
 
+    /// A display-only navigation hint for exactly one call in a mapped
+    /// expression. Nested calls, two unresolved destinations and unmapped
+    /// lookalikes must never pick a callee by spelling or address proximity.
+    fn menu_indirect(&self, source: MenuSource) -> Option<(u64, crate::model::IndirectTarget)> {
+        let MenuSource::Code {
+            entry,
+            line,
+            byte: Some(byte),
+        } = source
+        else {
+            return None;
+        };
+        let code = self.code.as_ref()?;
+        let view = self.view()?;
+        let &(start, end) = code.lines().get(line)?;
+        if entry != view.address
+            || entry != code.address()
+            || !(start..end).contains(&byte)
+            || matches!(
+                self.menu_token(source).map(|t| &t.kind),
+                Some(TokenKind::Call { .. })
+            )
+        {
+            return None;
+        }
+        let addresses = self.semantic.addresses_at(byte);
+        if addresses.is_empty() {
+            return None;
+        }
+        let pcs: std::collections::BTreeSet<_> = addresses.iter().copied().collect();
+        let mut calls = view.calls.iter().filter(|call| pcs.contains(&call.address));
+        let call = calls.next()?;
+        let hint = call.inferred?;
+        let info = self.info.as_ref()?;
+        (calls.next().is_none()
+            && self.listing().contains(call.address)
+            && call.navigation_target() == Some(hint.target)
+            && function_at(&info.functions, hint.target).is_some()
+            && crate::call_analysis::code_address(info, hint.target))
+        .then_some((call.address, hint))
+    }
+
     fn memory_type_item(&self, address: u64) -> MenuItem {
         let reason = self.memory_type_available(address).err();
         MenuItem::new(MenuCommand::SetType, "Set memory type…")
@@ -830,6 +885,12 @@ impl DesktopApp {
                 if self.menu_line(line).is_none() {
                     return groups;
                 }
+                if let Some((_, hint)) = self.menu_indirect(source) {
+                    navigation.push(
+                        MenuItem::new(MenuCommand::GoTo, "Go to inferred target")
+                            .hover(hint.description()),
+                    );
+                }
                 let semantics = semantics_of(&self.code);
                 let mapped = || {
                     byte.map_or_else(TargetSet::default, |byte| {
@@ -879,6 +940,33 @@ impl DesktopApp {
                     None => {
                         if let Some(global) = self.menu_global(source) {
                             edit.push(self.memory_type_item(global.address));
+                        } else if let (Some(code), Some(byte)) = (self.code.as_deref(), byte)
+                            && let Some(token) = integer(code, byte)
+                        {
+                            let current = self.integer_formats.replacement(code, token);
+                            let shown = current
+                                .as_deref()
+                                .unwrap_or(&code.text()[token.start..token.end]);
+                            for (format, label) in Format::CHOICES {
+                                if let Some(value) = format.render(token) {
+                                    let mut item =
+                                        MenuItem::new(MenuCommand::Integer(Some(format)), label)
+                                            .enabled(value != shown, "Current display")
+                                            .hover(format!(
+                                                "{}-bit integer · {value} · session only",
+                                                token.bytes * 8
+                                            ));
+                                    item.label =
+                                        format!("{label} · {}", super::crop(&value, 18)).into();
+                                    edit.push(item);
+                                }
+                            }
+                            if current.is_some() {
+                                edit.push(MenuItem::new(
+                                    MenuCommand::Integer(None),
+                                    "Restore original display",
+                                ));
+                            }
                         }
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyLine, "Copy line"));
@@ -1082,7 +1170,12 @@ impl DesktopApp {
                 }
             }
             (MenuSource::Code { line, .. }, MenuCommand::CopyLine) => {
-                bounded_text([self.menu_line(line)?])
+                let code = self.code.as_ref()?;
+                let start = code.lines().get(line)?.0;
+                let text = self
+                    .integer_formats
+                    .copy(code, start..start + self.menu_line(line)?.len());
+                bounded_text([text.as_str()])
             }
             (MenuSource::FunctionRow(address), MenuCommand::CopyRow) => {
                 let function = function_at(&info.functions, address)?;
@@ -1166,6 +1259,7 @@ mod tests {
             }],
             edges: vec![],
             calls: vec![CallSite {
+                inferred: None,
                 address: 0x1001,
                 target: Some(0x1040),
                 no_return: None,
@@ -1711,6 +1805,87 @@ mod tests {
         assert_eq!(position(&desk.app), before);
         assert_eq!(desk.app.selected_global.unwrap().address, 0x2000);
         assert!(desk.app.types.store().memory_types().is_empty());
+    }
+
+    #[test]
+    fn inferred_call_menu_requires_one_mapped_call_and_a_current_graph() {
+        let mut app = menu_app();
+        let mut graph = view();
+        let hint = crate::model::IndirectTarget {
+            target: 0x1040,
+            pointer_slot: None,
+        };
+        graph.calls[0].target = None;
+        graph.calls[0].inferred = Some(hint);
+        fixture::show_view(&mut app, graph.clone());
+        let text = "(*action)(); (*action)();";
+        fixture::show_code(
+            &mut app,
+            text,
+            vec![CodeMapping {
+                start: 0,
+                end: 12,
+                addresses: vec![0x1000, 0x1001],
+            }],
+            SemanticInfo::default(),
+        );
+        let pane = Pane::Decompiler;
+        let mut desk = Desk::new(app);
+        let label = "Go to inferred target";
+        assert!(!shows(&desk.open(pane, text, 16), label));
+        let menu = desk.open(pane, text, 4);
+        assert!(shows(&menu, label));
+        let mut ambiguous = graph.clone();
+        ambiguous.calls.push(CallSite {
+            address: 0x1000,
+            target: None,
+            inferred: None,
+            no_return: None,
+        });
+        fixture::show_view(&mut desk.app, ambiguous);
+        desk.choose(pane, &menu, label);
+        assert_eq!(desk.app.history.len(), 1);
+        assert!(!shows(&desk.open(pane, text, 4), label));
+        fixture::show_view(&mut desk.app, graph);
+        let menu = desk.open(pane, text, 4);
+        desk.choose(pane, &menu, label);
+        assert_eq!(desk.app.history, [Place::Code(0x1001), Place::Code(0x1040)]);
+        desk.app.history_step(false, &desk.context);
+        assert_eq!(desk.app.selected, Some(0x1001));
+    }
+
+    #[test]
+    fn value_menu_uses_the_clicked_occurrence_and_rejects_replaced_code() {
+        let mut app = menu_app();
+        let text = "65 + 65;";
+        let semantics = SemanticInfo {
+            integers: [0, 5]
+                .map(|start| crate::semantic::IntegerToken {
+                    start,
+                    end: start + 2,
+                    value: 65,
+                    bytes: 4,
+                })
+                .into(),
+            ..Default::default()
+        };
+        fixture::show_code(&mut app, text, vec![], semantics.clone());
+        let mut desk = Desk::new(app);
+        let pane = Pane::Decompiler;
+        let menu = desk.open(pane, text, 6);
+        desk.choose(pane, &menu, "Character · 'A'");
+        let shown = "65 + 'A';";
+        let menu = desk.open(pane, shown, 7);
+        let output = desk.choose(pane, &menu, "Copy line");
+        assert_eq!(copies(&output), [shown]);
+        let menu = desk.open(pane, shown, 5);
+        fixture::show_code(&mut desk.app, text, vec![], semantics);
+        desk.choose(pane, &menu, "Restore original display");
+        assert_eq!(desk.app.undo.len(), 1);
+        let output = desk.frame(pane, vec![]);
+        assert!(shows(&output, shown));
+        desk.app.undo(&desk.context);
+        assert!(shows(&desk.frame(pane, vec![]), text));
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! The only bridge between the manager and desktop analysis state.
+mod recovered;
+
 use super::super::{DesktopApp, Request, graph_preparation::Continuation};
 use super::{Manager, assignment::Editor};
 use crate::app::Tab;

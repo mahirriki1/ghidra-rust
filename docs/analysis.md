@@ -31,6 +31,15 @@ below are the defaults. **F1** shows active assignments.
   also follows branches with one known destination. Back/Forward restore prior locations. Ctrl+Up/Down go to the
   previous/next known function by address.
 
+### Working with pseudocode
+
+Use **Pin** to keep a function tab, the gutter arrows to fold blocks, and
+the arrows beside a selected variable's occurrence count to visit its uses.
+Right-click a verified integer for display options. **Evidence → Function**
+links candidate fields and stack accesses to the operations that supplied
+them. **Evidence → C++ tables** scans the current image on request.
+[Decompiler controls and evidence limits](decompiler.md)
+
 ### Editing the listing
 
 Right-click a row in **Listing → Program**, a function in the tree or a
@@ -117,7 +126,9 @@ validated for the retained subset, that subset is omitted. Use
 
 Use **Ctrl+Z** to undo the last project edit and **Ctrl+Y** or
 **Ctrl+Shift+Z** to redo it. Listing definitions, types, annotations,
-local renames and signatures share one chronological history. A new
+local renames, signatures and constant display changes share one chronological
+history per program. Constant display changes are session-only and do not
+make the saved project dirty. A new
 committed edit drops redo. A rejected proposal leaves it available.
 The session holds up to 32 steps and 4 MiB of edit records, subject to
 the separate type-snapshot budget. Save with **Ctrl+S** to persist the
@@ -353,6 +364,12 @@ Stripped cold fragments, cross-frame exception edges, multi-hop no-return infere
 and indirect calls through loaded pointers can still be missed. Decompiler
 and Function Graph coverage can differ. The [correctness corpus](analysis-correctness.md)
 checks specific cases against source, symbols and decoded instruction addresses.
+
+Graph and Listing show an inferred indirect call with a question mark.
+The hint requires a constant path within one basic block and a known
+executable entry. A pointer load also requires a supported read-only slot.
+Only the displayed view gains a navigation hint. Discovery, direct references,
+no-return inference and prototype propagation still use their own evidence.
 
 ## Per-function session results
 
