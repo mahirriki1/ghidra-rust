@@ -1,9 +1,7 @@
 //! Original type-only DWARF 5 for the linked AArch64 ELF fixture. Construct
 //! records directly so malformed references and a missing child terminator
 //! are reproducible without relying on a compiler to emit invalid data.
-#[allow(dead_code)]
-#[path = "../common/mod.rs"]
-mod common;
+use crate::common;
 
 // Abbreviation codes 1..7: compilation unit, unsigned base, class,
 // aligned member, expression member, enum with base, and enumerator.

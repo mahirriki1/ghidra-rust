@@ -3,6 +3,8 @@
 //! the same declarations with GCC to cover another DWARF producer.
 #![cfg(any(windows, target_os = "linux"))]
 
+#[allow(dead_code)]
+mod common;
 #[path = "support/debug_image.rs"]
 mod debug_image;
 #[path = "support/mixed_debug_pe.rs"]
