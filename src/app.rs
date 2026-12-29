@@ -394,6 +394,19 @@ fn code_lines(code: &Option<Shared<PreparedDecompilation>>) -> &[(usize, usize)]
     code.as_deref().map_or(&[], |code| code.lines())
 }
 
+/// The painter and occurrence navigation share the same character limit.
+/// All stored mark offsets still address the original UTF-8 source.
+fn decompiler_line_len(line: &str) -> usize {
+    const MAX_GLYPHS: usize = 2000;
+    if line.len() <= MAX_GLYPHS {
+        line.len()
+    } else {
+        line.char_indices()
+            .nth(MAX_GLYPHS)
+            .map_or(line.len(), |(at, _)| at)
+    }
+}
+
 /// Hit-test one unwrapped line by glyph, since the nearest insertion caret
 /// advances to the next character halfway through a glyph. The synthetic
 /// truncation ellipsis has no corresponding byte in the visible source.
@@ -8543,10 +8556,7 @@ impl DesktopApp {
                         .control(ui, rect, code, index, &mut toggle);
                     let (start, end) = code.lines()[index];
                     let line = code.text()[start..end].trim_end_matches(['\n', '\r']);
-                    let visible = line
-                        .char_indices()
-                        .nth(2000)
-                        .map_or(line.len(), |(at, _)| at);
+                    let visible = decompiler_line_len(line);
                     let mut job = code.highlighted().selected_line_job(
                         code.text(),
                         start..start + visible,

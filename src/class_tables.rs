@@ -18,6 +18,17 @@ pub enum TableAbi {
     Packed,
 }
 
+impl TableAbi {
+    pub(crate) fn rtti_bytes(self, width: u64) -> u64 {
+        match (self, width) {
+            (Self::Msvc, 8) => 24,
+            (Self::Msvc, 4) => 20,
+            (Self::Itanium, 8) => 16,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VirtualTable {
@@ -105,9 +116,10 @@ impl ClassReport {
         use TableAbi::*;
         let (width, _) = crate::architecture::properties(&info.architecture)
             .ok_or("Unknown architecture for class tables")?;
-        let (prefix, rtti_bytes) = match self.abi {
-            Msvc if info.format == "PE" => (width, if width == 8 { 24 } else { 20 }),
-            Itanium if info.format == "ELF" && info.architecture == "x86-64" => (16, 16),
+        let rtti_bytes = self.abi.rtti_bytes(width);
+        let prefix = match self.abi {
+            Msvc if info.format == "PE" => width,
+            Itanium if info.format == "ELF" && info.architecture == "x86-64" => 16,
             Unsupported | Packed
                 if self.tables.is_empty() && self.methods.is_empty() && !self.truncated =>
             {

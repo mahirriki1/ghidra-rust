@@ -541,8 +541,8 @@ impl DesktopApp {
                 if let Some(TokenKind::Call { target }) = self.menu_token(source).map(|t| &t.kind) {
                     let target = *target;
                     self.navigate(target, true, context);
-                } else if let Some(hint) = self.menu_indirect(source) {
-                    self.navigate(hint.target, true, context);
+                } else if let Some((pc, hint)) = self.menu_indirect(source) {
+                    self.follow_decompiler_hint(pc, hint, context);
                 }
             }
             MenuSource::FunctionRow(address) | MenuSource::TreeFunction(address) => {
@@ -689,7 +689,7 @@ impl DesktopApp {
     /// A display-only navigation hint for exactly one call in a mapped
     /// expression. Nested calls, two unresolved destinations and unmapped
     /// lookalikes must never pick a callee by spelling or address proximity.
-    fn menu_indirect(&self, source: MenuSource) -> Option<crate::model::IndirectTarget> {
+    fn menu_indirect(&self, source: MenuSource) -> Option<(u64, crate::model::IndirectTarget)> {
         let MenuSource::Code {
             entry,
             line,
@@ -725,7 +725,7 @@ impl DesktopApp {
             && call.navigation_target() == Some(hint.target)
             && function_at(&info.functions, hint.target).is_some()
             && crate::call_analysis::code_address(info, hint.target))
-        .then_some(hint)
+        .then_some((call.address, hint))
     }
 
     fn memory_type_item(&self, address: u64) -> MenuItem {
@@ -801,7 +801,7 @@ impl DesktopApp {
                 if self.menu_line(line).is_none() {
                     return groups;
                 }
-                if let Some(hint) = self.menu_indirect(source) {
+                if let Some((_, hint)) = self.menu_indirect(source) {
                     navigation.push(
                         MenuItem::new(MenuCommand::GoTo, "Go to inferred target")
                             .hover(hint.description()),
@@ -1643,7 +1643,7 @@ mod tests {
             vec![CodeMapping {
                 start: 0,
                 end: 12,
-                addresses: vec![0x1001, 0x1000],
+                addresses: vec![0x1000, 0x1001],
             }],
             SemanticInfo::default(),
         );
@@ -1667,7 +1667,9 @@ mod tests {
         fixture::show_view(&mut desk.app, graph);
         let menu = desk.open(pane, text, 4);
         desk.choose(pane, &menu, label);
-        assert_eq!(desk.app.history.last(), Some(&Place::Code(0x1040)));
+        assert_eq!(desk.app.history, [Place::Code(0x1001), Place::Code(0x1040)]);
+        desk.app.history_step(false, &desk.context);
+        assert_eq!(desk.app.selected, Some(0x1001));
     }
 
     #[test]

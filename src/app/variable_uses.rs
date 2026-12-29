@@ -3,6 +3,24 @@
 use super::*;
 use std::ops::Range;
 
+/// The inputs are ordered by byte, so even a long row with many uses
+/// requires at most one scan to locate its clipped suffix.
+fn visible_marks(code: &PreparedDecompilation) -> impl FnMut(usize) -> bool + '_ {
+    let mut end = 0;
+    let mut shown = 0;
+    move |byte| {
+        if byte >= end {
+            let row = code.lines().partition_point(|&(_, last)| last <= byte);
+            let Some(&(start, last)) = code.lines().get(row) else {
+                return false;
+            };
+            end = last;
+            shown = start + decompiler_line_len(&code.text()[start..last]);
+        }
+        byte < shown
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Uses {
     pub(super) ranges: Vec<Range<usize>>,
@@ -16,23 +34,32 @@ impl Uses {
 }
 
 impl DesktopApp {
+    pub(super) fn visible_local_byte(&self, local: usize) -> Option<usize> {
+        let code = self.code.as_deref()?;
+        let mut visible = visible_marks(code);
+        code.semantics().tokens.iter().find_map(|token| {
+            (token.kind == TokenKind::Local { local: Some(local) } && visible(token.start))
+                .then_some(token.start)
+        })
+    }
+
     pub(super) fn update_variable_uses(&mut self, clicked: Option<usize>) {
         let mut uses = Uses::default();
         let Some(code) = self.code.as_ref() else {
             self.variable_uses = uses;
             return;
         };
-        let end = code.lines().last().map_or(0, |line| line.1);
+        let mut visible = visible_marks(code);
         if let Some(index) = self.selected_local {
             uses.ranges
                 .extend(code.semantics().tokens.iter().filter_map(|t| {
-                    (t.end <= end && t.kind == TokenKind::Local { local: Some(index) })
+                    (t.kind == TokenKind::Local { local: Some(index) } && visible(t.start))
                         .then_some(t.start..t.end)
                 }));
         } else if let Some(global) = self.selected_global {
             uses.ranges
                 .extend(code.semantics().globals.iter().filter_map(|t| {
-                    (t.end <= end && t.address == global.address).then_some(t.start..t.end)
+                    (t.address == global.address && visible(t.start)).then_some(t.start..t.end)
                 }));
         }
         uses.current = clicked.and_then(|byte| {
@@ -87,7 +114,7 @@ impl DesktopApp {
         );
         if ui.available_width() > 150.0 {
             ui.weak(position)
-                .on_hover_text("Verified occurrences in this pseudocode, including declarations");
+                .on_hover_text("Verified occurrences, including declarations and folded lines. Clipped suffixes are skipped.");
         }
         step
     }
@@ -231,6 +258,32 @@ mod tests {
         assert_eq!(app.selected, Some(0x1040));
         assert!(app.variable_uses.ranges.is_empty());
         assert_eq!(app.history.len(), 2);
+    }
+
+    #[test]
+    fn occurrence_navigation_skips_hidden_suffixes_and_counts_characters_not_bytes() {
+        let mut app = semantic_app();
+        let prefix = "é".repeat(1999);
+        let text = format!("{prefix}a a a\na");
+        let first = prefix.len();
+        let last = text.len() - 1;
+        let info = SemanticInfo {
+            globals: [first, first + 2, first + 4, last]
+                .map(|start| GlobalToken {
+                    start,
+                    end: start + 1,
+                    address: 0x2000,
+                })
+                .into(),
+            ..Default::default()
+        };
+        show_code(&mut app, &text, vec![], info);
+        app.select_decompiled_byte(first);
+        assert_eq!(app.variable_uses.ranges, [first..first + 1, last..last + 1]);
+        app.step_variable_use(true);
+        assert_eq!(app.pending_code_scroll, Some(1));
+        app.step_variable_use(false);
+        assert_eq!(app.variable_uses.current(), Some(first..first + 1));
     }
 
     #[test]

@@ -2,9 +2,12 @@
 //! or attaching a type to an unrelated instance.
 use super::*;
 use crate::class_tables::{ClassReport, TableAbi};
+use crate::model::IndirectTarget;
 
 #[cfg(feature = "capture")]
 mod capture;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -34,6 +37,7 @@ enum Action {
     Select(usize),
     Tables,
     Method(u64),
+    Inferred(u64, IndirectTarget),
     Slot(u64, u64),
     Site(u64),
     Local(usize),
@@ -100,7 +104,8 @@ impl DesktopApp {
             Some(Action::Method(target)) if self.function_names(target).is_some() => {
                 self.navigate(target, true, &context)
             }
-            Some(Action::Slot(slot, width)) => self.show_in_listing(slot, width, &context),
+            Some(Action::Inferred(pc, hint)) => self.follow_decompiler_hint(pc, hint, &context),
+            Some(Action::Slot(slot, width)) => self.inspect_table_bytes(slot, width, &context),
             Some(Action::Local(local)) => self.select_evidence_local(local),
             Some(Action::Draft(local, revision)) => self.begin_recovered_structure(local, revision),
             Some(Action::Site(pc)) if self.listing().contains(pc) => {
@@ -115,11 +120,45 @@ impl DesktopApp {
         }
     }
 
+    /// Keep the exact machine call as the departure even when a printed
+    /// expression has several engine addresses or another row had focus.
+    pub(super) fn follow_decompiler_hint(
+        &mut self,
+        pc: u64,
+        hint: IndirectTarget,
+        context: &egui::Context,
+    ) {
+        if self.listing().contains(pc)
+            && self.view().and_then(|v| v.call_at(pc)).is_some_and(|c| {
+                c.inferred == Some(hint) && c.navigation_target() == Some(hint.target)
+            })
+            && self.function_names(hint.target).is_some()
+        {
+            self.select_instruction(pc);
+            self.navigate(hint.target, true, context);
+        }
+    }
+
+    fn inspect_table_bytes(&mut self, slot: u64, length: u64, context: &egui::Context) {
+        if !self
+            .info
+            .as_ref()
+            .is_some_and(|info| crate::semantic::mapped_data_span(&info.sections, slot, length))
+        {
+            return;
+        }
+        // The departure is the current function or listing row. The Hex
+        // pane's Show in Listing records a different origin by design.
+        self.set_listing_scope(program_listing::ListingScope::Program);
+        if !self.land_destination(slot, length, true, context) {
+            self.status = format!("No listing row at {slot:#x}");
+        }
+    }
+
     fn select_evidence_local(&mut self, local: usize) {
-        let Some(byte) = self.semantics().tokens.iter().find_map(|token| {
-            (token.kind == TokenKind::Local { local: Some(local) }).then_some(token.start)
-        }) else {
-            self.status = "The current render has no verified token for this variable".into();
+        let Some(byte) = self.visible_local_byte(local) else {
+            self.status =
+                "No visible, verified token for this variable in the current render".into();
             return;
         };
         self.select_decompiled_byte(byte);
@@ -200,7 +239,7 @@ impl DesktopApp {
                                     .on_hover_text(hint.description())
                                     .clicked()
                                 {
-                                    action = Some(Action::Method(hint.target));
+                                    action = Some(Action::Inferred(pc, hint));
                                 }
                             } else {
                                 ui.add(egui::Label::new("Unresolved indirect call").truncate());
@@ -340,7 +379,7 @@ impl DesktopApp {
                     .on_hover_text(abi)
                     .clicked()
                 {
-                    action = Some(Action::Slot(table.rtti, 4));
+                    action = Some(Action::Slot(table.rtti, report.abi.rtti_bytes(width)));
                 }
             });
             ui.weak("Candidate slots · select a slot to inspect its bytes");

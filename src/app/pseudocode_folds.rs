@@ -78,7 +78,7 @@ impl Folds {
     ) -> Option<usize> {
         let key = code.display_key();
         if self.prepared == Some(key) {
-            let Some(row) = reveal else { return None };
+            let row = reveal?;
             if self.visible.is_empty() {
                 return Some(row);
             }
