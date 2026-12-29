@@ -54,6 +54,23 @@ cross-block data references, nested switch tables, exception metadata and
 no-return inference using [original C, C++ and assembly](correctness/).
 The worker reads the compiled binaries without running them.
 
+### Decompiler evidence and interaction
+
+Use [the native fixture instructions](../../docs/decompiler.md#reproduce-the-checks)
+to build [decompiler_layout.c](decompiler_layout.c) and
+[decompiler_classes.cpp](decompiler_classes.cpp). The Windows builder
+sets `GHIDRA_RUST_TEST_DECOMPILER_PE` to the directory containing the DLLs.
+The [worker tests](../decompiler_native.rs) compare Graph and Listing and
+check the original bytes after inspection.
+
+For a desktop check, open `decompiler-Od.dll`. Pin `update_reading` and
+`recursive_samples`. Inspect the candidate layout in the first function,
+then highlight each address passed to `compare_samples` in the second.
+Check that the highlights are distinct. Scan **Evidence → C++ tables**
+and inspect the second slot of `sample::Meter`. Use Back to return to the
+previous instruction. The runtime argument of `dispatch_sample` can be a
+`Meter` or a `Batch`. Its possible table slots do not identify a target.
+
 ### Function prototypes
 
 `prototype_abi.c` is an original freestanding fixture. The storage tests

@@ -12,9 +12,10 @@
   evict the function and recompute it on demand.
 - Click a verified local or global to underline occurrences of the same
   variable. The arrows in the title row step through occurrences, including
-  declarations. Foreground colors still show syntax. An occurrence without
-  an engine address has no linked instruction. Double-click a resolved
-  call name to navigate and use Back to return.
+  declarations and folded lines. Steps skip the clipped suffix of a line
+  longer than 2,000 characters. Foreground colors still show syntax. An
+  occurrence without an engine address has no linked instruction.
+  Double-click a resolved call name to navigate and use Back to return.
 - Use the gutter arrows to fold multiline brace blocks. **Expand all**
   opens the current function's folded blocks. Moving to a mapped instruction,
   comment or variable occurrence reveals it through enclosing folds.
@@ -42,7 +43,7 @@ uses. Multiple operations can contribute to one printed expression.
 
 | Observation | Interpretation |
 | --- | --- |
-| Stack definition, use or address taken | An operation in the final analysis refers to an exclusive stack slot. Offsets are signed in the engine's stack address space. A use can occur after the value was moved into a register. |
+| Stack definition, use or address taken | The final analysis identifies an exclusive stack slot. Offsets are signed in the engine's stack address space. A use can occur after the value was moved into a register. |
 | Field offset with a question mark | Constant offsets from one pointer input have non-overlapping accesses of different widths at distinct instructions, including a base access. A repeated width alone cannot distinguish an array. |
 | Possible table slot | An indirect call loads a constant slot through a second pointer loaded from the receiver. The runtime type and destination can still be unknown. |
 | Call target with a question mark | A constant in this basic block or a checked read-only pointer slot leads to a known executable entry. Hover for the source of the hint. |
@@ -53,42 +54,59 @@ width does not establish signedness, pointer identity or source-language
 type. For address-taken stack variables the panel reports the size of the
 engine's storage, which can include padding or several array elements. A
 narrower operation at the same base is labeled with the bytes it uses.
+On x86-64, the engine can move a stack assignment to the point where a call
+consumes its address. A bounded check of the original entry block can recover
+the earlier write address when the final analysis verifies the same base,
+an address use and the matching access width. Overlapping initializers,
+unknown writes and an exhausted entry-block scan can prevent that link.
+This supplies an instruction to inspect in the evidence
+panel. It never adds an address to an unmapped line of pseudocode.
+
 An indexed access traced to the same input can suppress a proposed
 layout, even when the input also has mixed-width accesses at fixed offsets.
+If a branch chooses between two such inputs, the check considers both.
 The worker excludes protected types and signature-owned parameters
 from field inference. No suggestion changes a name, prototype or type.
 
 Choose **Draft…** beside a candidate's base field to review its offsets in
 the [Data Type Manager](analysis.md#data-type-manager). The new draft uses
-undefined byte widths and preserves gaps. Its size is a lower bound. Review alignment,
-member names and types before **Apply**. Applying creates a type definition.
+undefined byte widths and preserves gaps. Its size is a lower bound. Review
+alignment, member names and types before **Apply**. Applying creates a type definition.
 To assign it, select the variable and press **T** to choose a pointer to the
 new type. Existing assignments and verified names take precedence. Refresh
 saved pseudocode before creating a draft.
 
 An inferred call can be followed from **Evidence**, Graph or either Listing
 scope. In pseudocode, right-click an expression mapped to just one such
-call and choose **Go to inferred target**. This action does not add a
-direct cross-reference or a discovered function.
+call and choose **Go to inferred target**. **Back** returns to that exact
+call, even when the expression has other mapped addresses. This action
+does not add a direct cross-reference or a discovered function.
+
 The bounded pass resets at basic-block boundaries, calls, unsupported
 instructions and internal branches. Partial register writes invalidate the
 overlapping value. An exact, pointer-sized stack spill can survive a reload
 in that block. Unknown memory writes and overlapping stores invalidate it.
 A constant table index can be followed only if the
 loaded pointer and final slot both come from checked read-only storage.
-Writable and imported slots do not supply targets. An
-unresolved call remains available for inspection.
+Writable and imported slots do not supply targets. PE import and
+delay-import storage is excluded even when a name is absent or the
+initial pointer names a local helper. Missing terminators, conflicting
+delay tables or unsupported delay encodings suppress read-only PE
+evidence. An unresolved call remains available for inspection.
 
 ## Inspect native C++ tables
 
 Choose **Evidence → C++ tables → Find C++ tables** when the worker is idle.
-Open a candidate, then select a slot offset to inspect its bytes in Listing.
+Open a candidate, then select a slot offset or RTTI address to inspect
+its bytes in the program listing. **Back** returns to the previous selection.
 A known method opens in the regular function view. Other executable addresses
 are shown as unconfirmed entries. The browser lists candidate slots even when
 an implementation appears under an analyst-provided name. After scanning,
 **Evidence → Function** links an inferred indirect call back to a table
-when both the source slot address and method address match. A shared method
-name or a slot number alone cannot establish that link.
+when both the source slot address and method address match. Choose the
+**Slot** button to open the table at that exact row. The row stays selected
+while you scroll. A shared method name or a slot number alone cannot
+establish that link.
 
 **Base candidate** links a primary table to another primary table when
 metadata verifies one non-virtual root base at offset zero. MSVC needs
@@ -98,12 +116,14 @@ pointer. Ambiguity or a limited scan suppresses the link.
 
 - For MSVC PE images, the worker checks a read-only address point, complete
   object locator, self-reference where applicable, hierarchy and base-class
-  records, and the matching type descriptor. Construction displacements are
+  records, and the matching type descriptor, including its mapped
+  `type_info` table pointer. Construction displacements are
   skipped. The contiguous executable prefix is a candidate extent.
 - For x86-64 ELF, primary Itanium ABI tables need a sized vtable symbol,
   zero offset to top, a matching RTTI name, read-only storage and supported
-  pointer encodings. Unavailable, conflicting or preemptible relocations
-  can prevent recovery. A stripped image can lack the required name.
+  pointer encodings. Static and dynamic declarations of the same table
+  must agree. Unavailable, conflicting or preemptible relocations can
+  prevent recovery. A stripped image can lack the required name.
 - Only simple names and namespace scopes are decoded. Generic callback arrays
   without the required class metadata, templates, complex encodings and
   RTTI-free tables can be absent. The scan is limited to 256 tables, 128
@@ -125,7 +145,10 @@ a native x64 MSVC setup, pass a disposable directory and the path of
 `vcvars64.bat` to [the fixture script](../scripts/build-decompiler-fixtures.ps1)
 using `-FixtureDirectory` and `-Vcvars`. Add `-IncludeX86` on a system with
 the x86 cross tools to exercise MSVC's 32-bit absolute RTTI references and
-four-byte callback slots in the same native x64 worker. Set
+four-byte callback slots in the same native x64 worker. Optionally pass
+`-Arm64Clang` and `-Arm64Linker` with paths to Clang and lld-link to
+build the C fixture as freestanding ARM64 PE images at `-O0` and `-O2`.
+The tests inspect those images without running ARM64 code. Set
 `GHIDRA_RUST_TEST_DECOMPILER_PE` to that directory and run
 `cargo test --locked --features test-hooks --test decompiler_native`.
 On Linux x86-64 this test uses GCC and G++ to build two linked ELF images.
@@ -134,11 +157,15 @@ The Windows worker can also inspect cross-linked ELF fixtures named
 `GHIDRA_RUST_TEST_DECOMPILER_ELF`.
 
 For the developer-only native scenario, build with `--features capture`,
-set `GHIDRA_RUST_CAPTURE_TO` to a disposable PPM path and
+set `GHIDRA_RUST_CAPTURE_TO` to a new disposable PPM path and
 `GHIDRA_RUST_CAPTURE_DECOMPILER` to a new disposable `.grproj` path.
 Start that build with `decompiler-Od.dll`. It drives the desktop worker,
-selection, pins, presentation edits, local rename and undo, history,
-refresh and project save/reopen. Remove the generated files after checking.
+selection, table-slot inspection, pins, presentation edits, local rename
+and undo, callback navigation, history and refresh. It saves and reopens a project, checks
+that the retained local name survives, and verifies that the presentation
+edits have cleared. The check waits for its worker to exit before closing
+the reopened project and releasing its extracted image. Remove the generated
+PPM and project after checking.
 Do not distribute a test or capture build.
 
 ## Behavioral references
@@ -153,7 +180,9 @@ following Ghidra 12.2 sources informed the evidence rules and interactions.
   distinguish storage and value identity from printed text.
 - `FillOutStructureHelper` and `NewFunctionStackAnalysisCmd` illustrate
   offset evidence and protection of existing storage definitions.
-- Base's `RTTI1DataType` through `RTTI4DataType` and the Decompiler
+- Base's `DelayImportDescriptor` and `ImportAddressTableDataDirectory`
+  distinguish loader-managed pointer tables from ordinary program data.
+- Base's `RTTI0DataType` through `RTTI4DataType` and the Decompiler
   class-recovery scripts `RTTIWindowsClassRecoverer` and
   `RTTIGccClassRecoverer` describe how hierarchy records and type-info
   pointers relate to tables.
