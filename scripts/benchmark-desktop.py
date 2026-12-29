@@ -106,20 +106,24 @@ def open_costs(records, start, end, *, reopening):
     # launch or reopen interval and require a unique terminal adoption.
     window = [r for r in records if start <= r["start_us"] <= end]
     launches = [r for r in window if r["phase"] == "worker_start"]
+    spawns = [r for r in window if r["phase"] == "worker_spawn"]
     requests = [r for r in window if r["phase"] == "open"]
-    require(len(launches) == len(requests) == 1, "expected one worker launch and Open")
+    require(len(launches) == len(spawns) == len(requests) == 1, "expected one worker launch and Open")
     request = requests[0]
     replies = [r for r in window if r["phase"] == "gui_reply_adoption"
                and r["request"] == request["request"]]
     require(len(replies) == 1, "missing or ambiguous Open adoption")
     adopted = replies[0]["start_us"] + replies[0]["elapsed_us"]
-    launch = launches[0]
-    require(launch["value"] > 0
+    launch, spawn = launches[0], spawns[0]
+    require(launch["value"] == spawn["value"] > 0
+            and launch["start_us"] <= spawn["start_us"]
+            and spawn["start_us"] + spawn["elapsed_us"] <= launch["start_us"] + launch["elapsed_us"]
             and launch["start_us"] + launch["elapsed_us"] <= request["start_us"] <= replies[0]["start_us"]
             and adopted <= end, "invalid Open timing")
     elapsed = (adopted - request["start_us"]) / 1000
     prefix = "reopen" if reopening else "initial"
     result = {prefix + "_worker_ms": launch["elapsed_us"] / 1000,
+              prefix + "_spawn_ms": spawn["elapsed_us"] / 1000,
               prefix + "_worker_pid": launch["value"], prefix + "_open_ms": elapsed}
     if not reopening:
         return result
@@ -191,6 +195,8 @@ def measure_trace(records, pid, started_ns, ended_ns):
         "first_code_ms": startup + (times["code"] - times["first"]) / 1000,
         "cached_main": markers["cached_begin"]["value"],
         "cached_adoption_ms": adoption[0]["elapsed_us"] / 1000,
+        "cached_through_adoption_ms": (
+            adoption[0]["start_us"] + adoption[0]["elapsed_us"] - times["cached_begin"]) / 1000,
         "analysis_ms": (analysis[2]["start_us"] - active[0][1]) / 1000,
         "project_bytes": markers["project_bytes"]["value"],
         "frames_us": samples, "analysis_frames": min(len(analyzing), FRAMES),
@@ -393,6 +399,7 @@ def validate(doc, *, comparison):
             require(field(identity, "main") > 0 and identity["main"] != identity["branch"], "invalid main")
     rows = doc.get("runs")
     require(isinstance(rows, list) and len(rows) == len(cases) * repeats, "incomplete run set")
+    retained = {}
     for i, row in enumerate(rows):
         name = cases[i % len(cases)]
         repeat = i // len(cases) + 1
@@ -417,13 +424,20 @@ def validate(doc, *, comparison):
                 require(type(row.get("host_busy_percent")) in (int, float)
                         and 0 <= row["host_busy_percent"] <= 100, "invalid host load")
                 require(field(row, "cached_main") == inputs[name]["main"], "wrong cached destination")
+                require(row["cached_adoption_ms"] <= field(row, "cached_through_adoption_ms") <= row["cached_ms"],
+                        "invalid cache setup interval")
                 require(0 < field(row, "initial_worker_ms") <= row["listing_ms"] - row["initial_open_ms"]
                         and 0 < field(row, "reopen_worker_ms") <= row["reopen_before_open_ms"],
                         "invalid worker setup interval")
                 for phase in ("initial", "reopen"):
                     require(field(row, phase + "_worker_pid") > 0, "missing worker identity")
+                    require(0 < field(row, phase + "_spawn_ms") <= row[phase + "_worker_ms"],
+                            "invalid process creation duration")
                     if windows:
-                        validate_worker(row.get(phase + "_worker_open"), inputs[name]["input_bytes"])
+                        worker = row.get(phase + "_worker_open")
+                        validate_worker(worker, inputs[name]["input_bytes"])
+                        require(retained.setdefault(name, worker["duplicate_bytes"]) == worker["duplicate_bytes"],
+                                "unstable worker image ownership")
             overlap = field(row, "analysis_frames")
             require(0 < overlap <= FRAMES, "missing analysis during frame workload")
             frame_metrics(row.get("frames_us"))
@@ -656,11 +670,15 @@ def summary(doc, baseline=None):
             "input_sha256": doc["inputs"][name]["input_sha256"],
         }
         if doc["schema_version"] == 2:
-            loads = [r["host_busy_percent"] for r in current]
-            case["host_busy_percent"] = [min(loads), statistics.median(loads), max(loads)]
-        if windows:
-            for key in ("initial_worker_open", "reopen_worker_open"):
-                case[key] = {k: statistics.median(r[key][k] for r in current) for k in current[0][key]}
+            for prefix, group in ([("", current), ("baseline_", reference)] if baseline else [("", current)]):
+                loads = [r["host_busy_percent"] for r in group]
+                case[prefix + "host_busy_percent"] = [min(loads), statistics.median(loads), max(loads)]
+                for key in ("initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"):
+                    median, mad = gate.median_mad([r[key] for r in group])
+                    case[prefix + key] = {"median": median, "mad": mad}
+                if windows:
+                    for key in ("initial_worker_open", "reopen_worker_open"):
+                        case[prefix + key] = {k: statistics.median(r[key][k] for r in group) for k in group[0][key]}
         if "sampler" in doc:
             case["median_sample_ms"] = statistics.median(
                 r["resources"]["collection_ns"] / r["resources"]["samples"] / 1e6 for r in current)
@@ -671,11 +689,12 @@ def summary(doc, baseline=None):
             continue
         # The amount of analysis overlapping the fixed 60 frames varies. Report
         # its pooled p95 separately, without using it as a fixed-work gate.
-        overlap = [pair[0] for r in current for pair in r["frames_us"][:r["analysis_frames"]]]
+        overlap, callbacks = zip(*(pair for r in current for pair in r["frames_us"][:r["analysis_frames"]]))
         case.update(cached_adoption_ms=statistics.median(r["cached_adoption_ms"] for r in current),
                     slowest_interval=slowest_interval(current),
                     analysis_over_budget=sum(interval * 60 > 1_000_000 for interval in overlap),
                     analysis_frames=len(overlap), analysis_interval_p95_ms=p95_ms(overlap),
+                    analysis_ui_p95_ms=p95_ms(callbacks),
                     frames=len(current) * FRAMES,
                     over_budget=sum(pair[0] * 60 > 1_000_000 for r in current for pair in r["frames_us"]))
     return result
@@ -701,15 +720,21 @@ def table(result):
                           f"  {group[a+'_kib'] / 1024:.2f} / {group[b+'_kib'] / 1024:.2f} MiB")
         else:
             print(f"{name}  |  {case['analysis_over_budget']}/{case['analysis_frames']} over budget during analysis"
-                  f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  "
+                  f" (p95 {case['analysis_interval_p95_ms']:.2f} ms, UI {case['analysis_ui_p95_ms']:.2f} ms)  |  "
                   f"{case['over_budget']}/{case['frames']} over 16.67 ms overall")
             slow = case["slowest_interval"]
             phase = "during" if slow["during_analysis"] else "after"
             print(f"  Longest interval {slow['interval_ms']:.2f} ms including {slow['ui_ms']:.2f} ms UI"
                   f" (round {slow['repeat']}, interval {slow['interval']}, started {phase} analysis)")
             print(f"  Cached lookup and adoption took {1000 * case['cached_adoption_ms']:.1f} µs")
+            if "cached_through_adoption_ms" in case:
+                timing = case["cached_through_adoption_ms"]
+                print(f"  Cached navigation through adoption {1000 * timing['median']:.1f} µs"
+                      f" (MAD {1000 * timing['mad']:.1f} µs)")
         if "host_busy_percent" in case:
             print("  Host CPU busy, min / median / max (%)", *case["host_busy_percent"])
+            print(f"  Process creation at launch / reopen {case['initial_spawn_ms']['median']:.2f} /"
+                  f" {case['reopen_spawn_ms']['median']:.2f} ms")
         if "initial_worker_open" in case:
             opened = case["initial_worker_open"]
             print(f"  Worker Open {opened['open_ms']:.2f} ms, engine {opened['engine_ms']:.2f} ms,"

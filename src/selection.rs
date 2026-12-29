@@ -254,12 +254,22 @@ impl SemanticSelection {
         self.update_ranges();
     }
     fn update_ranges(&mut self) {
-        self.ranges = self
-            .mappings
-            .iter()
-            .filter(|m| m.addresses.iter().any(|a| self.addresses.contains(a)))
-            .map(|m| m.start..m.end)
-            .collect();
+        self.ranges.clear();
+        if self.addresses.is_empty() {
+            return;
+        }
+        // Most selections name a single machine instruction. Avoid a tree
+        // lookup per mapped PC and reuse the range buffer while stepping.
+        let single = self.addresses.first().filter(|_| self.addresses.len() == 1);
+        self.ranges.extend(
+            self.mappings
+                .iter()
+                .filter(|m| match single {
+                    Some(pc) => m.addresses.contains(pc),
+                    None => m.addresses.iter().any(|a| self.addresses.contains(a)),
+                })
+                .map(|m| m.start..m.end),
+        );
     }
 }
 

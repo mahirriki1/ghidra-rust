@@ -97,6 +97,8 @@ def records():
     emit("gui_reply_adoption", elapsed=300)
     emit("desktop_reopen_end")
     emit("desktop_verified")
+    for launch in [r for r in rows if r["phase"] == "worker_start"]:
+        rows.insert(rows.index(launch), dict(launch, phase="worker_spawn"))
     emit("trace_health", len(rows))
     return rows
 
@@ -110,6 +112,7 @@ class DesktopTraceTests(unittest.TestCase):
         self.assertEqual((row["startup_ms"], row["listing_ms"], row["first_code_ms"]), (200, 204, 205))
         self.assertEqual(row["analysis_frames"], 8)
         self.assertEqual((row["cached_ms"], row["cached_adoption_ms"]), (3, 0.007))
+        self.assertEqual(row["cached_through_adoption_ms"], 2.007)
         self.assertEqual(row["frames_us"], [[6000, 580]] + [[4000, 580]] * 6
                          + [[5000, 580]] + [[3000, 580]] * 52)
         self.assertEqual(row["analysis_ms"], 32)
@@ -130,7 +133,8 @@ class DesktopTraceTests(unittest.TestCase):
             ("discovery_action_adopted", "value", 2),
             ("desktop_save_end", "phase", "desktop_save_begin"), ("desktop_verified", "phase", "other"),
             ("desktop_memory_end", "value", 1), ("desktop_text_end", "value", 0),
-            ("worker_start", "phase", "other"), ("open", "request", 2),
+            ("worker_start", "phase", "other"), ("worker_spawn", "value", 8),
+            ("worker_spawn", "elapsed_us", 100), ("open", "request", 2),
             ("gui_reply_adoption", "elapsed_us", 3000),
             ("gui_frame_cpu", "pid", 18), ("desktop_save_end", "panicking", True),
             ("trace_health", "value", 0), ("trace_health", "dropped", 1),
@@ -156,7 +160,11 @@ class DesktopTraceTests(unittest.TestCase):
         launches = [r for r in rows if r["phase"] == "worker_start"]
         launches[0].update(elapsed_us=250, value=12)
         launches[1].update(elapsed_us=850, value=15)
+        spawns = [r for r in rows if r["phase"] == "worker_spawn"]
+        spawns[0].update(elapsed_us=180, value=12)
+        spawns[1].update(elapsed_us=540, value=15)
         result = self.measure(rows)
+        self.assertEqual((result["initial_spawn_ms"], result["reopen_spawn_ms"]), (0.18, 0.54))
         self.assertEqual((result["initial_worker_ms"], result["initial_worker_pid"]), (0.25, 12))
         self.assertEqual((result["reopen_worker_ms"], result["reopen_worker_pid"]), (0.85, 15))
         launches[1].update(elapsed_us=1001)
@@ -324,9 +332,10 @@ class DesktopComparisonTests(unittest.TestCase):
             identity["main"] = 1230
         for row in self.base["runs"]:
             size = self.base["inputs"][row["fixture"]]["input_bytes"]
-            row.update(host_busy_percent=12.5, cached_main=1230)
+            row.update(host_busy_percent=12.5, cached_main=1230, cached_through_adoption_ms=0.010)
             for phase in ("initial", "reopen"):
                 row[phase + "_worker_ms"] = 4
+                row[phase + "_spawn_ms"] = 3
                 row[phase + "_worker_pid"] = 100
                 row[phase + "_worker_open"] = dict(scan_bytes=size, loader_bytes=size, builder_bytes=0,
                                                    duplicate_bytes=size, engine_ms=15, copy_ms=2, open_ms=20)
@@ -339,6 +348,10 @@ class DesktopComparisonTests(unittest.TestCase):
         self.new = copy.deepcopy(self.base)
         self.new["runs"][0]["cached_main"] += 1
         self.assertIn("cached destination", self.compare(2))
+        self.new = copy.deepcopy(self.base)
+        size = self.base["inputs"]["sample"]["input_bytes"]
+        self.new["runs"][0]["reopen_worker_open"].update(builder_bytes=size, duplicate_bytes=2 * size)
+        self.assertIn("unstable worker image ownership", self.compare(2))
 
     def test_target_counts_are_strict_and_independent_of_median(self):
         self.new["runs"][0]["cached_ms"] = 16

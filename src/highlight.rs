@@ -201,23 +201,50 @@ impl HighlightedCode {
         selected: &[Range<usize>],
     ) -> LayoutJob {
         let mut job = self.line_job(text, range.clone(), font_size);
+        Self::overlay_ranges(&mut job, range, selected, |format| {
+            format.background = theme::CURRENT_LINE;
+        });
+        job
+    }
+
+    fn overlay_ranges(
+        job: &mut LayoutJob,
+        range: Range<usize>,
+        selected: &[Range<usize>],
+        style: impl Fn(&mut TextFormat),
+    ) {
+        // Walk the ordered, validated source ranges and syntax sections
+        // together. Clip only an intersection, without collecting a second
+        // list of line-relative ranges for each overlay.
         let first = selected.partition_point(|r| r.end <= range.start);
-        let selected: Vec<_> = selected[first..]
-            .iter()
-            .take_while(|r| r.start < range.end)
-            .map(|r| r.start.max(range.start) - range.start..r.end.min(range.end) - range.start)
-            .collect();
-        if selected.is_empty() {
-            return job;
+        let mut selected = &selected[first..];
+        if range.is_empty() || selected.first().is_none_or(|r| r.start >= range.end) {
+            return;
         }
-        let mut output = Vec::new();
-        for section in job.sections {
+        let mut output = Vec::with_capacity(job.sections.len());
+        for mut section in std::mem::take(&mut job.sections) {
             let mut cursor = section.byte_range.start.0;
             let end = section.byte_range.end.0;
-            let first = selected.partition_point(|span| span.end <= cursor);
-            for span in selected[first..].iter().take_while(|span| span.start < end) {
-                let start = span.start.max(cursor);
-                let selected_end = span.end.min(end);
+            while selected
+                .first()
+                .is_some_and(|r| r.end <= range.start + cursor)
+            {
+                selected = &selected[1..];
+            }
+            if selected
+                .first()
+                .is_some_and(|r| r.start <= range.start + cursor && r.end >= range.start + end)
+            {
+                style(&mut section.format);
+                output.push(section);
+                continue;
+            }
+            for span in selected
+                .iter()
+                .take_while(|span| span.start < range.start + end)
+            {
+                let start = span.start.saturating_sub(range.start).max(cursor);
+                let selected_end = span.end.saturating_sub(range.start).min(end);
                 if start >= selected_end {
                     continue;
                 }
@@ -228,7 +255,7 @@ impl HighlightedCode {
                 }
                 let mut middle = section.clone();
                 middle.byte_range = start.into()..selected_end.into();
-                middle.format.background = theme::CURRENT_LINE;
+                style(&mut middle.format);
                 output.push(middle);
                 cursor = selected_end;
             }
@@ -239,7 +266,6 @@ impl HighlightedCode {
             }
         }
         job.sections = output;
-        job
     }
 
     /// Layout a visible range of the same source used by [`Self::new`].
@@ -630,6 +656,40 @@ mod tests {
         assert_eq!(job.sections.len(), 1);
         assert_eq!(job.sections[0].format.color, theme::TEXT);
         assert_eq!(job.sections[0].byte_range, 0.into()..job.text.len().into());
+    }
+
+    #[test]
+    fn overlays_clip_to_the_visible_line_and_keep_intersecting_styles() {
+        let text = "prefix\nreturn café + 1;\nsuffix";
+        let code = HighlightedCode::new(text);
+        let line = 7..text.rfind('\n').unwrap();
+        let selected = [0..10, 11..19, 22..text.len()];
+        let mut job = code.selected_line_job(text, line.clone(), 13.0, &selected);
+        let other = 9..21;
+        HighlightedCode::overlay_ranges(
+            &mut job,
+            line.clone(),
+            std::slice::from_ref(&other),
+            |fmt| {
+                fmt.italics = true;
+            },
+        );
+        assert_eq!(job.text, text[line.clone()]);
+        let mut cursor = line.start;
+        for part in &job.sections {
+            assert_eq!(part.byte_range.start.0 + line.start, cursor);
+            let end = part.byte_range.end.0 + line.start;
+            assert!(text.is_char_boundary(end) && cursor < end);
+            for byte in cursor..end {
+                assert_eq!(part.format.italics, other.contains(&byte));
+                assert_eq!(
+                    part.format.background == theme::CURRENT_LINE,
+                    selected.iter().any(|r| r.contains(&byte))
+                );
+            }
+            cursor = end;
+        }
+        assert_eq!(cursor, line.end);
     }
 
     #[test]
