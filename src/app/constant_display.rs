@@ -91,6 +91,15 @@ impl Projection {
 }
 
 pub(super) fn integer(code: &PreparedDecompilation, byte: usize) -> Option<IntegerToken> {
+    let token = mapped_integer(code, byte)?;
+    let line = code.lines().partition_point(|&(_, end)| end <= byte);
+    let &(start, end) = code.lines().get(line)?;
+    // Partial tokens at the painter's ellipsis cannot be replaced in
+    // the layout. Never offer an edit that only appears in Copy.
+    (token.end <= start + decompiler_line_len(&code.text()[start..end])).then_some(token)
+}
+
+fn mapped_integer(code: &PreparedDecompilation, byte: usize) -> Option<IntegerToken> {
     let token = code.semantics().integer_at(byte)?;
     let index = code.mappings().partition_point(|m| m.end <= token.start);
     if let Some(m) = code.mappings().get(index)
@@ -120,13 +129,19 @@ impl Formats {
             .range((key, low)..)
             .take_while(move |((render, token), _)| *render == key && token.start < span.end)
             .filter_map(move |((_, token), format)| {
-                (token.end <= span.end && integer(code, token.start) == Some(*token))
+                // The key already fixes the complete source text and thus
+                // its clipping. Recheck marks and mappings after a rebind.
+                (token.end <= span.end && mapped_integer(code, token.start) == Some(*token))
                     .then_some((*token, *format))
             })
     }
 
-    pub(super) fn get(&self, code: &PreparedDecompilation, token: IntegerToken) -> Option<Format> {
-        self.0.get(&(code.display_key(), token)).copied()
+    pub(super) fn replacement(
+        &self,
+        code: &PreparedDecompilation,
+        token: IntegerToken,
+    ) -> Option<String> {
+        self.0.get(&(code.display_key(), token))?.render(token)
     }
 
     /// A signature upgrade can preserve the raw text but lose a literal's
@@ -254,14 +269,25 @@ impl DesktopApp {
         let Some(token) = integer(code, byte) else {
             return;
         };
-        let previous = self.integer_formats.get(code, token);
-        if self.file_job.is_some()
-            || self.signature_change.is_some()
-            || format == previous
-            || format.is_some_and(|f| f.render(token).is_none())
-        {
+        if self.file_job.is_some() || self.signature_change.is_some() {
             return;
         }
+        let previous = self.integer_formats.replacement(code, token);
+        let original = &code.text()[token.start..token.end];
+        let format = match format {
+            Some(choice) => {
+                let Some(value) = choice.render(token) else {
+                    return;
+                };
+                if value == previous.as_deref().unwrap_or(original) {
+                    return;
+                }
+                // Choosing the original spelling releases the session slot.
+                (value != original).then_some(choice)
+            }
+            None if previous.is_some() => None,
+            None => return,
+        };
         let key = (code.display_key(), token);
         if previous.is_none()
             && (self.integer_formats.0.len() >= MAX_FORMATS
@@ -383,6 +409,46 @@ mod tests {
         );
         app.clear_views();
         assert_eq!(app.integer_formats.copy(&code, 0..text.len()), text);
+    }
+
+    #[test]
+    fn only_visible_spelling_changes_use_an_undo_step_and_a_format_slot() {
+        for chars in [1998, 1999] {
+            let mut app = semantic_app();
+            let mut text = "é".repeat(chars - 1);
+            text.push(' ');
+            let start = text.len();
+            text.push_str("65");
+            let token = IntegerToken {
+                start,
+                end: text.len(),
+                value: 65,
+                bytes: 4,
+            };
+            let info = SemanticInfo {
+                integers: vec![token],
+                ..Default::default()
+            };
+            show_code(&mut app, &text, vec![], info);
+            app.set_integer_format(start, Some(Format::Signed));
+            app.set_integer_format(start, Some(Format::Unsigned));
+            assert!(app.undo.is_empty());
+            app.set_integer_format(start, Some(Format::Character));
+            let code = app.code.clone().unwrap();
+            let visible = chars == 1998;
+            assert_eq!(app.undo.len(), usize::from(visible));
+            assert_eq!(
+                app.integer_formats.copy(&code, start..text.len()),
+                if visible { "'A'" } else { "65" }
+            );
+            app.set_integer_format(start, Some(Format::Unsigned));
+            assert!(app.integer_formats.replacement(&code, token).is_none());
+            assert_eq!(app.integer_formats.copy(&code, 0..text.len()), text);
+            if visible {
+                app.undo(&egui::Context::default());
+                assert_eq!(app.integer_formats.copy(&code, start..text.len()), "'A'");
+            }
+        }
     }
 
     #[test]

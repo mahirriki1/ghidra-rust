@@ -859,12 +859,15 @@ impl DesktopApp {
                         } else if let (Some(code), Some(byte)) = (self.code.as_deref(), byte)
                             && let Some(token) = integer(code, byte)
                         {
-                            let current = self.integer_formats.get(code, token);
+                            let current = self.integer_formats.replacement(code, token);
+                            let shown = current
+                                .as_deref()
+                                .unwrap_or(&code.text()[token.start..token.end]);
                             for (format, label) in Format::CHOICES {
                                 if let Some(value) = format.render(token) {
                                     let mut item =
                                         MenuItem::new(MenuCommand::Integer(Some(format)), label)
-                                            .enabled(current != Some(format), "Current display")
+                                            .enabled(value != shown, "Current display")
                                             .hover(format!(
                                                 "{}-bit integer · {value} · session only",
                                                 token.bytes * 8
