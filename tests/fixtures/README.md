@@ -70,6 +70,10 @@ Check that the highlights are distinct. Scan **Evidence → C++ tables**
 and inspect the second slot of `sample::Meter`. Use Back to return to the
 previous instruction. The runtime argument of `dispatch_sample` can be a
 `Meter` or a `Batch`. Its possible table slots do not identify a target.
+Compare `fixed_meter_scale` with `current_meter_scale`. The former reads
+a fixed receiver from read-only storage. Follow its **Slot 1** link and
+check the address of `sample::Meter::scale`. A writable pointer in the
+latter can point to a different instance at runtime.
 
 ### Function prototypes
 

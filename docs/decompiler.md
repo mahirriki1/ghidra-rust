@@ -137,6 +137,10 @@ The original [C layout fixture](../tests/fixtures/decompiler_layout.c) and
 two virtual implementations, writable and read-only callbacks, arrays and a
 mixed-width record. The [worker tests](../tests/decompiler_native.rs) compare
 Graph with Listing and check genuine mappings using both optimization levels.
+They also compare the first two slots of both class tables with the
+independently exported method addresses, in declaration order. Two callers
+load the same initial receiver through different storage. The read-only
+case can suggest a method. The writable receiver must stay unresolved.
 
 The [Windows builder](../scripts/build-windows.ps1) builds the original PE
 DLLs at `/Od` and `/O2`, plus a `/GR-` negative case without class RTTI.
@@ -161,7 +165,8 @@ set `GHIDRA_RUST_CAPTURE_TO` to a new disposable PPM path and
 `GHIDRA_RUST_CAPTURE_DECOMPILER` to a new disposable `.grproj` path.
 Start that build with `decompiler-Od.dll`. It drives the desktop worker,
 selection, table-slot inspection, pins, presentation edits, local rename
-and undo, callback navigation, history and refresh. It saves and reopens a project, checks
+and undo, callback and virtual-method navigation, history and refresh.
+It saves and reopens a project, checks
 that the retained local name survives, and verifies that the presentation
 edits have cleared. The check waits for its worker to exit before closing
 the reopened project and releasing its extracted image. Remove the generated

@@ -24,6 +24,8 @@ impl DesktopApp {
         let constants = entry("constant_styles");
         let callback = entry("through_constant_slot");
         let leaf = entry("apply_bias");
+        let fixed = entry("fixed_meter_scale");
+        let current = entry("current_meter_scale");
         eprintln!("native decompiler check step {}", check.step);
         match check.step {
             0 => {
@@ -223,9 +225,63 @@ impl DesktopApp {
                     .call_at(self.selected.unwrap())
                     .expect("call in history");
                 assert!(call.target.is_none() && call.navigation_target() == Some(leaf));
-                self.activate_decompiler_pin(recursive, context);
+                self.navigate(fixed, true, context);
             }
             20 => {
+                let view = self.view().unwrap();
+                assert_eq!(view.address, fixed);
+                let hint = view.calls.iter().find_map(|call| call.inferred).unwrap();
+                let report = self.decompiler_evidence.report(self.generation).unwrap();
+                let (table, slot) = report
+                    .table_slot(8, hint.pointer_slot.unwrap(), hint.target)
+                    .unwrap();
+                assert_eq!(report.tables[table].name, "sample::Meter");
+                assert_eq!(slot, 1);
+                self.decompiler_evidence.classes = true;
+                self.decompiler_evidence.select(Some(table), Some(slot));
+            }
+            21 => {
+                assert!(!self.decompiler_evidence.reveal_slot);
+                assert_eq!(self.decompiler_evidence.slot, Some(1));
+                self.decompiler_evidence.classes = false;
+                let (pc, hint) = self
+                    .view()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .find_map(|call| Some((call.address, call.inferred?)))
+                    .unwrap();
+                self.follow_decompiler_hint(pc, hint, context);
+            }
+            22 => {
+                let report = self.decompiler_evidence.report(self.generation).unwrap();
+                let methods = report
+                    .slots(self.decompiler_evidence.selected.unwrap())
+                    .unwrap();
+                assert_eq!(self.view().unwrap().address, methods[1]);
+                self.history_step(false, context);
+            }
+            23 => {
+                let view = self.view().unwrap();
+                assert_eq!(view.address, fixed);
+                let call = view
+                    .call_at(self.selected.unwrap())
+                    .expect("exact virtual call");
+                assert!(call.target.is_none() && call.inferred.is_some());
+                self.navigate(current, true, context);
+            }
+            24 => {
+                let view = self.view().unwrap();
+                assert_eq!(view.address, current);
+                assert!(
+                    view.calls
+                        .iter()
+                        .any(|call| call.navigation_target().is_none())
+                );
+                assert!(view.calls.iter().all(|call| call.inferred.is_none()));
+                self.activate_decompiler_pin(recursive, context);
+            }
+            25 => {
                 assert_eq!(self.view().unwrap().address, recursive);
                 let local = self
                     .semantics()
@@ -239,23 +295,23 @@ impl DesktopApp {
                 self.rename_local(&identity, "retained_count", context)
                     .unwrap();
             }
-            21 => {
+            26 => {
                 assert!(self.decompiled().contains("retained_count") && self.dirty());
                 assert!(self.variable_uses.ranges.is_empty() && self.selected_local.is_none());
                 self.activate_decompiler_pin(reading, context);
             }
-            22 => {
+            27 => {
                 assert_eq!(self.view().unwrap().address, reading);
                 assert_eq!(self.selected, Some(check.pc));
                 self.tab = Tab::Graph;
                 self.project_path = Some(check.project.clone());
                 self.save_project(false, context);
             }
-            23 => {
+            28 => {
                 assert!(check.project.is_file() && !self.dirty());
                 self.open_project(check.project.clone(), context);
             }
-            24 => {
+            29 => {
                 assert!(self.cached_graph && self.saved_analysis && !self.dirty());
                 assert_eq!(self.view().unwrap().address, reading);
                 assert_eq!(self.selected, Some(check.pc));
@@ -265,7 +321,7 @@ impl DesktopApp {
                 assert!(self.semantics().recovery.iter().any(|f| f.kind.field()));
                 self.navigate(constants, true, context);
             }
-            25 => {
+            30 => {
                 assert_eq!(self.view().unwrap().address, constants);
                 let code = self.code.as_ref().unwrap();
                 assert!(!self.pseudocode_folds.any(code));
@@ -276,7 +332,7 @@ impl DesktopApp {
                 self.pin_decompiler();
                 self.navigate(recursive, true, context);
             }
-            26 => {
+            31 => {
                 assert_eq!(self.view().unwrap().address, recursive);
                 assert!(!self.can_unpin_decompiler());
                 assert!(self.selected_local.is_none() && self.variable_uses.ranges.is_empty());
@@ -296,6 +352,8 @@ impl DesktopApp {
                 assert_eq!(self.selected_local, Some(local));
                 assert_ne!(self.variable_uses.current(), Some(declaration));
                 assert!(self.variable_uses.ranges.len() >= 3);
+                assert!(!self.semantic.ranges.is_empty());
+                assert!(!self.status.contains("no machine instruction mapping"));
                 assert_eq!(self.revision, self.saved_revision);
                 assert_eq!(self.result_revision, result_revision);
                 self.tab = Tab::Graph;
