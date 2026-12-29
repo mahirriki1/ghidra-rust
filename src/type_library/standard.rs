@@ -52,7 +52,7 @@ impl Standard {
             Self::Linux | Self::Elf => {
                 matches!(abi, Abi::X86Gcc | Abi::X64Gcc | Abi::Aarch64Default)
             }
-            Self::MachO => matches!(abi, Abi::X86Darwin | Abi::Aarch64Apple),
+            Self::MachO => matches!(abi, Abi::X86Darwin | Abi::X64Darwin | Abi::Aarch64Apple),
             Self::Windows => abi.organization().is_ms(),
         }
     }

@@ -26,10 +26,13 @@ pub enum Abi {
     Aarch64Default,
     Aarch64Windows,
     Aarch64Apple,
+    /// Thin x86-64 Mach-O. Keep the container in library and source identities
+    /// even when the supported LP64 layouts agree with ELF.
+    X64Darwin,
 }
 
 impl Abi {
-    pub const ALL: [Abi; 8] = [
+    pub const ALL: [Abi; 9] = [
         Abi::X86Gcc,
         Abi::X86Darwin,
         Abi::X86Windows,
@@ -38,6 +41,7 @@ impl Abi {
         Abi::Aarch64Default,
         Abi::Aarch64Windows,
         Abi::Aarch64Apple,
+        Abi::X64Darwin,
     ];
 
     /// The layout ABI of an accepted binary: `architecture` is the display
@@ -51,6 +55,7 @@ impl Abi {
             ("x86", MachO) => Abi::X86Darwin,
             ("x86", Pe) => Abi::X86Windows,
             ("x86-64", Elf) => Abi::X64Gcc,
+            ("x86-64", MachO) => Abi::X64Darwin,
             ("x86-64", Pe) => Abi::X64Windows,
             ("AArch64", Elf) => Abi::Aarch64Default,
             ("AArch64", Pe) => Abi::Aarch64Windows,
@@ -69,7 +74,7 @@ impl Abi {
         match self {
             Abi::X86Gcc | Abi::X86Darwin => "x86:LE:32:default:gcc",
             Abi::X86Windows => "x86:LE:32:default:windows",
-            Abi::X64Gcc => "x86:LE:64:default:gcc",
+            Abi::X64Gcc | Abi::X64Darwin => "x86:LE:64:default:gcc",
             Abi::X64Windows => "x86:LE:64:default:windows",
             Abi::Aarch64Default => "AARCH64:LE:64:v8A:default",
             Abi::Aarch64Windows => "AARCH64:LE:64:v8A:windows",
@@ -82,7 +87,7 @@ impl Abi {
         match self {
             Abi::X86Gcc | Abi::X86Darwin => "x86gcc.cspec",
             Abi::X86Windows => "x86win.cspec",
-            Abi::X64Gcc => "x86-64-gcc.cspec",
+            Abi::X64Gcc | Abi::X64Darwin => "x86-64-gcc.cspec",
             Abi::X64Windows => "x86-64-win.cspec",
             Abi::Aarch64Default => "AARCH64.cspec",
             Abi::Aarch64Windows => "AARCH64_win.cspec",
@@ -216,7 +221,19 @@ const X86_GCC: DataOrganization = DataOrganization {
     align_floor: AlignFloor::None,
 };
 
-static ORGANIZATIONS: [DataOrganization; 8] = [
+const X64_GCC: DataOrganization = DataOrganization {
+    abi: Abi::X64Gcc,
+    // Both SysV and Darwin use LP64 and store the 10-byte x87 value in
+    // a 16-byte, 16-aligned slot. Check each independently with Clang.
+    default_pointer_alignment: 8,
+    pointer_size: 8,
+    long_size: 8,
+    long_double: (16, 16),
+    size_alignment: MAP_16,
+    ..X86_GCC
+};
+
+static ORGANIZATIONS: [DataOrganization; Abi::ALL.len()] = [
     X86_GCC,
     DataOrganization {
         abi: Abi::X86Darwin,
@@ -245,28 +262,7 @@ static ORGANIZATIONS: [DataOrganization; 8] = [
         bitfields: MS_BITFIELDS,
         align_floor: AlignFloor::Request,
     },
-    DataOrganization {
-        abi: Abi::X64Gcc,
-        absolute_max_alignment: 0,
-        machine_alignment: 2,
-        default_alignment: 1,
-        default_pointer_alignment: 8,
-        pointer_size: 8,
-        wchar_size: 4,
-        short_size: 2,
-        int_size: 4,
-        long_size: 8,
-        long_long_size: 8,
-        float_size: 4,
-        double_size: 8,
-        cspec_long_double_size: 10,
-        // Correction: Ghidra aligns the 10-byte x87 type by the 8-byte map
-        // entry; SysV x86-64 gives it 16-byte size and alignment.
-        long_double: (16, 16),
-        size_alignment: MAP_16,
-        bitfields: GCC_BITFIELDS,
-        align_floor: AlignFloor::None,
-    },
+    X64_GCC,
     DataOrganization {
         abi: Abi::X64Windows,
         absolute_max_alignment: 0,
@@ -355,6 +351,10 @@ static ORGANIZATIONS: [DataOrganization; 8] = [
         size_alignment: MAP_16,
         bitfields: GCC_BITFIELDS,
         align_floor: AlignFloor::None,
+    },
+    DataOrganization {
+        abi: Abi::X64Darwin,
+        ..X64_GCC
     },
 ];
 

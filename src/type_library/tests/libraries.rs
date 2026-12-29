@@ -354,6 +354,48 @@ fn selected_library_copies_nested_categories_and_local_edits_without_assignments
 }
 
 #[test]
+fn darwin_x64_libraries_do_not_cross_the_elf_boundary() {
+    let abi = Abi::X64Darwin;
+    let catalog = read(
+        "struct Frame { char kind; long count; long double weight; void *next; };",
+        abi,
+    )
+    .unwrap();
+    let types = catalog
+        .preview(&ProjectTypes::default(), abi, &catalog.all(ROOT))
+        .unwrap()
+        .after;
+    let frame = id(types.store(), "Frame");
+    let library = export(&types, abi, &BTreeSet::from([frame]), "Darwin", "1.0.0").unwrap();
+    let recovered = Catalog::decode(library.bytes(), abi).unwrap();
+    let record = recovered
+        .store()
+        .layouts(abi)
+        .record(TypeRef::User(id(recovered.store(), "Frame")))
+        .unwrap();
+    assert_eq!(
+        record.layout,
+        Layout {
+            size: 48,
+            align: 16
+        }
+    );
+    assert_eq!(
+        record
+            .members
+            .iter()
+            .map(|m| m.unwrap().offset)
+            .collect::<Vec<_>>(),
+        [0, 8, 16, 32]
+    );
+    assert!(
+        Catalog::decode(library.bytes(), Abi::X64Gcc)
+            .unwrap_err()
+            .contains("ABI mismatch")
+    );
+}
+
+#[test]
 fn manifest_is_bounded_versioned_and_tied_to_the_exact_abi_and_payload() {
     let abi = Abi::X86Gcc;
     let project = ProjectTypes::default();

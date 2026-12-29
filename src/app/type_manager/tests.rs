@@ -295,7 +295,12 @@ fn stale_preview_cannot_replace_a_new_draft_or_another_project() {
     assert!(app.type_manager.is_none() && app.types.pristine());
     app.info.as_mut().unwrap().format = "Mach-O".into();
     app.begin_type_manager();
-    assert!(app.type_manager.is_none() && app.status.contains("not supported"));
+    assert_eq!(app.type_manager.as_ref().unwrap().abi, Abi::X64Darwin);
+    let m = app.type_manager.as_mut().unwrap();
+    m.act(Action::New(New::Structure), false);
+    m.act(Action::Apply, false);
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.store().len(), 1);
 }
 
 #[test]

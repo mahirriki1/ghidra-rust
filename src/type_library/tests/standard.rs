@@ -56,7 +56,7 @@ fn collections_roundtrip_for_supported_abis_and_report_platform_mismatches() {
         let ptr = abi.organization().pointer_size();
         let sets = match abi {
             Abi::X86Gcc | Abi::X64Gcc | Abi::Aarch64Default => vec![Standard::Linux, Standard::Elf],
-            Abi::X86Darwin | Abi::Aarch64Apple => vec![Standard::MachO],
+            Abi::X86Darwin | Abi::X64Darwin | Abi::Aarch64Apple => vec![Standard::MachO],
             Abi::X86Windows | Abi::X64Windows | Abi::Aarch64Windows => vec![Standard::Windows],
         };
         let mut project = ProjectTypes::default();

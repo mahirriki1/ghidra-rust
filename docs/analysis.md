@@ -740,9 +740,11 @@ session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
 Changes clear saved pseudocode, mappings and semantic information while
 preserving graphs and discovery. A project can store up to 4,096 typed
 variables (64 per function) and 4,096 typed memory objects. Definitions,
-categories and assignments share an 8 MiB limit. Layout validation uses the binary's architecture
-and container. x86-64 Mach-O lacks a supported type layout and can still be
-analyzed without custom types. Definitions stay in the project and are
+categories and assignments share an 8 MiB limit. Layout validation uses the
+binary's architecture and container. Thin x86-64 Mach-O uses Darwin LP64,
+including 8-byte pointers and `long` and 16-byte storage and alignment for
+`long double`. Its type libraries are separate from x86-64 ELF libraries.
+Definitions stay in the project and are
 excluded from JSON annotation exports.
 
 The saved Listing address reopens in its known function or lands on its
