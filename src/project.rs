@@ -2,6 +2,9 @@
 //!
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
+mod prototypes;
+mod records;
+
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
     BinaryInfo, CodeMapping, CryptoMatch, EdgeEvidence, EdgeKind, FunctionView, MAX_CRYPTO_MATCHES,
@@ -34,8 +37,8 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const PROTOTYPES_VERSION: i64 = 9;
-const VERSION: i64 = PROTOTYPES_VERSION;
+const VERSION: i64 = records::EXTENSIONS_VERSION;
+const SUPPORTED_EXTENSIONS: &[&str] = &[records::PROTOTYPES];
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -184,16 +187,6 @@ struct FunctionRecords {
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_SAVED_FUNCTIONS }>")]
     functions: Vec<SavedFunction>,
 }
-
-/// The v9 prototypes record has the same bounded array encoding as the
-/// worker request. v1–8 keep signatures in the annotation record.
-#[derive(Deserialize)]
-struct Prototypes(
-    #[serde(
-        deserialize_with = "crate::bounded::vec::<_, _, { crate::signatures::MAX_SIGNATURES }>"
-    )]
-    Vec<crate::signatures::FunctionSignature>,
-);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -463,15 +456,11 @@ impl ProjectData {
         } else {
             Some(self.types.encoded(type_abi(&self.info)?)?)
         };
-        let version = if self.session.version >= 4 {
-            PROTOTYPES_VERSION
-        } else if self.types.store().has_assignments() {
-            ASSIGNMENTS_VERSION
-        } else if types.is_some() {
-            DEFINITIONS_VERSION
-        } else {
-            UNTYPED_VERSION
-        };
+        let prototypes::Encoded {
+            annotations,
+            prototypes,
+        } = prototypes::split(&self.session)?;
+        let version = records::save_version(&self.types, prototypes.is_some());
         let body = Body {
             type_context: types.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             debug_source: self.debug_source.clone(),
@@ -509,18 +498,6 @@ impl ProjectData {
             MAX_FUNCTION_RESULTS,
         )?;
         check_function_json(&functions)?;
-        let mut split;
-        let (annotations, prototypes) = if version == PROTOTYPES_VERSION {
-            split = self.session.clone();
-            let signatures = std::mem::take(&mut split.signatures);
-            (
-                &split,
-                Some(encode(&signatures, crate::signatures::MAX_SIGNATURE_BYTES)?),
-            )
-        } else {
-            (&self.session, None)
-        };
-        let annotations = encode(annotations, session::MAX_SESSION_BYTES as usize)?;
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
         let directory = destination
@@ -553,8 +530,8 @@ impl ProjectData {
             if let Some(prototypes) = &prototypes {
                 transaction
                     .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('prototypes',?1)",
-                        params![prototypes],
+                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
+                        params![records::PROTOTYPES, prototypes],
                     )
                     .map_err(sql_error)?;
             }
@@ -676,7 +653,7 @@ impl ProjectData {
                 return Err("Project type context does not match the type store".into());
             }
             let types = ProjectTypes::loaded(&bytes, type_abi(&body.info)?)?;
-            if version < PROTOTYPES_VERSION
+            if version < records::EXTENSIONS_VERSION
                 && types.store().has_assignments() != (version == ASSIGNMENTS_VERSION)
             {
                 return Err("Applied types require project version 8".into());
@@ -703,23 +680,7 @@ impl ProjectData {
             .transpose()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
-        let mut session: Session = serde_json::from_slice(&annotations)
-            .map_err(|e| format!("Invalid project annotations: {e}"))?;
-        if version == PROTOTYPES_VERSION {
-            if session.version != 4 || !session.signatures.is_empty() {
-                return Err(
-                    "Version 9 requires separate prototypes and version 4 annotations".into(),
-                );
-            }
-            let bytes = read_blob(&db, "prototypes", crate::signatures::MAX_SIGNATURE_BYTES)?
-                .ok_or("Project prototypes are missing")?;
-            session.signatures = serde_json::from_slice::<Prototypes>(&bytes)
-                .map_err(|e| format!("Invalid project prototypes: {e}"))?
-                .0;
-        } else if session.version >= 4 {
-            return Err("Extended signatures require project version 9".into());
-        }
-        session.validate()?;
+        let session = prototypes::load(&db, &annotations)?;
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
         }
@@ -766,7 +727,7 @@ impl ProjectData {
         // records and identities. Other legacy scalar layouts are unchanged.
         let storage_compatible = body.signature_fingerprint
             == crate::signatures::STORAGE_FINGERPRINT
-            || version < PROTOTYPES_VERSION
+            || session.version < 4
                 && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
                 && (session.signatures.is_empty() || body.info.architecture != "x86");
         let compatible =
@@ -1153,58 +1114,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
         return Err("Project has an unsupported or unsafe database schema".into());
     }
 
-    // Read at most one key beyond the version's record limit. Check their type
-    // and length inside SQL before any Rust String allocation or
-    // DISTINCT/ordering over attacker-sized keys.
-    let records = if version == PROTOTYPES_VERSION {
-        8
-    } else if version >= DEFINITIONS_VERSION {
-        7
-    } else if version >= 5 {
-        6
-    } else if version >= 2 {
-        5
-    } else {
-        4
-    };
-    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 9").map_err(sql_error)?;
-    let mut rows = statement.query([]).map_err(sql_error)?;
-    let mut keys = std::collections::BTreeSet::new();
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        count += 1;
-        if count > records {
-            return Err("Project contains an invalid record count".into());
-        }
-        let kind: String = row.get(0).map_err(sql_error)?;
-        let length: i64 = row.get(1).map_err(sql_error)?;
-        if kind != "text" || !(1..=16).contains(&length) {
-            return Err("Project record key has an invalid type or size".into());
-        }
-        let key: String = row.get(2).map_err(sql_error)?;
-        if !matches!(
-            key.as_str(),
-            "body" | "annotations" | "decompiled" | "binary"
-        ) && !(version >= 2 && key == "discovery")
-            && !(version >= 5 && key == "functions")
-            && !(version >= DEFINITIONS_VERSION && key == "types")
-            && !(version == PROTOTYPES_VERSION && key == "prototypes")
-        {
-            return Err("Project contains unsupported records".into());
-        }
-        if !keys.insert(key) {
-            return Err("Project contains duplicate records".into());
-        }
-    }
-    if matches!(version, DEFINITIONS_VERSION | ASSIGNMENTS_VERSION) && !keys.contains("types") {
-        return Err("Project types are missing".into());
-    }
-    if version == PROTOTYPES_VERSION && !keys.contains("prototypes") {
-        return Err("Project prototypes are missing".into());
-    }
-    if !keys.contains("body") || !keys.contains("annotations") {
-        return Err("Project metadata or annotations are missing".into());
-    }
+    records::verify(db, version, SUPPORTED_EXTENSIONS)?;
     Ok(version)
 }
 

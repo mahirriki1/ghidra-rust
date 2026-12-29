@@ -751,13 +751,19 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–9. Extended
-function signatures use version 9 with a separate `prototypes` record and
-version 4 annotations. An upgraded annotation set keeps its format even
-after removing an override. Otherwise projects with assignments save as
-version 8, including assignments of built-ins.
-After clearing all assignments, saves use version 7 if the project has ever
-issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
+source paths are display hints. The desktop reads versions 1–8 and supported
+version 9 extensions. A version 9 project has one or more independent records
+from `listing`, `prototypes` and `type_sources`. This build supports
+`prototypes` and refuses to open projects with extensions it cannot preserve.
+
+If any signature uses an extended type or convention, the project stores
+all overrides together in `prototypes` and uses version 4 annotations.
+Otherwise scalar overrides stay inline, even when another extension requires
+version 9. Removing the last extended override lets project saves use the
+older formats again. Without extensions, assignments select version 8,
+including assignments of built-ins. Without assignments, saves use version 7
+if the project has ever issued a type or category ID and version 6 otherwise.
+Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.
 Projects saved before the switch, no-return and symbol updates need new
@@ -789,7 +795,8 @@ Program row when possible. Reopening labels results **Saved analysis**.
 checks file identity while the saved analysis retains its own provenance.
 
 **Export annotations (JSON)…** and **Open annotations…** support sidecars.
-Versions 1–3 remain readable. Version 4 stores project type IDs and a digest
+Versions 1–3 remain readable. Version 4 keeps signatures inline in the JSON.
+An override using named types includes their project IDs and a digest
 of their transitive definitions. Import these sidecars into the matching
 project. Missing or changed definitions reject the import. Use the full
 project to transfer definitions and assignments.

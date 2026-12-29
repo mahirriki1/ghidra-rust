@@ -11,7 +11,8 @@ fn version(path: &Path) -> i64 {
         .unwrap()
 }
 
-fn extended(data: &mut ProjectData) {
+/// Also used by the combined project extension matrix on the original sample.
+pub(super) fn add(data: &mut ProjectData) {
     let id = data
         .edit_types(|edit| {
             edit.insert(TypeRecord::new(
@@ -34,6 +35,35 @@ fn extended(data: &mut ProjectData) {
     proposal.parameters[1].ty.base = SignatureBase::F32;
     proposal.bind_types(&data.types).unwrap();
     data.set_signature(0x1000, Some(proposal)).unwrap();
+}
+
+pub(super) fn check(data: &ProjectData) {
+    let prototype = data
+        .session
+        .signatures
+        .iter()
+        .find(|s| s.function == 0x1000)
+        .unwrap();
+    assert_eq!(data.session.version, 4);
+    assert_eq!(prototype.convention, CallingConvention::SystemV);
+    let SignatureBase::Project(id) = prototype.return_type.base else {
+        panic!("lost project return type");
+    };
+    assert_eq!(data.types.store().get(id).unwrap().name, "Reading");
+    assert_eq!(
+        prototype.parameters[0].ty,
+        SignatureType {
+            base: SignatureBase::Project(id),
+            pointer_depth: 1
+        }
+    );
+    assert_eq!(prototype.parameters[1].ty.base, SignatureBase::F32);
+    prototype.check_types(&data.types).unwrap();
+    let plan = StoragePlan::for_signature(prototype, &data.types, Abi::X64Gcc).unwrap();
+    // Reading contains one double, so System V returns it in the SSE bank.
+    assert_eq!(plan.return_storage(), "XMM0:8");
+    assert_eq!(plan.parameter_storage(0).as_deref(), Some("RDI:8"));
+    assert_eq!(plan.parameter_storage(1).as_deref(), Some("XMM0:4"));
 }
 
 #[test]
@@ -76,7 +106,7 @@ fn older_scalar_projects_migrate_only_on_extended_edits_and_keep_assignments_and
         assert_eq!(reopened.data.session.signatures, [original]);
         let data = &mut reopened.data;
         data.info.source_identity = FileIdentity::from_file(&File::open(guard.path()).unwrap());
-        extended(data);
+        add(data);
         assert_eq!(data.session.version, 4);
         data.session.save(&sidecar, &guard).unwrap();
         let imported = Session::load(&sidecar, &data.info.sha256).unwrap();
@@ -92,6 +122,7 @@ fn older_scalar_projects_migrate_only_on_extended_edits_and_keep_assignments_and
         data.save(&path, &guard, true).unwrap();
         assert_eq!(version(&path), 9);
         let loaded = ProjectData::load(&path).unwrap().data;
+        check(&loaded);
         assert_eq!(loaded.session.signatures, data.session.signatures);
         assert_eq!(loaded.session.annotations[&0x1000].comment, "saved note");
         assert_eq!(loaded.types.store().has_assignments(), old == 8);
@@ -101,12 +132,113 @@ fn older_scalar_projects_migrate_only_on_extended_edits_and_keep_assignments_and
 }
 
 #[test]
+fn extension_round_trips_and_removing_the_last_extended_signature_restores_legacy_storage() {
+    for embedded in [false, true] {
+        for legacy in 6..=8 {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut data, guard) = sample_with_data(dir.path());
+            let path = dir.path().join("prototypes.grproj");
+            if legacy >= 7 {
+                data.edit_types(|tx| {
+                    tx.insert(TypeRecord::new(
+                        "Count",
+                        Kind::typedef(Ty::builtin(BuiltinId::UInt32)),
+                    ))?;
+                    if legacy == 8 {
+                        tx.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt32)))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut scalar = signature(0x1000);
+            scalar.abi = Abi::X64Gcc.language().into();
+            let mut custom = scalar.clone();
+            custom.return_type.base = SignatureBase::F64;
+            data.set_signature(0x1000, Some(custom.clone())).unwrap();
+            data.save(&path, &guard, embedded).unwrap();
+            assert_eq!(version(&path), 9);
+            let mut loaded = ProjectData::load(&path).unwrap();
+            assert_eq!(loaded.binary.is_some(), embedded);
+            assert_eq!(loaded.data.session.signatures, [custom]);
+            assert_eq!(
+                loaded.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+            assert_eq!(loaded.data.types.store().has_assignments(), legacy == 8);
+            loaded.data.info.source_identity = data.info.source_identity;
+            loaded
+                .data
+                .set_signature(0x1000, Some(scalar.clone()))
+                .unwrap();
+            loaded.data.save(&path, &guard, embedded).unwrap();
+            assert_eq!(version(&path), legacy);
+            let saved = ProjectData::load(&path).unwrap();
+            assert_eq!(saved.data.session.version, 3);
+            assert_eq!(saved.data.session.signatures, [scalar]);
+            assert_eq!(saved.binary.is_some(), embedded);
+            assert_eq!(saved.data.types.store().has_assignments(), legacy == 8);
+        }
+    }
+}
+
+#[test]
+fn sibling_extensions_keep_legacy_signatures_inline_and_cannot_be_silently_discarded() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut data, guard) = sample_with_data(directory.path());
+    let path = directory.path().join("sibling.grproj");
+    let mut scalar = signature(0x1000);
+    scalar.abi = Abi::X64Gcc.language().into();
+    data.set_signature(0x1000, Some(scalar)).unwrap();
+    data.edit_types(|tx| {
+        tx.insert(TypeRecord::new(
+            "Legacy",
+            Kind::typedef(Ty::builtin(BuiltinId::Int)),
+        ))
+    })
+    .unwrap();
+    for sibling in [records::LISTING, records::TYPE_SOURCES] {
+        data.save(&path, &guard, false).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", records::EXTENSIONS_VERSION)
+            .unwrap();
+        db.execute("INSERT INTO project_data VALUES (?1,x'00')", [sibling])
+            .unwrap();
+        // Exercise the common key check and just the signature codec. The
+        // sibling's payload is deliberately opaque to this feature branch.
+        records::verify(&db, records::EXTENSIONS_VERSION, &[sibling]).unwrap();
+        let bytes = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)
+            .unwrap()
+            .unwrap();
+        let inline = crate::project::prototypes::load(&db, &bytes).unwrap();
+        assert_eq!(inline.version, 3);
+        assert_eq!(inline.signatures, data.session.signatures);
+        let mut missing = inline;
+        missing.version = 4;
+        missing.signatures.clear();
+        assert!(
+            crate::project::prototypes::load(&db, &serde_json::to_vec(&missing).unwrap()).is_err()
+        );
+        drop(db);
+        if !SUPPORTED_EXTENSIONS.contains(&sibling) {
+            let error = ProjectData::load(&path)
+                .err()
+                .expect("unsupported extension");
+            assert!(
+                error.contains("Unsupported project extension") && error.contains(sibling),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn version_nine_rejects_split_state_conflicts_retargeting_and_missing_definitions() {
     let dir = tempfile::tempdir().unwrap();
     let (mut data, guard) = sample(dir.path());
     let path = dir.path().join("altered.grproj");
-    extended(&mut data);
-    for fault in 0..7 {
+    add(&mut data);
+    for fault in 0..12 {
         data.save(&path, &guard, false).unwrap();
         let db = Connection::open(&path).unwrap();
         match fault {
@@ -135,10 +267,38 @@ fn version_nine_rejects_split_state_conflicts_retargeting_and_missing_definition
                     v["signature_context"] = state_digest(&forged).into()
                 });
             }
-            _ => {
+            6 => {
                 db.execute_batch("DELETE FROM project_data WHERE key='types'")
                     .unwrap();
                 rewrite_json(&db, "body", |v| v["type_context"] = serde_json::Value::Null);
+            }
+            7 => rewrite_json(&db, "annotations", |v| v["version"] = 3.into()),
+            8 => db
+                .execute_batch(
+                    "INSERT INTO project_data SELECT * FROM project_data WHERE key='prototypes'",
+                )
+                .unwrap(),
+            9 => {
+                db.execute(
+                    "UPDATE project_data SET value=zeroblob(?1) WHERE key='prototypes'",
+                    [crate::signatures::MAX_SIGNATURE_BYTES as i64 + 1],
+                )
+                .unwrap();
+            }
+            10 => {
+                rewrite_json(&db, "prototypes", |v| *v = serde_json::json!([]));
+                rewrite_json(&db, "body", |v| {
+                    v["signature_context"] = state_digest(&[]).into()
+                });
+            }
+            _ => {
+                let legacy = [signature(0x1000)];
+                rewrite_json(&db, "prototypes", |v| {
+                    *v = serde_json::to_value(&legacy).unwrap()
+                });
+                rewrite_json(&db, "body", |v| {
+                    v["signature_context"] = state_digest(&legacy).into()
+                });
             }
         }
         drop(db);
