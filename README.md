@@ -31,6 +31,12 @@ code first and then updates it in place with the source prototype once it
 is checked. Turn this off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
 
+Open the **command palette** with `Ctrl+Shift+P`. Use **View** to change
+shortcuts, pin a decompiler tab, or save a pane arrangement. Up to four
+programs can stay open with separate histories, annotations and analysis.
+Use **Analysis → Compare programs…** for byte and function-name differences.
+[Desktop workspaces](docs/desktop-workspaces.md) · [Search extensions](docs/desktop-extensions.md)
+
 Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
 to give the listing more space. **Recent** in the Functions pane limits
 the filtered list to the last 32 distinct functions viewed in this binary,
@@ -69,18 +75,22 @@ Opening a file for static analysis never executes it.
 
 | Input | Supported architectures |
 | --- | --- |
-| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI |
+| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, experimental RV64 LP64D with RVC |
 | PE | x86, x86-64, Windows ARM64 PE32+ |
 | Mach-O | Thin x86, x86-64, and baseline Apple Silicon arm64 |
 
 See the architecture guide for exclusions and platform validation.
 [Architecture coverage](docs/architectures.md)
 
-## Keyboard shortcuts
+## Default keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| `F1` | Show all shortcuts |
+| `F1` | Show active shortcuts |
+| `Ctrl+Shift+P` | Search commands |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open binary / project |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next program |
+| `Ctrl+W` | Close the current program |
 | `Space` | Switch between Listing and Function Graph |
 | `G` | Go to an address, exact name, or file offset |
 | `X` | Show references to the selected target |
@@ -89,7 +99,7 @@ See the architecture guide for exclusions and platform validation.
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+T` | Open the Data Type Manager |
 | `T` | Set or clear the type of a decompiler variable or a data address |
-| `Ctrl+S` | Save a project |
+| `Ctrl+S` / `Ctrl+Z` | Save a project / undo an annotation edit |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
 to focus on one function. See the analysis guide for navigation, search, byte
@@ -119,6 +129,8 @@ Browse the full guide set online if you are reading from a portable archive.
 
 | If you want to… | Read |
 | --- | --- |
+| Configure the desktop or compare open programs | [Desktop workspaces](docs/desktop-workspaces.md) |
+| Add a named search to the palette | [Search extension API v1](docs/desktop-extensions.md) |
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
 | Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |

@@ -1,0 +1,130 @@
+# Desktop workspaces
+
+## Commands and shortcuts
+
+**View → Command palette…** (`Ctrl+Shift+P`) searches desktop actions and
+enabled [search extensions](desktop-extensions.md). Type words from the
+group, command or shortcut in any order. Use Up and Down to move among
+available actions, Enter to run one and Escape to close. Unavailable actions
+are listed last. Hover to see why. Availability is checked again on dispatch.
+
+**View → Configure shortcuts…** lets you search actions, click a binding and
+press a new key combination. Escape cancels capture. **Clear** removes a
+binding. **Reset** restores the selected action's default. Clear a conflicting
+binding before moving a key to another command. **Restore defaults** resets
+the whole draft. Use **Apply** to keep changes or **Cancel** to abandon them.
+`F1`, menu hints and the palette show the active keyboard settings.
+
+Text editors keep their own shortcuts. Desktop commands ignore repeating
+key presses and yield to dialogs, open popups and file jobs. Listing
+movement, debugger stepping and other local controls stay with their views.
+Reserved keys include editing and navigation controls, AltGr combinations,
+debugger function keys and OS window controls. Search extensions do not
+change key bindings.
+
+## Pane arrangement
+
+The first launch uses the classic dark layout with trees and functions on
+the left, a central listing and analysis tabs, and a full-height decompiler
+on the right. Drag the splitters to resize. **View → Desktop layouts…**
+starts with the current sizes. Place the sidebar on either side, hide it, or
+swap the tree and function list vertically. The decompiler can sit left,
+right, below the central tabs, or stay hidden.
+
+- **Apply and save** remembers the active arrangement, including divider
+  positions as fractions of the available area. Dragging alone changes the
+  live layout. Reopen this dialog and apply it to remember the new sizes.
+- Enter a name and use **Add preset** or **Update preset** to keep a named
+  layout. Select a preset to load it into the draft. Up to 12 presets of
+  1–40 characters are available. Changes, including removal, take effect
+  on **Apply and save**.
+- **View → Restore classic layout** resets active placement and preserves
+  the named presets. Panel minimums can constrain sizes on small windows.
+
+The arrangement uses fixed panel positions. There are no separate floating
+windows or draggable panel stacks.
+
+## Open and switch programs
+
+Open a binary (`Ctrl+O`), open a project (`Ctrl+Shift+O`), or drop a file.
+When another program is open, its tab stays available. You can have up to
+four programs open at once. Switch via the program row or
+`Ctrl+PageUp` / `Ctrl+PageDown`. Numbers disambiguate equal filenames.
+A star marks a tab with unsaved changes.
+
+Program selection, filters, navigation history, annotations, undo, analysis
+results, search state and decompiler pins belong to their tab. A failed or
+canceled new open returns you to your previous work. To pin the current
+function, choose **View → Pin decompiler tab**. A program can keep eight
+pins. Activating one follows the exact function and restores a prior
+instruction only if it still belongs to the recovered view. Pins can
+survive result eviction because they retain only navigation addresses.
+
+Switching programs stops the previous analysis worker and cancels pending
+searches and background analysis. Completed results stay in the tab.
+Revisiting a tab can start a fresh worker for a missing view. It verifies
+the input before using its results. Rerun an interrupted search or restart
+analysis as needed. Each tab has the existing 64 MiB function-result cache
+budget. Four caches can account for 256 MiB. Other desktop state, file
+buffers, background threads, the active worker, optional debug-info worker
+and coverage worker consume additional memory. A tab does not keep an idle
+analysis worker solely to make switching faster.
+
+Wait for a file operation, project restoration or coverage verification to
+finish before switching programs. End a live debug session before switching
+away from its program. Updates require a single program.
+
+`Ctrl+S` saves the active project. `Ctrl+W` closes the active program. On
+exit, every dirty program gets a save, discard or cancel decision. Cancel
+keeps even the tabs you had elected to discard earlier in the same quit
+attempt. A save that already finished stays on disk. Saving also checks
+other open inputs, their aliases, loaded project and annotation files,
+and retained recording inputs. Close an obsolete tab if its moved or
+deleted files can no longer be protected.
+
+## Compare programs
+
+1. Open two binaries or projects and choose **Analysis → Compare programs…**.
+   Pick the left and right program independently. Hover over each summary to
+   see its SHA-256.
+2. Choose **Compare**. The comparison reads the retained files in 64 KiB
+   blocks and verifies both lengths and hashes against the analyzed images.
+   It never follows a project source hint to find a file. Canceling a run or
+   changing the underlying programs discards incomplete or stale results.
+3. **File offsets** groups adjacent changes at matching offsets. Separate
+   tail ranges show bytes present on one side only. Counts cover the entire
+   pair, with up to 4,096 displayed ranges. Each side previews the first 16
+   bytes of a range. Insertions can make many later offsets differ.
+4. **Function names** pairs exact, case-sensitive names in the two loaded
+   inventories. Filter by prefix. A duplicate on either side excludes that
+   name. Common generated names, `entry` and `_start` are omitted. Each entry
+   preview stops at 16 bytes, a section boundary or the next known function,
+   whichever comes first. The comparison uses the shorter shared prefix.
+   “Moved” means the two entry addresses differ. Identical prefixes provide
+   no evidence about later instructions, function boundaries or semantics.
+   Missing names can reflect incomplete discovery. Saved analysis can supply
+   names until recomputed. A truncated inventory, more than 32,768 functions
+   or over 2 MiB of names on one side disables name comparison.
+5. Select a result and choose **Go to left** or **Go to right**. Function
+   entries open in Listing. Byte differences select the first byte in Hex
+   only when its offset has exactly one navigable loaded address. Missing
+   bytes, headers, unmapped gaps and ambiguous mappings do not create links.
+   Reopen the dialog to revisit a valid report.
+
+Comparison makes no annotation transfers and does not rewrite either image.
+
+## Where settings live
+
+The desktop stores shortcuts, layout presets, active placement and installed
+search definitions together in a versioned JSON file.
+
+- Windows uses `%LOCALAPPDATA%\ghidra-rust\desktop.json`.
+- Linux uses `$XDG_CONFIG_HOME/ghidra-rust/desktop.json` or
+  `$HOME/.config/ghidra-rust/desktop.json` when no absolute XDG path is available.
+
+The file is limited to 64 KiB. The desktop reads and writes it off the UI
+thread. A malformed, unreadable or newer file leaves the session on defaults
+and disables changes to those settings. Concurrent external changes cause a
+save to fail. Restart after resolving the conflict. Project files do not
+contain these preferences. Tab lists and pins are session-only. Reopen your
+projects explicitly on the next launch.

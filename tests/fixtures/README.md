@@ -110,6 +110,17 @@ cargo test --locked --test aarch64
 See the input ABI limits before interpreting results.
 [Architecture coverage](../../docs/architectures.md)
 
+## RV64 LP64D with RVC
+
+[rv64gc.S](rv64gc.S) supplies original fixed instruction words for the
+little-endian RISC-V ELF64 regression. The generated input has a 32-bit
+call at byte offset 6 and its target at offset 22. Both require halfword
+alignment. The symbol-bearing and stripped variants are never executed.
+
+```sh
+cargo test --locked --test riscv64
+```
+
 ## Type layout oracle
 
 `type_layouts/corpus.c` (C11) and `type_layouts/enums.c` (fixed-underlying

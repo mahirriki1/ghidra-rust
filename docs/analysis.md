@@ -7,6 +7,10 @@ resolve code. Use the status-bar warning indicator for details.
 
 ## Desktop workflows
 
+Use the [desktop workspace guide](desktop-workspaces.md) to configure
+shortcuts and docking, switch programs and compare versions. The shortcuts
+below are the defaults. **F1** shows active assignments.
+
 ### Listing and graph
 
 - **Listing → Program** shows sections, known functions, decoded instructions,
@@ -550,6 +554,9 @@ destination open in Hex. Expanded runs, Hex selections, and search results
 last for the session.
 
 ## Search
+
+[Search extensions](desktop-extensions.md) add reviewed, reusable searches
+to the command palette. They use the same domains and limits as these dialogs.
 
 | Search | What it covers |
 | --- | --- |

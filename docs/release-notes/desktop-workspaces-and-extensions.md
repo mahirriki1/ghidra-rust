@@ -1,0 +1,29 @@
+- Search desktop commands with Ctrl+Shift+P, navigate the results with the
+  arrow keys and press Enter to run an available action. Configure shortcuts
+  in View and see the current bindings in Help, the palette and menus.
+- Move or hide the sidebar and decompiler, resize splitters, switch the tree
+  order and save up to 12 named layouts. The classic dark arrangement remains
+  the default. Preferences and extensions stay outside analyst projects.
+- Keep up to four binaries or projects open. Ctrl+PageUp and Ctrl+PageDown
+  switch programs with separate history, annotations, undo and cached results.
+  Ctrl+W closes the current program. Quitting reviews each dirty program.
+  Switching interrupts unfinished analysis and searches.
+- Pin up to eight functions per program in the decompiler. Revisiting a pin
+  follows its entry through normal navigation and can recompute evicted data.
+- Check open inputs and their aliases across tabs before publishing projects,
+  annotations, desktop preferences or trace exports. Coverage verification
+  and active debugging must finish before leaving their program.
+- Install reviewed JSON search extensions with Search → Search extensions.
+  API v1 adds named memory and loaded-text searches to the command palette.
+  It has no executable callbacks, startup hooks or project mutation commands.
+- Compare open programs at equal file offsets or by unique inventory names.
+  Byte counts include the full verified images. The table shows at most
+  4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish
+  function equivalence. Navigation requires a genuine mapped destination.
+- Inspect experimental little-endian RV64 LP64D ELF images with the RVC flag.
+  Other RISC-V ABIs, type or signature editing and DWARF recovery remain
+  unsupported for this target.
+- The opt-in fixture-replay example records a fixed local Windows x64
+  arithmetic routine and checks its 13 modeled transitions against a complete
+  stepped trace. It provides offline comparison and local fixture re-execution.
+  Normal debugger timelines remain sampled histories without process rewind.

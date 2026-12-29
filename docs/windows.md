@@ -13,6 +13,27 @@ file IDs. NTFS is recommended. The file chooser supports spaces and Unicode.
 Press **Ctrl+L** to type a path. UNC shares, mapped network drives, alternate
 data streams, and device paths are unsupported.
 
+## Native desktop regression
+
+Use a Windows x64 desktop and an original PE built from
+[the sample fixture](../tests/fixtures/sample.c) with the exported
+`branch_loop` function. Set `GHIDRA_RUST_TEST_PE` to the absolute PE path
+and run the following from a native x64 MSVC development shell.
+
+```powershell
+cargo build --locked --features test-hooks
+cargo test --locked --lib --features test-hooks native_windows_palette_selection_projects_and_layouts -- --ignored --test-threads=1
+```
+
+If the test executable is in a custom location, set
+`GHIDRA_RUST_TEST_WORKER` to the matching built application first.
+The ignored check opens its own Glow viewport, drives egui keyboard events,
+selects temporary files through a test-only chooser hook, and uses real
+analysis workers and save jobs. The check exercises two-way selection,
+program isolation, an unsaved-close cancellation, embedded and external
+projects, and on-disk desktop settings. It does not send OS-level input.
+Never distribute a test-hooks build.
+
 ## Local debugging
 
 **Debug** opens the native Windows x64 debugger. Choose a trusted local

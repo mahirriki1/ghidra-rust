@@ -10,6 +10,11 @@ permissions. Register values, instruction bytes, memory, symbol names and
 module paths can expose private data. Compression does not encrypt a trace.
 See [Resource limits and trust boundaries](analysis.md#resource-limits-and-trust-boundaries).
 
+For a separate, opt-in experiment with a fixed arithmetic loop, see
+[developer fixture replay](fixture-replay.md). It accepts only a complete
+sequence of the fixture's arithmetic steps. Ordinary timelines retain the
+limitations described here.
+
 ## Record a session
 
 1. [Launch or attach on Linux](linux.md#local-debugging) or

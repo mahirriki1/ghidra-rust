@@ -13,6 +13,22 @@ AArch64 code addresses must be four-byte aligned, with four file-backed bytes
 per instruction. Direct branches, calls, and returns are decoded. Unknown
 `BR` and `BLR` targets can remain unresolved.
 
+## Experimental RV64 ELF
+
+The worker admits linked little-endian RISC-V ELF64 with the LP64D and RVC
+flags only (`e_flags = 0x5`). It selects the pinned engine's
+`RISCV:LE:64:default:gcc` language. Code entries must be two-byte aligned.
+The instruction walk and cached graphs accept 16-bit and 32-bit length
+prefixes only. An entire instruction must fit in executable file-backed
+bytes. An address can satisfy alignment without being a proven boundary.
+
+This slice supports static inspection, ordinary direct flow, inferred
+pseudocode and untyped projects. The ELF flags cannot establish the complete
+ISA extension set. Long encodings, other float ABIs, RV32, uncompressed-only
+images, additional ELF flags, GP initialization, relocation processing for
+RISC-V, register address synthesis, ABI-specific debug info, type and signature
+editing, and native RISC-V execution remain outside this slice.
+
 ## Limits
 
 ARM32/Thumb, big-endian images, AArch64 ILP32, arm64e, ARM64EC, other
@@ -40,4 +56,5 @@ unnecessary. [Fixture guide](../tests/fixtures/README.md#aarch64)
 ```sh
 cargo test --locked --test aarch64
 cargo test --release --locked --test aarch64
+cargo test --locked --test riscv64
 ```
