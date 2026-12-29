@@ -19,6 +19,8 @@
 - Install reviewed JSON search extensions with Search → Search extensions.
   API v1 adds named memory and loaded-text searches to the command palette.
   It has no executable callbacks, startup hooks or project mutation commands.
+  The check-extension example validates a package offline and can print one
+  selected command as a read-only headless v1 search request.
 - Compare open programs at equal file offsets or by unique inventory names.
   Byte counts include the full verified images. The table shows at most
   4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish

@@ -115,6 +115,9 @@ impl Snapshot {
             ..Self::default()
         };
         if let Some(bytes) = &settings.previous {
+            // Internally tagged search operations can otherwise buffer unknown
+            // subtrees before serde rejects their fields.
+            crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)?;
             let data: Settings = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             if data.version != VERSION {
                 return Err(format!(

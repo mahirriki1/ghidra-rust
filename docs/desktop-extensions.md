@@ -24,6 +24,34 @@ mutation or startup hook. You can author a manifest with a text editor.
    not watch the source file or follow paths from it. Treat search literals
    as local plaintext settings. Sharing a project does not share extensions.
 
+## Check a package before installation
+
+The [Rust checker](../examples/check-extension.rs) reads the named package
+and prints its validated commands and parameters. It does not open a
+program, install anything, start a worker or execute the searches.
+
+```sh
+cargo run --locked --example check-extension -- examples/extensions/fixture-inspection.grext
+cargo run --locked --example check-extension -- examples/extensions/fixture-inspection.grext --request marker 1
+```
+
+The second command writes a single [headless API v1](headless.md) JSON
+request to standard output. Review it before using it with a console
+session. Supply the local command ID and a positive request ID greater than
+any previously used in that stream. The request asks for the first page of
+`search_memory` or `search_text`. To fetch a subsequent page, keep the same
+search, send its `next` value as `cursor` and increase the request ID.
+Text queries see only the sources already loaded by that console session.
+The console does not read installed packages or desktop preferences.
+
+Rust callers can use [`ghidra_rust::extensions`](../src/extensions.rs).
+`Package::from_slice` and `Package::load` apply the desktop import checks.
+Iterate `package.commands()` for a command's ID, title and reviewed JSON
+parameters. `command.query()` returns a typed headless search command and
+`command.request_json(id)` produces the complete request without a trailing
+line feed. The JSON manifest and console frame are the versioned contracts.
+The Rust functions follow this crate's release version.
+
 ## Manifest contract
 
 ```json
@@ -51,7 +79,7 @@ labels contributions with **Extension**.
 
 | Search kind | Other required fields | Matching rules |
 | --- | --- | --- |
-| `hex` | `pattern` | ASCII whitespace separates two-digit hex bytes or `??`. Include at least one concrete byte. |
+| `hex` | `pattern` | ASCII whitespace separates two-digit hex bytes or `??`. Include at least one concrete byte. The input including spaces is limited to 768 bytes. |
 | `ascii` | `text`, `match_case` | ASCII memory literal. |
 | `utf16_le` | `text`, `match_case` | Little-endian UTF-16 memory literal. |
 | `text` | `query`, `source`, `match_case` | Literal in loaded metadata. Use `all`, `names`, `imports`, `exports`, `strings`, `labels` or `comments`. |

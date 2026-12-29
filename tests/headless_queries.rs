@@ -603,6 +603,83 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
 }
 
 #[test]
+fn package_frames_escape_controls_and_validate_utf16_and_every_text_source() {
+    use ghidra_rust::extensions::Package;
+    let schema = Schema::load();
+    let query = "first\nsecond\u{202e}\u{2028}é";
+    let check = |search: Value| {
+        let manifest = json!({
+            "api_version":1, "id":"review", "name":"Review",
+            "commands":[{"id":"check", "title":"Check", "search":search}]
+        });
+        let package = Package::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let command = package.commands().next().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&command.parameters()).unwrap(),
+            search
+        );
+        assert!(command.request_json(0).is_err());
+        let line = command.request_json(47).unwrap();
+        assert!(!line.contains(['\n', '\r', '\u{2028}', '\u{202e}']));
+        let request = serde_json::from_str::<Value>(&line).unwrap();
+        schema.assert("request", &request);
+        assert_eq!(request["id"], 47);
+        assert_eq!(request["api_version"], 1);
+        assert_eq!(request["command"]["match_case"], false);
+        request["command"].clone()
+    };
+    let wide = check(json!({"kind":"utf16_le", "text":query, "match_case":false}));
+    assert_eq!(wide["pattern"], json!({"kind":"utf16_le", "text":query}));
+    for source in [
+        "all", "names", "imports", "exports", "strings", "labels", "comments",
+    ] {
+        let text =
+            check(json!({"kind":"text", "query":query, "source":source, "match_case":false}));
+        assert_eq!(text["query"], query);
+        if source == "all" {
+            assert!(text["sources"].is_null());
+        } else {
+            assert_eq!(text["sources"], json!([source]));
+        }
+    }
+}
+
+#[test]
+fn reviewed_extension_commands_produce_only_v1_searches_on_the_original_fixture() {
+    let Some(f) = fixture() else { return };
+    let original = std::fs::read(&f.path).unwrap();
+    let package = ghidra_rust::extensions::Package::from_slice(include_bytes!(
+        "../examples/extensions/fixture-inspection.grext"
+    ))
+    .unwrap();
+    let mut console = Console::binary(&f, &[]);
+    for (index, command) in package.commands().enumerate() {
+        let id = index as u64 + 1;
+        let line = command.request_json(id).unwrap();
+        let request = serde_json::from_str::<Value>(&line).unwrap();
+        console.schema.assert("request", &request);
+        assert!(matches!(
+            request["command"]["kind"].as_str(),
+            Some("search_text" | "search_memory")
+        ));
+        let reply = console.raw(&line, json!(id));
+        assert!(reply["error"].is_null(), "{reply}");
+        let results = addresses(reply["result"]["hits"].as_array().unwrap(), "address");
+        match command.id() {
+            "branches" => assert!(results.contains(&f.function)),
+            "encoded" => assert!(results.contains(&f.message)),
+            "marker" => {
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[1] - results[0], 7);
+            }
+            other => panic!("Unexpected fixture command {other}"),
+        }
+    }
+    console.finish();
+    assert_eq!(std::fs::read(&f.path).unwrap(), original);
+}
+
+#[test]
 fn console_queries_page_bounded_results_and_match_the_schema() {
     let Some(f) = fixture() else {
         return;

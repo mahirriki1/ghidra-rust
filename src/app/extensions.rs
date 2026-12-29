@@ -1,208 +1,23 @@
-//! Declarative extension API v1. Manifests contribute named searches only.
-//! No command strings, callbacks, host paths or automatic invocation.
+//! Desktop review, installation and explicit invocation of search packages.
 use super::*;
-use crate::search::{MemoryPattern, MemorySearchSpec};
-use crate::search_text::{TextSearchSpec, TextSources};
+pub(super) use crate::extensions::Manifest;
+use crate::extensions::{Search, Validated};
+use crate::search::MemoryPattern;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 
-const API: u16 = 1;
-const MAX_MANIFEST: u64 = 16 * 1024;
 const MAX_INSTALLED: usize = 8;
-const MAX_COMMANDS: usize = 16;
 const MAX_TOTAL: usize = 64;
 const MAX_CATALOG_BYTES: usize = 40 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Manifest {
-    api_version: u16,
-    id: String,
-    name: String,
-    #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_COMMANDS>")]
-    commands: Vec<Contribution>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Contribution {
-    id: String,
-    title: String,
-    search: Search,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Search {
-    Hex {
-        pattern: String,
-    },
-    Ascii {
-        text: String,
-        match_case: bool,
-    },
-    Utf16Le {
-        text: String,
-        match_case: bool,
-    },
-    Text {
-        query: String,
-        match_case: bool,
-        source: Source,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    All,
-    Names,
-    Imports,
-    Exports,
-    Labels,
-    Comments,
-    Strings,
-}
-
-enum Validated {
-    Memory(MemorySearchSpec, MemoryMode),
-    Text(TextSearchSpec),
-}
-
-impl Search {
-    /// JSON already quotes newlines and backslashes. Also make directional
-    /// controls visible, using JSON escapes so the review still round-trips.
-    fn review(&self) -> String {
-        use std::fmt::Write as _;
-        let json = serde_json::to_string(self).expect("search contains only JSON primitives");
-        if !json.chars().any(theme::label_control) {
-            return json;
-        }
-        let mut preview = String::with_capacity(json.len());
-        for ch in json.chars() {
-            if theme::label_control(ch) {
-                let _ = write!(preview, "\\u{:04x}", u32::from(ch));
-            } else {
-                preview.push(ch);
-            }
-        }
-        preview
-    }
-
-    fn prepare(&self) -> Result<Validated, String> {
-        let (spec, mode) = match self {
-            Self::Hex { pattern } => (MemorySearchSpec::hex(pattern)?, MemoryMode::Hex),
-            Self::Ascii { text, match_case } => (
-                MemorySearchSpec {
-                    pattern: MemoryPattern::Ascii { text: text.clone() },
-                    match_case: *match_case,
-                },
-                MemoryMode::Ascii,
-            ),
-            Self::Utf16Le { text, match_case } => (
-                MemorySearchSpec {
-                    pattern: MemoryPattern::Utf16Le { text: text.clone() },
-                    match_case: *match_case,
-                },
-                MemoryMode::Utf16Le,
-            ),
-            Self::Text {
-                query,
-                match_case,
-                source,
-            } => {
-                let spec = TextSearchSpec {
-                    query: query.clone(),
-                    match_case: *match_case,
-                    sources: match source {
-                        Source::All => TextSources::ALL,
-                        Source::Names => TextSources::NAMES,
-                        Source::Imports => TextSources::IMPORTS,
-                        Source::Exports => TextSources::EXPORTS,
-                        Source::Labels => TextSources::LABELS,
-                        Source::Comments => TextSources::COMMENTS,
-                        Source::Strings => TextSources::STRINGS,
-                    },
-                };
-                spec.validate()?;
-                return Ok(Validated::Text(spec));
-            }
-        };
-        spec.compile()?;
-        Ok(Validated::Memory(spec, mode))
-    }
-}
-
-fn valid_id(s: &str) -> bool {
-    (1..=48).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_lowercase()
-        && s.bytes().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
-        })
-}
-
-fn valid_label(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.trim() == s
-        && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
-}
-
-impl Manifest {
-    fn load(path: &Path) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        crate::session::open_regular_file(path, MAX_MANIFEST)?
-            .take(MAX_MANIFEST + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_MANIFEST {
-            return Err("Extension exceeds 16 KiB".into());
-        }
-        let manifest: Self =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid extension: {e}"))?;
-        manifest.validate()?;
-        Ok(manifest)
-    }
-
-    fn show_commands(&self, ui: &mut egui::Ui) {
-        for command in &self.commands {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&command.title);
-                ui.weak(format!("{}/{}", self.id, command.id));
-            });
-            let parameters = egui::RichText::new(command.search.review()).monospace();
-            ui.add(egui::Label::new(parameters).wrap());
-            ui.add_space(4.);
-        }
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        if self.api_version != API {
-            return Err(format!(
-                "Unsupported extension API version {}",
-                self.api_version
-            ));
-        }
-        if !valid_id(&self.id)
-            || !valid_label(&self.name)
-            || !(1..=MAX_COMMANDS).contains(&self.commands.len())
-        {
-            return Err("Invalid extension identifier, name or command count".into());
-        }
-        for (i, command) in self.commands.iter().enumerate() {
-            if !valid_id(&command.id)
-                || !valid_label(&command.title)
-                || self.commands[..i]
-                    .iter()
-                    .any(|other| other.id == command.id || other.title == command.title)
-            {
-                return Err("Invalid or duplicate extension command".into());
-            }
-            command
-                .search
-                .prepare()
-                .map_err(|e| format!("Invalid search in {}: {e}", command.id))?;
-        }
-        Ok(())
+fn show_commands(manifest: &Manifest, ui: &mut egui::Ui) {
+    for command in &manifest.commands {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&command.title);
+            ui.weak(format!("{}/{}", manifest.id, command.id));
+        });
+        let parameters = egui::RichText::new(command.search.review()).monospace();
+        ui.add(egui::Label::new(parameters).wrap());
+        ui.add_space(4.);
     }
 }
 
@@ -312,7 +127,7 @@ impl Manager {
             ui.strong(format!("{}  ({})", manifest.name, manifest.id));
             scroll
                 .id_salt("preview")
-                .show(ui, |ui| manifest.show_commands(ui));
+                .show(ui, |ui| show_commands(manifest, ui));
             ui.horizontal(|ui| {
                 let action = if replaces {
                     "Replace and enable"
@@ -352,7 +167,7 @@ impl Manager {
                         });
                         let caption =
                             format!("{} · {} commands", manifest.id, manifest.commands.len());
-                        ui.collapsing(caption, |ui| manifest.show_commands(ui));
+                        ui.collapsing(caption, |ui| show_commands(manifest, ui));
                     });
                 }
             });
@@ -406,8 +221,15 @@ impl DesktopApp {
             return;
         };
         match search.prepare() {
-            Ok(Validated::Memory(spec, mode)) => self.start_memory_search(spec, mode, context),
-            Ok(Validated::Text(spec)) => self.start_text_search(spec),
+            Ok(Validated::Memory(spec)) => {
+                let mode = match &spec.pattern {
+                    MemoryPattern::Hex { .. } => MemoryMode::Hex,
+                    MemoryPattern::Ascii { .. } => MemoryMode::Ascii,
+                    MemoryPattern::Utf16Le { .. } => MemoryMode::Utf16Le,
+                };
+                self.start_memory_search(spec, mode, context);
+            }
+            Ok(Validated::Text(spec, _)) => self.start_text_search(spec),
             Err(error) => self.status = error,
         }
         context.request_repaint();

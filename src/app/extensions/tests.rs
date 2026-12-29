@@ -1,5 +1,7 @@
 use super::*;
 use crate::app::tests::keyboard_app;
+use crate::extensions::{MAX_COMMANDS, MAX_MANIFEST, Source};
+use crate::search_text::TextSources;
 
 const EXAMPLE: &str = include_str!("../../../examples/extensions/fixture-inspection.grext");
 
