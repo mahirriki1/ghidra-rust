@@ -157,7 +157,7 @@ impl HexPanel {
                     action.is_none() && data.is_some(),
                     egui::Button::new("Set type…"),
                 )
-                .on_hover_text("Apply a project type at the first selected byte (T)")
+                .on_hover_text("Apply a project type at the first selected byte.")
                 .on_disabled_hover_text("Select bytes in a data section.")
                 .clicked()
                 && let Some(address) = data

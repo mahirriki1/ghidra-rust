@@ -151,7 +151,11 @@ impl DesktopApp {
                     crate::app::crop(&name, crate::app::MAX_HOVER_NAME),
                 );
             }
-            ui.weak("Select the name and press T to edit its type.");
+            ui.weak(format!(
+                "Select the name, then choose Edit → {}",
+                self.commands
+                    .tooltip(super::super::commands::Action::ApplyType)
+            ));
         });
     }
 
