@@ -64,7 +64,9 @@ covers four bytes. Edits change the project and leave the input untouched.
   including padded structures. Leave dimensions empty to infer the
   element count or enter up to eight positive sizes such as `2 × 3`.
   The outermost dimension comes first. The ABI layout including any
-  padding must fit the selection exactly.
+  padding must fit the selection exactly. Expand the array to see
+  the full indices of each element. In a `2 × 3` array of 16-bit
+  integers, `[1][2]` starts ten bytes after the base.
 - **Clear code / data…** requires whole instructions and whole typed objects.
   A click on a field defaults to its enclosing object. The affected
   bytes stay undefined across refresh, discovery and reopen. Use

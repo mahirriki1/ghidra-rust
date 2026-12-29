@@ -159,6 +159,10 @@ pub(super) fn headless_edits(binary: &Path, directory: &Path, main: u64, data: u
             run(&mut reopened, json!({"kind":"data","address":data+69}))["definition"]["size"],
             12
         );
+        assert_eq!(
+            run(&mut reopened, json!({"kind":"data","address":data+75}))["definition"]["element"],
+            json!({"address":data+74,"size":2,"indices":[1,2]})
+        );
         assert_eq!(xrefs(&mut reopened)["references"][0]["kind"], "pointer");
         let restored = edit(
             &mut reopened,

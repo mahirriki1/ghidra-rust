@@ -38,7 +38,7 @@ use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET};
 use crate::type_store::TypeStore;
 
 mod typed;
-pub(crate) use typed::{Members, unalias};
+pub(crate) use typed::{Members, array_element, unalias};
 
 /// Order of rows sharing one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

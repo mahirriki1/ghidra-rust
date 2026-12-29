@@ -291,6 +291,15 @@ fn nested_arrays_use_abi_stride_and_user_records_and_do_not_consume_extra_bytes(
         Some((0x2000, &Ty::array(Ty::array(Ty::user(id), 3), 2), 48))
     );
     assert!(array.types.store().memory_at(0x2030).is_none());
+    let (base, ty, size) = array.types.store().memory_at(0x202f).unwrap();
+    let mut indices = Vec::new();
+    let (leaf, stride) =
+        crate::program_listing::array_element(array.types.store(), ty, size, 47, |i| {
+            indices.push(i)
+        })
+        .unwrap();
+    assert_eq!((base, leaf, stride), (0x2000, &Ty::user(id), 8));
+    assert_eq!(indices, [1, 2]);
     assert!(types.store().memory_types().is_empty());
 }
 

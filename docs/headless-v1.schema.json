@@ -653,6 +653,15 @@
         "name": { "description": "Type spelling with the category path for user-defined types.", "type": "string", "minLength": 1 },
         "format": { "$ref": "#/$defs/data_format" },
         "preview": { "type": "string", "maxLength": 512 },
+        "element": {
+          "description": "Array element containing the queried byte. Indices are zero-based and outermost first.",
+          "type": "object", "required": ["address", "size", "indices"], "additionalProperties": false,
+          "properties": {
+            "address": { "$ref": "#/$defs/u64" },
+            "size": { "type": "integer", "minimum": 1, "maximum": 16777216 },
+            "indices": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "integer", "minimum": 0, "maximum": 16777215 } }
+          }
+        },
         "pointer": {
           "type": "object", "required": ["source", "value", "mapped"], "additionalProperties": false,
           "properties": {

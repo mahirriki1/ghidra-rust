@@ -51,6 +51,12 @@ slot and whether the value maps to a nonzero address in the image.
 `xrefs` uses exact slot addresses as sources. Null and unmapped values
 have no cross-reference. Each listing edit invalidates old xref cursors.
 
+Use `data` on any byte in a defined array to obtain
+`definition.element.address`, `size` and `indices`. For example, the
+last byte of the array above is at 8267. Its element starts at 8266,
+occupies two bytes and has indices `[1, 2]`. Record padding is included
+in the element size.
+
 ## Other operations
 
 | Operation | Fields and effect |

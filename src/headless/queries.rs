@@ -435,7 +435,16 @@ pub struct DataDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<ArrayElement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pointer: Option<PointerAt>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArrayElement {
+    pub address: u64,
+    pub size: u32,
+    pub indices: Vec<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -451,9 +460,23 @@ impl DataDefinition {
         let (base, ty, size) = store.memory_at(address)?;
         let data = &api.replay_status.manual_data;
         let object = data.at(address);
+        let element = if object.is_none() {
+            let offset = (address - base) as u32;
+            let mut indices = Vec::new();
+            crate::program_listing::array_element(store, ty, size, offset, |i| indices.push(i)).map(
+                |(_, stride)| ArrayElement {
+                    address: base + u64::from(offset / stride * stride),
+                    size: stride,
+                    indices,
+                },
+            )
+        } else {
+            None
+        };
         Some(Self {
             base,
             size,
+            element,
             name: store.describe_type(ty),
             format: object.map(|(item, _)| item.format),
             preview: match object {
