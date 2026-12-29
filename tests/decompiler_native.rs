@@ -188,7 +188,39 @@ impl Sample {
 
     fn check_recursive_stack(&mut self) {
         let address = self.entry("recursive_samples");
+        let compare = self.entry("compare_samples");
+        let arguments = |text: &str, code: &SemanticInfo| {
+            let call = code
+                .tokens
+                .iter()
+                .find(|token| token.kind == TokenKind::Call { target: compare })
+                .expect("verified comparison call");
+            let end = call.end + text[call.end..].find(");").unwrap();
+            let mut identities = Vec::new();
+            for token in code
+                .tokens
+                .iter()
+                .filter(|t| t.start >= call.end && t.end <= end)
+            {
+                let TokenKind::Local { local: Some(index) } = token.kind else {
+                    panic!("unsupported comparison argument {token:?} in {text}");
+                };
+                let local = &code.locals[index];
+                if !text[..token.start].ends_with('&') {
+                    // MSVC can use padded storage, printed as an array.
+                    assert!(
+                        text[..call.start].contains(&format!("{} [", local.name)),
+                        "{text}"
+                    );
+                }
+                identities.push(local.identity.clone());
+            }
+            assert_eq!(identities.len(), 2, "{text}");
+            assert_ne!(identities[0], identities[1]);
+            identities
+        };
         let (original, code) = self.decompile("recursive_samples");
+        let original_arguments = arguments(&original, &code);
         let mut slots = BTreeMap::new();
         for fact in code
             .recovery
@@ -197,33 +229,49 @@ impl Sample {
         {
             let id = &code.locals[fact.local].identity;
             assert_eq!(id.storage, LocalStorage::Stack);
-            assert_eq!(id.size, 4);
+            assert_eq!(fact.bytes, id.size);
+            assert!(original_arguments.contains(id));
+            assert!(
+                code.recovery.iter().any(|access| access.local == fact.local
+                    && access.bytes == 4
+                    && matches!(
+                        access.kind,
+                        AccessKind::StackUse | AccessKind::StackDefinition
+                    )),
+                "{original}\n{:x?}",
+                code.recovery
+            );
             slots.insert(id.offset, id.clone());
         }
         assert_eq!(slots.len(), 2, "{original}\n{code:#x?}");
-        let edited = slots.into_values().next().unwrap();
-        let renames = vec![LocalRename {
-            identity: edited.clone(),
-            name: "sample_count".into(),
-        }];
-        let (renamed, next) = self.render(address, Request::RefreshDecompile { address, renames });
-        let local = next
-            .locals
+        let renames = original_arguments
             .iter()
-            .position(|l| l.identity == edited && l.name == "sample_count")
-            .unwrap();
-        assert!(renamed.contains("&sample_count"), "{renamed}\n{next:#x?}");
-        for token in &next.tokens {
-            if &renamed[token.start..token.end] == "sample_count" {
-                assert_eq!(token.kind, TokenKind::Local { local: Some(local) });
-            }
-        }
-        assert!(
-            next.tokens
+            .enumerate()
+            .map(|(i, identity)| LocalRename {
+                identity: identity.clone(),
+                name: format!("sample_count_{i}"),
+            })
+            .collect();
+        let (renamed, next) = self.render(address, Request::RefreshDecompile { address, renames });
+        assert_eq!(arguments(&renamed, &next), original_arguments);
+        for (i, identity) in original_arguments.iter().enumerate() {
+            let name = format!("sample_count_{i}");
+            let local = next
+                .locals
                 .iter()
-                .any(|t| t.kind == TokenKind::Local { local: Some(local) }
-                    && renamed[..t.start].ends_with('&'))
-        );
+                .position(|l| l.identity == *identity && l.name == name)
+                .unwrap();
+            let mut count = 0;
+            for token in next
+                .tokens
+                .iter()
+                .filter(|t| renamed[t.start..t.end] == name)
+            {
+                assert_eq!(token.kind, TokenKind::Local { local: Some(local) });
+                count += 1;
+            }
+            assert!(count >= 3, "{renamed}");
+        }
         let (restored, restored_code) = self.render(
             address,
             Request::RefreshDecompile {
