@@ -62,6 +62,18 @@ fn rv64_unsupported_actions_do_not_restart_or_mutate_the_program() {
     assert!(app.file_job.is_none() && app.type_manager.is_none());
     assert_eq!(before, (app.revision, app.worker_epoch, app.use_debug_info));
     assert!(app.action_available(Action::Rename).is_ok());
+
+    app.commands
+        .bindings
+        .set(Action::ApplyType, Some(Chord::ctrl(Key::J)))
+        .unwrap();
+    let reason = app.action_available(Action::ApplyType).unwrap_err();
+    app.status = "Before shortcut".into();
+    frame(&mut app, &ctx, tap(Key::T, Modifiers::NONE));
+    assert_eq!(app.status, "Before shortcut");
+    frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert_eq!(app.status, reason);
+    assert!(app.type_manager.is_none() && app.file_job.is_none());
 }
 
 #[test]

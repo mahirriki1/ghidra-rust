@@ -128,7 +128,7 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
     };
     click(&mut app, "1  two.exe");
     assert_eq!(app.program_label(), "two.exe");
-    assert_eq!(app.workspace.dropped, [pending.clone()]);
+    assert_eq!(app.workspace.dropped, std::slice::from_ref(&pending));
     click(&mut app, "Clear pending");
     assert!(app.workspace.dropped.is_empty());
     assert!(app.dirty() && app.workspace.parked[0].program.dirty());

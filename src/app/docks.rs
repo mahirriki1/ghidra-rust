@@ -493,14 +493,16 @@ mod tests {
     #[test]
     fn saved_placement_survives_a_fresh_context_and_classic_can_be_reapplied() {
         let mut app = keyboard_app();
-        let mut book = Layouts::default();
-        book.active = Layout {
-            sidebar: Sidebar::Right,
-            decompiler: Decompiler::Bottom,
-            tree_below: true,
-            code_height: Some(0.4),
-            tree_height: Some(0.45),
-            ..Layout::default()
+        let mut book = Layouts {
+            active: Layout {
+                sidebar: Sidebar::Right,
+                decompiler: Decompiler::Bottom,
+                tree_below: true,
+                code_height: Some(0.4),
+                tree_height: Some(0.45),
+                ..Layout::default()
+            },
+            ..Layouts::default()
         };
         book.remember("Review").unwrap();
         let bytes = serde_json::to_vec(&book).unwrap();

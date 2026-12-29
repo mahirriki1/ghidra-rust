@@ -221,6 +221,7 @@ impl DesktopApp {
         use Action::*;
         if let Err(error) = self.action_available(action) {
             self.status = error;
+            context.request_repaint();
             return;
         }
         match action {
@@ -297,10 +298,13 @@ impl DesktopApp {
     }
 
     pub(super) fn shortcut(&self, event: &egui::Event) -> Option<Action> {
+        // With a program open, dispatch the binding even if its selection
+        // expired. run_action reports the reason instead of silently eating
+        // T after a decompiler refresh. Focus and modal guards run first.
         self.commands
             .bindings
             .lookup(event)
-            .filter(|&action| self.action_available(action).is_ok())
+            .filter(|&action| self.info.is_some() || self.action_available(action).is_ok())
     }
 
     pub(super) fn handle_shortcuts(&mut self, context: &egui::Context) {
