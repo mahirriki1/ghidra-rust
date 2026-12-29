@@ -13,6 +13,8 @@
 //! for two hex function entries. `GHIDRA_RUST_CAPTURE_PROJECT=<new.grproj>`
 //! also saves and reopens a project. On the listing_edits.S fixture use
 //! `GHIDRA_RUST_CAPTURE_LISTING_PROJECT=<new.grproj>` for the listing editor.
+//! Optionally pass `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL=<fixture>` to
+//! save an external project and explicitly answer the Locate Binary dialog.
 use eframe::egui;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -55,6 +57,9 @@ impl Capture {
             listing_check: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_PROJECT").map(|path| {
                 ListingCheck {
                     project: path.into(),
+                    external: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL")
+                        .map(Into::into),
+                    located: false,
                     step: 0,
                 }
             }),
@@ -129,6 +134,8 @@ fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
 /// desktop's worker/event/render loop, without a user-visible automation flow.
 pub struct ListingCheck {
     pub project: std::path::PathBuf,
+    pub external: Option<std::path::PathBuf>,
+    pub located: bool,
     pub step: u8,
 }
 

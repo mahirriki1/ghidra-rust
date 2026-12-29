@@ -11391,8 +11391,8 @@ impl DesktopApp {
             || self.signature_replay.is_some()
             || self.listing_edit.busy()
             || self.info.is_none();
-        if !busy && let Some(check) = &mut capture.listing_check {
-            if self.capture_listing_check(check, context) {
+        if let Some(check) = &mut capture.listing_check {
+            if self.capture_listing_check(check, context, busy) {
                 capture.listing_check = None;
             }
             context.request_repaint_after(Duration::from_millis(50));

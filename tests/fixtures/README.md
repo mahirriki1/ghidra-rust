@@ -110,8 +110,11 @@ For the native event loop, build with `--features capture`, set
 then open the fixture. The check exercises Hex, the listing editor, function
 boundaries, exact byte and instruction navigation, removal, clearing,
 typed data, string and pointer previews, pointer navigation, arrays,
-undo, redo, embedded reopen and Refresh before capturing the body editor.
-Both output files are disposable.
+undo, redo, project reopen and Refresh before capturing the body editor.
+The default embeds the input. To repeat in external mode, choose fresh
+output paths and set `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL` to the fixture's
+absolute path. The check uses that path when the project binary chooser
+appears. Both output files are disposable.
 
 The project tests exercise record-set validation for all seven combinations
 of version 9 extensions. The save, reopen, resave and corruption checks in

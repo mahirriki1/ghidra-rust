@@ -8,7 +8,17 @@ impl DesktopApp {
         &mut self,
         check: &mut ListingCheck,
         ctx: &egui::Context,
+        busy: bool,
     ) -> bool {
+        if busy {
+            if check.step == 33
+                && !check.located
+                && let Some(path) = &check.external
+            {
+                check.located = self.file_dialogs.select_project_binary_for_capture(path);
+            }
+            return false;
+        }
         let entry = self.info.as_ref().unwrap().entry;
         let first = entry.checked_add(64).unwrap();
         let second = entry.checked_add(80).unwrap();
@@ -28,6 +38,12 @@ impl DesktopApp {
                 assert!(check.project.is_absolute());
                 assert!(check.project.extension().is_some_and(|s| s == "grproj"));
                 assert!(!check.project.try_exists().unwrap());
+                assert!(
+                    check
+                        .external
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute())
+                );
                 self.open_data(first, 6, ctx);
             }
             1 => {
@@ -148,7 +164,7 @@ impl DesktopApp {
                 assert!(self.view().is_some() && !self.decompiled().is_empty());
                 assert!(!check.project.try_exists().unwrap());
                 self.project_path = Some(check.project.clone());
-                self.embed_binary = true;
+                self.embed_binary = check.external.is_none();
                 self.save_project(false, ctx);
             }
             32 => {
@@ -156,6 +172,8 @@ impl DesktopApp {
                 self.open_project(check.project.clone(), ctx);
             }
             33 => {
+                assert_eq!(check.located, check.external.is_some());
+                assert_eq!(self.embed_binary, check.external.is_none());
                 assert!(self.saved_analysis && self.cached_graph);
                 assert_eq!(self.manual_data.incoming(entry).len(), 2);
                 assert_eq!(self.pointer_destination(table + 8), Some(entry + 16));

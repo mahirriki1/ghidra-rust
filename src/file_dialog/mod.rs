@@ -166,6 +166,18 @@ impl FileDialogs {
         request.result.send(Some(selected)).unwrap();
     }
 
+    /// Use the capture host's explicit fixture path only while the chooser
+    /// is actually waiting for a project binary. Never wait on the GUI thread.
+    #[cfg(feature = "capture")]
+    pub(crate) fn select_project_binary_for_capture(&mut self, selected: &std::path::Path) -> bool {
+        if let Some((picker, _)) = &self.active {
+            assert_eq!(picker.kind, FileDialogKind::LocateProjectBinary);
+            self.finish(Some(selected.to_owned()));
+            return true;
+        }
+        false
+    }
+
     pub fn show(&mut self, context: &egui::Context) {
         self.open_next();
         let mut choice = self.pump();
