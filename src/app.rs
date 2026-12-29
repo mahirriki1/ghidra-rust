@@ -850,6 +850,7 @@ enum Intent {
 }
 
 enum FileEvent {
+    TypeTransfer(Box<type_manager::TransferReply>),
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -5480,6 +5481,7 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {

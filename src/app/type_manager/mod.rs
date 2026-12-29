@@ -12,6 +12,9 @@ mod links;
 mod number;
 mod other;
 mod picker;
+mod transfer;
+
+pub(super) use transfer::TransferReply;
 
 use crate::theme;
 use crate::type_store::{Abi, BuiltinId, CategoryId, Kind, TypeId, history::ProjectTypes};
@@ -53,6 +56,8 @@ enum Action {
     Delete,
     Undo,
     Redo,
+    Import,
+    Export,
     Close,
 }
 
@@ -70,6 +75,7 @@ pub(super) struct Manager {
     confirm: Option<Action>,
     checks: Checks,
     editor: Option<Box<assignment::Editor>>,
+    transfer: Option<Box<transfer::Transfer>>,
     applied: Option<Vec<assignment::Target>>,
     pub(super) warnings: Vec<String>,
 }
@@ -108,6 +114,7 @@ impl Manager {
             confirm: None,
             checks: Checks::default(),
             editor: None,
+            transfer: None,
             applied: None,
             warnings: Vec::new(),
         }
@@ -231,6 +238,13 @@ impl Manager {
             Action::Redo if !self.dirty && self.types.can_redo() => self
                 .checks
                 .schedule(Operation::Redo(selected), Duration::ZERO),
+            Action::Import | Action::Export if !self.dirty => {
+                self.transfer = Some(Box::new(transfer::Transfer::new(
+                    self.draft.category(),
+                    selected,
+                    matches!(action, Action::Export),
+                )));
+            }
             Action::Close => return true,
             _ => {}
         }
@@ -241,6 +255,10 @@ impl Manager {
         self.checks.poll(ctx, &self.types, self.abi, &self.draft);
         if self.editor.is_some() {
             return self.edit_assignment(ctx, can_publish);
+        }
+        if self.transfer.is_some() {
+            self.show_transfer(ctx, can_publish);
+            return false;
         }
         if self.checks.applying
             && !self.checks.pending()
@@ -353,6 +371,28 @@ impl Manager {
                     {
                         *action = Some(command);
                     }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.dirty && !self.types.store().is_empty(),
+                        Button::new("Export…"),
+                    )
+                    .on_hover_text("Export project definitions to a reusable type library")
+                    .on_disabled_hover_text(
+                        "Apply or revert drafts and select a project with definitions.",
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Export);
+                }
+                if ui
+                    .add_enabled(!self.dirty, Button::new("Import…"))
+                    .on_hover_text("Preview C headers, type libraries or standard types")
+                    .on_disabled_hover_text("Apply or revert the current draft first.")
+                    .clicked()
+                {
+                    *action = Some(Action::Import);
                 }
             });
         });

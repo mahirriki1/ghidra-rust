@@ -11,7 +11,10 @@
 /// Supported type-layout ABIs. Each is selected by binary container and
 /// architecture ([`Abi::for_container`]); several can share one engine
 /// language (i386 ELF and Mach-O both use `x86:LE:32:default:gcc`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Abi {
     X86Gcc,
     /// Thin i386 Mach-O: the i686 GCC organisation with Darwin's 16-byte
@@ -402,7 +405,7 @@ impl DataOrganization {
     pub fn bitfields(&self) -> BitFieldPacking {
         self.bitfields
     }
-    pub(super) fn is_ms(&self) -> bool {
+    pub(crate) fn is_ms(&self) -> bool {
         self.align_floor != AlignFloor::None
     }
 

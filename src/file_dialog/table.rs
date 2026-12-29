@@ -87,6 +87,8 @@ pub(super) enum TypeFilter {
     All,
     Projects,
     Traces,
+    Headers,
+    TypeLibraries,
     Annotations,
     Pe,
 }
@@ -107,6 +109,10 @@ impl TypeFilter {
             FileDialogKind::OpenTrace
             | FileDialogKind::CompareTrace
             | FileDialogKind::ExportTrace => &[Self::Traces, Self::All],
+            FileDialogKind::OpenHeader => &[Self::Headers, Self::All],
+            FileDialogKind::OpenTypeLibrary | FileDialogKind::ExportTypeLibrary => {
+                &[Self::TypeLibraries, Self::All]
+            }
         }
     }
 
@@ -115,6 +121,8 @@ impl TypeFilter {
             Self::All => "All files",
             Self::Projects => "Projects (*.grproj)",
             Self::Traces => "Traces (*.grtrace)",
+            Self::Headers => "C headers (*.h, *.inc, *.i)",
+            Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
         }
@@ -125,6 +133,8 @@ impl TypeFilter {
             Self::All => &[],
             Self::Projects => &["grproj"],
             Self::Traces => &["grtrace"],
+            Self::Headers => &["h", "inc", "i"],
+            Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
             Self::Pe => &["exe", "dll", "sys"],
         }

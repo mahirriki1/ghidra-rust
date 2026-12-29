@@ -22,7 +22,7 @@ struct Running {
 
 #[derive(Default)]
 pub(super) struct Checks {
-    image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    pub(super) image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,

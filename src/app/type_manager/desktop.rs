@@ -246,7 +246,9 @@ impl DesktopApp {
         }
         let location = manager.editor.as_ref().and_then(|editor| editor.location);
         let from_decompiler = manager.editing_displayed_code();
+        self.check_type_transfer(&mut manager);
         let close = manager.show(ctx, self.type_edit_available());
+        self.start_type_transfer(&mut manager, ctx);
         if !self.types.same_snapshot(&manager.types) {
             let restart = self.types.assignment_digest() != manager.types.assignment_digest();
             let had_code = self.code.is_some();

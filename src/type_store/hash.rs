@@ -49,12 +49,34 @@ pub(super) fn content_hashes(store: &TypeStore) -> Result<Hashes, String> {
 pub(super) fn content_hashes_with_work(
     store: &TypeStore,
 ) -> Result<(Hashes, usize, usize), String> {
+    hash_records(store, None)
+}
+
+impl TypeStore {
+    /// Compare the graphs by logical name. An import can keep some project
+    /// definitions instead of copying the incoming ones. Treat these as
+    /// terminal edges with their already-computed destination hashes.
+    pub(crate) fn import_hashes(&self, retained: &Hashes) -> Result<Hashes, String> {
+        hash_records(self, Some(retained)).map(|(hashes, _, _)| hashes)
+    }
+}
+
+fn hash_records(
+    store: &TypeStore,
+    retained: Option<&Hashes>,
+) -> Result<(Hashes, usize, usize), String> {
     let mut work = 0usize;
     let mut internal_edges = 0usize;
-    let ids: Vec<TypeId> = store.records.keys().copied().collect();
+    let ids: Vec<TypeId> = store
+        .records
+        .keys()
+        .copied()
+        .filter(|id| !retained.is_some_and(|map| map.contains_key(id)))
+        .collect();
     let index: HashMap<TypeId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mut edges = Vec::with_capacity(ids.len());
-    for record in store.records.values() {
+    for id in &ids {
+        let record = &store.records[id];
         let mut out = BTreeSet::new();
         let mut missing = None;
         super::for_each_ref(&record.kind, &mut |r| {
@@ -63,6 +85,7 @@ pub(super) fn content_hashes_with_work(
                     Some(i) => {
                         out.insert(*i);
                     }
+                    None if retained.is_some_and(|map| map.contains_key(&id)) => (),
                     None => missing = Some(id),
                 }
             }
@@ -81,21 +104,28 @@ pub(super) fn content_hashes_with_work(
         for &i in &members {
             let mut enc = Encoder::default();
             let mut internal = Vec::new();
-            enc.record(&store.records[&ids[i]], &mut |r| match r {
-                TypeRef::User(id) => {
-                    let target = index[&id];
-                    match position.get(&target) {
-                        Some(k) => {
-                            internal.push(*k);
-                            RefCode::Internal
+            enc.record(
+                &store.records[&ids[i]],
+                retained.is_some(),
+                &mut |r| match r {
+                    TypeRef::User(id) => {
+                        if let Some(&hash) = retained.and_then(|map| map.get(&id)) {
+                            return RefCode::External(hash);
                         }
-                        None => RefCode::External(
-                            hashes[target].expect("callee components are hashed first"),
-                        ),
+                        let target = index[&id];
+                        match position.get(&target) {
+                            Some(k) => {
+                                internal.push(*k);
+                                RefCode::Internal
+                            }
+                            None => RefCode::External(
+                                hashes[target].expect("callee components are hashed first"),
+                            ),
+                        }
                     }
-                }
-                other => RefCode::Plain(other),
-            });
+                    other => RefCode::Plain(other),
+                },
+            );
             signatures.push(enc.0);
             targets.push(internal);
         }
@@ -134,11 +164,14 @@ pub(super) fn content_hashes_with_work(
             hashes[i] = Some(h.finalize().into());
         }
     }
-    let hashes = ids
+    let mut hashes: Hashes = ids
         .into_iter()
         .zip(hashes)
         .map(|(id, h)| (id, h.expect("every record is in a component")))
         .collect();
+    if let Some(retained) = retained {
+        hashes.extend(retained);
+    }
     Ok((hashes, work, internal_edges))
 }
 
@@ -338,8 +371,17 @@ impl Encoder {
         self.u8(shape.convention as u8);
     }
 
-    fn record(&mut self, record: &TypeRecord, refs: &mut dyn FnMut(TypeRef) -> RefCode) {
-        self.str(&record.name);
+    fn record(
+        &mut self,
+        record: &TypeRecord,
+        logical: bool,
+        refs: &mut dyn FnMut(TypeRef) -> RefCode,
+    ) {
+        self.str(if logical {
+            record.logical_name()
+        } else {
+            &record.name
+        });
         match &record.kind {
             Kind::Struct(c) | Kind::Union(c) => {
                 self.u8(if matches!(record.kind, Kind::Struct(_)) {

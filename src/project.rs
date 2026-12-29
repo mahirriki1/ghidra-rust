@@ -2,6 +2,8 @@
 //!
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
+mod records;
+
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
     BinaryInfo, CodeMapping, CryptoMatch, EdgeEvidence, EdgeKind, FunctionView, MAX_CRYPTO_MATCHES,
@@ -14,6 +16,7 @@ use crate::session::{self, BinaryProtection, Session};
 use crate::type_store::{
     Abi, MAX_STORE_BYTES,
     history::{ProjectTypes, TypeEdit},
+    sources::MAX_SOURCE_BYTES,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
 use serde::{Deserialize, Serialize};
@@ -34,7 +37,8 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const VERSION: i64 = ASSIGNMENTS_VERSION;
+const VERSION: i64 = records::EXTENSIONS_VERSION;
+const SUPPORTED_EXTENSIONS: &[&str] = &[records::TYPE_SOURCES];
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -331,6 +335,49 @@ pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     Abi::for_container(&info.architecture, format)
 }
 
+// Keep the v7/v8 digest exactly as written. Bind the separate provenance
+// record as well in v9, without exposing it to the analysis worker.
+fn type_context(types: &[u8], sources: Option<&[u8]>) -> [u8; 32] {
+    let Some(sources) = sources else {
+        return Sha256::digest(types).into();
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"ghidra-rust/project/type_sources/v1\0");
+    hash.update((types.len() as u64).to_le_bytes());
+    hash.update(types);
+    hash.update(sources);
+    hash.finalize().into()
+}
+
+// V7 and v8 encode a particular kind of type store. V9 instead records
+// independent extensions. Only type_sources binds a second document to types.
+fn load_types(db: &Connection, version: i64, body: &Body) -> Result<ProjectTypes, String> {
+    let sources = read_blob(db, records::TYPE_SOURCES, MAX_SOURCE_BYTES)?;
+    let Some(bytes) = read_blob(db, "types", MAX_STORE_BYTES)? else {
+        if sources.is_some()
+            || body.type_context.is_some()
+            || matches!(version, DEFINITIONS_VERSION | ASSIGNMENTS_VERSION)
+        {
+            return Err("Project types are missing".into());
+        }
+        return Ok(ProjectTypes::default());
+    };
+    if body.type_context != Some(type_context(&bytes, sources.as_deref())) {
+        return Err("Project type context does not match the type store".into());
+    }
+    let abi = type_abi(&body.info)?;
+    let mut types = ProjectTypes::loaded(&bytes, abi)?;
+    if version < records::EXTENSIONS_VERSION
+        && types.store().has_assignments() != (version == ASSIGNMENTS_VERSION)
+    {
+        return Err("Applied types require project version 8".into());
+    }
+    if let Some(sources) = sources {
+        types.load_sources(&sources, abi)?;
+    }
+    Ok(types)
+}
+
 impl ProjectData {
     /// Stage a group of edits on a private copy. Validate the complete graph
     /// before publishing it and invalidating derived results. Run off the GUI thread.
@@ -349,7 +396,7 @@ impl ProjectData {
         self.change_types(ProjectTypes::redo)
     }
 
-    fn change_types<T>(
+    pub(crate) fn change_types<T>(
         &mut self,
         change: impl FnOnce(&mut ProjectTypes, Abi) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -397,20 +444,20 @@ impl ProjectData {
         }
         let mut persisted_info = self.info.clone();
         persisted_info.source_identity = None; // live file identities are not portable capabilities
-        let types = if self.types.pristine() {
-            None
+        let (types, sources) = if self.types.pristine() {
+            (None, None)
         } else {
-            Some(self.types.encoded(type_abi(&self.info)?)?)
+            let abi = type_abi(&self.info)?;
+            (
+                Some(self.types.encoded(abi)?),
+                self.types.encoded_sources(abi)?,
+            )
         };
-        let version = if self.types.store().has_assignments() {
-            ASSIGNMENTS_VERSION
-        } else if types.is_some() {
-            DEFINITIONS_VERSION
-        } else {
-            UNTYPED_VERSION
-        };
+        let version = records::save_version(&self.types, sources.is_some());
         let body = Body {
-            type_context: types.as_ref().map(|bytes| Sha256::digest(bytes).into()),
+            type_context: types
+                .as_ref()
+                .map(|bytes| type_context(bytes, sources.as_deref())),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
@@ -481,6 +528,14 @@ impl ProjectData {
                     .execute(
                         "INSERT INTO project_data (key,value) VALUES ('types',?1)",
                         params![bytes.as_ref()],
+                    )
+                    .map_err(sql_error)?;
+            }
+            if let Some(bytes) = &sources {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
+                        params![records::TYPE_SOURCES, bytes],
                     )
                     .map_err(sql_error)?;
             }
@@ -589,23 +644,7 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
-        let types = if version >= DEFINITIONS_VERSION {
-            let bytes =
-                read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
-            if body.type_context != Some(Sha256::digest(&bytes).into()) {
-                return Err("Project type context does not match the type store".into());
-            }
-            let types = ProjectTypes::loaded(&bytes, type_abi(&body.info)?)?;
-            if types.store().has_assignments() != (version >= ASSIGNMENTS_VERSION) {
-                return Err("Applied types require project version 8".into());
-            }
-            types
-        } else {
-            if body.type_context.is_some() {
-                return Err("Project types require version 7".into());
-            }
-            ProjectTypes::default()
-        };
+        let types = load_types(&db, version, &body)?;
         // Version 1 never recorded discovery; absence is not "never analyzed".
         let discovery = if version >= 2 {
             read_blob(&db, "discovery", MAX_BODY - body_bytes.len())?
@@ -1046,52 +1085,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
         return Err("Project has an unsupported or unsafe database schema".into());
     }
 
-    // Read at most one key beyond the version's record limit. Check their type
-    // and length inside SQL before any Rust String allocation or
-    // DISTINCT/ordering over attacker-sized keys.
-    let records = if version >= DEFINITIONS_VERSION {
-        7
-    } else if version >= 5 {
-        6
-    } else if version >= 2 {
-        5
-    } else {
-        4
-    };
-    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 8").map_err(sql_error)?;
-    let mut rows = statement.query([]).map_err(sql_error)?;
-    let mut keys = std::collections::BTreeSet::new();
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        count += 1;
-        if count > records {
-            return Err("Project contains an invalid record count".into());
-        }
-        let kind: String = row.get(0).map_err(sql_error)?;
-        let length: i64 = row.get(1).map_err(sql_error)?;
-        if kind != "text" || !(1..=16).contains(&length) {
-            return Err("Project record key has an invalid type or size".into());
-        }
-        let key: String = row.get(2).map_err(sql_error)?;
-        if !matches!(
-            key.as_str(),
-            "body" | "annotations" | "decompiled" | "binary"
-        ) && !(version >= 2 && key == "discovery")
-            && !(version >= 5 && key == "functions")
-            && !(version >= DEFINITIONS_VERSION && key == "types")
-        {
-            return Err("Project contains unsupported records".into());
-        }
-        if !keys.insert(key) {
-            return Err("Project contains duplicate records".into());
-        }
-    }
-    if version >= DEFINITIONS_VERSION && !keys.contains("types") {
-        return Err("Project types are missing".into());
-    }
-    if !keys.contains("body") || !keys.contains("annotations") {
-        return Err("Project metadata or annotations are missing".into());
-    }
+    records::verify(db, version, SUPPORTED_EXTENSIONS)?;
     Ok(version)
 }
 
@@ -1117,6 +1111,8 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
         ("body", MAX_BODY),
         ("discovery", MAX_BODY),
         ("types", MAX_STORE_BYTES),
+        (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
+        ("functions", MAX_FUNCTION_RESULTS),
         ("annotations", session::MAX_SESSION_BYTES as usize),
         ("decompiled", MAX_DECOMPILED_BYTES),
         ("binary", MAX_BINARY),
@@ -1581,6 +1577,7 @@ fn check_json_budget(bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod type_sources;
     use super::*;
     use crate::model::{FileIdentity, FunctionInfo, SectionInfo};
     use crate::session::Annotation;

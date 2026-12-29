@@ -222,14 +222,25 @@ pub fn resolve(
     if equivalent(added, added_view, existing, existing_view) {
         return ConflictResult::UseExisting;
     }
+    resolve_distinct(
+        policy,
+        added_view.resolve(added).map(|(_, r)| &r.kind),
+        existing_view.resolve(existing).map(|(_, r)| &r.kind),
+    )
+}
+
+/// Batch imports have already compared both reachable graphs.
+pub(crate) fn resolve_distinct(
+    policy: ConflictPolicy,
+    added: Option<&Kind>,
+    existing: Option<&Kind>,
+) -> ConflictResult {
     match policy {
         ConflictPolicy::RenameAndAdd => ConflictResult::RenameAndAdd,
         ConflictPolicy::UseExisting => ConflictResult::UseExisting,
         ConflictPolicy::ReplaceExisting => ConflictResult::ReplaceExisting,
         ConflictPolicy::ReplaceEmptyOrRenameAndAdd => {
-            let a = added_view.resolve(added).map(|(_, r)| &r.kind);
-            let e = existing_view.resolve(existing).map(|(_, r)| &r.kind);
-            let (Some(a), Some(e)) = (a, e) else {
+            let (Some(a), Some(e)) = (added, existing) else {
                 return ConflictResult::RenameAndAdd;
             };
             let same_known_tag = match (tag(a), tag(e)) {

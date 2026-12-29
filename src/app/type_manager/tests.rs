@@ -5,6 +5,8 @@ use crate::type_store::TypeStore;
 use egui::{Event, Key, Modifiers};
 use std::{sync::mpsc, time::Instant};
 
+mod imports;
+
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::install(&ctx);
@@ -25,6 +27,8 @@ fn frame(ctx: &egui::Context, app: &mut DesktopApp, events: Vec<Event>) -> egui:
             ..Default::default()
         },
         |_| {
+            app.poll_files(ctx);
+            app.file_dialogs.show(ctx);
             app.type_manager_window(ctx);
             app.handle_shortcuts(ctx);
         },
@@ -57,13 +61,18 @@ fn click(ctx: &egui::Context, app: &mut DesktopApp, label: &str) {
 
 fn settle(ctx: &egui::Context, app: &mut DesktopApp) {
     let until = Instant::now() + Duration::from_secs(10);
-    while app
-        .type_manager
-        .as_ref()
-        .is_some_and(|m| m.checks.applying || m.checks.pending())
+    while app.file_job.is_some()
+        || app
+            .type_manager
+            .as_ref()
+            .is_some_and(|m| m.checks.applying || m.checks.pending())
     {
-        assert!(Instant::now() < until, "preview did not settle");
-        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        assert!(
+            Instant::now() < until,
+            "preview did not settle: {:?}",
+            rendered_text(&output)
+        );
         std::thread::yield_now();
     }
     frame(ctx, app, vec![]);

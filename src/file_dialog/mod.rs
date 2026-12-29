@@ -30,13 +30,16 @@ pub enum FileDialogKind {
     OpenTrace,
     CompareTrace,
     ExportTrace,
+    OpenHeader,
+    OpenTypeLibrary,
+    ExportTypeLibrary,
 }
 
 impl FileDialogKind {
     fn is_save(self) -> bool {
         matches!(
             self,
-            Self::SaveAnnotations | Self::SaveProject | Self::ExportTrace
+            Self::SaveAnnotations | Self::SaveProject | Self::ExportTrace | Self::ExportTypeLibrary
         )
     }
 
@@ -52,6 +55,9 @@ impl FileDialogKind {
             Self::OpenTrace => "Open stop history (.grtrace)",
             Self::CompareTrace => "Compare with a trace of the same binary (.grtrace)",
             Self::ExportTrace => "Export to a new trace file (.grtrace)",
+            Self::OpenHeader => "Add a local C header",
+            Self::OpenTypeLibrary => "Open a type library (.grtypes)",
+            Self::ExportTypeLibrary => "Export to a new type library (.grtypes)",
         }
     }
 
@@ -60,6 +66,7 @@ impl FileDialogKind {
             Self::SaveAnnotations => "annotations.json",
             Self::SaveProject => "analysis.grproj",
             Self::ExportTrace => "session.grtrace",
+            Self::ExportTypeLibrary => "types.grtypes",
             _ => "",
         }
     }
@@ -68,6 +75,7 @@ impl FileDialogKind {
         match self {
             Self::SaveProject => Some("grproj"),
             Self::ExportTrace => Some("grtrace"),
+            Self::ExportTypeLibrary => Some("grtypes"),
             _ => None,
         }
     }
@@ -621,6 +629,13 @@ impl Picker {
                             self.filename = self.kind.default_name().into();
                         }
                         self.navigate(io, path, Intent::New, None);
+                        None
+                    }
+                    Verdict::Existing(_) if self.kind == FileDialogKind::ExportTypeLibrary => {
+                        self.error = Some(
+                            "Choose a new filename. Libraries cannot replace existing files."
+                                .into(),
+                        );
                         None
                     }
                     Verdict::Existing(_) if self.kind == FileDialogKind::ExportTrace => {
