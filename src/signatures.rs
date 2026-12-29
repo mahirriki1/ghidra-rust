@@ -2,7 +2,7 @@
 mod definition;
 mod install;
 mod storage;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests;
 
 pub use install::apply;
@@ -502,6 +502,32 @@ fn type_description(types: &TypeFactory, id: TypeId) -> String {
         tp.get_size(),
         name
     )
+}
+
+/// A single field that fills a record can be resolved as the field or as
+/// the enclosing record. The pinned SplitDatatype::split_copy carries the
+/// field index onto scalar array elements, which have no field to resolve.
+/// Check only by-value pieces of the installed prototype, including its
+/// output. Pointers and unrelated functions retain normal array splitting.
+pub(crate) fn has_array_wrapper(data: &mut Funcdata, arch: &Architecture) -> bool {
+    let Some(types) = arch.types.as_ref() else {
+        return false;
+    };
+    let wrapper = |id| {
+        let ty = types.get(id);
+        ty.get_metatype() == TypeMetatype::Struct
+            && ty.needs_resolution()
+            && matches!(ty.get_fields(), [field] if types.get(field.tp).get_metatype() == TypeMetatype::Array)
+    };
+    let proto = data.get_func_proto_mut();
+    proto
+        .get_output_ref()
+        .is_some_and(|p| wrapper(p.get_type(arch)))
+        || (0..proto.num_params(arch).min(MAX_PARAMETERS as i32 + 1)).any(|i| {
+            proto
+                .get_param(i, arch)
+                .is_some_and(|p| wrapper(p.get_type(arch)))
+        })
 }
 
 /// Called after the complete analysis action and before Program clears analysis.

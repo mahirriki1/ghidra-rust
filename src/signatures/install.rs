@@ -15,7 +15,7 @@ use ghidra_decompiler::{
     architecture::Architecture,
     database::SymbolId,
     error::Error,
-    fspec::{ModelId, ParameterPieces, ProtoParameter},
+    fspec::{FuncProto, ModelId, ParameterPieces, ProtoParameter},
     program::Program,
     types::{TypeId, TypeMetatype},
 };
@@ -306,12 +306,32 @@ impl Prepared {
             if data.is_proc_started() {
                 arch.clear_analysis(data);
             }
+            let has_this = arch.proto_models[self.model].has_this_pointer();
+            // set_model only sets HAS_THISPTR. Workers always start fresh,
+            // but callers of apply can replace a member prototype in place.
+            // Reattach its symbol scope at the same pre-entry use point
+            // Funcdata uses, retaining inline and no-return behavior.
+            let reset = if data.get_func_proto().has_this_pointer() && !has_this {
+                let scope = data
+                    .get_scope_local()
+                    .ok_or_else(|| Error::Lowlevel("Missing function parameter scope".into()))?;
+                let mut fresh = FuncProto::new();
+                fresh.set_model(Some(self.model), arch);
+                fresh.set_scope(scope, &data.get_address().add(-1), arch)?;
+                fresh.copy_flow_effects(data.get_func_proto());
+                Some(fresh)
+            } else {
+                None
+            };
             let proto = data.get_func_proto_mut();
             proto.set_input_errors(false);
             proto.set_output_errors(false);
             proto.set_input_lock(false, arch);
             proto.set_output_lock(false, arch);
             proto.clear_input(arch);
+            if let Some(fresh) = reset {
+                *proto = fresh;
+            }
             proto.set_model(Some(self.model), arch);
             proto.set_dotdotdot(false);
             proto.set_extra_pop(self.extra_pop);
@@ -328,6 +348,7 @@ impl Prepared {
                 || proto.num_params(arch) as usize != self.inputs.len()
                 || proto.is_dotdotdot()
                 || proto.get_model() != Some(self.model)
+                || proto.has_this_pointer() != has_this
                 || proto.get_extra_pop() != self.extra_pop
                 || proto
                     .get_output_ref()
@@ -337,7 +358,6 @@ impl Prepared {
                     "Engine changed the return type, storage or convention".into(),
                 ));
             }
-            let has_this = arch.proto_models[self.model].has_this_pointer();
             for (i, (name, piece)) in self.inputs.iter().enumerate() {
                 let p = proto
                     .get_param(i as i32, arch)

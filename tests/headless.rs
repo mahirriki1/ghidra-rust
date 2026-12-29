@@ -1137,6 +1137,5 @@ fn typed_debug_peer_replays_global_fields_and_parameter_types() {
     assert_eq!(refreshed.semantics.globals, computed.semantics.globals);
 }
 
-#[cfg(target_os = "linux")]
 #[path = "headless/prototypes.rs"]
 mod prototypes;

@@ -321,7 +321,8 @@ when the worker repeats analysis for a custom local type.
 3. Choose the calling convention. The preview shows register names with
    byte counts, low pieces first, and stack offsets from the entry stack
    pointer. **indirect** means the ABI passes a pointer. A return **via**
-   a hidden pointer leaves the first visible parameter at position one.
+   a hidden pointer can shift the register or stack slot of the first
+   declared parameter. The editor keeps the declared parameter order.
    Some engine output shows the effective pointer or register pieces.
    Hover the override label or a direct call to see the formal declaration.
 4. **Apply** starts a fresh worker. It verifies the binary, entry, types and
@@ -333,10 +334,11 @@ when the worker repeats analysis for a custom local type.
 | Image | Supported choices and storage |
 | --- | --- |
 | x86-64 ELF | System V integer and SSE registers, mixed two-piece records, whole-argument stack spills, or Microsoft x64 |
-| x86-64 PE | Microsoft x64 positional integer and FP registers, shadow space, indirect records and explicit-object `__thiscall` |
+| x86-64 PE | Microsoft x64 positional integer and FP registers, shadow space, indirect records and explicit-object `__thiscall`. Definitions marked `__cdecl`, `__stdcall` or `__fastcall` use the Microsoft x64 ABI |
 | x86 ELF | `__cdecl` and GCC `regparm(1)` through `regparm(3)` |
 | x86 PE | `__stdcall`, `__cdecl`, `__fastcall` and explicit-object `__thiscall` |
 | x86 Mach-O | C convention with Darwin layout |
+| x86-64 Mach-O | Scalar and pointer prototypes using the x64 compiler models. Project record layouts are unavailable |
 | AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
 
 The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
@@ -346,7 +348,8 @@ by-value arrays, flexible or bitfield records, over-aligned objects beyond
 16 bytes and member-function aggregate returns. Use pointers for unsupported
 record layouts. The editor also rejects ambiguous x86 register conventions
 with hidden results, wide or aggregate arguments in GCC register slots,
-and layouts exceeding the compiler model's stack resource. It does not infer
+single floating-field aggregate results on i386 Darwin and layouts
+exceeding the compiler model's stack resource. It does not infer
 indirect call targets from names or apply a prototype to a similarly named
 function. A project allows 64 overrides, 256 parameters total and 48 KiB
 of encoded signatures.

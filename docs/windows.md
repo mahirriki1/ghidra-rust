@@ -181,6 +181,11 @@ declarations in both. Release tests also run the desktop executable in worker
 mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
 
+The script also supplies Clang and LLD to the
+[function prototype tests](../tests/fixtures/README.md#function-prototypes).
+They inspect target-specific object storage and analyze linked PE callers
+on x86, x64 and ARM64. The test workers never execute these input images.
+
 To check the packaging gate natively, pass release pairs built with and
 without the feature:
 

@@ -5,7 +5,21 @@ typedef struct { double gain; U64 stamp; } Packet;
 typedef struct { U64 left, middle, right; } Triplet;
 typedef struct { float xyz[3]; } Sample;
 typedef union { double value; U64 bits; } Number;
-#define KEEP __attribute__((noinline, used))
+#if defined(_WIN32)
+# define KEEP __declspec(dllexport) __attribute__((noinline, used))
+int _fltused;
+#else
+# define KEEP __attribute__((noinline, used))
+#endif
+#if defined(_WIN32) || defined(PROTOTYPE_RUNTIME)
+/* Link without the CRT, including compiler-emitted aggregate copies. */
+void *memcpy(void *destination, const void *source, __SIZE_TYPE__ size) {
+    unsigned char *dst = destination;
+    const unsigned char *src = source;
+    while (size--) *dst++ = *src++;
+    return destination;
+}
+#endif
 
 #if defined(__x86_64__) && !defined(_WIN32)
 # define MS __attribute__((ms_abi))
@@ -20,6 +34,10 @@ KEEP int read_next(Meter *base, int index) {
     Meter *chosen = next_meter(base, index);
     return chosen->bias - chosen->units;
 }
+KEEP int scale_count(int count, int multiplier) {
+    return count * multiplier + 2;
+}
+KEEP int count_twice(int n) { return scale_count(n, 2) - 1; }
 KEEP double weighted(float scale, int units, double extra) {
     return scale * units + extra;
 }
@@ -54,6 +72,9 @@ KEEP Sample shift_sample(Sample point, float x) {
     point.xyz[1] -= x;
     return point;
 }
+KEEP float sample_x(Sample *p, float delta) {
+    return shift_sample(*p, delta).xyz[0] + 1.0f;
+}
 KEEP Number flip(Number n) {
     n.bits ^= 3;
     return n;
@@ -74,6 +95,11 @@ KEEP int small_stack(int a,int b,int c,int d,int e,int f,int g,int h,
 }
 
 #if defined(__i386__) || defined(_M_IX86)
+typedef struct { float value; } Gain;
+KEEP Gain add_gain(Gain g, float amount) {
+    g.value += amount;
+    return g;
+}
 KEEP __attribute__((stdcall)) double std_weighted(float a, int i, double b) {
     return a - i * b;
 }
@@ -83,6 +109,8 @@ KEEP __attribute__((fastcall)) int fast_sum(int a, int b, int c) {
 KEEP __attribute__((fastcall)) float fast_float(float x, int i, int j) {
     return x * i - j;
 }
+KEEP int use_fast(int n) { return fast_sum(n, 19, 31) - 1; }
+KEEP double use_std(int n) { return std_weighted(3.0f, n, 2.0) - 1.0; }
 KEEP __attribute__((thiscall)) int object_scale(Meter *object, int x) {
     return object->units * x - object->bias;
 }
@@ -90,6 +118,9 @@ KEEP __attribute__((thiscall)) int object_scale(Meter *object, int x) {
 KEEP __attribute__((regparm(1))) int reg_one(int a, int b) { return a - b * 5; }
 KEEP __attribute__((regparm(2))) int reg_two(int a, int b, int c) { return a - b * c; }
 KEEP __attribute__((regparm(3))) int reg_three(int a, int b, int c, int d) { return a - b * c + d; }
+KEEP __attribute__((regparm(3))) int reg_mixed(float x, int a, double y, int b, int c) {
+    return (x + y) * a - b * c;
+}
 KEEP int use_regs(int n) { return reg_three(n, 7, 19, 31) - 1; }
 # endif
 #endif
