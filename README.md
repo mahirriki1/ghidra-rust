@@ -26,6 +26,12 @@ Open a function from the Functions list. Click an instruction or mapped
 pseudocode to highlight its counterpart. Double-click a resolved call to
 follow it, and use Back to return.
 
+In the Decompiler, **Pin** keeps up to eight functions within reach.
+Select a variable to highlight its uses, fold a block with its gutter arrow,
+or right-click an integer to change how it is displayed. **Evidence** shows
+stack and field accesses, possible indirect calls and C++ table candidates.
+[Working with pseudocode](docs/decompiler.md)
+
 If the binary has supported DWARF debug info, the Decompiler shows inferred
 code first and then updates it in place with the source prototype once it
 is checked. Turn this off with **Analysis → Use debug info**.

@@ -27,6 +27,15 @@ resolve code. Use the status-bar warning indicator for details.
   also follows branches with one known destination. Back/Forward restore prior locations. Ctrl+Up/Down go to the
   previous/next known function by address.
 
+### Working with pseudocode
+
+Use **Pin** to keep a function tab, the gutter arrows to fold blocks, and
+the arrows beside a selected variable's occurrence count to visit its uses.
+Right-click a verified integer for display options. **Evidence → Function**
+links candidate fields and stack accesses to the operations that supplied
+them. **Evidence → C++ tables** scans the current image on request.
+[Decompiler controls and evidence limits](decompiler.md)
+
 ### Go to an address
 
 Press **G** or use the toolbar address field. Whole addresses and exact names
@@ -243,6 +252,12 @@ Stripped cold fragments, cross-frame exception edges, multi-hop no-return infere
 and indirect calls through loaded pointers can still be missed. Decompiler
 and Function Graph coverage can differ. The [correctness corpus](analysis-correctness.md)
 checks specific cases against source, symbols and decoded instruction addresses.
+
+Graph and Listing show an inferred indirect call with a question mark.
+The hint requires a constant path within one basic block and a known
+executable entry. A pointer load also requires a supported read-only slot.
+Only the displayed view gains a navigation hint. Discovery, direct references,
+no-return inference and prototype propagation still use their own evidence.
 
 ## Per-function session results
 
