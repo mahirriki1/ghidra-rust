@@ -49,6 +49,7 @@ GCC, Clang or MSVC lay out differently from Ghidra 12.2 (for example unnamed
 and zero-length bitfields, GCC bitfields under #pragma pack, union bitfield
 sizes, MSVC __declspec(align) under #pragma pack, and x86-64/AArch64 long
 double), it follows the compilers and documents each deviation in the source.
+No Ghidra source or Java runtime is included.
 
 Type exchange and platform definitions
 
@@ -70,7 +71,6 @@ https://learn.microsoft.com/en-us/windows/win32/api/guiddef/ns-guiddef-guid
 https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-overlapped
 https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow
 https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-wndclassexw
-No Ghidra source or Java runtime is included.
 
 Ghidra function-start patterns
 

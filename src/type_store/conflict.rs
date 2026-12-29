@@ -315,7 +315,9 @@ fn refs_match(
     }
 }
 
-fn kinds_match(a: &Kind, b: &Kind, pairs: &mut Vec<(TypeRef, TypeRef)>) -> bool {
+/// Compare the definitions themselves. On success the caller must still
+/// compare every pair of corresponding references in the two namespaces.
+pub(crate) fn kinds_match(a: &Kind, b: &Kind, pairs: &mut Vec<(TypeRef, TypeRef)>) -> bool {
     match (a, b) {
         (Kind::Struct(x), Kind::Struct(y)) | (Kind::Union(x), Kind::Union(y)) => {
             composites_match(x, y, pairs)

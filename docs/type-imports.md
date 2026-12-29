@@ -73,8 +73,8 @@ import **Windows SDK subset** first to use `OVERLAPPED` and `DWORD` in
 
 The initial preview selects all source definitions. The filter changes
 which rows you see. **Select visible** adds the filtered rows to the
-selection. Unchecked dependencies can still be required. Follow the action
-and result columns to see which names will be used. **Project** shows the
+selection. Unchecked dependencies can still be required. Check **Action**
+and **Local name** to see which names will be used. **Project** shows the
 current definition when one matches. Review **Conflicts only** before a
 large import.
 
@@ -86,9 +86,11 @@ large import.
 | Replace project | Preserve the local ID and replace its definition. Existing users and assignments see the change. |
 
 Equivalent definitions are reused with their local comments and history.
-Equivalence accounts for referenced records and recursive types. **This
-type** overrides a conflict choice for one row. **Use group** removes the
-override. Changing the group policy resets the individual overrides.
+Equivalence accounts for referenced records and recursive types. For example,
+when you complete a forward declaration, a pointer alias that already refers to
+its local ID can stay in place. **This type** overrides a conflict choice for
+one row. **Use group** removes the override. Changing the group policy
+resets the individual overrides.
 After a change, **Update preview** recomputes dependencies and validates
 layouts and applied types together. An invalid assignment span, unresolved
 name or unsupported layout blocks the edit. Correct it or choose a
