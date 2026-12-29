@@ -11197,7 +11197,7 @@ impl DesktopApp {
         }
         if !busy && let Some(check) = &mut capture.cache_check {
             if self.capture_cache_check(check, context) {
-                capture.cache_check = None;
+                capture.checked(self.fixture_key(crate::capture::Fixture::Cache));
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;
@@ -11241,7 +11241,11 @@ impl DesktopApp {
             context.request_repaint();
             return;
         }
-        capture.tick(context, !busy);
+        capture.tick(
+            context,
+            !busy,
+            self.fixture_key(crate::capture::Fixture::Desktop),
+        );
     }
 }
 

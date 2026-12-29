@@ -22,6 +22,7 @@ impl DesktopApp {
     pub(super) fn queue_fixture_frame(&mut self, frame: ReadyFrame, context: &egui::Context) {
         if !self.fixture_current(frame.key) {
             self.status = "Program changed during the native fixture check".into();
+            crate::capture::fail(&self.status);
             return;
         }
         let mut sources = self.other_tab_guards();
@@ -52,17 +53,28 @@ impl DesktopApp {
     ) {
         if !self.fixture_current(key) || self.client.is_some() {
             self.status = "Program changed during the native fixture check".into();
+            crate::capture::fail(&self.status);
+            return;
+        }
+        match result {
+            Err(reason) => crate::capture::fail(&reason),
+            Ok(()) => match key.fixture {
+                Fixture::Desktop => eprintln!("desktop frame saved"),
+                Fixture::Cache => eprintln!("native cache frame saved"),
+                Fixture::Listing => eprintln!("native listing check passed"),
+                Fixture::Pdb => eprintln!("native debug import check passed"),
+                Fixture::Decompiler => eprintln!("native decompiler check passed"),
+            },
+        }
+        crate::performance::event("capture_exit", 0);
+        // Ordinary screenshots can involve a user's existing project.
+        // Preserve its standard unsaved-result review. Scripted cases only
+        // use their own disposable project and may have refreshed its cache.
+        if key.fixture == Fixture::Desktop && self.dirty() {
+            self.request_intent(Intent::Quit, context);
             return;
         }
         self.clear_binary();
-        result.expect("save the fixture frame and reap its worker");
-        let case = match key.fixture {
-            Fixture::Listing => "listing",
-            Fixture::Pdb => "debug import",
-            Fixture::Decompiler => "decompiler",
-        };
-        eprintln!("native {case} check passed");
-        crate::performance::event("capture_exit", 0);
         self.execute_intent(Intent::Quit, context);
     }
 }
@@ -73,9 +85,26 @@ mod tests {
     use crate::app::tests::keyboard_app;
 
     #[test]
+    fn ordinary_screenshots_preserve_the_unsaved_result_prompt() {
+        let ctx = egui::Context::default();
+        let mut app = keyboard_app();
+        app.project_path = Some("existing.grproj".into());
+        app.result_revision = app.saved_result_revision.wrapping_add(1);
+        app.finish_fixture_frame(app.fixture_key(Fixture::Desktop), Ok(()), &ctx);
+        assert!(matches!(app.intent, Some(Intent::Quit)));
+        assert!(app.info.is_some() && !app.quit_confirmed);
+    }
+
+    #[test]
     fn fixture_replies_cannot_close_a_different_tab_or_a_revised_project() {
         let ctx = egui::Context::default();
-        for which in [Fixture::Listing, Fixture::Pdb, Fixture::Decompiler] {
+        for which in [
+            Fixture::Desktop,
+            Fixture::Cache,
+            Fixture::Listing,
+            Fixture::Pdb,
+            Fixture::Decompiler,
+        ] {
             let mut app = keyboard_app();
             let key = app.fixture_key(which);
             app.finish_fixture_frame(

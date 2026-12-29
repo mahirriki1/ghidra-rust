@@ -1,6 +1,6 @@
 //! Developer-only native screenshots, compiled with `--features capture`.
 //!
-//! `GHIDRA_RUST_CAPTURE_TO=<file.ppm>` writes one frame after the desktop has
+//! `GHIDRA_RUST_CAPTURE_TO=<new.ppm>` writes one frame after the desktop has
 //! been idle for `GHIDRA_RUST_CAPTURE_DELAY` seconds (default 6) and exits.
 //! `GHIDRA_RUST_CAPTURE_GOTO=<hex>` navigates once the binary is open,
 //! `GHIDRA_RUST_CAPTURE_TAB=<graph|strings|crypto|decode|hex|references>`
@@ -23,7 +23,23 @@
 //! their worker, then close normally to release the reopened project.
 use eframe::egui;
 use std::io::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+// The normal event-loop exit runs destructors and flushes performance
+// events. Report a failed file job to main without aborting that cleanup.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn fail(reason: &str) {
+    eprintln!("capture failed: {reason}");
+    FAILED.store(true, Ordering::Relaxed);
+}
+
+pub fn capture_failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
 use std::time::{Duration, Instant};
 
 pub struct Capture {
@@ -119,6 +135,8 @@ impl Capture {
 
     pub(crate) fn checked(&mut self, key: FixtureKey) {
         match key.fixture {
+            Fixture::Desktop => {}
+            Fixture::Cache => self.cache_check = None,
             Fixture::Listing => self.listing_check = None,
             Fixture::Pdb => self.pdb_check = None,
             Fixture::Decompiler => self.decompiler_check = None,
@@ -140,7 +158,7 @@ impl Capture {
 
     /// Hand reopened fixtures back to the desktop for normal shutdown.
     /// A process exit would skip the extracted image's destructor.
-    pub fn tick(&mut self, context: &egui::Context, idle: bool) {
+    pub fn tick(&mut self, context: &egui::Context, idle: bool, desktop: FixtureKey) {
         context.request_repaint_after(Duration::from_millis(100));
         if !idle {
             self.idle_since = None;
@@ -149,27 +167,16 @@ impl Capture {
         let since = *self.idle_since.get_or_insert_with(Instant::now);
         if !self.requested && since.elapsed() >= self.delay {
             self.requested = true;
-            let path = self.path.clone();
-            let frame = self.fixture_frame.as_ref().map(|frame| frame.image.clone());
+            let frame = self.fixture_frame.get_or_insert_with(|| PendingFrame {
+                key: desktop,
+                image: Arc::default(),
+            });
+            let image_slot = Arc::clone(&frame.image);
             let repaint = context.clone();
             context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                 egui::ScreenshotCallback::new(move |image| {
-                    if let Some(frame) = frame {
-                        let _ = frame.set(image);
-                        repaint.request_repaint();
-                        return;
-                    }
-                    if let Err(error) =
-                        std::fs::File::create(&path).and_then(|file| write_ppm(file, &image))
-                    {
-                        eprintln!("capture failed: {error}");
-                    }
-                    crate::performance::event("capture_exit", 0);
-                    if let Err(error) = crate::performance::flush() {
-                        eprintln!("{error}");
-                        std::process::exit(1);
-                    }
-                    std::process::exit(0);
+                    let _ = image_slot.set(image);
+                    repaint.request_repaint();
                 }),
             ));
         }
@@ -189,6 +196,8 @@ pub(crate) struct ViewBinding {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fixture {
+    Desktop,
+    Cache,
     Listing,
     Pdb,
     Decompiler,
@@ -306,6 +315,15 @@ mod tests {
             assert!(save_fixture_frame(path, &pixel, &Default::default()).is_err());
             assert_eq!(std::fs::read(path).unwrap(), b"original");
         }
+        // A missing destination can still be the path of a renamed input.
+        let source = dir.path().join("renamed");
+        let guard = crate::session::BinaryProtection::open(&existing).unwrap();
+        let mut sources = crate::save_guards::Capture::default();
+        sources.binary(Some(&guard), None);
+        std::fs::rename(&existing, &source).unwrap();
+        assert!(save_fixture_frame(&existing, &pixel, &sources.resolve().unwrap()).is_err());
+        assert!(!existing.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
         let fresh = dir.path().join("frame.ppm");
         save_fixture_frame(&fresh, &pixel, &Default::default()).unwrap();
         assert_eq!(std::fs::read(fresh).unwrap(), b"P6\n1 1\n255\n\x01\x02\x03");

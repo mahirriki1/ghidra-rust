@@ -75,6 +75,10 @@ fn main() -> std::process::ExitCode {
     }
     .is_ok();
     lifetime.finish(0);
+    #[cfg(feature = "capture")]
+    if ghidra_rust::capture_failed() {
+        success = false;
+    }
     if let Err(error) = ghidra_rust::performance::flush() {
         eprintln!("{error}");
         success = false;

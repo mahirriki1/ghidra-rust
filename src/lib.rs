@@ -7,6 +7,9 @@ pub mod brand;
 pub mod call_analysis;
 #[cfg(feature = "capture")]
 mod capture;
+#[cfg(feature = "capture")]
+#[doc(hidden)]
+pub use capture::capture_failed;
 pub mod class_tables;
 pub mod client;
 mod code_pointers;

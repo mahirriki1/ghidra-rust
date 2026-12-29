@@ -31,5 +31,7 @@ To refresh the Listing and selection-sync screenshots:
 4. Convert with `magick /tmp/new.ppm /tmp/new.png`. Check text legibility,
    selection highlighting, and the status bar before replacing an image.
 
-The capture feature writes one frame and exits. See the source for available
-environment variables. [Capture options](../../src/capture.rs)
+Use a fresh output path for each run. The capture feature checks open
+inputs, writes a new file without replacing existing files, and closes
+through the normal window event loop. A project with pending results retains
+its save prompt. See the source for available environment variables. [Capture options](../../src/capture.rs)
