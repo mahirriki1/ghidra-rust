@@ -107,7 +107,11 @@ impl LoadedProgram {
         let hierarchy = reference(col, 16)?;
         let chd = self.read_only_data(hierarchy, 16)?;
         let bases = word(chd, 8)?;
-        if word(chd, 0)? != 0 || word(chd, 4)? & !7 != 0 || !(1..=MAX_BASES).contains(&bases) {
+        if word(chd, 0)? != 0
+            || word(chd, 4)? & !7 != 0
+            || !(1..=MAX_BASES).contains(&bases)
+            || bases == 1 && displacement != 0
+        {
             return None;
         }
         let array = self.read_only_data(reference(chd, 12)?, 4 * u64::from(bases))?;
@@ -136,10 +140,12 @@ impl LoadedProgram {
                 return None;
             }
             let owner = reference(base, 0)?;
+            if owner == descriptor || !owner.is_multiple_of(width) {
+                return None;
+            }
             self.data_bytes(owner, 2 * width + 1)?;
             if simple
                 && bases == 2
-                && owner != descriptor
                 && word(base, 8)? == 0
                 && word(base, 12)? == u32::MAX
                 && word(base, 16)? == 0
@@ -156,8 +162,14 @@ impl LoadedProgram {
             }
         }
         let header = self.data_bytes(descriptor, 2 * width)?;
+        // The type_info vftable is an absolute data pointer on both ABIs.
+        // Its presence corroborates the descriptor. Do not treat its first
+        // entry as one of the candidate class's methods.
+        let type_table = pointer(header, width)?;
         if !descriptor.is_multiple_of(width)
-            || pointer(header, width)? == 0
+            || type_table == 0
+            || !type_table.is_multiple_of(width)
+            || self.data_bytes(type_table, width).is_none()
             || pointer(header.get(width as usize..)?, width)? != 0
         {
             return None;
@@ -270,13 +282,21 @@ mod tests {
         }
         for offset in [
             0, 9, 0x40, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x60, 0x68, 0x70, 0x80, 0x8c, 0x98, 0xc8,
-            0xd0,
+            0xc0, 0xc7, 0xd0,
         ] {
             let mut broken = image(|bytes| bytes[offset] ^= 1);
             assert!(
                 broken.class_tables().unwrap().tables.is_empty(),
                 "offset {offset:x}"
             );
+        }
+        let mut secondary_root = image(|bytes| bytes[0x44] = 8);
+        assert!(secondary_root.class_tables().unwrap().tables.is_empty());
+        for bad_type_table in [0u64, 0x1200, 0x2000] {
+            let mut broken = image(|bytes| {
+                bytes[0xc0..0xc8].copy_from_slice(&bad_type_table.to_le_bytes());
+            });
+            assert!(broken.class_tables().unwrap().tables.is_empty());
         }
         p.native.read_only.clear();
         assert!(p.class_tables().unwrap().tables.is_empty());
@@ -323,6 +343,13 @@ mod tests {
         assert_eq!(report.tables.len(), 2);
         assert_eq!(report.tables[1].name, "sample::Batch");
         assert_eq!(report.tables[1].base_table, Some(0));
+        let cyclic = linked(|bytes| bytes[0x80..0x84].copy_from_slice(&0x1c0u32.to_le_bytes()));
+        assert!(
+            !cyclic
+                .tables
+                .iter()
+                .any(|table| table.name == "sample::Batch")
+        );
         let mut limited = report.clone();
         limited.truncated = true;
         let info = image(|_| {}).info;
