@@ -87,10 +87,12 @@ and 24 on Windows x86. Repeated inclusion respects `#pragma once`.
 The preprocessor supports comments, backslash line splices, include guards,
 object macros, simple nonvariadic function macros on one logical line,
 `#undef`, `#pragma pack` and integer `#if` expressions with `defined`,
-`#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif`. The ABI supplies
-pointer, `long` and `long double` sizes, architecture and platform macros.
-Examples include `_WIN32`, `_WIN64`, `_M_X64`, `__APPLE__`, `__LP64__`
-and `__SIZEOF_POINTER__`. ELF uses Linux target definitions. No host
+`#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif`. In `#if` and `#elif`,
+the operators `&&`, `||` and `?:` evaluate only the required operands.
+The ABI supplies scalar sizes, little-endian byte order, architecture
+and platform macros. Examples include `_WIN32`, `_WIN64`, `_M_X64`,
+`__APPLE__`, `__LP64__`, `__BYTE_ORDER__`, `__SIZEOF_WCHAR_T__` and
+`__SIZEOF_POINTER__`. ELF uses Linux target definitions. No host
 environment or compiler version is assumed.
 
 Stringification, token pasting, computed includes, include probes and

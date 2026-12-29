@@ -158,6 +158,46 @@ fn preprocessing_respects_guarded_includes_and_short_circuits_checked_conditions
 }
 
 #[test]
+fn conditional_types_and_target_sizes_follow_the_selected_image() {
+    let root = header(
+        r#"#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+# error requires little endian
+#endif
+#if __CHAR_BIT__ != 8 || __SIZEOF_SIZE_T__ != __SIZEOF_PTRDIFF_T__
+# error missing target macros
+#endif
+#if (1 ? -1 : 1U/0) < 0 || (0 ? 1U << 64 : -1) < 0
+# error unsigned conditional conversion lost
+#endif
+#if (1 ? -1 : (1U < 0)) >= 0 || (1 ? -1 : (1 << 1U)) >= 0
+# error result type of a skipped operator was wrong
+#endif
+#if defined(_WIN32) ? __SIZEOF_WCHAR_T__ == 2 : defined(__APPLE__) ? __SIZEOF_WCHAR_T__ == 4 : __SIZEOF_LONG_LONG__ == 8
+struct SystemWord {
+    unsigned char wide[__SIZEOF_WCHAR_T__];
+    unsigned char index[__SIZEOF_SIZE_T__];
+};
+#else
+# error wrong target
+#endif"#,
+    );
+    for (abi, size) in [
+        (Abi::X86Windows, 6),
+        (Abi::X64Windows, 10),
+        (Abi::Aarch64Windows, 10),
+        (Abi::X86Darwin, 8),
+        (Abi::X64Darwin, 12),
+        (Abi::Aarch64Apple, 12),
+        (Abi::X86Gcc, 8),
+        (Abi::X64Gcc, 12),
+        (Abi::Aarch64Default, 12),
+    ] {
+        let catalog = preprocessed(std::slice::from_ref(&root), abi).unwrap();
+        assert_eq!(layout(catalog.store(), "SystemWord", abi).size, size);
+    }
+}
+
+#[test]
 fn preprocessing_fails_closed_on_external_inputs_unsupported_forms_and_work_limits() {
     for bad in [
         "#include \"example.h\"",
@@ -176,6 +216,12 @@ fn preprocessing_fails_closed_on_external_inputs_unsupported_forms_and_work_limi
         "#if __has_include(\"foo.h\")\n#endif",
         "#if 1\n#else\n#elif 0\n#endif",
         "#if 1 / 0\n#endif",
+        "#if 0 ? 0 : (1 / 0)\n#endif",
+        "#if 1 ? 1 : (1 + )\n#endif",
+        "#if 1 ? 0\n#endif",
+        "#if 1 ?: 2\n#endif",
+        "#if 1 ? 1 : 2 : 3\n#endif",
+        "#undef __BYTE_ORDER__",
         "#if 1 << 64\n#endif",
         "#if 9223372036854775807 + 1\n#endif",
         "#if TRUE",

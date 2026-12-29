@@ -68,13 +68,30 @@ impl<'a> Expression<'a> {
             self.next()?;
             let skip = (op == "&&" && lhs.value == 0) || (op == "||" && lhs.value != 0);
             let rhs = self.parse(precedence + 1, depth + 1, evaluate && !skip)?;
-            if evaluate {
-                lhs = match op {
-                    "&&" => Integer::truth(lhs.value != 0 && rhs.value != 0),
-                    "||" => Integer::truth(lhs.value != 0 || rhs.value != 0),
-                    _ => lhs.binary(op, rhs)?,
-                };
+            lhs = match op {
+                "&&" => Integer::truth(lhs.value != 0 && rhs.value != 0),
+                "||" => Integer::truth(lhs.value != 0 || rhs.value != 0),
+                _ if evaluate => lhs.binary(op, rhs)?,
+                // A skipped operand still has a type. Do not evaluate
+                // division, overflow or shifts to determine that type.
+                "==" | "!=" | "<" | ">" | "<=" | ">=" => Integer::truth(false),
+                "<<" | ">>" => lhs,
+                _ => lhs.common(rhs),
+            };
+        }
+        if min == 0 && self.0.first().is_some_and(|op| op == "?") {
+            self.next()?;
+            let yes = self.parse(0, depth + 1, evaluate && lhs.value != 0)?;
+            if self.next()? != ":" {
+                return Err("Missing ':' in #if conditional".into());
             }
+            let no = self.parse(0, depth + 1, evaluate && lhs.value == 0)?;
+            let common = yes.common(no);
+            lhs = if evaluate {
+                common.cast(if lhs.value != 0 { yes.value } else { no.value })?
+            } else {
+                common
+            };
         }
         Ok(lhs)
     }
