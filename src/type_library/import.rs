@@ -5,7 +5,7 @@ use crate::{
     project::ProjectData,
     type_store::{
         Abi, CategoryId, Kind, TypeId, TypeRecord, TypeRef, TypeStore,
-        conflict::{ConflictNames, ConflictPolicy, ConflictResult, resolve_distinct},
+        conflict::{ConflictNames, ConflictPolicy, ConflictResult, kinds_match, resolve_distinct},
         for_each_ref,
         history::{ProjectTypes, TypeEdit},
     },
@@ -277,7 +277,63 @@ impl Catalog {
             }
             rows.insert(id, row);
         }
+        self.reuse_after_updates(target, &mut rows);
         Ok(rows)
+    }
+
+    /// Completing a forward or replacing a record updates every existing
+    /// pointer to its ID. A parent that differed only through that child can
+    /// keep its own ID, comments and history, even in a callback cycle.
+    fn reuse_after_updates(&self, target: &TypeStore, rows: &mut BTreeMap<TypeId, ImportRow>) {
+        if !rows
+            .values()
+            .any(|row| matches!(row.decision, Decision::Complete | Decision::Replace))
+        {
+            return;
+        }
+        // Assume each proposed rename can reuse its collision. Disprove that
+        // assumption once per row, propagating changed IDs along reverse edges.
+        // A replacement always retains its ID, whether or not it can be reused.
+        let mut candidates = BTreeSet::new();
+        let mut parents = BTreeMap::<TypeId, Vec<TypeId>>::new();
+        let mut renamed = Vec::new();
+        let mut pairs = Vec::new();
+        for (&id, row) in rows.iter() {
+            if !matches!(row.decision, Decision::Rename | Decision::Replace) {
+                continue;
+            }
+            let incoming = self.store.get(id).expect("catalog record");
+            let old = target.get(row.local).expect("name collision");
+            pairs.clear();
+            if incoming.logical_name() == old.logical_name()
+                && kinds_match(&incoming.kind, &old.kind, &mut pairs)
+                && pairs.iter().all(|&(left, right)| match (left, right) {
+                    (TypeRef::User(child), TypeRef::User(local)) => rows[&child].local == local,
+                    _ => left == right,
+                })
+            {
+                candidates.insert(id);
+                for &(left, _) in &pairs {
+                    if let TypeRef::User(child) = left
+                        && rows[&child].decision == Decision::Rename
+                    {
+                        parents.entry(child).or_default().push(id);
+                    }
+                }
+            } else if row.decision == Decision::Rename {
+                renamed.push(id);
+            }
+        }
+        while let Some(child) = renamed.pop() {
+            for id in parents.remove(&child).unwrap_or_default() {
+                if candidates.remove(&id) && rows[&id].decision == Decision::Rename {
+                    renamed.push(id);
+                }
+            }
+        }
+        for id in candidates {
+            rows.get_mut(&id).expect("matching row").decision = Decision::Reuse;
+        }
     }
 
     fn copy(

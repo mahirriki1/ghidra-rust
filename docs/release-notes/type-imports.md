@@ -2,8 +2,9 @@
   Manager. Review field offsets, padding, bitfields, enums, callbacks and
   referenced definitions for the open program's ABI before applying edits.
 - Select individual definitions and resolve conflicts by keeping, renaming,
-  completing forward declarations or replacing existing types. Compare layouts
-  and undo or redo the validated batch as one project edit.
+  completing forward declarations or replacing existing types. Completing a
+  forward declaration preserves local notes on unchanged aliases and callbacks.
+  Compare layouts and undo or redo the batch as one project edit.
 - Export a type, category subtree or whole project type set as a versioned
   `.grtypes` library. Preview the dependency list and save to a new file.
   Imports require a matching ABI and stay editable without the original library.

@@ -8,6 +8,64 @@ fn library(project: &ProjectTypes) -> Catalog {
 }
 
 #[test]
+fn completing_a_forward_reuses_existing_aliases_and_callbacks_in_the_new_cycle() {
+    let forwards = "
+        struct Config;
+        struct Node;
+        typedef struct Node *Handle;
+        typedef void (*Visit)(Handle node);
+    ";
+    let mut local = installed(&ProjectTypes::default(), forwards);
+    let handle = id(local.store(), "Handle");
+    local
+        .commit(ABI, |edit| {
+            let mut alias = edit.store().get(handle).unwrap().clone();
+            alias.comment = "Keep this local note".into();
+            edit.replace(alias)
+        })
+        .unwrap();
+    let incoming = parse(
+        &local,
+        &format!("{forwards} struct Config {{ int mask; }}; struct Node {{ Visit visit; }};"),
+    );
+    let mut options = incoming.all(ROOT);
+    for policy in [Policy::ReplaceEmptyOrRenameAndAdd, Policy::ReplaceExisting] {
+        options.policy = policy;
+        let plan = incoming.preview(&local, ABI, &options).unwrap();
+        let result = plan.result();
+        assert_eq!(plan.changes(), 2);
+        assert_eq!(result.store().len(), local.store().len());
+        for name in ["Handle", "Visit"] {
+            let old = record(local.store(), name);
+            assert_eq!(record(result.store(), name), old);
+            assert_eq!(result.provenance(old.id), local.provenance(old.id));
+        }
+        assert!(record(result.store(), "Node").refers_to(id(local.store(), "Visit")));
+        assert_eq!(
+            plan.rows
+                .iter()
+                .filter(|r| r.decision == Decision::Reuse)
+                .count(),
+            2
+        );
+    }
+
+    // Config is still completed, but assigning a new ID to Node must also
+    // split Handle and Visit from the local cycle.
+    options.policy = Policy::ReplaceEmptyOrRenameAndAdd;
+    options
+        .overrides
+        .insert(id(incoming.store(), "Node"), Policy::RenameAndAdd);
+    let split = incoming.preview(&local, ABI, &options).unwrap();
+    let store = split.result().store();
+    assert_eq!(split.changes(), 4);
+    assert!(record(store, "Node_conflict2").refers_to(id(store, "Visit_conflict2")));
+    assert!(record(store, "Visit_conflict2").refers_to(id(store, "Handle_conflict2")));
+    assert!(record(store, "Handle_conflict2").refers_to(id(store, "Node_conflict2")));
+    assert!(record(store, "Handle").refers_to(id(store, "Node")));
+}
+
+#[test]
 fn only_reachable_replacements_invalidate_equivalent_aliases_and_their_parents() {
     let original = installed(
         &ProjectTypes::default(),
