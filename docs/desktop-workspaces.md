@@ -115,7 +115,15 @@ deleted files can no longer be protected.
    Missing names can reflect incomplete discovery. Saved analysis can supply
    names until recomputed. A truncated inventory, more than 32,768 functions
    or over 2 MiB of names on one side disables name comparison.
-5. **Open functions** compares the two functions currently displayed, even
+5. **Entry bytes** pairs matching 16-byte prefixes independently of names,
+   so a stripped build can still be compared to a named build. Both
+   architectures must match. Each prefix must occur at exactly one known
+   entry per side. Repeated prefixes, single-byte fills and windows clipped
+   by a section boundary or the next entry are excluded. The same inventory
+   limits apply as for name comparison. Use **Moved only** to narrow the
+   table to pairs at different addresses. These are candidates for inspection.
+   Different functions can start with identical instructions.
+6. **Open functions** compares the two functions currently displayed, even
    when they have different names or addresses. Open one function per program
    before starting the comparison. The architectures must agree. Refresh
    saved results first. Each side can contain up to 4,096 recovered
@@ -125,7 +133,7 @@ deleted files can no longer be protected.
    A shifted block, changed relocation or incomplete walk can produce
    differences. No unobserved instructions are inferred. Changing either
    displayed graph invalidates this table.
-6. Select a result and choose **Go to left** or **Go to right**. Function
+7. Select a result and choose **Go to left** or **Go to right**. Function
    entries open in Listing. Byte differences select the first byte in Hex
    only when its offset has exactly one navigable loaded address. Missing
    bytes, headers, unmapped gaps and ambiguous mappings do not create links.

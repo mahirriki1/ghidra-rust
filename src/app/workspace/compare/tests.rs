@@ -56,6 +56,11 @@ impl DesktopApp {
         }) {
             return Err("Comparison lost the shared branch_loop entry".into());
         }
+        if report.prefixes.different_isa
+            || report.prefixes.pairs.iter().any(images::PrefixPair::moved)
+        {
+            return Err("Appending a tail cannot move the shared program entries".into());
+        }
         if report.observed.entries != [entry; 2]
             || report.observed.unchanged == 0
             || !report.observed.rows.is_empty()
@@ -263,6 +268,83 @@ fn byte_comparison_spans_pages_clips_entry_prefixes_and_preserves_unmatched_tail
     assert_eq!(prefix.right.as_ref().unwrap().bytes, [12; 6]);
     assert_eq!(prefix.description(), "Changed prefix");
     assert_eq!(report.names[1].description(), "Right only");
+}
+
+#[test]
+fn exact_entry_windows_pair_moved_unnamed_code_and_veto_short_uniform_and_repeated_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut left = vec![0u8; 65_574];
+    let mut right = left.clone();
+    // A small original x86-64 sequence with an adjustable immediate. These
+    // synthetic inventory samples are only inspected, never executed.
+    let sample = |value| {
+        [
+            0x55, 0x48, 0x89, 0xe5, 0x89, 0xc8, 0x83, 0xc0, value, 0x31, 0xd2, 0x0f, 0xaf, 0xc1,
+            0x5d, 0xc3,
+        ]
+    };
+    for (offset, value) in [(0, 1), (32, 2), (64, 2), (96, 3), (65_528, 4)] {
+        left[offset..offset + 16].copy_from_slice(&sample(value));
+    }
+    for (offset, value) in [(0, 1), (32, 2), (64, 3), (192, 4)] {
+        right[offset..offset + 16].copy_from_slice(&sample(value));
+    }
+    left[65_544] = 0xcc; // outside the matched window
+    let mut old = fixture(
+        &dir.path().join("old"),
+        &left,
+        &[
+            (0x1000, "_start"),
+            (0x1020, "a"),
+            (0x1040, "b"),
+            (0x1060, "clipped"),
+            (0x1068, "next"),
+            (0x1080, "padding"),
+            (0x10ff8, "FUN_10ff8"),
+            (0x11020, "tail"),
+        ],
+    );
+    let new = fixture(
+        &dir.path().join("new"),
+        &right,
+        &[
+            (0x1000, "entry"),
+            (0x1020, "c"),
+            (0x1040, "unclipped"),
+            (0x1060, "fill"),
+            (0x10c0, "renamed"),
+            (0x11020, "end"),
+        ],
+    );
+    let compare = |a: &DesktopApp, b: &DesktopApp| {
+        images::compare([image(a), image(b)], &AtomicBool::new(false)).unwrap()
+    };
+    for (a, b, expected) in [
+        (&old, &new, [0x10ff8, 0x10c0]),
+        (&new, &old, [0x10c0, 0x10ff8]),
+    ] {
+        let report = compare(a, b);
+        assert_eq!(report.prefixes.repeated, 1);
+        assert_eq!(report.prefixes.pairs.len(), 2);
+        let moved = &report.prefixes.pairs[0];
+        assert_eq!(moved.addresses, expected);
+        assert_eq!(moved.bytes, sample(4));
+        assert_eq!(report.prefixes.pairs[1].addresses, [0x1000; 2]);
+        assert!(
+            report
+                .names
+                .iter()
+                .all(|p| p.left.is_none() || p.right.is_none())
+        );
+    }
+    old.info.as_mut().unwrap().architecture = "AArch64".into();
+    let different = compare(&old, &new);
+    assert!(different.prefixes.different_isa && different.prefixes.pairs.is_empty());
+    assert!(different.changed > 0 && !different.names.is_empty());
+    old.info.as_mut().unwrap().functions_truncated = true;
+    let incomplete = compare(&old, &new);
+    assert!(incomplete.prefixes.pairs.is_empty() && incomplete.omitted.is_some());
+    assert_eq!(incomplete.changed, different.changed);
 }
 
 #[test]

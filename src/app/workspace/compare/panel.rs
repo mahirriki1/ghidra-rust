@@ -5,6 +5,7 @@ enum Page {
     #[default]
     Offsets,
     Names,
+    Prefixes,
     Instructions,
 }
 
@@ -12,6 +13,7 @@ enum Page {
 pub(super) struct Table {
     page: Page,
     prefix: String,
+    moved_only: bool,
     row: usize,
     reveal: bool,
 }
@@ -32,6 +34,7 @@ impl Table {
             let before = self.page;
             ui.selectable_value(&mut self.page, Page::Offsets, "File offsets");
             ui.selectable_value(&mut self.page, Page::Names, "Function names");
+            ui.selectable_value(&mut self.page, Page::Prefixes, "Entry bytes");
             ui.selectable_value(&mut self.page, Page::Instructions, "Open functions");
             if before != self.page {
                 self.row = 0;
@@ -44,7 +47,14 @@ impl Table {
                 report.deltas.len()
             ));
         });
+        if matches!(self.page, Page::Names | Page::Prefixes)
+            && let Some(reason) = report.omitted
+        {
+            ui.label(reason);
+            return None;
+        }
         let observed = &report.observed;
+        let prefixes = &report.prefixes;
         let (count, base) = if self.page == Page::Instructions {
             if let Some(reason) = observed.reason {
                 ui.label(reason);
@@ -58,11 +68,33 @@ impl Table {
             ));
             ui.weak("Only recovered instruction starts at equal entry-relative offsets are compared. Insertions can shift later rows.");
             (observed.rows.len(), 0)
-        } else if self.page == Page::Names {
-            if let Some(reason) = report.omitted {
-                ui.label(reason);
+        } else if self.page == Page::Prefixes {
+            if prefixes.different_isa {
+                ui.label("Entry byte comparison requires the same architecture.");
                 return None;
             }
+            let moved = prefixes.pairs.partition_point(images::PrefixPair::moved);
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.moved_only, "Moved only").changed() {
+                    self.row = 0;
+                    self.reveal = true;
+                }
+                ui.weak(format!(
+                    "{} unique pairs · {moved} moved · {} repeated prefixes excluded",
+                    prefixes.pairs.len(),
+                    prefixes.repeated
+                ));
+            });
+            ui.weak("Equal 16-byte prefixes at known entries, including unnamed ones. Code beyond the prefix can differ.");
+            (
+                if self.moved_only {
+                    moved
+                } else {
+                    prefixes.pairs.len()
+                },
+                0,
+            )
+        } else if self.page == Page::Names {
             ui.label("Exact inventory names only. Prefixes compare up to 16 entry bytes, never whole functions.");
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -93,6 +125,10 @@ impl Table {
                 Page::Instructions => {
                     "No differences in the observed instruction bytes or offsets."
                 }
+                Page::Prefixes if self.moved_only => {
+                    "No moved entries with unique matching prefixes"
+                }
+                Page::Prefixes => "No entries with unique matching prefixes",
                 Page::Names => "No matching names",
                 Page::Offsets => "The binary images are identical.",
             });
@@ -118,6 +154,13 @@ impl Table {
                 ("Left instruction", width * 0.14),
                 ("Right instruction", width * 0.48),
                 ("Observation", width * 0.82),
+            ]
+        } else if self.page == Page::Prefixes {
+            [
+                ("Left entry", 0.),
+                ("Right entry", width * 0.18),
+                ("Location", width * 0.36),
+                ("Shared entry bytes", width * 0.50),
             ]
         } else if self.page == Page::Names {
             [
@@ -162,6 +205,14 @@ impl Table {
                                 (None, None) => unreachable!(),
                             }
                             .to_owned(),
+                        ]
+                    } else if self.page == Page::Prefixes {
+                        let pair = &prefixes.pairs[row];
+                        [
+                            format!("{:x}", pair.addresses[0]),
+                            format!("{:x}", pair.addresses[1]),
+                            if pair.moved() { "Moved" } else { "Same" }.to_owned(),
+                            preview(&pair.bytes),
                         ]
                     } else if self.page == Page::Names {
                         let pair = &report.names[base + row];
@@ -232,6 +283,12 @@ impl Table {
                             }),
                         )
                     })
+            } else if self.page == Page::Prefixes {
+                let pair = &prefixes.pairs[self.row];
+                (
+                    pair.bytes.as_slice(),
+                    Some(Destination::Function(pair.addresses[side])),
+                )
             } else if self.page == Page::Names {
                 let pair = &report.names[base + self.row];
                 let site = if side == 0 { &pair.left } else { &pair.right };
@@ -347,5 +404,82 @@ impl Comparison {
                 Err(error) => self.message = Some(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{pointer_events, rendered_text};
+    use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn entry_byte_page_filters_and_navigates_exact_entry_pairs() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut table = Table::default();
+        let mut report = Report::default();
+        for addresses in [[0x1000, 0x2010], [0x1010, 0x2100], [0x1100, 0x1100]] {
+            let mut bytes = [0x90; 16];
+            bytes[0] = 0x55;
+            bytes[1] = 0xb8;
+            bytes[2] = report.prefixes.pairs.len() as u8;
+            bytes[14] = 0x5d;
+            bytes[15] = 0xc3;
+            report
+                .prefixes
+                .pairs
+                .push(images::PrefixPair { addresses, bytes });
+        }
+        let frame = |table: &mut Table, events| {
+            let mut jump = None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 790.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    jump = table.show(ui, &report);
+                },
+            );
+            (out, jump)
+        };
+        let click = |table: &mut Table, label: &str| {
+            let (out, _) = frame(table, vec![]);
+            let center = out
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + 0.5 * t.galley.size())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}: {:?}", rendered_text(&out)));
+            frame(table, pointer_events(center)).1
+        };
+        assert!(click(&mut table, "Entry bytes").is_none());
+        assert!(table.page == Page::Prefixes);
+        assert!(click(&mut table, "Moved only").is_none());
+        assert!(table.moved_only);
+        let arrow = |pressed| Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            frame(&mut table, vec![arrow(true), arrow(false)]);
+        }
+        assert!(matches!(
+            click(&mut table, "Go to right"),
+            Some((1, Destination::Function(0x2100)))
+        ));
     }
 }

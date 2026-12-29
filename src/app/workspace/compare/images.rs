@@ -28,6 +28,7 @@ pub(super) struct Report {
     previous: Option<(u64, bool, bool)>,
     pub deltas: Vec<Delta>,
     pub names: Vec<Pair>,
+    pub prefixes: Prefixes,
     pub ambiguous: usize,
     pub omitted: Option<&'static str>,
 }
@@ -89,6 +90,7 @@ impl Pair {
 }
 
 struct Inventory {
+    architecture: String,
     entries: Vec<(String, Site)>,
     index: usize,
     budget: usize,
@@ -106,8 +108,8 @@ pub(super) struct Image {
 }
 
 const TOO_LARGE: &str =
-    "Name comparison omitted. An inventory exceeds 32,768 functions or 2 MiB of names.";
-const INVALID: &str = "Name comparison omitted. A function entry cannot be verified.";
+    "Inventory comparison omitted. An inventory exceeds 32,768 functions or 2 MiB of names.";
+const INVALID: &str = "Inventory comparison omitted. A function entry cannot be verified.";
 
 fn eligible(name: &str) -> bool {
     !name.is_empty()
@@ -132,11 +134,12 @@ impl Image {
             return Err("Comparison exceeds the image limit".into());
         }
         let inventory = if info.functions_truncated {
-            Err("Name comparison omitted. A function inventory is truncated.")
+            Err("Inventory comparison omitted. A function inventory is truncated.")
         } else if info.functions.len() > MAX_ENTRIES {
             Err(TOO_LARGE)
         } else {
             Ok(Inventory {
+                architecture: info.architecture.clone(),
                 entries: Vec::new(),
                 index: 0,
                 budget: MAX_NAMES,
@@ -154,7 +157,7 @@ impl Image {
     }
 
     // Pace name and entry capture over frames. An incomplete inventory cannot
-    // prove uniqueness, so a single budget failure omits the whole name pass.
+    // prove uniqueness, so a single budget failure omits both entry tables.
     pub fn capture(&mut self, info: &BinaryInfo) -> bool {
         if !self.observed.capture(info, BATCH) {
             return false;
@@ -171,9 +174,6 @@ impl Image {
                 return true;
             };
             inventory.budget = remaining;
-            if !eligible(&function.name) {
-                continue;
-            }
             if !crate::call_analysis::code_address(info, address) {
                 self.inventory = Err(INVALID);
                 return true;
@@ -293,6 +293,80 @@ impl Image {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Prefixes {
+    pub pairs: Vec<PrefixPair>,
+    pub repeated: usize,
+    pub different_isa: bool,
+}
+
+pub(super) struct PrefixPair {
+    pub addresses: [u64; 2],
+    pub bytes: [u8; SAMPLE],
+}
+
+impl PrefixPair {
+    pub fn moved(&self) -> bool {
+        self.addresses[0] != self.addresses[1]
+    }
+}
+
+/// Compare full windows at declared entries, including unnamed ones. A
+/// duplicate anywhere in either inventory vetoes that window. Do not use
+/// clipped windows or fill bytes as evidence. No function extent is inferred.
+fn compare_prefixes(
+    left: &Inventory,
+    right: &Inventory,
+    cancel: &AtomicBool,
+) -> Result<Prefixes, String> {
+    #[derive(Default)]
+    struct Group {
+        entries: [Option<u64>; 2],
+        repeated: bool,
+    }
+
+    let mut result = Prefixes::default();
+    if left.architecture != right.architecture {
+        result.different_isa = true;
+        return Ok(result);
+    }
+    let mut groups = BTreeMap::<[u8; SAMPLE], Group>::new();
+    for (side, inventory) in [left, right].into_iter().enumerate() {
+        for (_, site) in &inventory.entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Comparison canceled".into());
+            }
+            let Ok(bytes) = <[u8; SAMPLE]>::try_from(site.bytes.as_slice()) else {
+                continue;
+            };
+            if bytes.iter().all(|b| *b == bytes[0]) {
+                continue;
+            }
+            let group = groups.entry(bytes).or_default();
+            if group.entries[side].replace(site.address).is_some() {
+                group.repeated = true;
+            }
+        }
+    }
+    for (bytes, group) in groups {
+        let [Some(a), Some(b)] = group.entries else {
+            continue;
+        };
+        if group.repeated {
+            result.repeated += 1;
+        } else {
+            result.pairs.push(PrefixPair {
+                addresses: [a, b],
+                bytes,
+            });
+        }
+    }
+    result
+        .pairs
+        .sort_unstable_by_key(|pair| (!pair.moved(), pair.addresses));
+    Ok(result)
+}
+
 fn compare_names(
     left: Inventory,
     right: Inventory,
@@ -304,6 +378,9 @@ fn compare_names(
         for (name, site) in inventory.entries {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Comparison canceled".into());
+            }
+            if !eligible(&name) {
+                continue;
             }
             let entry = names.entry(name).or_default();
             let side = if is_left { &mut entry.0 } else { &mut entry.1 };
@@ -351,7 +428,10 @@ pub(super) fn compare(
     right.finish()?;
     report.observed = observed::compare(left.observed, right.observed, cancel)?;
     match (left.inventory, right.inventory) {
-        (Ok(a), Ok(b)) => compare_names(a, b, &mut report, cancel)?,
+        (Ok(a), Ok(b)) => {
+            report.prefixes = compare_prefixes(&a, &b, cancel)?;
+            compare_names(a, b, &mut report, cancel)?;
+        }
         (Err(reason), _) | (_, Err(reason)) => report.omitted = Some(reason),
     }
     if cancel.load(Ordering::Relaxed) {

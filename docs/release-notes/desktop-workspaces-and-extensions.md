@@ -22,7 +22,9 @@
 - Compare open programs at equal file offsets or by unique inventory names.
   Byte counts include the full verified images. The table shows at most
   4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish
-  function equivalence. Navigation requires a genuine mapped destination.
+  function equivalence. Compare stripped or renamed builds by unique,
+  full 16-byte entry prefixes on the same architecture and filter to moved
+  candidates. Navigation requires a genuine mapped destination.
 - Compare two open functions by observed instruction offsets from their
   entries, including code beyond the entry previews. Each side is limited
   to 4,096 instructions from a current worker graph. The comparison checks
