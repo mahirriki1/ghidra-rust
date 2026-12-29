@@ -99,9 +99,10 @@ fn the_manager_can_review_and_disable_an_installed_package_without_running_it() 
 fn reviewed_commands_follow_active_search_guards_and_never_auto_run() {
     let ctx = egui::Context::default();
     let mut app = keyboard_app();
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), EXAMPLE).unwrap();
-    let manifest = Manifest::load(file.path()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.grext");
+    std::fs::write(&path, EXAMPLE).unwrap();
+    let manifest = Manifest::load(&path).unwrap();
     app.review_extension(Ok(Some(manifest.clone())));
     assert!(
         app.preferences
