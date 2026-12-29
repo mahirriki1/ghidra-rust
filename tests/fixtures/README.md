@@ -70,6 +70,15 @@ script supplies the following paths to [debug_records.rs](../debug_records.rs).
 | `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
 | `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
 
+The compile-only [Windows context checks](windows_context.cpp) use
+`sizeof`, `alignof` and `offsetof` with the installed Windows SDK.
+In an x64 MSVC developer prompt run
+`cl /nologo /std:c++17 /Zs tests\fixtures\windows_context.cpp`.
+Clang can also check the i686, x86_64 and aarch64 Windows targets with
+`--target=<arch>-pc-windows-msvc -std=c++17 -fsyntax-only`.
+The SDK is independent of the imported models. No test needs to compile
+analyst-supplied headers.
+
 The [mixed PE test](../support/mixed_debug_pe.rs) adds a synthetic DWARF
 unit to a temporary copy of the MSVC fixture. It uses the actual
 `plus_weight` export address with different parameter names to test

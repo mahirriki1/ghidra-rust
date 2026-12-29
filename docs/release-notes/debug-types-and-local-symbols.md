@@ -23,5 +23,6 @@
   target-specific conditions and bounded macros. Only the selected files
   and pasted text are used. Unsupported directives block the batch.
 - Import additional Windows SDK subset layouts for files, processes,
-  memory, debug events, PE headers, import tables, resources, TLS and
-  CLR headers from the independent 1.1.0 collection.
+  memory, debug events, x86, x64 and ARM64 register contexts, WOW64,
+  PE headers, import tables, resources, TLS and CLR headers from the
+  independent 1.1.0 collection.
