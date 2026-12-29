@@ -267,7 +267,7 @@ impl HighlightedCode {
             if format.background == Color32::TRANSPARENT {
                 format.background = theme::RELATED;
             }
-            format.underline = egui::Stroke::new(1.0, theme::ACCENT);
+            format.underline = eframe::egui::Stroke::new(1.0, theme::ACCENT);
         });
     }
 

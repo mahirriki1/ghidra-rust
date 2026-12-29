@@ -119,7 +119,7 @@ impl Folds {
         let closed = self.closed.contains(&(code.display_key(), line));
         let gutter = rect.with_max_x(rect.left() + GUTTER);
         let response = ui
-            .interact(gutter, ui.id().with(("fold", line)), egui::Sense::click())
+            .interact(gutter, ui.scope_id().with(("fold", line)), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if closed {
                 "Expand block"
