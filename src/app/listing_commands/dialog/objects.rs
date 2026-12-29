@@ -23,6 +23,44 @@ pub(super) fn dimensions(input: &str) -> Result<Vec<u32>, String> {
 }
 
 impl Draft {
+    pub(super) fn scan_length(app: &DesktopApp, address: u64, encoding: Encoding) -> u64 {
+        let available = app
+            .info
+            .as_ref()
+            .and_then(|info| Span::new(address, 1).ok()?.section(&info.sections).ok())
+            .map_or(1, |s| {
+                s.file_size
+                    .min(s.size)
+                    .saturating_sub(address - s.address)
+                    .min(MAX_BYTE_READ as u64)
+            });
+        let width = u64::from(encoding.width());
+        if available < width {
+            // Keep the exact short span so validation can explain the error.
+            available
+        } else {
+            available - available % width
+        }
+    }
+
+    pub(super) fn select_encoding(&mut self, app: &DesktopApp, encoding: Encoding) {
+        // Recompute the suggestion from the section boundary. Rounding an
+        // edited bound could silently hide an incomplete final code unit.
+        if self.encoding != encoding
+            && self.terminated
+            && self.target.length.is_none()
+            && let Ok(span) = parse_span(&self.start, &self.end)
+            && span.start == self.target.address
+            && span.length() == Self::scan_length(app, span.start, self.encoding)
+            && let Some(end) = span
+                .start
+                .checked_add(Self::scan_length(app, span.start, encoding))
+        {
+            self.end = format!("{end:#x}");
+        }
+        self.encoding = encoding;
+    }
+
     pub(in crate::app::listing_commands) fn preview_for(
         &self,
         requested: Formatted,
@@ -93,23 +131,16 @@ impl Draft {
             return;
         }
         if self.action == Action::String {
-            let previous = self.encoding;
+            let mut selected = self.encoding;
             egui::ComboBox::from_label("Encoding")
                 .selected_text(self.encoding.name())
                 .show_ui(ui, |ui| {
                     for encoding in Encoding::ALL {
-                        ui.selectable_value(&mut self.encoding, encoding, encoding.name());
+                        ui.selectable_value(&mut selected, encoding, encoding.name());
                     }
                 });
             ui.checkbox(&mut self.terminated, "Stop after the first complete NUL");
-            if previous != self.encoding
-                && self.terminated
-                && self.target.length.is_none()
-                && let Ok(span) = parse_span(&self.start, &self.end)
-            {
-                let width = u64::from(self.encoding.width());
-                self.end = format!("{:#x}", span.end - span.length() % width);
-            }
+            self.select_encoding(app, selected);
             ui.weak(if self.terminated {
                 "End limits the scan. The definition includes the terminator and leaves following bytes untouched."
             } else {

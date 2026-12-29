@@ -110,21 +110,10 @@ impl Draft {
         {
             length = Some((span.end - address).min(MAX_BYTE_READ as u64));
         }
-        let limit = address.checked_add(length.unwrap_or_else(|| {
-            match action {
-                Action::Pointer => u64::from(width),
-                Action::String => app
-                    .info
-                    .as_ref()
-                    .and_then(|info| Span::new(address, 1).ok()?.section(&info.sections).ok())
-                    .map_or(1, |s| {
-                        s.file_size
-                            .min(s.size)
-                            .saturating_sub(address - s.address)
-                            .min(MAX_BYTE_READ as u64)
-                    }),
-                _ => 1,
-            }
+        let limit = address.checked_add(length.unwrap_or_else(|| match action {
+            Action::Pointer => u64::from(width),
+            Action::String => Self::scan_length(app, address, Encoding::Utf8),
+            _ => 1,
         }));
         let mut automatic = length.is_none();
         let mut parts = String::new();
@@ -630,6 +619,35 @@ mod tests {
         );
         body.parts = "0xffffffffffffffff..0x10000000000000000".into();
         assert!(body.change().is_err());
+    }
+
+    #[test]
+    fn switching_string_units_realigns_only_the_automatic_scan_limit() {
+        let app = crate::app::tests::keyboard_app();
+        let target = app.listing_target(0x1081, None);
+        let mut draft = Draft::new(&app, target, Action::String);
+        assert_eq!(draft.end, "0x1100");
+        draft.select_encoding(&app, Encoding::Utf32Be);
+        assert_eq!(draft.end, "0x10fd");
+        draft.select_encoding(&app, Encoding::Utf16Le);
+        assert_eq!(draft.end, "0x10ff");
+        draft.select_encoding(&app, Encoding::Ascii);
+        assert_eq!(draft.end, "0x1100");
+        draft.end = "0x1088".into();
+        draft.select_encoding(&app, Encoding::Utf32Le);
+        assert_eq!(draft.end, "0x1088");
+        let Change::Formatted(item) = draft.change().unwrap() else {
+            panic!()
+        };
+        assert!(item.validate(app.info.as_ref().unwrap()).is_err());
+        let selected = app.listing_target(0x1081, Some(127));
+        let mut draft = Draft::new(&app, selected, Action::String);
+        draft.select_encoding(&app, Encoding::Utf16Le);
+        assert_eq!(draft.end, "0x1100");
+        let mut draft = Draft::new(&app, target, Action::String);
+        draft.terminated = false;
+        draft.select_encoding(&app, Encoding::Utf32Le);
+        assert_eq!(draft.end, "0x1100");
     }
 
     #[test]
