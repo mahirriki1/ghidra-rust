@@ -16,3 +16,5 @@
 - Check selected x86-64 function coverage against local Ghidra 12.2 before
   comparing headless timings. These checks exclude full automatic analysis
   and desktop rendering.
+- Reject rooted, drive-relative and parent paths in differential benchmark
+  manifests on both Windows and Linux.
