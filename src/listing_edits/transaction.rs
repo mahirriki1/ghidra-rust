@@ -48,14 +48,8 @@ impl Change {
                     ));
                 }
                 let count = span.length() as u32 / stride;
-                if dimensions.is_empty() {
-                    ty = Ty::array(ty, count);
-                } else {
-                    if dimensions.len() > data::MAX_DIMENSIONS || dimensions.contains(&0) {
-                        return Err("Use up to eight positive array dimensions".into());
-                    }
-                    let total = dimensions.iter().try_fold(1u32, |n, d| n.checked_mul(*d));
-                    if total != Some(count) {
+                if let Some(total) = data::element_count(dimensions)? {
+                    if total != count {
                         return Err(format!(
                             "The selection holds exactly {count} elements of {stride} bytes each"
                         ));
@@ -63,6 +57,8 @@ impl Change {
                     for &n in dimensions.iter().rev() {
                         ty = Ty::array(ty, n);
                     }
+                } else {
+                    ty = Ty::array(ty, count);
                 }
                 if u64::from(layouts.of(&ty)?.size) != span.length() {
                     return Err("The array does not fill this selection".into());

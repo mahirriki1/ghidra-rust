@@ -10,6 +10,24 @@ pub(crate) const MAX_DIMENSIONS: usize = 8;
 pub(crate) const MAX_SLOTS: usize = MAX_BYTE_READ / 2;
 const MAX_STRING_BYTES: usize = 16 * MAX_BYTE_READ;
 
+/// An empty shape fills the selected span with one dimension. The UI and
+/// both editing paths reject the same malformed explicit shapes.
+pub(crate) fn element_count(dimensions: &[u32]) -> Result<Option<u32>, String> {
+    if dimensions.is_empty() {
+        return Ok(None);
+    }
+    if dimensions.len() > MAX_DIMENSIONS || dimensions.contains(&0) {
+        return Err(format!(
+            "Use at most {MAX_DIMENSIONS} positive array dimensions"
+        ));
+    }
+    dimensions
+        .iter()
+        .try_fold(1u32, |n, &d| n.checked_mul(d))
+        .map(Some)
+        .ok_or_else(|| "Array element count overflow".into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Encoding {

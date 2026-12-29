@@ -627,6 +627,28 @@ mod tests {
     }
 
     #[test]
+    fn rendering_a_short_or_oversized_pointer_selection_does_not_change_the_end() {
+        let app = crate::app::tests::keyboard_app();
+        let ctx = egui::Context::default();
+        for length in [1, 7, 9, (MAX_BYTE_READ as u64) + 8] {
+            let target = Target {
+                from_hex: true,
+                ..app.listing_target(0x1080, Some(length))
+            };
+            let mut draft = Draft::new(&app, target, Action::Pointer);
+            let end = draft.end.clone();
+            ctx.run_ui(egui::RawInput::default(), |ui| draft.fields(ui, &app))
+                .textures_delta
+                .clear();
+            assert_eq!(draft.end, end);
+            let Change::Formatted(item) = draft.change().unwrap() else {
+                panic!()
+            };
+            assert!(item.validate(app.info.as_ref().unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn listing_modal_owns_keyboard_and_cancels_without_changing_the_selection() {
         let mut app = crate::app::tests::keyboard_app();
         let ctx = egui::Context::default();

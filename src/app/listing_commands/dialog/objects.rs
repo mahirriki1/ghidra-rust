@@ -1,5 +1,5 @@
 use super::*;
-use crate::listing_edits::data::{MAX_DIMENSIONS, mapped};
+use crate::listing_edits::data::{MAX_DIMENSIONS, element_count, mapped};
 use crate::type_store::Ty;
 
 pub(super) fn dimensions(input: &str) -> Result<Vec<u32>, String> {
@@ -67,6 +67,29 @@ impl Draft {
                 );
             });
             ui.weak("Leave blank for one dimension or enter counts in outermost-first order, e.g. 2 × 3. The complete array, including field padding, must fill the range.");
+            if let Ok(span) = parse_span(&self.start, &self.end) {
+                let bytes = span.length();
+                match dimensions(&self.dimensions).and_then(|shape| element_count(&shape)) {
+                    Ok(Some(count)) if bytes.is_multiple_of(u64::from(count)) => {
+                        ui.label(format!(
+                            "{bytes} bytes · {count} elements · required size {} bytes each",
+                            bytes / u64::from(count)
+                        ));
+                    }
+                    Ok(Some(_)) => {
+                        ui.colored_label(
+                            theme::ERROR,
+                            "The selected bytes must divide evenly across all elements",
+                        );
+                    }
+                    Ok(None) => {
+                        ui.label(format!("{bytes} bytes · fill with whole elements"));
+                    }
+                    Err(error) => {
+                        ui.colored_label(theme::ERROR, error);
+                    }
+                }
+            }
             return;
         }
         if self.action == Action::String {
@@ -120,15 +143,27 @@ impl Draft {
                         ui.label("Pointer count");
                         ui.add(
                             egui::DragValue::new(&mut count)
-                                .range(1..=MAX_BYTE_READ as u64 / width),
+                                .range(1..=MAX_BYTE_READ as u64 / width)
+                                // Drawing an invalid or short Hex selection must
+                                // never silently extend or shrink the source span.
+                                .clamp_existing_to_range(false),
                         )
                         .changed()
                     })
                     .inner;
                 if changed || single {
-                    self.end = start
-                        .checked_add(count * width)
+                    self.end = count
+                        .checked_mul(width)
+                        .and_then(|length| start.checked_add(length))
                         .map_or_else(String::new, |end| format!("{end:#x}"));
+                }
+                if let Ok(span) = parse_span(&self.start, &self.end)
+                    && !span.length().is_multiple_of(width)
+                {
+                    ui.colored_label(
+                        theme::ERROR,
+                        format!("Select a multiple of {width} bytes for whole pointers"),
+                    );
                 }
             }
             ui.weak("Absolute addresses. Only non-null mapped targets create references.");
