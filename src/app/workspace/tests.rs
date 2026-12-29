@@ -18,7 +18,8 @@ fn program(name: &str, comment: &str) -> DesktopApp {
 }
 
 fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<Event>) {
-    let _ = ctx.run_ui(
+    crate::app::tests::test_ui(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -67,7 +68,8 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
     let mut app = program("one.exe", "one");
     app.exchange(Parked::new(1, program("two.exe", "two")), false, &ctx);
     let draw = |app: &mut DesktopApp, paths: &[&Path], events| {
-        ctx.run_ui(
+        crate::app::tests::test_ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -155,7 +157,9 @@ fn quit_disambiguates_equal_project_names_and_equal_binary_hashes() {
     app.request_intent(Intent::Quit, &ctx);
     for (number, directory) in [(2, "second"), (1, "first")] {
         let render = |app: &mut DesktopApp| {
-            ctx.run_ui(egui::RawInput::default(), |_| app.unsaved_window(&ctx))
+            crate::app::tests::test_ui(&ctx, egui::RawInput::default(), |_| {
+                app.unsaved_window(&ctx)
+            })
         };
         render(&mut app);
         render(&mut app);

@@ -12931,15 +12931,26 @@ mod tests {
         }
     }
 
+    /// Headless checks inspect the shapes without uploading textures to a GPU.
+    pub(super) fn test_ui(
+        context: &egui::Context,
+        input: egui::RawInput,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut output = context.run_ui(input, draw);
+        output.textures_delta.clear();
+        output
+    }
+
     fn keyboard_frame(context: &egui::Context, app: &mut DesktopApp, events: Vec<egui::Event>) {
-        let mut output = context.run_ui(
+        test_ui(
+            context,
             egui::RawInput {
                 events,
                 ..Default::default()
             },
             |ui| app.draw(ui),
         );
-        output.textures_delta.clear();
     }
 
     #[test]

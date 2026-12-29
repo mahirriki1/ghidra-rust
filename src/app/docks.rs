@@ -466,7 +466,8 @@ mod tests {
     use egui::{Event, FullOutput, Pos2, pos2};
 
     fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<Event>) -> FullOutput {
-        ctx.run_ui(
+        crate::app::tests::test_ui(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,

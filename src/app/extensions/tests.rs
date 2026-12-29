@@ -59,7 +59,8 @@ fn the_manager_can_review_and_disable_an_installed_package_without_running_it() 
     theme::install(&ctx);
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let frame = |app: &mut DesktopApp, events| {
-        ctx.run_ui(
+        crate::app::tests::test_ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

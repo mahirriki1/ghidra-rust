@@ -453,7 +453,8 @@ mod tests {
         }
         let frame = |table: &mut Table, events| {
             let mut jump = None;
-            let out = ctx.run_ui(
+            let out = crate::app::tests::test_ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,

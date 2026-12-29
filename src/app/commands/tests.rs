@@ -12,7 +12,8 @@ fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
 }
 
 fn draw(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-    ctx.run_ui(
+    crate::app::tests::test_ui(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

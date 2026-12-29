@@ -585,7 +585,7 @@ fn headless_dialog_blocks_tab_shortcuts_and_forgets_canceled_capture() {
     theme::install(&ctx);
     app.run_action(Command::ComparePrograms, &ctx);
     assert!(app.comparing());
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+    crate::app::tests::test_ui(&ctx, egui::RawInput::default(), |ui| app.draw(ui));
     app.run_action(Command::NextProgram, &ctx);
     assert_eq!(app.workspace.active, 0);
     let mut dialog = std::mem::take(&mut app.workspace.comparison);
