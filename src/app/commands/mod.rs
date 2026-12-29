@@ -198,6 +198,9 @@ impl DesktopApp {
                 self.debug_actions_enabled()
                     && self.info.as_ref().is_some_and(|i| i.format == "Mach-O")
             }
+            UseDebugInfo if !self.debug_info_supported() => {
+                return Err("DWARF recovery is unavailable for this architecture".into());
+            }
             UseDebugInfo => self.debug_actions_enabled(),
             Refresh => self.graph.is_some(),
             Rediscover => self.discovery.is_some() || self.call_index.is_some(),
@@ -329,7 +332,7 @@ impl DesktopApp {
             let selected = match action {
                 Annotations => self.annotations_open,
                 AutoDecompile => self.auto_decompile,
-                UseDebugInfo => self.use_debug_info,
+                UseDebugInfo => self.use_debug_info && self.debug_info_supported(),
                 _ => action.tab() == Some(self.tab),
             };
             let enabled = self.action_available(action);

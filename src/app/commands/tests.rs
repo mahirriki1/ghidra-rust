@@ -47,6 +47,23 @@ fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
 }
 
 #[test]
+fn rv64_unsupported_actions_do_not_restart_or_mutate_the_program() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    assert!(app.action_available(Action::UseDebugInfo).is_ok());
+    app.info.as_mut().unwrap().architecture = crate::architecture::RV64.into();
+    let before = (app.revision, app.worker_epoch, app.use_debug_info);
+    for action in [Action::UseDebugInfo, Action::ApplyType, Action::Types] {
+        let message = app.action_available(action).unwrap_err();
+        app.run_action(action, &ctx);
+        assert_eq!(app.status, message);
+    }
+    assert!(app.file_job.is_none() && app.type_manager.is_none());
+    assert_eq!(before, (app.revision, app.worker_epoch, app.use_debug_info));
+    assert!(app.action_available(Action::Rename).is_ok());
+}
+
+#[test]
 fn escape_declines_the_analysis_prompt_without_leaking_shortcuts() {
     let mut app = keyboard_app();
     let ctx = egui::Context::default();

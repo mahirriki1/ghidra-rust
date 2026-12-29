@@ -1755,8 +1755,14 @@ impl DesktopApp {
         });
     }
 
+    fn debug_info_supported(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|i| crate::architecture::supports_debug_info(&i.architecture))
+    }
+
     fn debug_actions_enabled(&self) -> bool {
-        self.info.is_some()
+        self.debug_info_supported()
             && self.file_job.is_none()
             && self.opening.is_none()
             && self.signature_change.is_none()

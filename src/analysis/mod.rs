@@ -1175,7 +1175,9 @@ impl LoadedProgram {
         {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
-        let debug = if debug_options.enabled && target.name != crate::architecture::RV64 {
+        let read_debug =
+            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
+        let debug = if read_debug {
             {
                 let companion = debug_options
                     .companion_path

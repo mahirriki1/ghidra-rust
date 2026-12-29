@@ -110,6 +110,11 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
     }
 }
 
+/// The worker and desktop must agree which targets can use DWARF recovery.
+pub(crate) fn supports_debug_info(name: &str) -> bool {
+    matches!(name, "x86" | "x86-64" | "AArch64")
+}
+
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
     if language.starts_with("AARCH64:") {
         4
