@@ -160,6 +160,8 @@ fn fixture(path: &Path, bytes: &[u8], functions: &[(u64, &str)]) -> DesktopApp {
         })
         .collect();
     app.binary_protection = Some(protection.bind_snapshot(info).unwrap());
+    app.session = Some(Session::new(info.sha256.clone()));
+    app.rebuild_filter();
     app
 }
 

@@ -65,8 +65,17 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
     let alias = dir.path().join("alias.grproj");
     std::fs::write(&pending, b"fixture").unwrap();
     std::fs::hard_link(&pending, &alias).unwrap();
-    let mut app = program("one.exe", "one");
-    app.exchange(Parked::new(1, program("two.exe", "two")), false, &ctx);
+    let first = dir.path().join("one.exe");
+    let second = dir.path().join("two.exe");
+    let (one, two) = (first.as_path(), second.as_path());
+    std::fs::write(one, b"left fixture").unwrap();
+    std::fs::write(two, b"right fixture").unwrap();
+    let mut app = program(one.to_str().unwrap(), "one");
+    app.exchange(
+        Parked::new(1, program(two.to_str().unwrap(), "two")),
+        false,
+        &ctx,
+    );
     let draw = |app: &mut DesktopApp, paths: &[&Path], events| {
         crate::app::tests::test_ui(
             &ctx,
@@ -87,8 +96,6 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
             |ui| app.draw(ui),
         )
     };
-    let one = Path::new("one.exe");
-    let two = Path::new("two.exe");
     let _ = draw(&mut app, &[one; MAX_PROGRAMS + 1], vec![]);
     assert_eq!(app.program_label(), "two.exe");
     assert!(app.workspace.dropped.is_empty());
@@ -126,6 +133,8 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
     assert!(app.workspace.dropped.is_empty());
     assert!(app.dirty() && app.workspace.parked[0].program.dirty());
     assert_eq!(std::fs::read(&pending).unwrap(), b"fixture");
+    assert_eq!(std::fs::read(one).unwrap(), b"left fixture");
+    assert_eq!(std::fs::read(two).unwrap(), b"right fixture");
 
     app.intent = Some(Intent::Close);
     let _ = draw(&mut app, &[one, &pending], vec![]);

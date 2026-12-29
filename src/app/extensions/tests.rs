@@ -64,7 +64,7 @@ fn the_manager_can_review_and_disable_an_installed_package_without_running_it() 
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1000., 640.),
+                    egui::vec2(1000., 860.),
                 )),
                 events,
                 ..Default::default()
@@ -81,15 +81,29 @@ fn the_manager_can_review_and_disable_an_installed_package_without_running_it() 
     };
     let mut app = keyboard_app();
     app.review_extension(Ok(Some(example())));
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let preview = rendered_text(&frame(&mut app, vec![]));
+    assert!(
+        preview.iter().any(|s| s.contains("D9 6E A5 ?? B7 C8")),
+        "{preview:?}"
+    );
     click(&mut app, "Install and enable");
     assert_eq!(app.preferences.catalog().unwrap().actions().count(), 3);
     assert!(!app.extensions.open);
     app.extensions.open = true;
     click(&mut app, "fixture.tools · 3 commands");
-    frame(&mut app, vec![]);
+    // The expanding content changes the modal height and clipped region.
+    for _ in 0..10 {
+        frame(&mut app, vec![]);
+    }
     let text = rendered_text(&frame(&mut app, vec![]));
-    assert!(text.iter().any(|s| s == "fixture.tools/marker"));
-    assert!(text.iter().any(|s| s.contains("D9 6E A5 ?? B7 C8")));
+    assert!(text.iter().any(|s| s == "fixture.tools/marker"), "{text:?}");
+    assert!(
+        text.iter().any(|s| s.contains("D9 6E A5 ?? B7 C8")),
+        "{text:?}"
+    );
     click(&mut app, "Fixture tools");
     assert_eq!(app.preferences.catalog().unwrap().actions().count(), 0);
     assert!(app.searches.current.is_none());
