@@ -62,12 +62,24 @@ impl DesktopApp {
                 view.as_ref()
                     .filter(|view| holds(view, pc))
                     .map(|view| view.address)
+                    .or_else(|| self.definitions.owner(pc))
             }) {
                 Some(Destination::Code { owner, .. }) => Some(owner),
                 _ => None,
             }
         });
         let program = self.program_scope();
+        if view.is_none()
+            && let Some(pc) = saved
+            && proved.is_none()
+            && (self.definitions.unit_at(pc).is_some() || self.definitions.cleared(pc).is_some())
+        {
+            // Reopening an unowned edit must not start analysis of an unrelated
+            // function whose delayed response could displace the saved cursor.
+            self.show_defined_address(pc, true, context);
+            self.status = "Project opened at the saved listing address".into();
+            return;
+        }
         if let Some(view) = view {
             let held = saved.is_none_or(|address| holds(&view, address));
             let address = view.address;
@@ -107,7 +119,8 @@ impl DesktopApp {
                         && crate::call_analysis::code_address(info, entry)
                 })
             })
-            .or_else(|| start_address(info));
+            .or_else(|| start_address(info).filter(|&pc| self.definitions.allows_entry(pc)))
+            .or_else(|| info.functions.first().map(|f| f.address));
         if let Some(entry) = entry {
             self.navigate(entry, true, context);
             self.status = if cache_compatible {
@@ -197,6 +210,7 @@ mod tests {
         displayed_entry: Option<u64>,
     ) -> ProjectOpen {
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -217,6 +231,7 @@ mod tests {
             discovery: None,
         };
         ProjectOpen {
+            cached_listing: Default::default(),
             function_results: Vec::new(),
             project: LoadedProject {
                 cache_compatible: data.view.is_some(),

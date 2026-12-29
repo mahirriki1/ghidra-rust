@@ -40,6 +40,7 @@ mod inventory;
 pub mod limits;
 pub mod linkage;
 mod linkage_ui;
+pub mod listing_edits;
 pub mod listing_evidence;
 mod local_symbols;
 pub mod model;

@@ -14,6 +14,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $previousUpdaterDriver = $env:GHIDRA_RUST_TEST_UPDATER_DRIVER
 $previousNotices = $env:GHIDRA_RUST_EMBEDDED_NOTICES
 $previousFixture = $env:GHIDRA_RUST_TEST_PE
+$previousListingFixture = $env:GHIDRA_RUST_TEST_PE_LISTING
 $previousDwarfFixture = $env:GHIDRA_RUST_TEST_PE_DWARF
 $previousCallerFixture = $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER
 $previousCppFixture = $env:GHIDRA_RUST_TEST_PE_CPP
@@ -75,6 +76,15 @@ try {
         & cmd.exe /d /c "`"$vcvars`" && `"$clang`" --target=x86_64-pc-windows-msvc -O0 -g -gdwarf-4 -fno-inline -fuse-ld=lld -o `"$dwarfFixture`" `"$source`" -Wl,/debug:dwarf,/incremental:no,/opt:noref,/export:main,/export:decode_xor,/export:branch_loop"
         if ($LASTEXITCODE -ne 0) { throw 'Building the mandatory original DWARF PE fixture failed.' }
         $env:GHIDRA_RUST_TEST_PE_DWARF = $dwarfFixture
+
+        # The same unowned instruction ranges are used by the ELF and PE tests.
+        $listingObject = Join-Path $fixtureDir 'listing-edits.obj'
+        $listingFixture = Join-Path $fixtureDir 'listing-edits.exe'
+        & $clang --target=x86_64-pc-windows-msvc -c (Join-Path $root 'tests/fixtures/listing_edits.S') -o $listingObject
+        if ($LASTEXITCODE -ne 0) { throw 'Assembling the PE listing fixture failed.' }
+        & $lld /entry:main /subsystem:console /nodefaultlib /export:ordinary "/out:$listingFixture" $listingObject
+        if ($LASTEXITCODE -ne 0) { throw 'Linking the PE listing fixture failed.' }
+        $env:GHIDRA_RUST_TEST_PE_LISTING = $listingFixture
 
         # Keep caller and support code untyped. Only the callee emits DWARF.
         $callerFixture = Join-Path $fixtureDir 'dwarf-caller.dll'
@@ -151,6 +161,7 @@ try {
     $env:GHIDRA_RUST_TEST_UPDATER_DRIVER = $previousUpdaterDriver
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = $previousNotices
     $env:GHIDRA_RUST_TEST_PE = $previousFixture
+    $env:GHIDRA_RUST_TEST_PE_LISTING = $previousListingFixture
     $env:GHIDRA_RUST_TEST_PE_CPP = $previousCppFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture

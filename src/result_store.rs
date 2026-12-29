@@ -142,6 +142,8 @@ pub type Shared<T> = Arc<Stored<T>>;
 /// field makes all stored function results unreachable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramContext {
+    /// Digest of analyst-owned instruction, data and function boundaries.
+    pub listing_state: String,
     pub debug_state: String,
     pub binary_sha256: String,
     pub engine_fingerprint: &'static str,
@@ -383,6 +385,12 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
                 .map(|(_, code)| (code.value.clone(), code.origin));
         }
         hit
+    }
+
+    pub(crate) fn resident_graphs(&self) -> impl Iterator<Item = &Shared<G>> {
+        self.records
+            .values()
+            .filter_map(|record| record.graph.as_ref().map(|graph| &graph.value))
     }
 
     /// Pins a bounded most-recent-first save snapshot without copying payloads.
@@ -842,6 +850,7 @@ mod tests {
 
     fn context(signature_state: &str) -> Arc<ProgramContext> {
         Arc::new(ProgramContext {
+            listing_state: String::new(),
             debug_state: String::new(),
             binary_sha256: "a".repeat(64),
             engine_fingerprint: "engine",
@@ -869,6 +878,29 @@ mod tests {
     const UNIT: usize = 1000;
     fn unit() -> usize {
         UNIT + COMPONENT_OVERHEAD
+    }
+
+    #[test]
+    fn an_instruction_conflict_can_outlive_the_project_save_window() {
+        let mut store = Store::new(RESULT_STORE_BUDGET);
+        let current = context("one");
+        store.set_context(current.clone());
+        let limit = crate::project::MAX_SAVED_FUNCTIONS;
+        for i in 0..=limit {
+            assert!(
+                store
+                    .admit_graph(
+                        &key(&current, i as u64),
+                        Blob(UNIT + i),
+                        ResultOrigin::Computed,
+                        None
+                    )
+                    .stored()
+            );
+        }
+        let saved = store.snapshot(limit);
+        assert!(saved.iter().all(|(address, ..)| *address != 0));
+        assert!(store.resident_graphs().any(|graph| graph.0 == UNIT));
     }
 
     #[test]

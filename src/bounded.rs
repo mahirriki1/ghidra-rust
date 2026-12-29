@@ -155,6 +155,8 @@ fn reply_nodes(kind: &str) -> Option<usize> {
                 + 16
         }
         "graph" => GRAPH,
+        "disassembled" => INSTRUCTION * MAX_GRAPH_INSTRUCTIONS,
+        "listing_synced" => INSTRUCTION * crate::listing_edits::MAX_INSTRUCTIONS,
         // The worker starts no view once earlier views reach the reply-size
         // allowance, and each JSON node costs at least two bytes: views
         // before the last stay below half that many nodes.

@@ -23,6 +23,7 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Checks {
     image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    pub(super) definitions: crate::listing_edits::Definitions,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,
@@ -132,6 +133,7 @@ impl Checks {
         };
         let types = types.clone();
         let image = self.image.clone();
+        let definitions = self.definitions.clone();
         let retired = self.retired.take();
         let wake = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
@@ -145,7 +147,7 @@ impl Checks {
                         let (architecture, sections) = image
                             .as_deref()
                             .ok_or("Open a binary before applying types")?;
-                        store.validate_assignments(architecture, sections)?;
+                        store.validate_listing_assignments(architecture, sections, &definitions)?;
                     }
                     Ok(prepared)
                 });

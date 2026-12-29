@@ -414,6 +414,7 @@ impl DesktopApp {
             warnings: Vec::new(),
         };
         Some(Arc::new(managed::PeerContext {
+            definitions: self.definitions.clone(),
             launch: client.peer_launch(),
             types: crate::type_replay::Replay::new(&self.types, &info.sha256),
             enabled: self.use_debug_info,
@@ -648,6 +649,14 @@ impl DesktopApp {
     /// Replaces the displayed baseline with its final render in one action.
     fn apply_settlement(&mut self, upgrade: DisplayedUpgrade, mut ready: PreparedSettlement) {
         if !self.upgrade_current(&upgrade) {
+            return;
+        }
+        if self
+            .definitions
+            .validate_mappings(upgrade.prepared.address, ready.code.mappings())
+            .is_err()
+        {
+            self.retain_baseline(upgrade);
             return;
         }
         // A sibling's effects must be accepted before its active render

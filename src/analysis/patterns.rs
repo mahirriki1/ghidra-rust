@@ -44,6 +44,7 @@ impl LoadedProgram {
             let recovered = recover_walk_switched(
                 &mut self.program,
                 &Bounds {
+                    definitions: &self.definitions,
                     tail_entry: None,
                     sections: &self.info.sections,
                     is_function: &is_function,
@@ -156,6 +157,7 @@ impl LoadedProgram {
                         walk.run(
                             &self.program,
                             &Bounds {
+                                definitions: &self.definitions,
                                 tail_entry: None,
                                 sections: &self.info.sections,
                                 is_function: &|address| address != start && known(address),
@@ -259,6 +261,7 @@ mod tests {
             signature_state: None,
             analysis_started: false,
             types: Default::default(),
+            definitions: Default::default(),
             debug: Default::default(),
             debug_calls: std::collections::VecDeque::new(),
             debug_large: BTreeSet::new(),

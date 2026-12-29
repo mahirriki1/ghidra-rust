@@ -23,6 +23,16 @@ Rust adaptations use the desktop's immutable image model and public engine APIs,
 with explicit work budgets, session-only call references, and worker progress.
 This is separate from the pinned decompiler port and its Ghidra source revision.
 
+Ghidra listing behavior reference
+
+The Rust listing commands use Ghidra 12.2 as a behavioral reference
+(Apache License, Version 2.0, see LICENSE). The command and database
+sources inspected in the official ghidra_12.2_PUBLIC distribution were
+CreateDataCmd, ClearCmd, DisassembleCommand, CreateFunctionCmd,
+DeleteFunctionCmd, ListingDB, FunctionDB and FunctionManagerDB.
+Rust stores explicit listing decisions independently of the engine and
+verifies them against an immutable image in a disposable worker.
+
 Ghidra-derived data type layout
 
 src/type_store/layout.rs adapts the composite packing of Ghidra 12.2,

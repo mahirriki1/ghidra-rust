@@ -27,6 +27,63 @@ resolve code. Use the status-bar warning indicator for details.
   also follows branches with one known destination. Back/Forward restore prior locations. Ctrl+Up/Down go to the
   previous/next known function by address.
 
+### Editing the listing
+
+Right-click a row in **Listing → Program**, a function in the tree or a
+row in **Functions**. **Edit → Edit listing…** starts from the current
+selection. For an exact byte range, drag across bytes in **Hex / Memory
+Map** and choose **Edit listing…**. Addresses are hexadecimal. The end
+address is the first byte after the selection. For example, `401020..401024`
+covers four bytes. Edits change the project and leave the input untouched.
+
+- **Disassemble…** decodes one instruction or the exact range in address
+  order. An undefined gap defaults to one instruction. A range must fit in
+  one executable, file-backed section. AArch64 needs four-byte alignment.
+  An invalid opcode, clipped final instruction or overlap rejects the whole
+  edit. The worker never invents a function for a standalone instruction.
+- **Define data…** creates a scalar or an array of the selected element type.
+  Use **T** on the result to assign a project type. Clear existing code first.
+  In an executable section the entire object must fit in bytes reserved by
+  clearing or defining data. The reservation remains after clearing a type.
+- **Clear code / data…** requires whole instructions and whole typed objects.
+  A click on a field defaults to its enclosing object. The affected
+  executable bytes remain undefined through refresh and discovery. Use
+  **Disassemble…** to make them code again. Labels, comments and decoded
+  notes remain at their original addresses.
+- **Create function…** starts by following control flow from a listing row
+  or using the exact selection from Hex. You can switch modes before
+  applying. **Edit function body…** keeps the entry fixed. Enter one
+  `start..end` pair per line in address order, including the entry
+  instruction. Ranges can be disjoint. A graph shows disconnected blocks
+  without adding edges, subject to the usual 128-block graph limit.
+  Choosing automatic recovery again follows flow beyond the old body,
+  respecting other definitions. Refresh keeps the saved boundaries.
+  Pseudocode follows reachable paths and can end in
+  an artificial halt where a boundary cuts flow. Shrinking a body leaves
+  the excluded instructions in the listing.
+- **Remove function…** keeps retained instructions, labels and comments.
+  Signature and local overrides stay with their original address and may
+  apply again if the function is recreated. Discovery can report incoming
+  calls to the removed entry, marks coverage partial and skips promotion of
+  that target. To move an entry, remove the old function and create a new one.
+
+A range cannot take another active entry, split an instruction or take a
+known instruction from another function body. Shrink or remove that function
+first. An explicitly defined body takes precedence over later automatic
+recovery. The worker checks the complete proposal against the opened image
+again before adoption. A failed edit leaves prior definitions in place.
+Changing definitions retires dependent graph, pseudocode and reference
+results. Use **Analysis → Discover functions** to rebuild references.
+Use **Ctrl+Z** for listing and annotation history. A separate type-manager
+edit retires earlier listing undo records that depend on its type history.
+History is session-local. Save with **Ctrl+S** to persist the definitions.
+
+A disassembly or function edit accepts up to 64 KiB and 2,048 instructions,
+with at most 128 ranges per body. A project can retain 8,192 manually defined
+instructions and 1,024 entries each for instruction runs, cleared spans, body
+parts and removed entries, subject to a combined 48 KiB encoded limit.
+Clearing one whole typed object may exceed the ordinary 64 KiB range limit.
+
 ### Go to an address
 
 Press **G** or use the toolbar address field. Whole addresses and exact names
@@ -656,7 +713,8 @@ again before pressing **T**. A previous Hex selection stays in that pane.
 
 **Memory.** The selected address, or the first selected byte in Hex, is the
 base. The type determines the size. The entire object must fit inside one
-non-executable mapped section and cannot overlap another typed object. A
+mapped data section or one range reserved for data in file-backed executable
+memory. Typed objects cannot overlap. A
 selection inside an existing object edits the whole object. An assignment
 changes project analysis only. The original file and live memory stay
 unchanged.
@@ -702,9 +760,29 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–8. Projects
-with assignments save as version 8, including assignments of built-ins.
-After clearing all assignments, saves use version 7 if the project has ever
+source paths are display hints. The desktop reads versions 1–8 and the
+supported version 9 records described below.
+
+Version 9 requires at least one of three independent extension records.
+The format allows combinations. A build must understand every extension in
+the file to open it. This listing build reports an unsupported extension
+if it encounters `prototypes` or `type_sources`, so a subsequent save
+cannot drop work from a different build.
+
+| Record | When it is present |
+| --- | --- |
+| `listing` | Manual instructions, executable data reservations, edited bodies or removed entries. |
+| `prototypes` | Extended function signatures stored separately from legacy annotations. |
+| `type_sources` | Imported type provenance, which requires a corresponding `types` record. |
+
+The `listing` record stores instruction lengths and address ranges.
+Its SHA-256 must match `listing_context` in the project metadata. The
+worker re-decodes instructions on reopen and rejects mismatched boundaries.
+Code-only edits do not require a type layout. Older versions start without
+manual listing decisions.
+
+Without extensions, projects with assignments use version 8, including
+built-ins. Without assignments, saves use version 7 if the project has ever
 issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.

@@ -1,0 +1,97 @@
+//! Developer-only native check on the original listing_edits.S fixture.
+
+use super::{Action, DesktopApp, Target, egui};
+use crate::capture::ListingCheck;
+
+impl DesktopApp {
+    pub(in crate::app) fn capture_listing_check(
+        &mut self,
+        check: &mut ListingCheck,
+        ctx: &egui::Context,
+    ) -> bool {
+        let entry = self.info.as_ref().unwrap().entry;
+        let first = entry.checked_add(64).unwrap();
+        let second = entry.checked_add(80).unwrap();
+        eprintln!("native listing step {} — {}", check.step, self.status);
+        match check.step {
+            0 => {
+                assert!(check.project.is_absolute());
+                assert!(check.project.extension().is_some_and(|s| s == "grproj"));
+                assert!(!check.project.try_exists().unwrap());
+                self.open_data(first, 6, ctx);
+            }
+            1 => {
+                assert_eq!(self.hex.focused_span(), Some((first, 6)));
+                self.edit_hex_listing(first, 6);
+            }
+            2 | 4 | 6 | 8 | 10 => {
+                let draft = self.listing_edit.draft.as_mut().expect("editor open");
+                if check.step == 6 {
+                    draft
+                        .parts
+                        .push_str(&format!("\n{second:#x}..{:#x}", second + 6));
+                }
+                let change = draft.change().unwrap();
+                self.submit_listing_change(change, ctx);
+            }
+            3 => {
+                assert_eq!(
+                    self.manual_instruction(first).unwrap().bytes,
+                    [0xb8, 42, 0, 0, 0]
+                );
+                assert!(self.view().is_none());
+                self.open_listing_dialog(self.listing_target(first, Some(5)), Action::Create);
+            }
+            5 => {
+                assert_eq!(self.listing().len(), 2);
+                assert!(!self.decompiled().is_empty());
+                self.open_listing_dialog(Target::function(first), Action::Body);
+            }
+            7 => {
+                assert_eq!(self.listing().len(), 4);
+                assert_eq!(self.observed_owner(second), Some(first));
+                self.open_listing_dialog(Target::function(first), Action::Remove);
+            }
+            9 => {
+                assert!(self.view().is_none());
+                assert!(self.manual_instruction(second).is_some());
+                self.open_listing_dialog(self.listing_target(second, Some(6)), Action::Clear);
+            }
+            11 => {
+                assert!(self.definitions.cleared(second).is_some());
+                self.undo(ctx);
+            }
+            12 => {
+                assert!(self.manual_instruction(second).is_some());
+                self.undo(ctx);
+            }
+            13 => {
+                assert_eq!(self.view().unwrap().address, first);
+                assert_eq!(self.listing().len(), 4);
+                assert!(!check.project.try_exists().unwrap());
+                self.project_path = Some(check.project.clone());
+                self.embed_binary = true;
+                self.save_project(false, ctx);
+            }
+            14 => {
+                assert!(!self.dirty());
+                self.open_project(check.project.clone(), ctx);
+            }
+            15 => {
+                assert!(self.saved_analysis && self.cached_graph);
+                assert_eq!(self.observed_owner(second), Some(first));
+                self.refresh_function(ctx);
+            }
+            16 => {
+                assert!(!self.saved_analysis && !self.decompiled().is_empty());
+                assert_eq!(self.listing().len(), 4);
+                self.open_listing_dialog(Target::function(first), Action::Body);
+                eprintln!("native listing check passed");
+                return true;
+            }
+            _ => unreachable!(),
+        }
+        check.step += 1;
+        false
+    }
+}

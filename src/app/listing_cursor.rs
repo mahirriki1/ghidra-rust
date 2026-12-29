@@ -310,7 +310,8 @@ impl super::DesktopApp {
     /// The operation and dialog guards shared by the shortcuts and by menu
     /// commands, which run from a popup and so omit input ownership.
     pub(super) fn navigation_commands_blocked(&self) -> bool {
-        self.opening.is_some()
+        self.listing_edit.active()
+            || self.opening.is_some()
             || self.file_job.is_some()
             || self.intent.is_some()
             || self.browser_dialog.is_some()

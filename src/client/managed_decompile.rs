@@ -849,6 +849,7 @@ pub(crate) struct PeerLaunch {
 /// the primary's verified image, debug state, effective function names and
 /// signatures with their acknowledged unapplied statuses.
 pub(crate) struct PeerContext {
+    pub(crate) definitions: crate::listing_edits::Definitions,
     pub(crate) launch: PeerLaunch,
     pub(crate) types: Option<crate::type_replay::Replay>,
     pub(crate) enabled: bool,
@@ -1145,6 +1146,11 @@ fn run_peer(
     let replaying = Instant::now();
     crate::performance::interval("sibling_open", opening, replaying, 0);
     timing.enter(SetupStage::Replay, cancel, replaying)?;
+    if let Some(request) = context.definitions.sync_request(&info.sha256) {
+        check()?;
+        let reply = exchange(worker, request, timing, cancel)?;
+        context.definitions.accept(&info, reply)?;
+    }
     let replay: Vec<FunctionInfo> = context
         .functions
         .iter()

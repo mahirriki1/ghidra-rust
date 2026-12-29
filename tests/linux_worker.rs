@@ -350,6 +350,7 @@ fn sandboxed_linux_worker_and_embedded_project_round_trip() {
         },
     );
     let mut project = ProjectData {
+        definitions: Default::default(),
         types: Default::default(),
         debug_source: None,
         debug_state: String::new(),
@@ -1256,6 +1257,7 @@ fn demangled_cpp_names_keep_raw_identities_through_worker_and_project() {
         },
     );
     let project = ProjectData {
+        definitions: Default::default(),
         types: Default::default(),
         debug_source: None,
         debug_state: String::new(),
@@ -1416,6 +1418,7 @@ fn plt_stubs_link_to_their_imports_in_classic_and_ibt_layouts() {
             .bind_snapshot(&info)
             .unwrap();
         let project = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),

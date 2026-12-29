@@ -518,6 +518,7 @@ fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
 /// the complete sequence of names, memory and variable types, and signatures.
 #[derive(Default)]
 struct ReplayStatus {
+    manual_code: Vec<crate::model::Instruction>,
     unapplied_signatures: Vec<SignatureStatus>,
     type_warnings: Vec<String>,
 }
@@ -528,6 +529,13 @@ fn replay(
     options: &Options,
 ) -> Result<ReplayStatus, Error> {
     let mut status = ReplayStatus::default();
+    if let Some(request) = data.definitions.sync_request(&data.info.sha256) {
+        let reply = exchange(worker, request, options).map_err(fatal)?;
+        status.manual_code = data
+            .definitions
+            .accept(&data.info, reply)
+            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+    }
     let effective = effective_functions(data);
     for chunk in sync_chunks(&effective) {
         if !matches!(
@@ -672,6 +680,12 @@ impl Analyzer {
                 cache_compatible = true;
                 info.functions.clone_from(&project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
+            } else {
+                project
+                    .data
+                    .definitions
+                    .project_inventory(&mut info.functions, &project.data.info.functions)
+                    .map_err(|e| Error::new(ErrorCode::Project, e))?;
             }
             // Preserve the original protected pathname as a hint, just as the GUI does.
             info.path.clone_from(&project.source_hint);
@@ -680,6 +694,7 @@ impl Analyzer {
             data
         } else {
             ProjectData {
+                definitions: Default::default(),
                 types: Default::default(),
                 debug_source,
                 debug_state,
@@ -729,6 +744,9 @@ impl Analyzer {
             Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
         };
         let replay_status = replay(&mut worker, &data, &options)?;
+        data.cached_listing()
+            .and_then(|cache| cache.verify(&replay_status.manual_code))
+            .map_err(|message| Error::new(ErrorCode::Project, message))?;
         queries.opened(&data);
         let mut analyzer = Self {
             worker: Some(worker),
@@ -914,6 +932,8 @@ impl Analyzer {
     /// Starts preparing the function-result context for the current names.
     fn update_context(&mut self) {
         self.peer_context = None;
+        self.results
+            .set_listing_state(self.data.definitions.digest());
         self.results.update_inputs(
             self.data.info.functions.clone(),
             self.data.session.local_renames.clone(),
@@ -1136,6 +1156,12 @@ impl Analyzer {
     }
 
     fn function(&mut self, address: u64, refresh: bool) -> Result<Output, Error> {
+        if !self.data.definitions.allows_entry(address) {
+            return Err(Error::new(
+                ErrorCode::InvalidAddress,
+                "Address is not an active function start in the edited listing",
+            ));
+        }
         if !crate::call_analysis::code_address(&self.data.info, address) {
             return Err(Error::new(
                 ErrorCode::InvalidAddress,
@@ -1160,6 +1186,10 @@ impl Analyzer {
             if view.address != address {
                 return self.unexpected();
             }
+            self.data
+                .definitions
+                .validate_view(&view)
+                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             let graph = PreparedGraph::validate(view, &self.data.info)
                 .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             (
@@ -1242,6 +1272,10 @@ impl Analyzer {
             if actual != address {
                 return self.unexpected();
             }
+            self.data
+                .definitions
+                .validate_mappings(address, &mappings)
+                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             let code = PreparedDecompilation::validate(
                 address,
                 text,
@@ -1482,6 +1516,7 @@ impl Analyzer {
         } else {
             let context = Arc::new(managed::PeerContext {
                 launch: worker.peer_launch(),
+                definitions: self.data.definitions.clone(),
                 types: crate::type_replay::Replay::new(&self.data.types, &self.data.info.sha256),
                 enabled: self.data.use_debug_info,
                 skip: self.data.debug_skip.clone(),
@@ -1590,7 +1625,8 @@ impl Analyzer {
         // Saved discovery is display data: a run always starts fresh.
         let mut state = self.discovery.take().unwrap_or_else(|| {
             let info = &self.data.info;
-            let mut state = Discovery::new(
+            let mut state = Discovery::with_definitions(
+                self.data.definitions.clone(),
                 crate::call_analysis::code_address(info, info.entry).then_some(info.entry),
                 info.functions.iter().map(|v| v.address),
                 info.functions_truncated,

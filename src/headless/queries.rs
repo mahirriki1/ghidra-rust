@@ -457,7 +457,8 @@ pub enum ListingRow {
     Instruction {
         address: u64,
         end: u64,
-        function: u64,
+        /// None for explicitly disassembled instructions without a function.
+        function: Option<u64>,
         bytes: Vec<u8>,
         mnemonic: String,
         operands: String,
@@ -1675,7 +1676,8 @@ impl Analyzer {
                 listing: index.listing(view),
             }),
             failed,
-        );
+        )
+        .with_definitions(&self.data.definitions);
         let expansions = Expansions::default();
         let functions = &self.data.info.functions;
         let members = Default::default();
@@ -1733,8 +1735,17 @@ impl Analyzer {
                     name: self.data.info.sections[section].name.clone(),
                 },
                 Row::Function { entry } => header(entry),
-                Row::Instruction { owner, start, end } => {
-                    let decoded = instruction(owner, start).ok_or_else(|| {
+                Row::Instruction { start, end, .. } | Row::Defined { start, end, .. } => {
+                    let owner = current.function();
+                    let decoded = if matches!(current, Row::Defined { .. }) {
+                        let code = &self.replay_status.manual_code;
+                        code.binary_search_by_key(&start, |i| i.address)
+                            .ok()
+                            .map(|index| &code[index])
+                    } else {
+                        owner.and_then(|owner| instruction(owner, start))
+                    }
+                    .ok_or_else(|| {
                         Error::new(ErrorCode::CommandFailed, "Listing row lost its view")
                     })?;
                     ListingRow::Instruction {
@@ -1820,9 +1831,11 @@ impl Analyzer {
         let ranges =
             crate::selection::MappedRanges::new(&self.data.info.sections).map_err(worker_failed)?;
         for outcome in &outcomes {
-            let valid = crate::call_analysis::code_address(&self.data.info, outcome.entry)
+            let valid = self.data.definitions.allows_entry(outcome.entry)
+                && crate::call_analysis::code_address(&self.data.info, outcome.entry)
                 && outcome.view.as_ref().is_none_or(|view| {
                     crate::project::validate_view(view, &ranges, &self.data.info).is_ok()
+                        && self.data.definitions.validate_view(view).is_ok()
                 });
             if !valid {
                 self.stop();

@@ -422,6 +422,8 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
         Discover | DiscoverBatch { .. } => "discover",
         SyncFunctions { .. } => "sync_functions",
         SyncTypes { .. } => "sync_types",
+        SyncListing { .. } => "sync_listing",
+        Disassemble { .. } => "disassemble",
         SyncSignatures { .. } => "sync_signatures",
         Rename { .. } => "rename",
         Bytes { .. } => "bytes",

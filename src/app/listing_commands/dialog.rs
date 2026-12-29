@@ -1,0 +1,565 @@
+use super::{Change, DesktopApp, Tab};
+use crate::app::strict_hex;
+use crate::listing_edits::{MAX_PARTS, Selection, Span, ranges};
+use crate::model::{Instruction, MAX_BYTE_READ, MAX_GRAPH_INSTRUCTIONS, function_at};
+use crate::theme;
+use crate::type_store::BuiltinId;
+use eframe::egui;
+
+#[cfg(feature = "capture")]
+mod native;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Action {
+    Disassemble,
+    Data,
+    Clear,
+    Create,
+    Body,
+    Remove,
+}
+
+impl Action {
+    pub(in crate::app) fn label(self) -> &'static str {
+        match self {
+            Self::Disassemble => "Disassemble…",
+            Self::Data => "Define data…",
+            Self::Clear => "Clear code / data…",
+            Self::Create => "Create function…",
+            Self::Body => "Edit function body…",
+            Self::Remove => "Remove function…",
+        }
+    }
+
+    fn button(self) -> &'static str {
+        self.label().trim_end_matches('…')
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Target {
+    pub(in crate::app) address: u64,
+    /// Only an explicit selection or a complete instruction/object. A
+    /// collapsed gap spanning a whole section is never a default selection.
+    pub(in crate::app) length: Option<u64>,
+    pub(in crate::app) owner: Option<u64>,
+    pub(in crate::app) from_hex: bool,
+}
+
+impl Target {
+    pub(in crate::app) fn function(entry: u64) -> Self {
+        Self {
+            address: entry,
+            length: None,
+            owner: Some(entry),
+            from_hex: false,
+        }
+    }
+}
+
+pub(super) struct Draft {
+    generation: u64,
+    revision: u64,
+    target: Target,
+    action: Action,
+    start: String,
+    end: String,
+    automatic: bool,
+    parts: String,
+    element: BuiltinId,
+    pub(super) error: String,
+}
+
+impl Draft {
+    fn new(app: &DesktopApp, target: Target, action: Action) -> Self {
+        let entry = target.owner.unwrap_or(target.address);
+        let mut address = target.address;
+        let mut length = target.length;
+        if action == Action::Clear
+            && length.is_none()
+            && let Some((base, _, size)) = app.types.store().memory_at(address)
+        {
+            address = base;
+            length = Some(u64::from(size));
+        }
+        let limit = address.checked_add(length.unwrap_or(1));
+        let mut automatic = length.is_none();
+        let mut parts = String::new();
+        if action == Action::Body {
+            address = entry;
+            let spans = app.definitions.body(entry).map(<[_]>::to_vec).or_else(|| {
+                let (_, listing) = app.row_view(entry)?;
+                let instructions = listing
+                    .iter()
+                    .filter_map(|i| Span::new(i.address, i.bytes.len() as u64).ok());
+                ranges(&app.info.as_ref()?.sections, instructions).ok()
+            });
+            if let Some(spans) = spans {
+                for span in spans {
+                    if !parts.is_empty() {
+                        parts.push('\n');
+                    }
+                    parts.push_str(&format!("{:#x}..{:#x}", span.start, span.end));
+                }
+            }
+            automatic = parts.is_empty();
+        } else if action == Action::Create
+            && let Some(end) = limit
+        {
+            // A clicked instruction supplies a start, not a one-instruction
+            // body. An explicit Hex span should be honored in its entirety.
+            automatic = !target.from_hex;
+            parts = format!("{address:#x}..{end:#x}");
+        }
+        Self {
+            generation: app.generation,
+            revision: app.revision,
+            target,
+            action,
+            start: format!("{address:#x}"),
+            end: limit.map_or_else(String::new, |v| format!("{v:#x}")),
+            automatic,
+            parts,
+            element: BuiltinId::UInt8,
+            error: String::new(),
+        }
+    }
+
+    fn change(&self) -> Result<Change, String> {
+        let entry = self.target.owner.unwrap_or(self.target.address);
+        let start = strict_hex(self.start.trim()).ok_or("Enter a hexadecimal start address")?;
+        let span = || parse_span(&self.start, &self.end);
+        Ok(match self.action {
+            Action::Disassemble => Change::Disassemble(if self.automatic {
+                Selection::One { address: start }
+            } else {
+                Selection::Ranges {
+                    ranges: vec![span()?],
+                }
+            }),
+            Action::Clear => Change::Clear(span()?),
+            Action::Data => Change::Data {
+                span: span()?,
+                element: self.element,
+            },
+            Action::Remove => Change::Remove(entry),
+            Action::Body | Action::Create => {
+                let create = self.action == Action::Create;
+                let entry = if create { start } else { entry };
+                let selection = if self.automatic {
+                    Selection::Flow { entry }
+                } else {
+                    let mut ranges = Vec::new();
+                    for (index, line) in self.parts.lines().enumerate() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if ranges.len() >= MAX_PARTS {
+                            return Err(format!("Use at most {MAX_PARTS} body ranges"));
+                        }
+                        let (start, end) = line
+                            .split_once("..")
+                            .ok_or_else(|| format!("Use start..end on line {}", index + 1))?;
+                        ranges.push(
+                            parse_span(start, end)
+                                .map_err(|e| format!("Line {} — {e}", index + 1))?,
+                        );
+                    }
+                    if !ranges.iter().any(|s| s.contains(entry)) {
+                        return Err(format!(
+                            "Include the entry instruction at {entry:#x} in the body"
+                        ));
+                    }
+                    Selection::Ranges { ranges }
+                };
+                Change::Function {
+                    entry,
+                    create,
+                    selection,
+                }
+            }
+        })
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui) {
+        let entry = self.target.owner.unwrap_or(self.target.address);
+        if self.action == Action::Remove {
+            ui.monospace(format!("Entry {entry:#x}"));
+            ui.label("Remove this function from the inventory and keep its decoded instructions. Discovery will skip this entry until you create it again.");
+            ui.weak("Labels, comments, signatures and local overrides are retained. Function-specific overrides become inactive.");
+            return;
+        }
+        let function = matches!(self.action, Action::Body | Action::Create);
+        if self.action == Action::Body {
+            ui.monospace(format!("Entry {entry:#x}"));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if function { "Entry" } else { "Start" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.start)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(165.)
+                        .char_limit(18),
+                );
+            });
+        }
+        if function {
+            ui.checkbox(
+                &mut self.automatic,
+                "Recover the body by following control flow",
+            );
+            if !self.automatic {
+                ui.label("Body ranges in address order, one per line");
+                ui.weak("Use hexadecimal start..end. The end is excluded. Include the entry and complete instructions.");
+                egui::ScrollArea::vertical()
+                    .max_height(155.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.parts)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("0x401000..0x401010\n0x401020..0x401027")
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .char_limit(MAX_PARTS * 48),
+                        );
+                    });
+            }
+            ui.weak("Body ranges cannot overlap another function. Instructions excluded from the body remain defined.");
+        } else {
+            if self.action == Action::Disassemble {
+                ui.checkbox(&mut self.automatic, "Decode one instruction");
+            }
+            if self.action != Action::Disassemble || !self.automatic {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("End (exclusive)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.end)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(165.)
+                            .char_limit(18),
+                    );
+                    if let Ok(span) = parse_span(&self.start, &self.end) {
+                        ui.weak(format!("{} bytes", span.length()));
+                    }
+                });
+            }
+            match self.action {
+                Action::Data => {
+                    use BuiltinId::*;
+                    let previous = self.element;
+                    egui::ComboBox::from_label("Element type")
+                        .selected_text(self.element.name())
+                        .show_ui(ui, |ui| {
+                            for id in [
+                                UInt8, UInt16, UInt32, UInt64, Int8, Int16, Int32, Int64, Char,
+                                Float, Double,
+                            ] {
+                                ui.selectable_value(&mut self.element, id, id.name());
+                            }
+                        });
+                    if previous != self.element && self.target.length.is_none() {
+                        let size = match self.element {
+                            UInt16 | Int16 => 2,
+                            UInt32 | Int32 | Float => 4,
+                            UInt64 | Int64 | Double => 8,
+                            _ => 1,
+                        };
+                        if let Some(end) =
+                            strict_hex(self.start.trim()).and_then(|pc| pc.checked_add(size))
+                        {
+                            self.end = format!("{end:#x}");
+                        }
+                    }
+                    ui.weak("Multiple elements form an array. Use Set data type (T) on the object for project types, structures and pointers.");
+                }
+                Action::Clear => {
+                    ui.label("Clear whole instructions and typed objects. Labels, comments and the original bytes stay intact.");
+                    ui.weak("Cleared executable bytes stay undefined until explicitly disassembled or defined as data. Remove a function or edit its body first.");
+                }
+                Action::Disassemble => {
+                    ui.weak("Decode file-backed executable bytes in order. An incomplete instruction rejects the whole range. No function is created.");
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            self.action,
+            Action::Body | Action::Create | Action::Disassemble
+        ) {
+            ui.weak(format!(
+                "Up to {MAX_BYTE_READ} bytes and {MAX_GRAPH_INSTRUCTIONS} instructions per edit."
+            ));
+        }
+    }
+}
+
+fn parse_span(start: &str, end: &str) -> Result<Span, String> {
+    let start = strict_hex(start.trim()).ok_or("Enter a hexadecimal start address")?;
+    let end = strict_hex(end.trim()).ok_or("Enter a hexadecimal end address")?;
+    if end <= start {
+        return Err("The exclusive end must be after the start".into());
+    }
+    Ok(Span { start, end })
+}
+
+impl DesktopApp {
+    pub(in crate::app) fn manual_instruction(&self, pc: u64) -> Option<&Instruction> {
+        self.manual_code
+            .binary_search_by_key(&pc, |i| i.address)
+            .ok()
+            .map(|i| &self.manual_code[i])
+    }
+
+    pub(in crate::app) fn listing_target(&self, address: u64, length: Option<u64>) -> Target {
+        let owner = self
+            .info
+            .as_ref()
+            .and_then(|info| function_at(&info.functions, address))
+            .map(|f| f.address)
+            .or_else(|| self.observed_owner(address));
+        Target {
+            address,
+            length,
+            owner,
+            from_hex: false,
+        }
+    }
+
+    pub(in crate::app) fn open_listing_dialog(&mut self, target: Target, action: Action) {
+        if self.navigation_commands_blocked() || self.info.is_none() {
+            return;
+        }
+        self.listing_edit.draft = Some(Draft::new(self, target, action));
+    }
+
+    pub(in crate::app) fn edit_listing_selection(&mut self) {
+        if self.tab == Tab::Hex
+            && let Some((address, length)) = self.hex.focused_span()
+        {
+            self.edit_hex_listing(address, length);
+            return;
+        }
+        let Some(pc) = self.selected else { return };
+        let length = self
+            .manual_instruction(pc)
+            .map(|i| i.bytes.len() as u64)
+            .or_else(|| {
+                self.listing()
+                    .iter()
+                    .find(|i| i.address == pc)
+                    .map(|i| i.bytes.len() as u64)
+            });
+        let target = self.listing_target(pc, length);
+        let action = if target.owner.is_some() {
+            Action::Body
+        } else if length.is_some() || self.types.store().memory_at(pc).is_some() {
+            Action::Clear
+        } else if self
+            .info
+            .as_ref()
+            .is_some_and(|i| crate::call_analysis::code_address(i, pc))
+        {
+            Action::Disassemble
+        } else {
+            Action::Data
+        };
+        self.open_listing_dialog(target, action);
+    }
+
+    pub(in crate::app) fn edit_hex_listing(&mut self, address: u64, length: u64) {
+        let target = Target {
+            from_hex: true,
+            ..self.listing_target(address, Some(length))
+        };
+        let action = if self.types.store().memory_at(address).is_some()
+            || self.definitions.unit_at(address).is_some()
+        {
+            Action::Clear
+        } else if self
+            .info
+            .as_ref()
+            .is_some_and(|i| crate::call_analysis::code_address(i, address))
+        {
+            Action::Disassemble
+        } else {
+            Action::Data
+        };
+        self.open_listing_dialog(target, action);
+    }
+
+    pub(in crate::app) fn listing_dialog(&mut self, context: &egui::Context) {
+        let busy = self.listing_edit.busy();
+        let Some(mut draft) = self.listing_edit.draft.take() else {
+            if busy {
+                egui::Modal::new(egui::Id::unique("listing-undo")).show(context, |ui| {
+                    ui.spinner();
+                    ui.label("Verifying listing undo…");
+                });
+            }
+            return;
+        };
+        if draft.generation != self.generation || draft.revision != self.revision {
+            self.status = "Listing editor closed because the program changed".into();
+            return;
+        }
+        let mut apply = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("listing-editor")).show(context, |ui| {
+            ui.set_width((context.content_rect().width() - 56.).clamp(215., 465.));
+            ui.heading("Edit listing");
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height((context.content_rect().height() - 160.).max(120.))
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let mut action = draft.action;
+                        egui::ComboBox::from_id_salt("listing-action")
+                            .selected_text(action.button())
+                            .show_ui(ui, |ui| {
+                                for item in [
+                                    Action::Disassemble,
+                                    Action::Data,
+                                    Action::Clear,
+                                    Action::Create,
+                                    Action::Body,
+                                    Action::Remove,
+                                ] {
+                                    if matches!(item, Action::Body | Action::Remove)
+                                        && draft.target.owner.is_none()
+                                    {
+                                        continue;
+                                    }
+                                    ui.selectable_value(&mut action, item, item.button());
+                                }
+                            });
+                        if action != draft.action {
+                            draft = Draft::new(self, draft.target, action);
+                        }
+                        ui.add_space(6.);
+                        draft.fields(ui);
+                    });
+                    if !draft.error.is_empty() {
+                        ui.colored_label(theme::ERROR, &draft.error);
+                    }
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if busy {
+                    ui.spinner();
+                    ui.label("Verifying the edit…");
+                } else {
+                    apply = ui.button(draft.action.button()).clicked();
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel
+            || modal.should_close()
+            || context.input(|input| input.viewport().close_requested())
+        {
+            if busy {
+                self.stop_worker();
+                self.status = "Listing edit cancelled".into();
+            }
+            return;
+        }
+        let change = if apply {
+            match draft.change() {
+                Ok(change) => Some(change),
+                Err(error) => {
+                    draft.error = error;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.listing_edit.draft = Some(draft);
+        if let Some(change) = change {
+            self.submit_listing_change(change, context);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_use_one_unit_for_a_gap_exact_hex_spans_and_an_immutable_body_entry() {
+        let app = crate::app::tests::keyboard_app();
+        let target = app.listing_target(0x1080, None);
+        let one = Draft::new(&app, target, Action::Disassemble);
+        assert!(matches!(
+            one.change().unwrap(),
+            Change::Disassemble(Selection::One { address: 0x1080 })
+        ));
+        let exact = Draft::new(
+            &app,
+            app.listing_target(0x1080, Some(5)),
+            Action::Disassemble,
+        );
+        assert!(
+            matches!(exact.change().unwrap(),Change::Disassemble(Selection::Ranges{ranges}) if ranges == [Span{start:0x1080,end:0x1085}])
+        );
+        let row = app.listing_target(0x1080, Some(5));
+        assert!(matches!(
+            Draft::new(&app, row, Action::Create).change().unwrap(),
+            Change::Function {
+                selection: Selection::Flow { entry: 0x1080 },
+                ..
+            }
+        ));
+        let hex = Target {
+            from_hex: true,
+            ..row
+        };
+        assert!(
+            matches!(Draft::new(&app, hex, Action::Create).change().unwrap(),
+            Change::Function { selection: Selection::Ranges { ranges }, .. }
+                if ranges == [Span { start: 0x1080, end: 0x1085 }])
+        );
+        let target = Target {
+            address: 0x1044,
+            length: Some(2),
+            owner: Some(0x1040),
+            from_hex: false,
+        };
+        let mut body = Draft::new(&app, target, Action::Body);
+        body.automatic = false;
+        body.parts = "1041..1043".into();
+        assert!(body.change().is_err());
+        body.parts = "1040..1043\n1050..1054".into();
+        assert!(
+            matches!(body.change().unwrap(),Change::Function{entry:0x1040,create:false,selection:Selection::Ranges{ranges}} if ranges.len()==2)
+        );
+        body.parts = "0xffffffffffffffff..0x10000000000000000".into();
+        assert!(body.change().is_err());
+    }
+
+    #[test]
+    fn listing_modal_owns_keyboard_and_cancels_without_changing_the_selection() {
+        let mut app = crate::app::tests::keyboard_app();
+        let ctx = egui::Context::default();
+        let target = app.listing_target(0x1080, Some(16));
+        app.open_listing_dialog(target, Action::Disassemble);
+        assert!(app.navigation_commands_blocked());
+        ctx.run_ui(egui::RawInput::default(), |_| app.listing_dialog(&ctx))
+            .textures_delta
+            .clear();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.run_ui(input, |_| app.listing_dialog(&ctx))
+            .textures_delta
+            .clear();
+        assert!(!app.listing_edit.active());
+        assert_eq!(app.selected, Some(0x1000));
+        assert!(app.undo.is_empty());
+    }
+}

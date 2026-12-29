@@ -182,7 +182,9 @@ the value shown only illustrates the form.
   requested range. Rows sharing an address are ordered by `rank` as
   `section`, `function`, then `body`. Body rows have kind `instruction`,
   `undefined`, `zero_fill`, `pending`, `data`, or `typed`. Instructions come
-  only from views the page loads. One worker request loads up to 32
+  from views the page loads or the worker's verified manual disassembly.
+  An instruction's `function` is null when it has no function owner. A
+  removed entry cannot be requested as a function. One worker request loads up to 32
   functions, starting with the function entered at or before `address`
   and then entries inside the range. The listing leaves unclassified
   file bytes `undefined` without attempting linear disassembly. A
@@ -212,9 +214,9 @@ the value shown only illustrates the form.
 
 ## Saved types
 
-Open a `.grproj` with `--project` to reuse its memory definitions and
-decompiler variable types. `save_project` preserves both. API v1 has no
-type-editing command. Use the desktop to edit assignments and reopen the
+Open a `.grproj` with `--project` to reuse its listing edits, memory
+definitions and decompiler variable types. `save_project` preserves all
+three. API v1 has no listing or type editing command. Use the desktop to edit assignments and reopen the
 saved project in a new session. The `annotations` command returns the
 session annotations only. Applying types leaves the input bytes unchanged.
 
@@ -225,7 +227,8 @@ address, `size` is the byte count for the image ABI, and `name` is the type
 spelling, including the category path for named project types. Use
 `[base, base + size)` to identify an object's extent. The project allows
 up to 4,096 non-overlapping memory objects. Each must occupy 1 byte to
-16 MiB within one non-executable section, including any zero-filled tail.
+16 MiB within one data section, including any zero-filled tail, or within
+one cleared range in file-backed executable memory.
 
 The headless listing keeps structures and arrays collapsed. A label, comment,
 reference or boundary between file bytes and zero fill can split an object

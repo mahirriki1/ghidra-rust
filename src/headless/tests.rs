@@ -1098,6 +1098,7 @@ fn managed_debug_sibling_replays_an_acknowledged_long_name() {
         .unwrap();
     entry.name.clone_from(&acknowledged);
     api.peer_context = Some(Arc::new(PeerContext {
+        definitions: api.data.definitions.clone(),
         types: None,
         launch: api.worker.as_ref().unwrap().peer_launch(),
         enabled: true,

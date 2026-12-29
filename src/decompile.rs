@@ -463,6 +463,7 @@ pub(crate) fn probe_callees(
     program: &mut Program,
     addresses: &[u64],
     sections: &[SectionInfo],
+    definitions: &crate::listing_edits::Definitions,
     deadline: std::time::Instant,
 ) -> Vec<Option<crate::debug_info::abi::Evidence>> {
     #[cfg(target_os = "linux")]
@@ -471,7 +472,12 @@ pub(crate) fn probe_callees(
             return Vec::new();
         };
         let replies = probe_process::run(addresses.len(), deadline, |index| {
-            let evidence = probe_abi(program, addresses[index], sections).ok()?;
+            let entry = addresses[index];
+            let evidence =
+                crate::analysis::boundaries::scoped(program, entry, definitions, |program| {
+                    probe_abi(program, entry, sections)
+                })
+                .ok()?;
             evidence.complete.then(|| {
                 evidence
                     .inputs
@@ -500,7 +506,7 @@ pub(crate) fn probe_callees(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (program, addresses, sections, deadline);
+        let _ = (program, addresses, sections, definitions, deadline);
         Vec::new()
     }
 }

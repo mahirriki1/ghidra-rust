@@ -76,6 +76,7 @@ pub(crate) struct Receiver {
     total: usize,
     digest: String,
     applied: Option<Arc<crate::decompile::AppliedTypes>>,
+    memory: std::collections::BTreeMap<u64, u64>,
 }
 
 impl Receiver {
@@ -98,11 +99,17 @@ impl Receiver {
         self.applied.clone()
     }
 
+    pub(crate) fn overlapping_object(&self, span: crate::listing_edits::Span) -> Option<u64> {
+        let (&base, &end) = self.memory.range(..span.end).next_back()?;
+        (end > span.start).then_some(base)
+    }
+
     pub(crate) fn receive(
         &mut self,
         request: Request,
         info: &BinaryInfo,
         program: &mut ghidra_decompiler::program::Program,
+        definitions: &crate::listing_edits::Definitions,
     ) -> Result<Response, String> {
         let Request::SyncTypes {
             binary_sha256,
@@ -153,7 +160,11 @@ impl Receiver {
             if !store.has_assignments() {
                 return Err("Empty assignment replay".into());
             }
-            store.validate_assignments(&info.architecture, &info.sections)?;
+            store.validate_listing_assignments(&info.architecture, &info.sections, definitions)?;
+            for &base in store.memory_types().keys() {
+                let (_, _, size) = store.memory_at(base).ok_or("Missing typed object layout")?;
+                self.memory.insert(base, base + u64::from(size));
+            }
             let applied = crate::decompile::install_types(program, &store, abi)
                 .map_err(|error| format!("Could not install project types: {}", error.explain()))?;
             warnings.extend_from_slice(applied.warnings());
@@ -242,7 +253,9 @@ mod tests {
             let request = serde_json::from_slice::<WorkerRequest>(&wire)
                 .unwrap()
                 .request;
-            let reply = receiver.receive(request, &info, &mut engine).unwrap();
+            let reply = receiver
+                .receive(request, &info, &mut engine, &Default::default())
+                .unwrap();
             let bytes = serde_json::to_vec(&WorkerResponse {
                 id: frames,
                 response: reply,
@@ -257,12 +270,20 @@ mod tests {
                 break;
             }
             assert!(receiver.pending() && receiver.applied().is_none());
-            assert!(receiver.receive(first.clone(), &info, &mut engine).is_err());
+            assert!(
+                receiver
+                    .receive(first.clone(), &info, &mut engine, &Default::default())
+                    .is_err()
+            );
         }
         assert!(frames >= 3);
         assert!(!receiver.pending() && receiver.applied().is_some());
         assert_eq!(receiver.digest(), sender.digest);
-        assert!(receiver.receive(first, &info, &mut engine).is_err());
+        assert!(
+            receiver
+                .receive(first, &info, &mut engine, &Default::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -292,7 +313,11 @@ mod tests {
                 _ => *total += 1,
             }
             let mut receiver = Receiver::default();
-            assert!(receiver.receive(request, &info, &mut engine).is_err());
+            assert!(
+                receiver
+                    .receive(request, &info, &mut engine, &Default::default())
+                    .is_err()
+            );
             assert!(receiver.applied().is_none());
             assert!(receiver.digest().is_empty());
             if matches!(case, 1 | 4) {
@@ -300,7 +325,7 @@ mod tests {
                 assert!(receiver.pending());
                 assert!(
                     receiver
-                        .receive(sender.request(), &info, &mut engine)
+                        .receive(sender.request(), &info, &mut engine, &Default::default())
                         .is_err()
                 );
             }

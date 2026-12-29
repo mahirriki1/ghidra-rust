@@ -108,6 +108,7 @@ mod debug_follow;
 mod debug_trace;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
+mod listing_commands;
 mod listing_cursor;
 mod listing_destinations;
 mod managed_upgrade;
@@ -339,6 +340,7 @@ fn resumes_discovery(request: &Request) -> bool {
     !matches!(
         request,
         Request::Open { .. }
+            | Request::SyncListing { .. }
             | Request::SyncFunctions { .. }
             | Request::SyncTypes { .. }
             | Request::SyncSignatures { .. }
@@ -825,6 +827,8 @@ fn request_task(request: &Request) -> &'static str {
         Request::Discover | Request::DiscoverBatch { .. } => "Discovering functions",
         Request::SyncFunctions { .. } => "Restoring function context",
         Request::SyncTypes { .. } => "Applying project types",
+        Request::SyncListing { .. } => "Checking listing definitions",
+        Request::Disassemble { .. } => "Disassembling selection",
         Request::SyncSignatures { .. } => "Applying function signatures",
         Request::Rename { .. } => "Renaming function",
         Request::Bytes { .. } => "Reading bytes",
@@ -893,6 +897,7 @@ enum FileEvent {
 
 struct ProjectOpen {
     project: LoadedProject,
+    cached_listing: crate::project::CachedListing,
     project_path: PathBuf,
     binary_path: PathBuf,
     /// Prepared by the file job, so restoring a large reference index never
@@ -903,6 +908,7 @@ struct ProjectOpen {
 
 #[derive(Clone)]
 struct Edit {
+    listing: Option<Box<crate::listing_edits::Edit>>,
     address: u64,
     before: Option<Annotation>,
     function_name: Option<String>,
@@ -949,6 +955,9 @@ pub struct DesktopApp {
     binary_path: Option<PathBuf>,
     binary_protection: Option<BinaryProtection>,
     session: Option<Session>,
+    definitions: crate::listing_edits::Definitions,
+    manual_code: Vec<Instruction>,
+    listing_edit: listing_commands::State,
     types: crate::type_store::history::ProjectTypes,
     type_manager: Option<Box<type_manager::Manager>>,
     type_warnings: Vec<String>,
@@ -1183,6 +1192,9 @@ impl DesktopApp {
             binary_path: None,
             binary_protection: None,
             session: None,
+            definitions: Default::default(),
+            manual_code: Vec::new(),
+            listing_edit: Default::default(),
             types: Default::default(),
             type_manager: None,
             type_warnings: Vec::new(),
@@ -1459,6 +1471,9 @@ impl DesktopApp {
     }
 
     fn clear_views(&mut self) {
+        self.definitions = Default::default();
+        self.manual_code = Vec::new();
+        self.listing_edit = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -1611,6 +1626,7 @@ impl DesktopApp {
     /// Restarting to verify a retained snapshot may carry a deferred byte origin over
     /// the disposable worker boundary. Explicit stops use `stop_worker` above.
     fn stop_worker_inner(&mut self) {
+        self.listing_edit.stopped();
         // Reply ids restart with the next worker; nothing optional survives.
         self.cancel_upgrade();
         self.sent_intent = None;
@@ -2028,6 +2044,7 @@ impl DesktopApp {
 
     fn update_result_inputs(&mut self, reason: crate::function_results::Invalidation) {
         self.peer_functions = None;
+        self.results.set_listing_state(self.definitions.digest());
         self.results.inputs_changed(reason);
         let Some(info) = &self.info else {
             return;
@@ -2365,6 +2382,7 @@ impl DesktopApp {
             }
             HexAction::Decode { address, bytes } => self.decode_loaded_bytes(address, bytes),
             HexAction::ApplyType(address) => self.begin_memory_type(address),
+            HexAction::EditListing { address, length } => self.edit_hex_listing(address, length),
             HexAction::ShowListing { address, length } => {
                 self.show_in_listing(address, length, context);
             }
@@ -2468,6 +2486,10 @@ impl DesktopApp {
         intent: ScheduledAction,
         context: &egui::Context,
     ) {
+        if !self.definitions.allows_entry(address) {
+            self.show_defined_address(focus.unwrap_or(address), record, context);
+            return;
+        }
         if self.result_scope != Some(address) {
             self.result_revision = self.result_revision.wrapping_add(1);
         }
@@ -2927,6 +2949,7 @@ impl DesktopApp {
             let seeds: Vec<_> = info.functions.iter().map(|f| f.address).collect();
             let entry = crate::call_analysis::code_address(info, info.entry).then_some(info.entry);
             let partial = info.functions_truncated;
+            let definitions = self.definitions.clone();
             let patterns = crate::discovery::Discovery::patterns_apply(info);
             let elf_pointers = info.architecture == "x86-64" && info.format == "ELF";
             let generation = self.generation;
@@ -2934,7 +2957,12 @@ impl DesktopApp {
             self.discovery_job = Some(receiver);
             let context = context.clone();
             std::thread::spawn(move || {
-                let mut state = crate::discovery::Discovery::new(entry, seeds, partial);
+                let mut state = crate::discovery::Discovery::with_definitions(
+                    definitions,
+                    entry,
+                    seeds,
+                    partial,
+                );
                 if patterns {
                     state.start_sources(elf_pointers);
                 }
@@ -3534,6 +3562,9 @@ impl DesktopApp {
         self.poll_baseline(context);
         self.poll_upgrade(context);
         self.dispatch_queued(context);
+        if self.poll_listing_change(context) {
+            return;
+        }
         // Foreground navigation can preempt a fork. Maintenance waits for
         // its bounded exchange so an idle table page cannot cancel it.
         if self.managed_preempts_maintenance() {
@@ -3622,6 +3653,20 @@ impl DesktopApp {
     fn receive(&mut self, pending: Pending, response: Response, context: &egui::Context) {
         let _trace_context = crate::performance::context(pending.id);
         let _adoption = crate::performance::span("gui_reply_adoption");
+        if matches!(pending.request, Request::Disassemble { .. }) {
+            self.receive_disassembly(pending, response, context);
+            return;
+        }
+        if matches!(pending.request, Request::SyncListing { .. })
+            && let Response::Error { message } = &response
+        {
+            self.stop_worker();
+            self.listing_error(format!(
+                "Listing verification failed. {}",
+                crop(message, 4096)
+            ));
+            return;
+        }
         if let Response::Error { message } = response {
             if matches!(pending.request, Request::Bytes { .. }) {
                 let origin = RequestOrigin {
@@ -3677,6 +3722,10 @@ impl DesktopApp {
             self.status = format!("Invalid worker response: {error}; worker stopped");
             return;
         }
+        let Some((pending, response, manual_code)) = self.verify_listing_open(pending, response)
+        else {
+            return;
+        };
         if let Request::Bytes {
             address: expected,
             length,
@@ -3753,6 +3802,13 @@ impl DesktopApp {
                 let Some(opening) = self.opening.take() else {
                     return;
                 };
+                if !self.listing_install_current() {
+                    self.stop_worker();
+                    self.listing_error(
+                        "The selection or program changed. The listing edit was discarded.",
+                    );
+                    return;
+                }
                 let protection = match self
                     .client
                     .as_ref()
@@ -3785,7 +3841,7 @@ impl DesktopApp {
                     && self
                         .info
                         .as_ref()
-                        .is_some_and(|old| old.sha256 != info.sha256)
+                        .is_some_and(|old| !crate::project::same_image(old, &info))
                 {
                     self.stop_worker();
                     self.status = "Binary changed on disk. Existing notes were retained; save them, then reopen explicitly.".into();
@@ -3795,6 +3851,27 @@ impl DesktopApp {
                     && let Err(error) = project.project.accept_opened(&info, macho_legacy.as_ref())
                 {
                     self.debug_retry_failed();
+                    self.stop_worker();
+                    self.status = error;
+                    return;
+                }
+                // SyncListing projects the raw inventory using generated names.
+                // For a migrated project the display projection below may
+                // already contain saved names which still need worker replay.
+                let replay =
+                    self.opening_project.is_some() || opening.preserve && self.info.is_some();
+                let worker_functions = if replay {
+                    info.functions.clone()
+                } else {
+                    Vec::new()
+                };
+                if let Some(project) = &self.opening_project
+                    && !project.project.cache_compatible
+                    && let Err(error) = project.project.data.definitions.project_inventory(
+                        &mut info.functions,
+                        &project.project.data.info.functions,
+                    )
+                {
                     self.stop_worker();
                     self.status = error;
                     return;
@@ -3854,16 +3931,12 @@ impl DesktopApp {
                     self.project_path = None;
                     self.project_binary = None;
                 }
-                // Replay only names the fresh worker inventory lacks or differs on.
-                let replay = project.is_some() || opening.preserve && self.info.is_some();
-                let worker_functions = if replay {
-                    info.functions.clone()
-                } else {
-                    Vec::new()
-                };
+                let applied = self.adopt_listing_change();
+                self.manual_code = manual_code;
                 if let Some(project) = &project {
                     self.session = Some(project.project.data.session.clone());
                     self.types = project.project.data.types.clone();
+                    self.definitions = project.project.data.definitions.clone();
                     self.program.evidence.replace_annotations();
                     if project.project.cache_compatible {
                         info.functions = project.project.data.info.functions.clone();
@@ -3968,6 +4041,7 @@ impl DesktopApp {
                     memory.interrupted = false;
                 }
                 self.rebuild_filter();
+                self.listing_worker_opened();
                 self.status = if self
                     .info
                     .as_ref()
@@ -3985,7 +4059,9 @@ impl DesktopApp {
                     "Binary loaded"
                 }
                 .into();
-                if let Some(project) = project {
+                if let Some(applied) = applied {
+                    self.finish_listing_change(applied, context);
+                } else if let Some(project) = project {
                     if self.results.preparing() {
                         self.deferred_restore = Some(project);
                     } else {
@@ -4230,6 +4306,7 @@ impl DesktopApp {
                     }
                     if change.undone.is_none() {
                         self.undo.push_back(Edit {
+                            listing: None,
                             address: change.function,
                             before: None,
                             function_name: None,
@@ -4552,11 +4629,28 @@ impl DesktopApp {
                 }
                 Ok(())
             }
-            Response::Graph { view } => validate_view(
-                view,
-                &ranges()?,
-                self.info.as_ref().ok_or("No binary is open")?,
-            ),
+            Response::Graph { view } => {
+                validate_view(
+                    view,
+                    &ranges()?,
+                    self.info.as_ref().ok_or("No binary is open")?,
+                )?;
+                self.definitions.validate_view(view)
+            }
+            Response::Decompiled {
+                address, mappings, ..
+            }
+            | Response::PreparedDecompile {
+                address, mappings, ..
+            } => self.definitions.validate_mappings(*address, mappings),
+            Response::Functions {
+                functions,
+                analysis,
+                ..
+            } => {
+                self.definitions.validate_inventory(functions)?;
+                self.definitions.validate_evidence(analysis)
+            }
             Response::Strings { strings, .. } => {
                 validate_strings(strings, MAX_STRING_RESULTS, &ranges()?)
             }
@@ -4565,11 +4659,14 @@ impl DesktopApp {
                 let info = self.info.as_ref().ok_or("No binary is open")?;
                 let mapped = ranges()?;
                 for outcome in outcomes {
-                    if !crate::call_analysis::code_address(info, outcome.entry) {
+                    if !self.definitions.allows_entry(outcome.entry)
+                        || !crate::call_analysis::code_address(info, outcome.entry)
+                    {
                         return Err("Listing entry is not executable file-backed code".into());
                     }
                     if let Some(view) = &outcome.view {
                         validate_view(view, &mapped, info)?;
+                        self.definitions.validate_view(view)?;
                     }
                 }
                 Ok(())
@@ -4742,6 +4839,7 @@ impl DesktopApp {
             })
             .map(|function| function.name.clone());
         self.undo.push_back(Edit {
+            listing: None,
             address,
             before,
             function_name,
@@ -4758,6 +4856,10 @@ impl DesktopApp {
     }
 
     fn undo(&mut self, context: &egui::Context) {
+        if self.undo.back().is_some_and(|edit| edit.listing.is_some()) {
+            self.undo_listing_change(context);
+            return;
+        }
         let Some(mut edit) = self.undo.pop_back() else {
             return;
         };
@@ -4865,6 +4967,7 @@ impl DesktopApp {
             .view()
             .map(|view| crate::project::persistable_view(view, &info.sections));
         let mut data = ProjectData {
+            definitions: self.definitions.clone(),
             types: self.types.clone(),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
@@ -5345,9 +5448,11 @@ impl DesktopApp {
                         saved.clone(),
                     ))
                 });
+                let cached_listing = project.data.cached_listing()?;
                 let function_results = crate::project::prepare_functions(&mut project.data);
                 Ok(Some(Box::new(ProjectOpen {
                     function_results,
+                    cached_listing,
                     project,
                     project_path,
                     binary_path,
@@ -5576,8 +5681,11 @@ impl DesktopApp {
             } if generation == self.generation => match result {
                 Ok(Some(path)) => {
                     self.session_path = Some(path);
-                    // A JSON sidecar cannot persist project types.
-                    if self.project_path.is_none() && self.types.pristine() {
+                    // A JSON sidecar cannot persist project types or listing edits.
+                    if self.project_path.is_none()
+                        && self.types.pristine()
+                        && self.definitions.is_empty()
+                    {
                         self.saved_revision = revision;
                     }
                     self.status = "Annotations exported (JSON)".into();
@@ -5668,7 +5776,10 @@ impl DesktopApp {
                         } else {
                             self.annotation_edited();
                         }
-                        if self.project_path.is_none() && self.types.pristine() {
+                        if self.project_path.is_none()
+                            && self.types.pristine()
+                            && self.definitions.is_empty()
+                        {
                             self.saved_revision = self.revision;
                         }
                         self.editor_address = None;
@@ -6295,6 +6406,7 @@ impl DesktopApp {
         session.local_renames = updated;
         session.upgrade_version();
         self.undo.push_back(Edit {
+            listing: None,
             address: identity.function,
             before: None,
             function_name: None,
@@ -6914,7 +7026,14 @@ impl DesktopApp {
                 if ui
                     .add_enabled(
                         !self.undo.is_empty(),
-                        egui::Button::new("Undo annotation").shortcut_text("Ctrl+Z"),
+                        egui::Button::new(
+                            if self.undo.back().is_some_and(|e| e.listing.is_some()) {
+                                "Undo listing edit"
+                            } else {
+                                "Undo annotation"
+                            },
+                        )
+                        .shortcut_text("Ctrl+Z"),
                     )
                     .clicked()
                 {
@@ -6929,6 +7048,17 @@ impl DesktopApp {
                     .clicked()
                 {
                     self.begin_rename();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        self.selected.is_some()
+                            || self.tab == Tab::Hex && self.hex.focused_span().is_some(),
+                        egui::Button::new("Edit listing…"),
+                    )
+                    .clicked()
+                {
+                    self.edit_listing_selection();
                     ui.close();
                 }
                 self.apply_type_menu(ui);
@@ -7908,6 +8038,7 @@ impl DesktopApp {
         context: &egui::Context,
     ) {
         self.update_comment_rows();
+        let owner = self.definitions.owner(address).or(owner);
         let explicit = owner.is_some();
         let current_owner = self
             .view()
@@ -10423,7 +10554,7 @@ impl DesktopApp {
                         .as_ref()
                         .map(|info| info.sections.as_slice())
                         .unwrap_or(&[]);
-                    self.hex.show(ui, sections)
+                    self.hex.show(ui, sections, &self.definitions)
                 };
                 if let Some(action) = action {
                     self.handle_hex_action(action, &context);
@@ -10741,7 +10872,11 @@ impl DesktopApp {
                     .first()
                     .map(|file| file.path().to_owned())
             })
-            .filter(|_| !self.updater.installing() && self.type_manager.is_none())
+            .filter(|_| {
+                !self.updater.installing()
+                    && self.type_manager.is_none()
+                    && !self.listing_edit.active()
+            })
         {
             self.request_intent(Intent::OpenPath(path), &context);
         }
@@ -10762,7 +10897,7 @@ impl DesktopApp {
             self.quit_confirmed = true;
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if (self.updater.installing() || self.type_manager.is_some())
+        if (self.updater.installing() || self.type_manager.is_some() || self.listing_edit.active())
             && context.input(|input| input.viewport().close_requested())
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -10770,6 +10905,7 @@ impl DesktopApp {
         if context.input(|input| input.viewport().close_requested())
             && !self.updater.installing()
             && self.type_manager.is_none()
+            && !self.listing_edit.active()
             && self.dirty()
             && !self.quit_confirmed
         {
@@ -10859,6 +10995,7 @@ impl DesktopApp {
         self.search_dialog_window(&context);
         self.signature_window(&context);
         self.type_manager_window(&context);
+        self.listing_dialog(&context);
         if self.intent.is_none()
             && self.after_save.is_none()
             && self.file_job.is_none()
@@ -11094,7 +11231,16 @@ impl DesktopApp {
             || self.graph_preparation.awaits(|_| true)
             || self.results.preparing()
             || self.deferred_restore.is_some()
+            || self.signature_replay.is_some()
+            || self.listing_edit.busy()
             || self.info.is_none();
+        if !busy && let Some(check) = &mut capture.listing_check {
+            if self.capture_listing_check(check, context) {
+                capture.listing_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
         if !busy && let Some(check) = &mut capture.cache_check {
             if self.capture_cache_check(check, context) {
                 capture.cache_check = None;
@@ -11604,6 +11750,9 @@ impl DesktopApp {
     /// The function whose recovered CFG, genuine semantic mapping or recorded
     /// history observed exactly `pc` as an instruction.
     fn observed_owner(&self, pc: u64) -> Option<u64> {
+        if let Some(owner) = self.definitions.owner(pc) {
+            return Some(owner);
+        }
         self.view()
             .filter(|view| {
                 pc == view.address
@@ -11809,24 +11958,27 @@ fn is_project_path(path: &std::path::Path) -> bool {
 }
 
 fn edit_size(edit: &Edit) -> usize {
-    edit.local.as_ref().map_or(0, |(id, before)| {
-        id.engine.len()
-            + id.verification.len()
-            + 64
-            + before.as_ref().map_or(0, |r| {
-                r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
-            })
-    }) + edit.signature.as_ref().map_or(0, |(_, before)| {
-        16 + before.as_ref().map_or(0, |s| {
-            s.engine.len()
-                + s.abi.len()
+    edit.listing.as_ref().map_or(0, |edit| edit.bytes())
+        + edit.local.as_ref().map_or(0, |(id, before)| {
+            id.engine.len()
+                + id.verification.len()
                 + 64
-                + s.parameters
-                    .iter()
-                    .map(|p| p.name.len() + 32)
-                    .sum::<usize>()
+                + before.as_ref().map_or(0, |r| {
+                    r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
+                })
         })
-    }) + edit.function_name.as_ref().map_or(0, String::len)
+        + edit.signature.as_ref().map_or(0, |(_, before)| {
+            16 + before.as_ref().map_or(0, |s| {
+                s.engine.len()
+                    + s.abi.len()
+                    + 64
+                    + s.parameters
+                        .iter()
+                        .map(|p| p.name.len() + 32)
+                        .sum::<usize>()
+            })
+        })
+        + edit.function_name.as_ref().map_or(0, String::len)
         + edit.before.as_ref().map_or(0, |annotation| {
             annotation.label.len()
                 + annotation.comment.len()
@@ -12333,6 +12485,7 @@ mod tests {
             let mut replacement = committed.clone();
             replacement.parameters[0].ty.pointer_depth = 2;
             let undo = Edit {
+                listing: None,
                 address: 0x1000,
                 before: None,
                 function_name: None,
@@ -17080,6 +17233,7 @@ mod tests {
         );
         let source = "int restored_entry() { return 7; }\n";
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -17121,6 +17275,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,
                 project_path: project_path.clone(),
@@ -17248,6 +17403,7 @@ mod tests {
         crate::discovery::commit_replacement(&mut state, &info, &batch).unwrap();
         let saved = Arc::new(state.save());
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -17269,6 +17425,7 @@ mod tests {
         };
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 discovery_index: Some(Arc::new(crate::call_analysis::CallIndex::from_snapshot(
                     saved.clone(),
@@ -19706,6 +19863,7 @@ mod tests {
         );
         assert_eq!(functions.len(), 1);
         let mut data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -19738,6 +19896,7 @@ mod tests {
         }
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 project: LoadedProject {
                     data,
                     binary: None,
@@ -21012,6 +21171,7 @@ mod tests {
             },
         );
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -21069,6 +21229,7 @@ mod tests {
                 .to_owned();
             let mut app = DesktopApp::empty(None);
             app.opening_project = Some(Box::new(ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project: loaded,
                 project_path: path.clone(),
@@ -21427,6 +21588,7 @@ mod tests {
         app.function_filter = "shared".into();
         app.restart_filter();
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -21467,6 +21629,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,
                 project_path,

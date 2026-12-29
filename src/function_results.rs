@@ -146,6 +146,7 @@ pub struct FunctionResults {
     store: FunctionStore,
     binary_sha256: String,
     signature_state: String,
+    listing_state: String,
     debug_state: String,
     inventory_state: String,
     function_name_state: String,
@@ -153,6 +154,7 @@ pub struct FunctionResults {
     // Only one request can be in flight. A refresh serial also conservatively
     // rejects a reply if another function was refreshed while it was running.
     refresh: u64,
+    graph_epoch: u64,
     input_job: Option<Receiver<(u64, InputState)>>,
     input_epoch: u64,
     next_inputs: Option<Inputs>,
@@ -172,10 +174,12 @@ impl FunctionResults {
             store: ResultStore::new(budget),
             binary_sha256: String::new(),
             signature_state: String::new(),
+            listing_state: String::new(),
             debug_state: String::new(),
             inventory_state: String::new(),
             function_name_state: String::new(),
             refresh: 0,
+            graph_epoch: 0,
             local_states: BTreeMap::new(),
             input_job: None,
             input_epoch: 0,
@@ -196,6 +200,14 @@ impl FunctionResults {
         self.binary_sha256 = binary_sha256.into();
         self.signature_state = crate::signatures::state_digest(signatures);
         self.publish_context();
+    }
+
+    pub(crate) fn set_listing_state(&mut self, state: &str) {
+        if self.listing_state != state {
+            self.listing_state = state.into();
+            self.refresh = self.refresh.wrapping_add(1);
+            self.publish_context();
+        }
     }
 
     pub fn set_debug_state(&mut self, state: &str) {
@@ -323,6 +335,7 @@ impl FunctionResults {
     fn publish_context(&mut self) -> bool {
         self.store.set_context(Arc::new(ProgramContext {
             debug_state: self.debug_state.clone(),
+            listing_state: self.listing_state.clone(),
             binary_sha256: self.binary_sha256.clone(),
             engine_fingerprint: crate::project::ENGINE_FINGERPRINT,
             signature_fingerprint: crate::signatures::SIGNATURE_FINGERPRINT,
@@ -368,6 +381,16 @@ impl FunctionResults {
             graph: hit.graph,
             decompiled: hit.decompiled,
         }
+    }
+
+    /// Listing conflicts must include every resident instruction, even in a
+    /// graph older than the most recent functions selected for a project save.
+    pub(crate) fn resident_graphs(&self) -> Vec<Shared<PreparedGraph>> {
+        self.store.resident_graphs().cloned().collect()
+    }
+
+    pub(crate) fn graph_epoch(&self) -> u64 {
+        self.graph_epoch
     }
 
     /// Snapshot only results whose complete input projection is committed.
@@ -420,6 +443,7 @@ impl FunctionResults {
         origin: ResultOrigin,
         protect: Option<u64>,
     ) -> Shared<PreparedGraph> {
+        self.graph_epoch = self.graph_epoch.wrapping_add(1);
         let current = self.current(binding);
         let admission = match (current, binding) {
             (true, Some(binding)) => {

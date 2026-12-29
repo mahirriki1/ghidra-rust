@@ -96,7 +96,14 @@ impl DesktopApp {
                 };
                 if action == Command::Enter {
                     match row {
-                        Some(Row::Instruction { owner, start, .. }) => {
+                        Some(
+                            Row::Instruction { owner, start, .. }
+                            | Row::Defined {
+                                owner: Some(owner),
+                                start,
+                                ..
+                            },
+                        ) => {
                             follow = self
                                 .row_follow_target(owner, start)
                                 .map(|target| (owner, target));
@@ -213,8 +220,14 @@ impl DesktopApp {
             }
             Row::Function { entry }
             | Row::Pending { entry, .. }
+            | Row::Defined {
+                owner: Some(entry), ..
+            }
             | Row::Instruction { owner: entry, .. } => self.function_extent(layout, entry),
             Row::Section { start, .. }
+            | Row::Defined {
+                owner: None, start, ..
+            }
             | Row::Undefined { start, .. }
             | Row::Data { start, .. }
             | Row::Typed { start, .. }
@@ -228,8 +241,16 @@ impl DesktopApp {
         let instruction = |address: u64| {
             layout
                 .exact(Position::new(address, Rank::Body))
-                .filter(|row| matches!(row, Row::Instruction { owner, .. } if *owner == entry))
+                .filter(|row| matches!(row, Row::Instruction { owner, .. } | Row::Defined { owner: Some(owner), .. } if *owner == entry))
         };
+        if let Some(parts) = self.definitions.body(entry) {
+            let first = parts.first()?.start;
+            let last = self
+                .definitions
+                .unit_at(parts.last()?.end.checked_sub(1)?)?
+                .start;
+            return Some((instruction(first)?, instruction(last)?));
+        }
         if let Some((_, listing)) = self.row_view(entry) {
             let first = listing.iter().find_map(|i| instruction(i.address));
             let last = (0..listing.len())

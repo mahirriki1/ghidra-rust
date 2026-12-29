@@ -1144,6 +1144,17 @@ pub enum Request {
         )]
         functions: Vec<FunctionInfo>,
     },
+    /// Decode a bounded selection without changing the program.
+    Disassemble {
+        selection: crate::listing_edits::Selection,
+    },
+    /// Install definitions on a fresh worker before any analysis or type replay.
+    #[doc(hidden)]
+    SyncListing {
+        binary_sha256: String,
+        context: String,
+        listing: crate::listing_edits::Record,
+    },
     /// One contiguous part of the project type snapshot, before any analysis.
     #[doc(hidden)]
     SyncTypes {
@@ -1213,6 +1224,7 @@ impl Request {
                 | Self::DiscoverBatch { .. }
                 | Self::SyncFunctions { .. }
                 | Self::SyncTypes { .. }
+                | Self::SyncListing { .. }
                 | Self::SyncSignatures { .. }
                 | Self::Rename { .. }
         )
@@ -1291,6 +1303,25 @@ pub enum Response {
         ticket: crate::analysis::managed::Ticket,
         measured: crate::analysis::managed::Binding,
         outcome: crate::analysis::managed::PeerOutcome,
+    },
+    Disassembled {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_GRAPH_INSTRUCTIONS>")]
+        instructions: Vec<Instruction>,
+    },
+    #[doc(hidden)]
+    ListingSynced {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(
+            deserialize_with = "crate::bounded::vec::<_, _, { crate::listing_edits::MAX_INSTRUCTIONS }>"
+        )]
+        instructions: Vec<Instruction>,
     },
     FunctionsSynced,
     #[doc(hidden)]

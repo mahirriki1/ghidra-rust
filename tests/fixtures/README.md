@@ -41,6 +41,27 @@ The Windows build script sets `GHIDRA_RUST_TEST_PE` for the native PE worker
 test in debug and release. Run that integration separately by pointing the
 variable at the built fixture. Without it, the PE check skips.
 
+The editable listing test uses `listing_edits.S` on Linux and Windows x64.
+It has a call to an ordinary function at entry + 16 and two unnamed
+six-byte sequences at entry + 64 and entry + 80 (decimal offsets).
+The Windows script sets `GHIDRA_RUST_TEST_PE_LISTING` to the resulting
+`listing-edits.exe`. To repeat the test with that variable set, run
+`cargo test --locked --features test-hooks real_worker_edit_refresh_discovery_undo_and_project_reopen`.
+For the native event loop, build with `--features capture`, set
+`GHIDRA_RUST_CAPTURE_TO` to a disposable PPM file and
+`GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new absolute `.grproj` path,
+then open the fixture. The check exercises Hex, the listing editor, function
+boundaries, remove, clear, undo, embedded reopen and Refresh before capturing
+the body editor. Both output files are disposable.
+
+The project tests exercise record-set validation for all seven combinations
+of version 9 extensions. The save, reopen, resave and corruption checks in
+`src/project/tests/extensions.rs` run for every subset supported by the
+current build, with and without the binary. When combining extensions, add
+each payload's `add` and `check` fixture to `FIXTURES` along with the reader's
+`SUPPORTED_EXTENSIONS` entry. Run `cargo test --locked --features test-hooks project::`
+before merging, including the legacy version and type-assignment tests.
+
 ```powershell
 $env:GHIDRA_RUST_TEST_PE = (Resolve-Path target/windows-fixture/sample.exe).Path
 cargo test --locked --target x86_64-pc-windows-msvc --test windows_worker

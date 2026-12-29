@@ -89,11 +89,15 @@ See the architecture guide for exclusions and platform validation.
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+T` | Open the Data Type Manager |
 | `T` | Set or clear the type of a decompiler variable or a data address |
-| `Ctrl+S` | Save a project |
+| `Ctrl+S` / `Ctrl+Z` | Save a project / undo an annotation or listing edit |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
-to focus on one function. See the analysis guide for navigation, search, byte
-inspection, and editing. [Desktop workflows](docs/analysis.md#desktop-workflows)
+to focus on one function. Right-click an instruction, function header or
+undefined row to edit the listing. For an exact byte range, select it in
+**Hex / Memory Map** and choose **Edit listing…**. You can disassemble,
+define or clear data, and create, resize or remove functions.
+[Editing the listing](docs/analysis.md#editing-the-listing) ·
+[Desktop workflows](docs/analysis.md#desktop-workflows)
 
 ## Projects
 
@@ -106,7 +110,7 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
-A `.grproj` project stores annotations, types and selected analysis results.
+A `.grproj` project stores annotations, types, listing edits and selected analysis results.
 It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**
 until recomputed. Open projects only from trusted sources because SQLite

@@ -77,6 +77,13 @@ pub enum Row {
         start: u64,
         end: u64,
     },
+    /// Worker-decoded, analyst-defined instruction. Its function view need
+    /// not be resident and the instruction may have no owner.
+    Defined {
+        owner: Option<u64>,
+        start: u64,
+        end: u64,
+    },
     /// File-backed bytes no loaded view decoded.
     Undefined {
         start: u64,
@@ -119,6 +126,7 @@ impl Row {
             Self::Section { start, .. } => Position::new(start, Rank::Section),
             Self::Function { entry } => Position::new(entry, Rank::Function),
             Self::Instruction { start, .. }
+            | Self::Defined { start, .. }
             | Self::Undefined { start, .. }
             | Self::ZeroFill { start, .. }
             | Self::Pending { start, .. }
@@ -133,6 +141,7 @@ impl Row {
         match *self {
             Self::Section { .. } | Self::Function { .. } => None,
             Self::Instruction { start, end, .. }
+            | Self::Defined { start, end, .. }
             | Self::Undefined { start, end }
             | Self::ZeroFill { start, end }
             | Self::Pending { start, end, .. }
@@ -162,6 +171,7 @@ impl Row {
         match *self {
             Self::Function { entry } | Self::Pending { entry, .. } => Some(entry),
             Self::Instruction { owner, .. } => Some(owner),
+            Self::Defined { owner, .. } => owner,
             _ => None,
         }
     }
@@ -190,6 +200,7 @@ pub struct BodySource<'a> {
 /// function's Listing and graph). Instructions that are empty or not inside
 /// one section's file-backed bytes are omitted too.
 pub struct ProgramRows {
+    definitions: crate::listing_edits::Definitions,
     spans: Vec<Span>,
     runs: BTreeMap<u64, (u64, u64)>,
     /// Entries whose view was loaded or failed; others are pending.
@@ -222,6 +233,7 @@ impl ProgramRows {
         }
         let mut rows = Self {
             spans,
+            definitions: Default::default(),
             runs: BTreeMap::new(),
             settled: failed.into_iter().collect(),
         };
@@ -248,6 +260,19 @@ impl ProgramRows {
             }
         }
         rows
+    }
+
+    /// An explicit body is already known even before its function graph
+    /// arrives. Never present a conflicting run from a retired graph.
+    pub fn with_definitions(mut self, definitions: &crate::listing_edits::Definitions) -> Self {
+        if !definitions.is_empty() {
+            self.runs.retain(|&start, &mut (end, owner)| {
+                definitions.allows_entry(owner) && definitions.allows_instruction(owner, start, end)
+            });
+            self.settled.extend(definitions.entries());
+            self.definitions = definitions.clone();
+        }
+        self
     }
 
     /// Navigation over these rows, the current inventory, which must be
@@ -297,7 +322,15 @@ impl ProgramRows {
 
     /// The owner of the run starting exactly at `address`.
     pub fn instruction_owner(&self, address: u64) -> Option<u64> {
-        self.runs.get(&address).map(|&(_, owner)| owner)
+        self.runs
+            .get(&address)
+            .map(|&(_, owner)| owner)
+            .or_else(|| {
+                self.definitions
+                    .unit_at(address)
+                    .filter(|s| s.start == address)
+                    .and_then(|_| self.definitions.owner(address))
+            })
     }
 }
 
@@ -471,7 +504,16 @@ impl Layout<'_> {
         if let Some(entry) = self.next_entry(address, end) {
             end = entry;
         }
-        if !span.executable
+        let definitions = &self.rows.definitions;
+        if let Some(unit) = definitions.instruction_bounds(address, &mut start, &mut end) {
+            return Row::Defined {
+                start: unit.start,
+                end: unit.end,
+                owner: definitions.owner(address),
+            };
+        }
+        let reserved = definitions.cleared_bounds(address, &mut start, &mut end);
+        if (!span.executable || reserved)
             && let Some((types, expanded)) = self.types
         {
             if let Some((base, ty, size)) = types.memory_preceding(address)
@@ -495,7 +537,7 @@ impl Layout<'_> {
         }
         if address >= span.file_end {
             Row::ZeroFill { start, end }
-        } else if self.is_entry(start) && !self.rows.settled.contains(&start) {
+        } else if !reserved && self.is_entry(start) && !self.rows.settled.contains(&start) {
             Row::Pending {
                 entry: start,
                 start,
@@ -659,11 +701,11 @@ impl Layout<'_> {
         self.rows.contains(address)
     }
 
-    /// Only non-executable mapped sections admit project data definitions.
+    /// Executable sections require a reservation against later code recovery.
     pub fn is_data(&self, address: u64) -> bool {
-        self.rows
-            .span_at(address)
-            .is_some_and(|span| !span.executable)
+        self.rows.span_at(address).is_some_and(|span| {
+            !span.executable || self.rows.definitions.cleared(address).is_some()
+        })
     }
 
     /// The expanded run holding the byte row at `address`: its undefined
@@ -1597,6 +1639,7 @@ mod tests {
     #[test]
     fn cache_needs_track_context_failures_and_budget_eviction() {
         let context = Arc::new(ProgramContext {
+            listing_state: String::new(),
             debug_state: String::new(),
             binary_sha256: "a".into(),
             engine_fingerprint: "e",

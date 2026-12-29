@@ -287,6 +287,7 @@ pub struct FunctionProgress {
 
 #[derive(Default)]
 pub struct Discovery {
+    definitions: crate::listing_edits::Definitions,
     entries: BTreeMap<u64, Entry>,
     pending: VecDeque<u64>,
     /// Seeds of the batch in flight; empty for a pattern-scan step.
@@ -303,7 +304,20 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn new(entry: Option<u64>, seeds: impl IntoIterator<Item = u64>, partial: bool) -> Self {
-        let mut state = Self::default();
+        Self::with_definitions(Default::default(), entry, seeds, partial)
+    }
+
+    pub(crate) fn with_definitions(
+        definitions: crate::listing_edits::Definitions,
+        entry: Option<u64>,
+        seeds: impl IntoIterator<Item = u64>,
+        partial: bool,
+    ) -> Self {
+        let entry = entry.filter(|&pc| definitions.allows_entry(pc));
+        let mut state = Self {
+            definitions,
+            ..Self::default()
+        };
         state.report.partial = partial;
         for address in entry.into_iter().chain(seeds) {
             state.admit(address);
@@ -317,6 +331,20 @@ impl Discovery {
         }
         if self.entries.len() == MAX_FUNCTIONS {
             self.capped = true;
+            return;
+        }
+        // Keep the incoming call and account for its target without ever
+        // asking the worker to rediscover code the analyst has suppressed.
+        if !self.definitions.allows_entry(address) {
+            self.entries.insert(
+                address,
+                Entry {
+                    status: Status::Failed,
+                    interruptions: 0,
+                },
+            );
+            self.report.failed_functions += 1;
+            self.report.partial = true;
             return;
         }
         self.entries.insert(
@@ -900,6 +928,10 @@ impl Discovery {
             batch.analysis.instruction_evidence(),
         )?;
         adoption.finish(u64::from(changed));
+        if changed {
+            self.definitions.validate_inventory(inventory.functions())?;
+        }
+        self.definitions.validate_evidence(&batch.analysis)?;
         self.commit_charged(info, batch, &inventory, inventory_validation_rows)?;
         Ok(ReplyCommit::Adopted(inventory, changed))
     }

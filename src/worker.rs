@@ -115,7 +115,10 @@ fn admit(role: Role, request: &Request, peer: &mut PeerState) -> Result<(), Stri
         }
         (
             Role::Peer,
-            Request::SyncFunctions { .. } | Request::SyncTypes { .. } | Request::Rename { .. },
+            Request::SyncFunctions { .. }
+            | Request::SyncListing { .. }
+            | Request::SyncTypes { .. }
+            | Request::Rename { .. },
         ) if peer.opened && !peer.signatures => Ok(()),
         (Role::Peer, Request::SyncSignatures { .. }) if peer.opened && !peer.signatures => {
             peer.signatures = true;
@@ -225,7 +228,9 @@ fn protocol<R: Read>(
         let request_id = request.id;
         let installs_types = matches!(
             request.request,
-            Request::SyncSignatures { .. } | Request::SyncTypes { .. }
+            Request::SyncSignatures { .. }
+                | Request::SyncTypes { .. }
+                | Request::SyncListing { .. }
         );
         let render_once = matches!(request.request, Request::RenderDebugOnce { .. });
         let _trace_context = crate::performance::context(request_id);

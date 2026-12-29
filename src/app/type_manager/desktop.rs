@@ -74,6 +74,7 @@ impl DesktopApp {
                 manager
                     .checks
                     .bind(self.info.as_ref().expect("checked open image"));
+                manager.checks.definitions = self.definitions.clone();
                 manager.warnings.clone_from(&self.type_warnings);
                 if let Some(editor) = assignment {
                     manager.start_assignment(editor);
@@ -103,8 +104,12 @@ impl DesktopApp {
     pub(in crate::app) fn memory_type_available(&self, address: u64) -> Result<(), String> {
         self.manager_abi()?;
         let sections = &self.info.as_ref().expect("checked open image").sections;
-        if !crate::semantic::mapped_data_span(sections, address, 1) {
-            return Err("Choose an address inside a non-executable data section".into());
+        if !crate::semantic::mapped_data_span(sections, address, 1)
+            && self.definitions.cleared(address).is_none()
+        {
+            return Err(
+                "Choose a data section or use Define data to reserve executable bytes first".into(),
+            );
         }
         Ok(())
     }
@@ -251,6 +256,7 @@ impl DesktopApp {
             let restart = self.types.assignment_digest() != manager.types.assignment_digest();
             let had_code = self.code.is_some();
             let selected_data = self.program_memory_address();
+            self.forget_typed_listing_undo();
             self.types = manager.types.clone();
             self.revision = self.revision.wrapping_add(1);
             self.results.types_changed();
