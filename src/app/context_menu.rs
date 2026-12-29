@@ -541,6 +541,8 @@ impl DesktopApp {
                 if let Some(TokenKind::Call { target }) = self.menu_token(source).map(|t| &t.kind) {
                     let target = *target;
                     self.navigate(target, true, context);
+                } else if let Some(hint) = self.menu_indirect(source) {
+                    self.navigate(hint.target, true, context);
                 }
             }
             MenuSource::FunctionRow(address) | MenuSource::TreeFunction(address) => {
@@ -684,6 +686,48 @@ impl DesktopApp {
         self.semantics().global_at(byte).copied()
     }
 
+    /// A display-only navigation hint for exactly one call in a mapped
+    /// expression. Nested calls, two unresolved destinations and unmapped
+    /// lookalikes must never pick a callee by spelling or address proximity.
+    fn menu_indirect(&self, source: MenuSource) -> Option<crate::model::IndirectTarget> {
+        let MenuSource::Code {
+            entry,
+            line,
+            byte: Some(byte),
+        } = source
+        else {
+            return None;
+        };
+        let code = self.code.as_ref()?;
+        let view = self.view()?;
+        let &(start, end) = code.lines().get(line)?;
+        if entry != view.address
+            || entry != code.address()
+            || !(start..end).contains(&byte)
+            || matches!(
+                self.menu_token(source).map(|t| &t.kind),
+                Some(TokenKind::Call { .. })
+            )
+        {
+            return None;
+        }
+        let addresses = self.semantic.addresses_at(byte);
+        if addresses.is_empty() {
+            return None;
+        }
+        let pcs: std::collections::BTreeSet<_> = addresses.iter().copied().collect();
+        let mut calls = view.calls.iter().filter(|call| pcs.contains(&call.address));
+        let call = calls.next()?;
+        let hint = call.inferred?;
+        let info = self.info.as_ref()?;
+        (calls.next().is_none()
+            && self.listing().contains(call.address)
+            && call.navigation_target() == Some(hint.target)
+            && function_at(&info.functions, hint.target).is_some()
+            && crate::call_analysis::code_address(info, hint.target))
+        .then_some(hint)
+    }
+
     fn memory_type_item(&self, address: u64) -> MenuItem {
         let reason = self.memory_type_available(address).err();
         MenuItem::new(MenuCommand::SetType, "Set memory type…")
@@ -756,6 +800,12 @@ impl DesktopApp {
             MenuSource::Code { entry, line, byte } => {
                 if self.menu_line(line).is_none() {
                     return groups;
+                }
+                if let Some(hint) = self.menu_indirect(source) {
+                    navigation.push(
+                        MenuItem::new(MenuCommand::GoTo, "Go to inferred target")
+                            .hover(hint.description()),
+                    );
                 }
                 let semantics = semantics_of(&self.code);
                 let mapped = || {
@@ -1573,6 +1623,51 @@ mod tests {
         assert_eq!(position(&desk.app), before);
         assert_eq!(desk.app.selected_global.unwrap().address, 0x2000);
         assert!(desk.app.types.store().memory_types().is_empty());
+    }
+
+    #[test]
+    fn inferred_call_menu_requires_one_mapped_call_and_a_current_graph() {
+        let mut app = menu_app();
+        let mut graph = view();
+        let hint = crate::model::IndirectTarget {
+            target: 0x1040,
+            pointer_slot: None,
+        };
+        graph.calls[0].target = None;
+        graph.calls[0].inferred = Some(hint);
+        fixture::show_view(&mut app, graph.clone());
+        let text = "(*action)(); (*action)();";
+        fixture::show_code(
+            &mut app,
+            text,
+            vec![CodeMapping {
+                start: 0,
+                end: 12,
+                addresses: vec![0x1001, 0x1000],
+            }],
+            SemanticInfo::default(),
+        );
+        let pane = Pane::Decompiler;
+        let mut desk = Desk::new(app);
+        let label = "Go to inferred target";
+        assert!(!shows(&desk.open(pane, text, 16), label));
+        let menu = desk.open(pane, text, 4);
+        assert!(shows(&menu, label));
+        let mut ambiguous = graph.clone();
+        ambiguous.calls.push(CallSite {
+            address: 0x1000,
+            target: None,
+            inferred: None,
+            no_return: None,
+        });
+        fixture::show_view(&mut desk.app, ambiguous);
+        desk.choose(pane, &menu, label);
+        assert_eq!(desk.app.history.len(), 1);
+        assert!(!shows(&desk.open(pane, text, 4), label));
+        fixture::show_view(&mut desk.app, graph);
+        let menu = desk.open(pane, text, 4);
+        desk.choose(pane, &menu, label);
+        assert_eq!(desk.app.history.last(), Some(&Place::Code(0x1040)));
     }
 
     #[test]

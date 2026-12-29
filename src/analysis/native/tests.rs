@@ -77,6 +77,78 @@ fn read_only_calls_need_a_full_immutable_aligned_nonimport_slot() {
 }
 
 #[test]
+fn fixed_table_lookups_require_both_links_and_a_constant_in_range_slot() {
+    let make = |op: &[u8], vector: u64, split: u64| {
+        // mov rax,[rip+0x19] ; call [rax+8] ; ret
+        let mut bytes = vec![0x48, 0x8b, 5, 0x19, 0, 0, 0];
+        bytes.extend_from_slice(op);
+        bytes.push(0xc3);
+        bytes.resize(0x10, 0x90);
+        bytes.extend([0xc3, 0xc3]);
+        bytes.resize(0x20, 0);
+        bytes.extend(vector.to_le_bytes());
+        bytes.extend(0x1010u64.to_le_bytes());
+        bytes.extend(0x1011u64.to_le_bytes());
+        let mut p = raw_x86(bytes);
+        p.info.format = "PE".into();
+        p.info.sections[0].size = 0x12;
+        p.info.sections[0].file_size = 0x12;
+        p.info.sections.push(SectionInfo {
+            name: ".callbacks".into(),
+            address: 0x1020,
+            size: 24,
+            file_size: 24,
+            executable: false,
+            file_offset: 0x20,
+        });
+        p.info.functions = vec![
+            FunctionInfo {
+                address: 0x1010,
+                name: "one".into(),
+            },
+            FunctionInfo {
+                address: 0x1011,
+                name: "two".into(),
+            },
+        ];
+        p.native = Image {
+            read_only: if split == 0 {
+                vec![(0x1020, 0x1038)]
+            } else {
+                vec![(0x1020, split), (split, 0x1038)]
+            },
+            pe_base: Some(0x1000),
+        };
+        p
+    };
+    let second = [0xff, 0x50, 8];
+    let mut p = make(&second, 0x1028, 0);
+    assert_eq!(
+        p.graph(0x1000).unwrap().calls[0].inferred,
+        Some(IndirectTarget {
+            target: 0x1011,
+            pointer_slot: Some(0x1030),
+        })
+    );
+    for mut rejected in [
+        make(&second, 0x1028, 0x1030), // crosses a read-only range boundary
+        make(&[0xff, 0x14, 0xc8], 0x1028, 0), // dynamic index
+        make(&[0x48, 0x83, 0xc0, 1, 0xff, 0xd0], 0x1010, 0), // shifted code
+    ] {
+        assert!(
+            rejected.graph(0x1000).unwrap().calls[0]
+                .navigation_target()
+                .is_none()
+        );
+    }
+    for imported in [0x1020, 0x1030] {
+        let mut p = make(&second, 0x1028, 0);
+        p.pe_imports.insert(imported, "external".into());
+        assert!(p.graph(0x1000).unwrap().calls[0].inferred.is_none());
+    }
+}
+
+#[test]
 fn mixed_member_loads_have_exact_sites_without_assigning_a_structure() {
     // movzx eax, byte [rdi]; add eax, dword [rdi+4]; ret
     let (text, semantics) = decompile(&[0x0f, 0xb6, 7, 3, 0x47, 4, 0xc3]);

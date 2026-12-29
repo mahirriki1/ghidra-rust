@@ -62,10 +62,14 @@ new type. Existing assignments and verified names take precedence. Refresh
 saved pseudocode before creating a draft.
 
 An inferred call can be followed from **Evidence**, Graph or either Listing
-scope. It does not add a direct cross-reference or a discovered function.
+scope. In pseudocode, right-click an expression mapped to just one such
+call and choose **Go to inferred target**. This action does not add a
+direct cross-reference or a discovered function.
 The bounded pass resets at basic-block boundaries, calls, unsupported
 instructions and internal branches. Partial register writes invalidate the
-overlapping value. Writable and imported slots do not supply targets. An
+overlapping value. A constant table index can be followed only if the
+loaded pointer and final slot both come from checked read-only storage.
+Writable and imported slots do not supply targets. An
 unresolved call remains available for inspection.
 
 ## Inspect native C++ tables

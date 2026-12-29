@@ -303,7 +303,22 @@ fn inspect(path: &Path, abi: TableAbi) {
                 .is_some_and(|hint| hint.target == leaf && hint.pointer_slot.is_some())),
         "missing read-only callback in {slot:x?}"
     );
-    for symbol in ["runtime_callback", "choose_callback", "dispatch_sample"] {
+    let second = sample.entry("remove_bias");
+    let expected = sample.symbols["callback_array"] + 8;
+    let vector = sample.graph("through_second_slot");
+    assert!(
+        vector.calls.iter().any(|call| call.target.is_none()
+            && call
+                .inferred
+                .is_some_and(|hint| hint.target == second && hint.pointer_slot == Some(expected))),
+        "missing second slot in {vector:x?}"
+    );
+    for symbol in [
+        "runtime_callback",
+        "choose_callback",
+        "through_dynamic_slot",
+        "dispatch_sample",
+    ] {
         let view = sample.graph(symbol);
         assert!(
             view.calls.iter().all(|c| c.inferred.is_none()),

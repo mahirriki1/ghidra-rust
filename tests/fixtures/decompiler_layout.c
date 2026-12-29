@@ -56,8 +56,23 @@ __attribute__((section(".data.rel.ro")))
 #endif
 Transform const volatile fixed_callback = apply_bias;
 
+#ifdef _MSC_VER
+__declspec(allocate(".constcb"))
+#else
+__attribute__((section(".data.rel.ro")))
+#endif
+Transform const * const volatile fixed_vector = callback_array;
+
 PUBLIC unsigned int through_constant_slot(unsigned int i) {
     return fixed_callback(i) + 3u;
+}
+
+PUBLIC unsigned int through_second_slot(unsigned int i) {
+    return fixed_vector[1](i) + 7u;
+}
+
+PUBLIC unsigned int through_dynamic_slot(unsigned int i, unsigned int selector) {
+    return fixed_vector[selector & 1u](i) + 11u;
 }
 
 PUBLIC unsigned int runtime_callback(unsigned int i) {

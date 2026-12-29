@@ -97,24 +97,45 @@ impl Values {
             OpCode::IntZext if first.size < size => self.read(first, program),
             OpCode::IntAdd | OpCode::IntSub if first.size == size => {
                 let second = op.inputs.get(1)?;
-                if second.size != size || second.space != "const" {
+                if second.size != size {
                     return None;
                 }
-                let base = self.read(first, program)?;
-                if base.pointer_slot.is_some() {
+                let (base, amount) = if second.space == "const" {
+                    (self.read(first, program)?, second)
+                } else if op.opcode == OpCode::IntAdd && first.space == "const" {
+                    (self.read(second, program)?, first)
+                } else {
                     return None;
-                }
+                };
                 let shift = 64 - size * 8;
-                let offset = ((second.offset << shift) as i64) >> shift;
+                let offset = ((amount.offset << shift) as i64) >> shift;
                 let delta = if op.opcode == OpCode::IntAdd {
                     offset
                 } else {
                     offset.checked_neg()?
                 };
                 let target = base.target.checked_add_signed(delta)?;
+                if base.pointer_slot.is_some() {
+                    // Allow a constant slot on a loaded table pointer only
+                    // within *one* read-only data range. The intermediate
+                    // address cannot be a code target. A later LOAD has to
+                    // read and validate the final slot independently.
+                    let width = program.target.pointer_bytes as u64;
+                    let offset = u64::try_from(delta).ok()?;
+                    if u64::from(size) != width
+                        || !base.target.is_multiple_of(width)
+                        || !offset.is_multiple_of(width)
+                        || offset / width >= crate::class_tables::MAX_PER_TABLE as u64
+                        || !program
+                            .native
+                            .read_only(base.target, offset.checked_add(width)?)
+                    {
+                        return None;
+                    }
+                }
                 (target <= mask(size)).then_some(IndirectTarget {
                     target,
-                    pointer_slot: None,
+                    pointer_slot: base.pointer_slot,
                 })
             }
             OpCode::Load
