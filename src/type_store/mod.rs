@@ -93,7 +93,7 @@ impl CategoryId {
     pub const ROOT: CategoryId = CategoryId(0);
 }
 
-/// A type in a read-only archive (DWARF now, PDB later).
+/// A type in a read-only archive. Reviewed debug imports use local IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ArchiveRef {
     pub slot: u16,

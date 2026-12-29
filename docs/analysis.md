@@ -468,8 +468,10 @@ For Mach-O the worker checks the adjacent
 `<binary>.dSYM/Contents/Resources/DWARF/<name>` file. Use **Analysis → Load
 debug info…** to choose another dSYM bundle or companion file. A companion
 must match the binary's nonzero LC_UUID, architecture and baseline CPU
-subtype (arm64 or x86-64) and be at most 128 MiB. A universal companion
-requires exactly one matching slice.
+subtype (arm64 or x86-64) and be at most 128 MiB. Both inputs must have
+one UUID command. The worker checks at most 16,384 load commands and
+4 MiB of command data per image. A universal companion may have up to
+64 aligned, non-overlapping slices with exactly one match.
 
 - The desktop resolves candidates off the GUI thread and rejects links,
   directories, and special files. On Linux the worker gets a read-only bind

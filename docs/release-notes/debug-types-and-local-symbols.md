@@ -14,7 +14,8 @@
   Reselect the PDB after reopening a project. Copied definitions and source
   history remain available without it.
 - Use Darwin LP64 type layouts and System V signature storage on x86-64
-  Mach-O. The dSYM reader verifies the UUID and baseline CPU subtype.
+  Mach-O. The dSYM reader verifies the UUID and baseline CPU subtype,
+  rejecting duplicate UUID commands and overlapping universal slices.
 - Inspect debug sources and page through type previews with headless API
   v1. Enable API v2 with `--allow-debug-type-imports` to apply a completed
   review using a single-use token.
