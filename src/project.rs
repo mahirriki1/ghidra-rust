@@ -581,13 +581,13 @@ impl ProjectData {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = tempfile::NamedTempFile::new()
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
-        let bounded = file.take(MAX_PROJECT + 1);
+        let limited_file = file.take(MAX_PROJECT + 1);
         // Batch Windows reads and writes for large embedded projects. Keep
         // the length cap inside the reader and Linux's file-copy fast path.
         #[cfg(windows)]
-        let mut reader = std::io::BufReader::with_capacity(128 * 1024, bounded);
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
         #[cfg(not(windows))]
-        let mut reader = bounded;
+        let mut reader = limited_file;
         let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
         drop(reader);
