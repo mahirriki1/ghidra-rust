@@ -193,7 +193,8 @@ mod tests {
         };
         show_code(&mut app, text, vec![], info);
         app.select_decompiled_byte(0);
-        let output = ctx.run_ui(Default::default(), |ui| app.side_panel(ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| app.side_panel(ui));
+        output.textures_delta.clear();
         let point = output
             .shapes
             .iter()
@@ -211,7 +212,7 @@ mod tests {
             })
             .unwrap();
         for time in [1.0, 1.15] {
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(time),
                     events: crate::app::tests::pointer_events(point),
@@ -219,6 +220,7 @@ mod tests {
                 },
                 |ui| app.side_panel(ui),
             );
+            output.textures_delta.clear();
         }
         assert_eq!(app.selected, Some(0x1040));
         assert!(app.variable_uses.ranges.is_empty());

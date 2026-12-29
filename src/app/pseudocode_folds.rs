@@ -119,7 +119,11 @@ impl Folds {
         let closed = self.closed.contains(&(code.display_key(), line));
         let gutter = rect.with_max_x(rect.left() + GUTTER);
         let response = ui
-            .interact(gutter, ui.scope_id().with(("fold", line)), egui::Sense::click())
+            .interact(
+                gutter,
+                ui.scope_id().with(("fold", line)),
+                egui::Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if closed {
                 "Expand block"
@@ -194,13 +198,15 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let draw = |app: &mut DesktopApp, events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     events,
                     ..Default::default()
                 },
                 |ui| app.side_panel(ui),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         draw(&mut app, vec![]);
         let frame = draw(&mut app, vec![]);
