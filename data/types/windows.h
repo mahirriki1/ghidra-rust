@@ -220,8 +220,93 @@ typedef struct {
     BOOLEAN DeletePending, Directory;
 } FILE_STANDARD_INFO;
 
-/* Machine-specific register layouts stay opaque. */
-typedef struct CONTEXT CONTEXT;
+/* Register snapshots. Use one storage view for overlapping registers.
+ * A 32-bit context has the same storage as a WOW64 snapshot on a wide target. */
+#if defined(_M_IX86)
+#define MODEL_X86_FP FLOATING_SAVE_AREA
+#define MODEL_X86_CONTEXT CONTEXT
+#else
+#define MODEL_X86_FP WOW64_FLOATING_SAVE_AREA
+#define MODEL_X86_CONTEXT WOW64_CONTEXT
+#endif
+typedef struct {
+    DWORD ControlWord, StatusWord, TagWord;
+    DWORD ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    BYTE RegisterArea[80];
+    DWORD Cr0NpxState;
+} MODEL_X86_FP;
+typedef struct {
+    DWORD ContextFlags;
+    DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    MODEL_X86_FP FloatSave;
+    DWORD SegGs, SegFs, SegEs, SegDs;
+    DWORD Edi, Esi, Ebx, Edx, Ecx, Eax;
+    DWORD Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    BYTE ExtendedRegisters[512];
+} MODEL_X86_CONTEXT;
+#undef MODEL_X86_FP
+#undef MODEL_X86_CONTEXT
+
+#if defined(_M_X64)
+typedef struct __declspec(align(16)) M128A {
+    DWORD64 Low;
+    LONG64 High;
+} M128A;
+typedef struct __declspec(align(16)) XSAVE_FORMAT {
+    WORD ControlWord, StatusWord;
+    BYTE TagWord, Reserved1;
+    WORD ErrorOpcode;
+    DWORD ErrorOffset;
+    WORD ErrorSelector, Reserved2;
+    DWORD DataOffset;
+    WORD DataSelector, Reserved3;
+    DWORD MxCsr, MxCsr_Mask;
+    M128A FloatRegisters[8], XmmRegisters[16];
+    BYTE Reserved4[96];
+} XSAVE_FORMAT;
+typedef XSAVE_FORMAT XMM_SAVE_AREA32;
+typedef struct __declspec(align(16)) CONTEXT {
+    DWORD64 P1Home, P2Home, P3Home, P4Home, P5Home, P6Home;
+    DWORD ContextFlags, MxCsr;
+    WORD SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    DWORD EFlags;
+    DWORD64 Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    DWORD64 Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;
+    DWORD64 R8, R9, R10, R11, R12, R13, R14, R15, Rip;
+    XMM_SAVE_AREA32 FltSave;
+    M128A VectorRegister[26];
+    DWORD64 VectorControl, DebugControl;
+    DWORD64 LastBranchToRip, LastBranchFromRip;
+    DWORD64 LastExceptionToRip, LastExceptionFromRip;
+} CONTEXT;
+#elif defined(_M_ARM64)
+typedef union {
+    struct { DWORD64 Low; LONG64 High; };
+    double D[2];
+    float S[4];
+    WORD H[8];
+    BYTE B[16];
+} ARM64_NT_NEON128;
+typedef struct __declspec(align(16)) CONTEXT {
+    DWORD ContextFlags, Cpsr;
+    DWORD64 X[31], Sp, Pc;
+    ARM64_NT_NEON128 V[32];
+    DWORD Fpcr, Fpsr;
+    DWORD Bcr[8];
+    DWORD64 Bvr[8];
+    DWORD Wcr[2];
+    DWORD64 Wvr[2];
+} CONTEXT;
+typedef CONTEXT ARM64_NT_CONTEXT;
+#elif defined(_M_IX86)
+typedef FLOATING_SAVE_AREA WOW64_FLOATING_SAVE_AREA;
+typedef CONTEXT WOW64_CONTEXT;
+#else
+#error Unsupported Windows register layout
+#endif
+typedef CONTEXT *PCONTEXT;
+typedef WOW64_CONTEXT *PWOW64_CONTEXT;
+
 typedef struct EXCEPTION_RECORD EXCEPTION_RECORD;
 struct EXCEPTION_RECORD {
     DWORD ExceptionCode, ExceptionFlags;

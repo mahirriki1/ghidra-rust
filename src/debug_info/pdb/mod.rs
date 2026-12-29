@@ -231,15 +231,12 @@ impl<'a> Reader<'a> {
         self.number()?.try_into().ok()
     }
     fn padding(&mut self) -> Option<()> {
-        if let Some(&n) = self.0.first().filter(|&&b| b >= 0xf0) {
-            let count = n - 0xf0;
-            if !(1..=3).contains(&count) {
+        // The enclosing TPI record ends on a four-byte boundary. Every
+        // field-list member must reach the next boundary with LF_PADn.
+        let count = (self.0.len() % 4) as u8;
+        for i in (1..=count).rev() {
+            if self.u8()? != 0xf0 + i {
                 return None;
-            }
-            for i in (1..=count).rev() {
-                if self.u8()? != 0xf0 + i {
-                    return None;
-                }
             }
         }
         Some(())

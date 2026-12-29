@@ -538,7 +538,7 @@ that can be reused opens directly, as does a reopened project view.
 Saving while optional work runs saves the inferred view shown at that moment.
 
 Projects bind pseudocode to the active debug rules and source. Embedded
-DWARF uses `debug-dwarf-v8`. The `debug-pdb-v2` key also covers the PDB GUID,
+DWARF uses `debug-dwarf-v8`. The `debug-pdb-v3` key also covers the PDB GUID,
 age and file SHA-256. A changed debug state invalidates saved pseudocode.
 Graphs, discovery, annotations and imported definitions stay available.
 
@@ -568,6 +568,8 @@ These checks establish correspondence. They cannot authenticate a publisher.
 The reader handles a subset of modern TPI type records and module procedure
 symbols. Parameter names require matching type records and unambiguous
 parameter evidence, including fixed x64 stack homes where available.
+Aggregate names and enum bases must come from complete type headers.
+Managed pointers and C++ member pointers supply no ordinary pointer type.
 Parameters inside inlined calls and nested blocks are excluded. The reader
 checks scope ends and limits nesting to 64 scopes. Procedure IDs and public
 symbols can supply names alone. Missing symbol data can leave usable

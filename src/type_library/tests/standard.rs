@@ -20,6 +20,7 @@ fn windows_models_match_native_bindings() {
                     IMAGE_DEBUG_DIRECTORY, IMAGE_FILE_HEADER, IMAGE_NT_HEADERS32,
                     IMAGE_NT_HEADERS64, IMAGE_OPTIONAL_HEADER32, IMAGE_OPTIONAL_HEADER64,
                     IMAGE_SECTION_HEADER, LOAD_DLL_DEBUG_INFO, OUTPUT_DEBUG_STRING_INFO,
+                    WOW64_CONTEXT, WOW64_FLOATING_SAVE_AREA,
                 },
                 ToolHelp::{MODULEENTRY32W, PROCESSENTRY32W, THREADENTRY32},
             },
@@ -102,6 +103,8 @@ fn windows_models_match_native_bindings() {
         ExceptionInformation
     );
     check!(EXCEPTION_POINTERS, ContextRecord);
+    check!(WOW64_CONTEXT, FloatSave, Eip, Esp, ExtendedRegisters);
+    check!(WOW64_FLOATING_SAVE_AREA, RegisterArea, Cr0NpxState);
     check!(
         CREATE_PROCESS_DEBUG_INFO,
         lpBaseOfImage,
@@ -146,6 +149,100 @@ fn windows_models_match_native_bindings() {
         Resources,
         ManagedNativeHeader
     );
+}
+
+// Field offsets and explicit SIMD alignment from the compile-only SDK
+// assertions in tests/fixtures/windows_context.cpp. Generated Rust bindings
+// alone do not preserve the C declaration's explicit 16-byte alignment.
+#[test]
+fn windows_register_snapshots_use_the_images_architecture() {
+    for abi in [Abi::X86Windows, Abi::X64Windows, Abi::Aarch64Windows] {
+        let catalog = Standard::Windows.catalog(abi).unwrap();
+        let mut options = catalog.all(ROOT);
+        options.selected = ["EXCEPTION_POINTERS", "PWOW64_CONTEXT"]
+            .map(|name| id(catalog.store(), name))
+            .into();
+        let project = ProjectTypes::default();
+        let preview = catalog.preview(&project, abi, &options).unwrap();
+        let store = preview.result().store();
+        let mut layouts = store.layouts(abi);
+        let mut check = |name: &str, size, align, offsets: &[(&str, u32)]| {
+            let item = record(store, name);
+            let Kind::Struct(c) = &item.kind else {
+                panic!("{abi:?} expected a structure for {name}")
+            };
+            let result = layouts.record(TypeRef::User(item.id)).unwrap();
+            assert_eq!(result.layout, Layout { size, align }, "{abi:?} {name}");
+            for &(member, expected) in offsets {
+                let index = c.fields.iter().position(|f| f.name == member).unwrap();
+                assert_eq!(
+                    result.members[index].unwrap().offset,
+                    expected,
+                    "{abi:?} {name}.{member}"
+                );
+            }
+        };
+        let x86 = [
+            ("FloatSave", 28),
+            ("Eax", 176),
+            ("Eip", 184),
+            ("Esp", 196),
+            ("ExtendedRegisters", 204),
+        ];
+        if abi == Abi::X86Windows {
+            check("CONTEXT", 716, 4, &x86);
+            check("FLOATING_SAVE_AREA", 112, 4, &[("RegisterArea", 28)]);
+        } else {
+            check("WOW64_CONTEXT", 716, 4, &x86);
+        }
+        match abi {
+            Abi::X64Windows => {
+                check(
+                    "CONTEXT",
+                    1232,
+                    16,
+                    &[
+                        ("ContextFlags", 48),
+                        ("Rsp", 152),
+                        ("Rip", 248),
+                        ("FltSave", 256),
+                        ("VectorRegister", 768),
+                        ("LastExceptionFromRip", 1224),
+                    ],
+                );
+                check("XSAVE_FORMAT", 512, 16, &[("XmmRegisters", 160)]);
+                check("M128A", 16, 16, &[("High", 8)]);
+            }
+            Abi::Aarch64Windows => {
+                check(
+                    "CONTEXT",
+                    912,
+                    16,
+                    &[
+                        ("X", 8),
+                        ("Sp", 256),
+                        ("Pc", 264),
+                        ("V", 272),
+                        ("Fpcr", 784),
+                        ("Bvr", 824),
+                        ("Wvr", 896),
+                    ],
+                );
+                assert_eq!(
+                    layout(store, "ARM64_NT_NEON128", abi),
+                    Layout { size: 16, align: 8 }
+                );
+            }
+            _ => {}
+        }
+        assert_eq!(
+            layout(store, "WOW64_CONTEXT", abi),
+            Layout {
+                size: 716,
+                align: 4
+            }
+        );
+    }
 }
 
 #[test]
@@ -370,7 +467,6 @@ fn collections_roundtrip_for_supported_abis_and_report_platform_mismatches() {
                         memory.fields.iter().any(|m| m.name == "PartitionId"),
                         ptr == 8
                     );
-                    assert!(matches!(record(store, "CONTEXT").kind, Kind::Opaque(_)));
                     assert_eq!(
                         wnd_proc.convention,
                         if ptr == 4 {

@@ -1,6 +1,9 @@
 //! Modern CodeView TPI records. Follow only indices in this file. Field
 //! lists have no per-member lengths, so an unknown leaf invalidates that
 //! composite instead of guessing the next member's position.
+#[cfg(test)]
+mod tests;
+
 use super::{Reader, symbols::Procedure, u32_at};
 use crate::{
     debug_info::{
@@ -55,6 +58,77 @@ struct Function<'a> {
     calling_convention: g::DwCc,
     count: usize,
     args: Reader<'a>,
+}
+
+/// The same UDT header supplies import names and prototype pointees. Keep
+/// lazy prototype lookup from accepting a prefix of a malformed declaration.
+struct Declaration<'a> {
+    tag: Tag,
+    count: usize,
+    properties: u16,
+    field_list: Id,
+    virtuals: bool,
+    size: Option<u32>,
+    enumeration: Option<Id>,
+    name: &'a str,
+    unique: Option<&'a str>,
+}
+
+impl<'a> Declaration<'a> {
+    fn read(kind: u16, mut data: Reader<'a>) -> Option<Self> {
+        let count = usize::from(data.u16()?);
+        let properties = data.u16()?;
+        let (tag, enumeration) = match kind {
+            LF_CLASS => (Tag::Class, None),
+            LF_STRUCTURE => (Tag::Struct, None),
+            LF_UNION => (Tag::Union, None),
+            LF_ENUM => (Tag::Enum, Some(data.u32()?)),
+            _ => return None,
+        };
+        let field_list = data.u32()?;
+        let mut virtuals = false;
+        if matches!(tag, Tag::Class | Tag::Struct) {
+            data.u32()?;
+            virtuals = data.u32()? != 0;
+        }
+        let size = if enumeration.is_none() {
+            Some(data.size()?)
+        } else {
+            None
+        };
+        let name = data.name()?;
+        let unique = if properties & 0x200 != 0 {
+            let key = data.name()?;
+            if key.trim().is_empty() {
+                return None;
+            }
+            Some(key)
+        } else {
+            None
+        };
+        data.padding()?;
+        if !data.0.is_empty() || (properties & 0x80 != 0 && (count != 0 || field_list != 0)) {
+            return None;
+        }
+        Some(Self {
+            tag,
+            count,
+            properties,
+            field_list,
+            virtuals,
+            size,
+            enumeration,
+            name,
+            unique,
+        })
+    }
+
+    fn enum_base(&self, abi: Abi) -> Option<B> {
+        let Node::Scalar(b) = primitive(self.enumeration?, abi)? else {
+            return None;
+        };
+        b.is_integer().then_some(b)
+    }
 }
 
 impl Types {
@@ -193,23 +267,18 @@ impl Types {
         let node = if key < FIRST {
             primitive(key, self.abi)?
         } else {
-            let (kind, mut data) = self.record(key)?;
+            let (kind, data) = self.record(key)?;
             match kind {
                 LF_CLASS | LF_STRUCTURE | LF_UNION => {
-                    data.take(if kind == LF_UNION { 8 } else { 16 })?;
-                    data.size()?;
-                    let name = data.name()?.to_owned();
+                    let name = Declaration::read(kind, data)?.name;
                     return Some(Ty::Opaque(
-                        crate::semantic::validate_name(&name)
+                        crate::semantic::validate_name(name)
                             .is_ok()
-                            .then_some(name),
+                            .then(|| name.to_owned()),
                     ));
                 }
-                LF_ENUM => {
-                    data.take(4)?;
-                    Node::Alias(data.u32()?)
-                }
-                LF_PROCEDURE => return Some(Ty::Code),
+                LF_ENUM => Node::Scalar(Declaration::read(kind, data)?.enum_base(self.abi)?),
+                LF_PROCEDURE => return self.function(key).map(|_| Ty::Code),
                 _ => self.node(kind, data)?,
             }
         };
@@ -258,6 +327,10 @@ impl Types {
                 if !matches!((size, attributes & 0x1f), (4, 10) | (8, 12))
                     || attributes >> 5 & 7 != 0
                     || attributes >> 13 & 63 != size
+                    // Unaligned, managed and reference modes have no
+                    // equivalent in the ordinary project pointer model.
+                    || attributes & (1 << 11) != 0
+                    || attributes >> 19 != 0
                 {
                     return None;
                 }
@@ -350,61 +423,34 @@ impl Types {
     fn aggregate(
         &self,
         kind: u16,
-        mut data: Reader<'_>,
+        data: Reader<'_>,
         graph: &mut Graph,
         scopes: &mut BTreeMap<String, Id>,
     ) -> Option<Record> {
-        let count = usize::from(data.u16()?);
-        let props = data.u16()?;
-        let (tag, base) = match kind {
-            LF_CLASS => (Tag::Class, None),
-            LF_STRUCTURE => (Tag::Struct, None),
-            LF_UNION => (Tag::Union, None),
-            LF_ENUM => (Tag::Enum, Some(data.u32()?)),
-            _ => return None,
-        };
-        let field_list = data.u32()?;
-        let mut virtuals = false;
-        if matches!(tag, Tag::Class | Tag::Struct) {
-            data.u32()?;
-            virtuals = data.u32()? != 0;
-        }
-        let size = if base.is_none() {
-            Some(data.size()?)
-        } else {
-            None
-        };
-        let name = data.name()?.to_owned();
-        let scope = if props & 0x200 != 0 {
-            let unique = data.name()?;
+        let header = Declaration::read(kind, data)?;
+        let scope = if let Some(unique) = header.unique {
             let next = (scopes.len() + 1) as Id;
             *scopes.entry(unique.to_owned()).or_insert(next)
         } else {
             0
         };
-        data.padding()?;
-        if !data.0.is_empty() {
-            return None;
-        }
-        let mut record = Record::new(name, scope, tag);
-        record.declaration = props & 0x80 != 0;
-        record.size = size;
+        let mut record = Record::new(header.name.to_owned(), scope, header.tag);
+        record.declaration = header.properties & 0x80 != 0;
+        record.size = header.size;
         if record.declaration {
             return Some(record);
         }
-        if let Some(base) = base {
-            let Node::Scalar(b) = primitive(base, self.abi)? else {
-                return None;
-            };
-            if !b.is_integer() {
-                return None;
-            }
+        if header.enumeration.is_some() {
+            let b = header.enum_base(self.abi)?;
             record.size = b.size(self.abi.organization());
             record.enumeration = Some((signed(b), vec![]));
         }
-        if virtuals || props & 0x800 != 0 {
+        if header.virtuals || header.properties & 0x800 != 0 {
             record.problem = Some("virtual or intrinsic layout");
-        } else if self.fields(field_list, count, &mut record, graph).is_none() {
+        } else if self
+            .fields(header.field_list, header.count, &mut record, graph)
+            .is_none()
+        {
             record.problem = Some("missing, malformed or unsupported field list");
         }
         Some(record)

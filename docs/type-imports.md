@@ -204,13 +204,20 @@ hover. The Windows collection is version `1.1.0`. The others are `1.0.0`.
 | Linux (glibc) | Linux ELF | Buffers, time and sockets. i386 uses default 32-bit time and file offsets. |
 | ELF | Linux ELF | 32- and 64-bit file, program and section headers, symbols and relocations |
 | Mach-O | Supported Darwin layouts | Mach headers, segments, sections and symbols |
-| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers, directories and callbacks |
+| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, register contexts, debug events, PE32 and PE32+ headers, directories and callbacks |
 
 The PE collection includes import thunks, bound and delayed imports,
 resources, TLS and the CLR header. Unqualified names such as
 `IMAGE_THUNK_DATA` and `IMAGE_TLS_DIRECTORY` follow the program's bitness.
 Encoded addresses and RVAs remain integers. The models do not follow
 offsets or variable-length tails, and bit flags may share a raw word.
+
+To inspect a Windows exception, select `EXCEPTION_POINTERS`. Its dependencies
+include the program architecture's `CONTEXT`. For the x86 state of a WOW64
+thread, select `WOW64_CONTEXT` instead. The models show one view of
+overlapping registers. On x64 use `FltSave.XmmRegisters`. On ARM64 use
+`X[29]` and `X[30]` for the frame and link registers. Extended processor
+state outside the fixed context is not modeled.
 
 These are selected analysis models. Opaque handles share pointer storage.
 They omit SDK macros, implementations and proprietary headers. Verify any
