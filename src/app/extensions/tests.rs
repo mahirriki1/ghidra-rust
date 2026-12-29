@@ -7,6 +7,23 @@ fn example() -> Manifest {
     serde_json::from_str(EXAMPLE).unwrap()
 }
 
+#[test]
+fn review_escapes_direction_controls_without_changing_the_query() {
+    let text = "from\u{202e}to\u{2028}é\\u202e";
+    let search = Search::Text {
+        query: text.into(),
+        match_case: true,
+        source: Source::Labels,
+    };
+    let preview = search.review();
+    assert!(!preview.chars().any(theme::label_control));
+    assert!(preview.contains("from\\u202eto\\u2028é\\\\u202e"));
+    let Search::Text { query, .. } = serde_json::from_str(&preview).unwrap() else {
+        panic!("expected a text query");
+    };
+    assert_eq!(query, text);
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl DesktopApp {
     /// Only the native test's own example can pass this confirmation.

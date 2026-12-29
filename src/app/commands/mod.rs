@@ -15,7 +15,7 @@ macro_rules! actions {
         #[serde(rename_all = "snake_case")]
         pub(super) enum Action { $($id),+ }
         impl Action {
-            const ALL: &'static [Self] = &[$(Self::$id),+];
+            pub(super) const ALL: &'static [Self] = &[$(Self::$id),+];
             fn label(self) -> &'static str {
                 match self { $(Self::$id => $label),+ }
             }

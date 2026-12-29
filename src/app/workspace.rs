@@ -75,7 +75,14 @@ impl DesktopApp {
             .or_else(|| self.info.as_ref().map(|i| Path::new(&i.path)))
             .or(self.binary_path.as_deref())
             .and_then(Path::file_name)
-            .map(|p| crop(&p.to_string_lossy(), 48))
+            .map(|p| {
+                let name = crop(&p.to_string_lossy(), 48);
+                if name.chars().any(theme::label_control) {
+                    crop(&theme::display_label(&name), 48)
+                } else {
+                    name
+                }
+            })
             .unwrap_or_else(|| "Opening…".to_owned())
     }
 

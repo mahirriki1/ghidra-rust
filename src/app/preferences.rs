@@ -13,11 +13,13 @@ mod native;
 
 const MAX_BYTES: u64 = 64 * 1024;
 const VERSION: u16 = 1;
+const MAX_SHORTCUTS: usize = commands::Action::ALL.len();
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     version: u16,
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_SHORTCUTS>")]
     shortcuts: Vec<Override>,
     #[serde(default)]
     layouts: docks::Layouts,
@@ -315,6 +317,16 @@ mod tests {
         assert!(first.save(&Default::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"separate edit");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn collection_limits_are_enforced_while_reading_settings() {
+        let shortcut = serde_json::json!({"action":"save","key":"unbound"});
+        let oversized = serde_json::json!({
+            "version": VERSION,
+            "shortcuts": vec![shortcut; MAX_SHORTCUTS + 1],
+        });
+        assert!(serde_json::from_value::<Settings>(oversized).is_err());
     }
 
     #[test]

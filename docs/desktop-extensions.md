@@ -7,7 +7,8 @@ mutation or startup hook. You can author a manifest with a text editor.
 
 1. Choose **Search → Search extensions… → Load extension…** and select
    [fixture-inspection.grext](../examples/extensions/fixture-inspection.grext).
-2. Review the package ID and the exact parameters of every command. Select
+2. Review the package ID and the exact parameters of every command.
+   Directional controls in search text appear as JSON escapes. Select
    **Install and enable**. Importing the same ID again offers **Replace and
    enable**. Cancel preserves the previous version.
 3. Open a binary built from [sample.c](../tests/fixtures/sample.c), press

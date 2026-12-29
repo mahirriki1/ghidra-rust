@@ -41,6 +41,16 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn tab_and_unsaved_prompt_labels_cannot_reorder_the_file_suffix() {
+    let app = program("build\u{202e}txt.exe", "keep");
+    assert_eq!(app.program_label(), "build\\u{202e}txt.exe");
+    assert_eq!(
+        app.binary_path.unwrap(),
+        PathBuf::from("build\u{202e}txt.exe")
+    );
+}
+
+#[test]
 fn keyboard_switch_preserves_annotations_history_undo_and_widget_memory_at_identical_addresses() {
     let ctx = egui::Context::default();
     theme::install(&ctx);

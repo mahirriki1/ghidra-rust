@@ -70,6 +70,25 @@ enum Validated {
 }
 
 impl Search {
+    /// JSON already quotes newlines and backslashes. Also make directional
+    /// controls visible, using JSON escapes so the review still round-trips.
+    fn review(&self) -> String {
+        use std::fmt::Write as _;
+        let json = serde_json::to_string(self).expect("search contains only JSON primitives");
+        if !json.chars().any(theme::label_control) {
+            return json;
+        }
+        let mut preview = String::with_capacity(json.len());
+        for ch in json.chars() {
+            if theme::label_control(ch) {
+                let _ = write!(preview, "\\u{:04x}", u32::from(ch));
+            } else {
+                preview.push(ch);
+            }
+        }
+        preview
+    }
+
     fn prepare(&self) -> Result<Validated, String> {
         let (spec, mode) = match self {
             Self::Hex { pattern } => (MemorySearchSpec::hex(pattern)?, MemoryMode::Hex),
@@ -324,7 +343,7 @@ impl DesktopApp {
                 ScrollArea::vertical().max_height(context.content_rect().height() * 0.45).show(ui, |ui| {
                     for command in &manifest.commands {
                         ui.label(&command.title);
-                        ui.monospace(serde_json::to_string(&command.search).unwrap_or_default());
+                        ui.add(egui::Label::new(egui::RichText::new(command.search.review()).monospace()).wrap());
                     }
                 });
                 ui.horizontal(|ui| {

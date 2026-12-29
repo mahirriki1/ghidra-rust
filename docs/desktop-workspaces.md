@@ -36,7 +36,8 @@ right, below the central tabs, or stay hidden.
   live layout. Reopen this dialog and apply it to remember the new sizes.
 - Enter a name and use **Add preset** or **Update preset** to keep a named
   layout. Select a preset to load it into the draft. Up to 12 presets of
-  1–40 characters are available. Changes, including removal, take effect
+  1–40 characters are available. Names cannot include control characters,
+  line separators or text direction overrides. Changes, including removal, take effect
   on **Apply and save**.
 - **View → Restore classic layout** resets active placement and preserves
   the named presets. Panel minimums can constrain sizes on small windows.
@@ -50,7 +51,8 @@ Open a binary (`Ctrl+O`), open a project (`Ctrl+Shift+O`), or drop a file.
 When another program is open, its tab stays available. You can have up to
 four programs open at once. Switch via the program row or
 `Ctrl+PageUp` / `Ctrl+PageDown`. Numbers disambiguate equal filenames.
-A star marks a tab with unsaved changes.
+A star marks a tab with unsaved changes. Tabs and save prompts show escaped
+control characters in file names.
 
 Program selection, filters, navigation history, annotations, undo, analysis
 results, search state and decompiler pins belong to their tab. A failed or
@@ -97,7 +99,8 @@ deleted files can no longer be protected.
    bytes of a range. Insertions can make many later offsets differ.
 4. **Function names** pairs exact, case-sensitive names in the two loaded
    inventories. Filter by prefix. A duplicate on either side excludes that
-   name. Common generated names, `entry` and `_start` are omitted. Each entry
+   name. Common generated names, `entry`, `_start`, and names with control
+   characters or directional overrides are omitted. Each entry
    preview stops at 16 bytes, a section boundary or the next known function,
    whichever comes first. The comparison uses the shorter shared prefix.
    “Moved” means the two entry addresses differ. Identical prefixes provide

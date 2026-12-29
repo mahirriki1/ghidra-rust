@@ -108,7 +108,7 @@ const INVALID: &str = "Name comparison omitted. A function entry cannot be verif
 
 fn eligible(name: &str) -> bool {
     !name.is_empty()
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(theme::label_control)
         && !matches!(name, "entry" | "_start")
         && !["FUN_", "sub_", "LAB_", "thunk_FUN_"].iter().any(|prefix| {
             name.strip_prefix(prefix)

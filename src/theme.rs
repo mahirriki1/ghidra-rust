@@ -48,6 +48,33 @@ const MNEMONIC: Color32 = SYNTAX_KEYWORD;
 const HOVER: Color32 = Color32::from_rgb(44, 46, 51);
 const INPUT: Color32 = Color32::from_rgb(18, 19, 21);
 
+/// Controls that can move, hide or reorder the text in a single-line label.
+pub(crate) fn label_control(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Display only. Keep original paths and keys for all identity checks.
+pub(crate) fn display_label(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut label = String::with_capacity(text.len());
+    for character in text.chars() {
+        if label_control(character) {
+            let _ = write!(label, "\\u{{{:x}}}", u32::from(character));
+        } else {
+            label.push(character);
+        }
+    }
+    label
+}
+
 pub fn install(context: &egui::Context) {
     context.set_theme(egui::Theme::Dark);
     // The proportional font lacks arrows such as → and ↶; fall back to the

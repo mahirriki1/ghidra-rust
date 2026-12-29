@@ -62,6 +62,7 @@ struct Named {
 #[serde(deny_unknown_fields)]
 pub(super) struct Layouts {
     active: Layout,
+    #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_LAYOUTS>")]
     saved: Vec<Named>,
 }
 
@@ -69,7 +70,7 @@ fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && name.chars().count() <= MAX_NAME
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(theme::label_control)
         && !name.eq_ignore_ascii_case("Classic")
 }
 
@@ -547,6 +548,7 @@ mod tests {
         let mut layouts = Layouts::default();
         assert!(layouts.remember("classic").is_err());
         assert!(layouts.remember("a\nb").is_err());
+        assert!(layouts.remember("a\u{202e}b").is_err());
         for n in 0..MAX_LAYOUTS {
             layouts.remember(&format!("preset {n}")).unwrap();
         }
@@ -555,6 +557,10 @@ mod tests {
         layouts.remember("PRESET 0").unwrap();
         assert_eq!(layouts.saved[0].layout.decompiler, Decompiler::Hidden);
         layouts.validate().unwrap();
+        let mut oversized = layouts.clone();
+        oversized.saved.push(layouts.saved[0].clone());
+        let bytes = serde_json::to_vec(&oversized).unwrap();
+        assert!(serde_json::from_slice::<Layouts>(&bytes).is_err());
         layouts.saved[0].layout.tree_height = Some(2.);
         assert!(layouts.validate().is_err());
     }
