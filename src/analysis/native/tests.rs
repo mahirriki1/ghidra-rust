@@ -303,6 +303,29 @@ fn an_indexed_access_vetoes_a_mixed_width_header_only_on_its_own_base() {
 }
 
 #[test]
+fn a_joined_pointer_only_vetoes_the_layout_of_possible_inputs() {
+    // The first two reads have mixed widths at constant offsets from RDI.
+    // The indexed load after the join may also use RDI in the first case.
+    let fields = |copy: [u8; 3]| {
+        let mut code = vec![
+            0x0f, 0xb6, 7, 3, 0x47, 4, // byte [rdi] + dword [rdi+4]
+            0x85, 0xc9, 0x74, 3, // if ecx == 0 keep rdx
+        ];
+        code.extend(copy);
+        code.extend([3, 4, 0xb2, 0xc3]); // add eax,[rdx+rsi*4]; ret
+        let (_, result) = decompile(&code);
+        result
+            .recovery
+            .into_iter()
+            .filter(|fact| fact.kind.field())
+            .map(|fact| (fact.offset, fact.bytes))
+            .collect::<Vec<_>>()
+    };
+    assert!(fields([0x48, 0x89, 0xfa]).is_empty()); // rdx = rdi
+    assert_eq!(fields([0x4c, 0x89, 0xc2]), [(0, 1), (4, 4)]); // rdx = r8
+}
+
+#[test]
 fn slot_call_shape_does_not_resolve_an_unknown_object() {
     // mov rax,[rdi]; call [rax+8]; ret
     let code = [0x48, 0x8b, 7, 0xff, 0x50, 8, 0xc3];
@@ -328,28 +351,58 @@ fn slot_call_shape_does_not_resolve_an_unknown_object() {
 
 #[test]
 fn an_overwritten_stack_initializer_is_not_the_defining_instruction() {
-    let mut code = vec![
-        0x48, 0x83, 0xec, 0x18, // sub rsp,24
-        0x89, 0x7c, 0x24, 0x08, // [rsp+8] = edi (overwritten)
-        0x89, 0x74, 0x24, 0x08, // [rsp+8] = esi
-        0x48, 0x8d, 0x7c, 0x24, 0x08, // rdi = &slot
-        0xe8, 0x1a, 0, 0, 0, // call 1030
-        0x03, 0x44, 0x24, 0x08, // add eax,[rsp+8]
-        0x48, 0x83, 0xc4, 0x18, 0xc3,
-    ];
-    code.resize(0x30, 0x90);
-    code.extend([0x8b, 7, 0xc3]);
-    let (text, info) = decompile(&code);
+    // The overwrite may be adjacent or hidden beyond a long run of
+    // unrelated stores. A partially observed prefix cannot establish it.
+    for intervening in [0, 70, 210] {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x18, // sub rsp,24
+            0x89, 0x7c, 0x24, 0x08, // [rsp+8] = edi (overwritten)
+        ];
+        for _ in 0..intervening {
+            code.extend([0x89, 0x54, 0x24, 0x10]); // [rsp+16] = edx
+        }
+        code.extend([
+            0x89, 0x74, 0x24, 0x08, // [rsp+8] = esi
+            0x48, 0x8d, 0x7c, 0x24, 0x08, // rdi = &slot
+            0xe8, 0x09, 0, 0, 0, // call leaf
+            0x03, 0x44, 0x24, 0x08, // add eax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, 0xc3, 0x8b, 7, 0xc3, // leaf: mov eax,[rdi]; ret
+        ]);
+        let (text, info) = decompile(&code);
+        let slot = info
+            .recovery
+            .iter()
+            .find(|f| f.kind == AccessKind::StackAddress)
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(info.locals[slot.local].identity.offset as i64, -16);
+        assert!(!info.recovery.iter().any(|f| f.local == slot.local
+            && f.kind == AccessKind::StackDefinition
+            && f.pc == 0x1004));
+    }
+}
+
+#[test]
+fn an_overlapping_push_cannot_leave_an_older_stack_initializer_live() {
+    let (text, info) = decompile(&[
+        0x89, 0x7c, 0x24, 0xe8, // [rsp-24] = edi
+        0x48, 0x83, 0xec, 0x10, // sub rsp,16
+        0x56, // push rsi over the old initializer
+        0x48, 0x8d, 0x3c, 0x24, // rdi = &slot
+        0xe8, 8, 0, 0, 0, // call leaf
+        0x03, 0x04, 0x24, // add eax,[rsp]
+        0x48, 0x83, 0xc4, 0x18, 0xc3, 0x8b, 7, 0xc3, // leaf: mov eax,[rdi]; ret
+    ]);
     let slot = info
         .recovery
         .iter()
         .find(|f| f.kind == AccessKind::StackAddress)
         .unwrap_or_else(|| panic!("{text}"));
-    assert_eq!(info.locals[slot.local].identity.offset as i64, -16);
+    assert_eq!(info.locals[slot.local].identity.offset as i64, -24);
     assert!(
         !info.recovery.iter().any(|f| f.local == slot.local
             && f.kind == AccessKind::StackDefinition
-            && f.pc == 0x1004)
+            && f.pc == 0x1000),
+        "{text}\n{info:x?}"
     );
 }
 

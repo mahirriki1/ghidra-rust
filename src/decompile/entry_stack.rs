@@ -17,6 +17,12 @@ struct Store {
     bytes: u32,
 }
 
+impl Store {
+    fn overlaps(&self, start: i64, end: i64) -> bool {
+        self.offset < end && self.offset + i64::from(self.bytes) > start
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EntryStores(Vec<Store>);
 
@@ -53,10 +59,10 @@ impl EntryStores {
         let mut frame = Frame(BTreeMap::from([((false, sp.offset), 0)]));
         let mut current = block.get_op_list().front();
         let mut pc = data.baseaddr.get_offset();
-        let mut pending = None;
+        let mut pending: Option<Store> = None;
         let mut skip = false;
         for _ in 0..MAX_OPS {
-            let Some(id) = current else { break };
+            let Some(id) = current else { return result };
             current = data.obank.next_in_list(id, PcodeOp::BASIC_LIST);
             let op = data.op(id);
             let address = op.get_addr();
@@ -67,17 +73,22 @@ impl EntryStores {
                 || next_pc < pc
                 || !executable.contains(next_pc)
             {
-                break;
+                return Self::default();
             }
             if pc != next_pc {
                 // Commit a whole, non-branching instruction only. Exclude
                 // pushes, return-address saves and partial instructions.
-                if let Some(store) = pending.take()
-                    && !skip
-                {
-                    result.0.push(store);
-                    if result.0.len() == MAX_STORES {
-                        break;
+                if let Some(store) = pending.take() {
+                    if skip {
+                        // PUSH can overwrite a value prepared below SP even
+                        // though the push itself is not a definition witness.
+                        let end = store.offset + i64::from(store.bytes);
+                        result.0.retain(|old| !old.overlaps(store.offset, end));
+                    } else {
+                        result.0.push(store);
+                        if result.0.len() == MAX_STORES {
+                            return Self::default();
+                        }
                     }
                 }
                 frame.0.retain(|&(temporary, _), _| !temporary);
@@ -91,11 +102,12 @@ impl EntryStores {
                     OpCode::Callother | OpCode::Indirect | OpCode::Multiequal
                 )
             {
-                break;
+                return result;
             }
             if op.code() == OpCode::Store && op.num_input() == 3 {
                 if pending.is_some() {
-                    skip = true;
+                    // One instruction has several effects on memory.
+                    return Self::default();
                 }
                 let bytes = data.vn(op.get_in(2)).get_size();
                 if (1..=256).contains(&bytes)
@@ -110,6 +122,11 @@ impl EntryStores {
                         offset,
                         bytes: bytes as u32,
                     });
+                } else {
+                    // An unknown write might overlap an earlier observation.
+                    // Keep only subsequent, independently witnessed stores.
+                    result.0.clear();
+                    skip = true;
                 }
             }
             if let Some(output) = op.get_out() {
@@ -117,7 +134,8 @@ impl EntryStores {
                 skip |= frame.write(data.vn(output), value, sp.offset);
             }
         }
-        result
+        // A truncated entry may hide another write to the same bytes.
+        Self::default()
     }
 
     /// Require a single unambiguous prefix store before the address was
@@ -127,10 +145,7 @@ impl EntryStores {
         let end = start.checked_add(i64::from(bytes))?;
         let mut witness = None;
         for store in &self.0 {
-            if store.pc >= before
-                || store.offset >= end
-                || store.offset + i64::from(store.bytes) <= start
-            {
+            if store.pc >= before || !store.overlaps(start, end) {
                 continue;
             }
             if witness.is_some() || store.offset != start || store.bytes != bytes {

@@ -21,6 +21,7 @@ struct Facts {
     first: BTreeMap<(usize, u32, AccessKind), RecoveryFact>,
     invalid: BTreeSet<usize>,
     roots: BTreeMap<usize, VarnodeId>,
+    incomplete_offsets: bool,
 }
 
 impl Facts {
@@ -47,7 +48,9 @@ impl Facts {
         let records: Vec<_> = self.first.into_values().collect();
         let mut result = Vec::new();
         for group in records.chunk_by(|a, b| a.local == b.local) {
-            let candidate = !self.invalid.contains(&group[0].local) && plausible_layout(group);
+            let candidate = !self.incomplete_offsets
+                && !self.invalid.contains(&group[0].local)
+                && plausible_layout(group);
             // Never truncate a layout into a subset that appears consistent.
             if group.len() > MAX_RECOVERY_FACTS - result.len() {
                 continue;
@@ -155,14 +158,20 @@ impl Analysis<'_> {
     /// layout as if every observed displacement had been constant. This is
     /// a veto only. Stop at pointer loads, calls and unrelated expressions.
     fn reject_unknown_offsets(&self, address: VarnodeId, facts: &mut Facts) {
-        let mut pending = [address; MAX_PATH + 1];
+        if facts.incomplete_offsets {
+            return;
+        }
+        // A phi node can select between two buffers. Neither arm proves
+        // a field, but both are potential aliases and veto their own layouts.
+        // Deduplicate loop-carried values, and avoid claiming a complete
+        // layout for any base when this bounded check cannot finish.
+        let mut pending = [address; MAX_PATH];
         let mut count = 1;
-        for _ in 0..MAX_PATH {
-            if count == 0 {
+        for index in 0..MAX_PATH {
+            if index == count {
                 break;
             }
-            count -= 1;
-            let id = pending[count];
+            let id = pending[index];
             if let Some(local) = self.parameter(id) {
                 facts.invalid.insert(local);
                 continue;
@@ -174,13 +183,22 @@ impl Analysis<'_> {
             let operands = match op.code() {
                 OpCode::Copy | OpCode::Cast | OpCode::Ptradd | OpCode::Ptrsub => 1,
                 OpCode::IntAdd | OpCode::IntSub => 2,
+                OpCode::Multiequal => op.num_input(),
                 _ => continue,
             };
-            // Each visit pops one item and queues at most two.
+            if operands as usize > MAX_PATH {
+                facts.incomplete_offsets = true;
+                return;
+            }
             for slot in 0..operands {
                 if let Some(input) = op.get_in_option(slot)
                     && !self.data.vn(input).is_constant()
+                    && !pending[..count].contains(&input)
                 {
+                    if count == MAX_PATH {
+                        facts.incomplete_offsets = true;
+                        return;
+                    }
                     pending[count] = input;
                     count += 1;
                 }
