@@ -105,6 +105,17 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    pub(crate) fn verifying(&self) -> bool {
+        self.verified.busy()
+    }
+
+    pub(crate) fn recorded_inputs(&self) -> impl Iterator<Item = &BinaryProtection> {
+        self.current
+            .iter()
+            .chain(&self.other)
+            .filter_map(|track| track.binary.as_ref())
+    }
+
     pub(crate) fn verified_for(&self, generation: u64) -> bool {
         self.verified.matches(generation)
     }

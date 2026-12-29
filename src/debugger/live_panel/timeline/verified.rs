@@ -161,6 +161,10 @@ impl Verification {
         self.result = None;
     }
 
+    pub(super) fn busy(&self) -> bool {
+        self.requested || self.pending.is_some()
+    }
+
     pub fn cancel(&mut self) {
         self.requested = false;
         if let Some(job) = &self.pending {

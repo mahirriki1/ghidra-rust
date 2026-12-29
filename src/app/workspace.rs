@@ -46,6 +46,16 @@ impl Parked {
 impl DesktopApp {
     pub(super) fn other_tab_guards(&self) -> Capture {
         let mut guards = Capture::default();
+        // A recorded executable remains protected even when it is not the
+        // current static input. Portable traces never supply paths or handles.
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        for app in
+            std::iter::once(self).chain(self.workspace.parked.iter().map(|p| p.program.as_ref()))
+        {
+            for source in app.live_debugger.history.recorded_inputs() {
+                guards.binary(Some(source), None);
+            }
+        }
         for slot in &self.workspace.parked {
             let program = &slot.program;
             guards.binary(program.binary_protection.as_ref(), program.info.as_ref());
@@ -104,6 +114,10 @@ impl DesktopApp {
                 .awaits(|c| matches!(c, graph_preparation::Continuation::Saved(_)))
         {
             return Err("Finish the current operation before changing programs".into());
+        }
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        if self.live_debugger.history.verifying() {
+            return Err("Finish or cancel coverage verification before changing programs".into());
         }
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         if self.info.is_some()

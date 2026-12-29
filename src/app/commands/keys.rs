@@ -72,6 +72,9 @@ impl Chord {
         use Key::*;
         // Never steal text editing, OS window commands, list navigation,
         // debugger controls, or the alternate redo bindings.
+        if self.ctrl && self.alt {
+            return true; // AltGr can type printable characters.
+        }
         match self.key {
             Escape | Enter | Tab | Backspace | Delete | Insert | Copy | Cut | Paste | Home
             | End => true,
@@ -81,7 +84,7 @@ impl Chord {
             F4 | Space if self.alt => true,
             A | C | V | X | Y | L if self.ctrl && !self.alt && !self.shift => true,
             Z if self.ctrl && self.shift => true,
-            _ => self.ctrl && self.alt, // AltGr can type printable characters.
+            _ => false,
         }
     }
 

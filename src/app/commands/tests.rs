@@ -129,6 +129,7 @@ fn binding_collisions_and_reserved_local_controls_never_displace_an_action() {
         Chord::plain(Key::F9),
         Chord::plain(Key::F11).shifted(),
         Chord::alt(Key::F4),
+        Chord::pressed(&key_event(Key::ArrowLeft, Modifiers::CTRL | Modifiers::ALT)).unwrap(),
     ] {
         assert!(keys.set(Action::Rename, Some(key)).is_err(), "{key:?}");
     }

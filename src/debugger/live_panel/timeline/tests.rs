@@ -10,6 +10,29 @@ fn opened(trace: Trace, compare: bool) -> Result<Option<FileResult>, String> {
 }
 
 #[test]
+fn offline_traces_supply_no_file_capabilities_and_forgetting_releases_live_ones() {
+    let mut timeline = Timeline::default();
+    timeline.finish_file(opened(sample_trace(), false));
+    assert_eq!(timeline.recorded_inputs().count(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("recorded.exe");
+    std::fs::write(&exe, b"owned fixture").unwrap();
+    let file = BinaryProtection::open(&exe).unwrap();
+    timeline.current.as_mut().unwrap().binary = Some(file.clone());
+    timeline.finish_file(opened(sample_trace(), true));
+    assert!(
+        timeline
+            .recorded_inputs()
+            .any(|source| source.same_source(&file))
+    );
+    timeline.verified.requested = true;
+    assert!(timeline.verifying());
+    timeline.forget();
+    assert!(!timeline.verifying());
+    assert_eq!(timeline.recorded_inputs().count(), 0);
+}
+
+#[test]
 fn opening_a_trace_after_a_collapsed_session_reveals_the_stop_list() {
     let mut panel = LivePanel::default();
     // "New session" keeps the debugger open after dropping the ended session.
