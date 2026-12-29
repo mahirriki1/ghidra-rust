@@ -4,6 +4,9 @@ use crate::selection::ExecutableRanges;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod integer;
+pub use integer::{IntegerToken, MAX_INTEGERS};
+
 pub const LOCAL_FINGERPRINT: &str = "local-storage-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 pub const SIGNATURE_LOCAL_FINGERPRINT: &str =
     "local-signature-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -279,6 +282,12 @@ pub struct SemanticInfo {
     pub globals: Vec<GlobalToken>,
     #[serde(
         default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, { MAX_INTEGERS }>"
+    )]
+    pub integers: Vec<IntegerToken>,
+    #[serde(
+        default,
         deserialize_with = "crate::bounded::vec::<_, _, { MAX_LOCALS }>"
     )]
     pub locals: Vec<LocalVariable>,
@@ -307,7 +316,9 @@ impl SemanticInfo {
         sections: &[SectionInfo],
     ) -> Result<(), String> {
         if self.globals.len() > MAX_GLOBAL_TOKENS
-            || self.tokens.len() > MAX_TOKENS.saturating_sub(self.globals.len())
+            || self.integers.len() > MAX_INTEGERS
+            || self.tokens.len()
+                > MAX_TOKENS.saturating_sub(self.globals.len() + self.integers.len())
             || self.locals.len() > MAX_LOCALS
             || self.warnings.len() > MAX_FUNCTION_RENAMES
             || self.warnings.iter().any(|w| w.len() > 256)
@@ -388,7 +399,7 @@ impl SemanticInfo {
                 previous = global.end;
             }
         }
-        Ok(())
+        self.validate_integers(text)
     }
 }
 
@@ -515,6 +526,7 @@ mod tests {
         let mut info = SemanticInfo {
             prototype_source: Default::default(),
             globals: vec![],
+            integers: vec![],
             tokens: vec![SemanticToken {
                 start: 0,
                 end: 2,

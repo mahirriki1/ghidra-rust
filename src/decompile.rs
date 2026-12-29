@@ -6,6 +6,7 @@
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
 mod globals;
+mod integers;
 mod preserved;
 #[cfg(target_os = "linux")]
 mod probe_process;
@@ -52,6 +53,7 @@ struct Capture {
     call_walk_complete: bool,
     locals: crate::local_symbols::Locals,
     globals: globals::Globals,
+    integers: integers::Integers,
     type_locks: typed::LocalLocks,
     tokens: Vec<SemanticToken>,
     prototype: Option<crate::signatures::InferredSignature>,
@@ -189,6 +191,7 @@ impl Action for CaptureAction {
         for _ in 0..MAX_CAPTURED_OPS {
             let Some(id) = current else { break };
             let operation = data.op(id);
+            capture.integers.observe(data, operation);
             let address = operation.get_addr();
             let pc = address.get_offset();
             if !address.is_invalid()
@@ -651,12 +654,15 @@ fn render_impl(
     if capture.truncated {
         text.push_str(TRUNCATION_TRAILER);
     }
+    let globals = capture
+        .globals
+        .finish(&text, sections, capture.tokens.len());
+    let used = capture.tokens.len() + globals.len();
     let semantics = SemanticInfo {
         prototype_source: Default::default(),
         prototype: capture.prototype.take(),
-        globals: capture
-            .globals
-            .finish(&text, sections, capture.tokens.len()),
+        globals,
+        integers: capture.integers.finish(&text, used),
         tokens: std::mem::take(&mut capture.tokens),
         locals: std::mem::take(&mut capture.locals.variables),
         warnings: std::mem::take(&mut capture.locals.warnings),
@@ -918,7 +924,16 @@ impl Emit for LocationEmitter {
         }
         let start = self.text.len();
         self.token(text, op)?;
-        if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len() {
+        if highlight == SyntaxHighlight::ConstColor && self.text.len() - start == text.len() {
+            if let Some(node) = node {
+                self.capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .integers
+                    .emit(start, text, node);
+            }
+        } else if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len()
+        {
             self.capture
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
