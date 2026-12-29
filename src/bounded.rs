@@ -142,7 +142,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
     const GRAPH: usize = 5 * MAX_GRAPH_BLOCKS
         + INSTRUCTION * MAX_GRAPH_INSTRUCTIONS
         + 7 * MAX_GRAPH_EDGES
-        + 5 * MAX_GRAPH_CALLS
+        + 11 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
         "opened" => FUNCTION * MAX_FUNCTIONS + (SECTION + 1) * MAX_SECTIONS + MAX_WARNINGS + 12,

@@ -18,6 +18,7 @@ mod function_candidates;
 pub(crate) mod linkage;
 #[doc(hidden)]
 pub mod managed;
+mod native;
 mod patterns;
 mod pointers;
 mod search;
@@ -96,6 +97,8 @@ pub struct LoadedProgram {
     /// Instructions decoded from established functions in this worker.
     coverage: Coverage,
     pointers: Option<pointers::PointerRecovery>,
+    /// Derived exclusively from the current worker's immutable snapshot.
+    native: native::Image,
     /// Calls that never return, from the image's own symbols and imports.
     no_return: Arc<crate::no_return::NoReturnIndex>,
     /// Original symbols and display names derived at open, before any replay.
@@ -330,6 +333,7 @@ fn clip(
         mappings.retain(|mapping| mapping.end <= end);
         semantics.tokens.retain(|token| token.end <= end);
         semantics.globals.retain(|token| token.end <= end);
+        semantics.integers.retain(|token| token.end <= end);
         text.push_str(crate::decompile::TRUNCATION_TRAILER);
     }
 }
@@ -1224,8 +1228,10 @@ impl LoadedProgram {
                 _ => (),
             }
         }
+        let native = native::Image::new(&snapshot, &info);
         Ok(Self {
             macho_legacy,
+            native,
             program,
             target,
             snapshot,
@@ -2742,36 +2748,23 @@ impl LoadedProgram {
             return Err("Function inventory is not ordered by address".into());
         }
         let is_function = |candidate| function_at(functions, candidate).is_some();
-        let recovered = if self.upx_packed || !is_function(address) {
-            recover_graph_budgeted(
-                &self.program,
-                &Bounds {
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                &self.no_return,
-                None,
-            )?
-        } else {
-            recover_graph_switched(
-                &mut self.program,
-                &Bounds {
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                switches,
-                &self.no_return,
-                None,
-            )?
-        };
+        let (mut recovered, trace) = recover_displayed(
+            &mut self.program,
+            &Bounds {
+                tail_entry: None,
+                sections: &self.info.sections,
+                is_function: &is_function,
+                pe_ranges: &self.pe_ranges,
+            },
+            address,
+            remaining,
+            (!self.upx_packed && is_function(address)).then_some(switches),
+            &self.no_return,
+            !self.upx_packed,
+        )?;
+        if let Some(trace) = trace {
+            self.annotate_indirect(&mut recovered.view, trace);
+        }
         Ok(recovered)
     }
 
@@ -4228,6 +4221,7 @@ pub(crate) mod tests {
         }];
         LoadedProgram {
             macho_legacy: None,
+            native: Default::default(),
             program: Program::from_raw_bytes(bytes.clone(), target.language, 0x1000).unwrap(),
             target,
             snapshot: Arc::from(bytes),
@@ -4276,6 +4270,56 @@ pub(crate) mod tests {
         loaded.info.architecture = "x86-64".into();
         loaded.program = Program::from_raw_bytes(bytes, loaded.target.language, 0x1000).unwrap();
         loaded
+    }
+
+    #[test]
+    fn indirect_evidence_is_block_local_and_identical_in_graph_and_listing() {
+        // Original x64 instructions. The callee is a known, returning leaf.
+        let test = |prefix: &[u8], between: &[u8], known: bool| {
+            let mut code = prefix.to_vec();
+            code.extend([0x48, 0xb8, 0x20, 0x10, 0, 0, 0, 0, 0, 0]); // mov rax, 1020h
+            code.extend_from_slice(between);
+            let site = 0x1000 + code.len() as u64;
+            code.extend([0xff, 0xd0, 0xc3]); // call rax; ret
+            code.resize(0x20, 0x90);
+            code.push(0xc3);
+            let mut loaded = raw_x86(code);
+            loaded.info.functions = vec![FunctionInfo {
+                name: "caller".into(),
+                address: 0x1000,
+            }];
+            if known {
+                loaded.info.functions.push(FunctionInfo {
+                    name: "leaf".into(),
+                    address: 0x1020,
+                });
+            }
+            let graph = loaded.graph(0x1000).unwrap();
+            let listing = loaded.listing(&[0x1000], ListingLimits::default()).unwrap();
+            let listing = listing[0].view.as_ref().unwrap();
+            assert_eq!(
+                serde_json::to_value(&graph.calls).unwrap(),
+                serde_json::to_value(&listing.calls).unwrap()
+            );
+            let call = graph
+                .calls
+                .iter()
+                .find(|call| call.address == site)
+                .unwrap();
+            assert!(call.target.is_none() && call.no_return.is_none());
+            call.inferred
+        };
+        assert_eq!(
+            test(&[], &[], true),
+            Some(IndirectTarget {
+                target: 0x1020,
+                pointer_slot: None
+            })
+        );
+        assert_eq!(test(&[], &[], false), None);
+        assert_eq!(test(&[], &[0xb0, 0x20], true), None); // alias write, even to the same low byte
+        assert_eq!(test(&[], &[0xff, 0xd1], true), None); // possible clobber by another call
+        assert_eq!(test(&[0x85, 0xc9, 0x74, 0x0a], &[], true), None); // one path bypasses the mov
     }
 
     fn bulk_functions(loaded: &mut LoadedProgram, names: impl Iterator<Item = (u64, String)>) {
@@ -5266,6 +5310,7 @@ pub(crate) mod tests {
         };
         info.functions = function_list(&program, &mut info, &BTreeSet::new()).unwrap();
         let mut loaded = LoadedProgram {
+            native: Default::default(),
             macho_legacy: None,
             target: crate::architecture::Target::for_image(
                 &object::File::parse(elf_fixture().as_slice()).unwrap(),

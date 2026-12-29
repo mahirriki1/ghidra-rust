@@ -1420,6 +1420,7 @@ mod tests {
         view.calls = [0x1004, 0x1008]
             .into_iter()
             .map(|address| CallSite {
+                inferred: None,
                 address,
                 target: Some(target),
                 no_return: None,

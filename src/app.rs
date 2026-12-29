@@ -5241,9 +5241,14 @@ impl DesktopApp {
             .calls
             .iter()
             .filter_map(|call| {
-                let function = function_at(&self.info.as_ref()?.functions, call.target?)?;
+                let function =
+                    function_at(&self.info.as_ref()?.functions, call.navigation_target()?)?;
                 let name = function_display(self.session.as_ref(), symbols, function).0;
-                Some((call.address, crate::graph::row_prefix(name)))
+                let mut label = crate::graph::row_prefix(name);
+                if call.inferred.is_some() {
+                    label.insert_str(0, "? ");
+                }
+                Some((call.address, label))
             })
             .collect();
         if comments.is_empty() && call_names.is_empty() {
@@ -10060,80 +10065,86 @@ impl DesktopApp {
                 let mut xrefs = None;
                 if let Some(view) = graph_view(&self.graph) {
                     if !view.calls.is_empty() {
-                        egui::CollapsingHeader::new(format!(
-                            "{} direct / unresolved calls",
-                            view.calls.len()
-                        ))
-                        .show(ui, |ui| {
-                            ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                                for call in view.calls.iter().take(256) {
-                                    if let Some(target) = call.target {
-                                        let (name, raw) = self
-                                            .function_names(target)
-                                            .map_or((None, None), |(name, raw)| (Some(name), raw));
-                                        let evidence = call.no_return.map_or_else(
-                                            || "Direct call".into(),
-                                            |e| e.description(),
-                                        );
-                                        let label = format!(
-                                            "{:x} → {:x}{}{}",
-                                            call.address,
-                                            target,
-                                            name.map_or(String::new(), |name| format!(
-                                                "  {}",
-                                                crop(name, 80)
-                                            )),
-                                            if call.no_return.is_some() {
-                                                " [no return]"
-                                            } else {
-                                                ""
-                                            }
-                                        );
-                                        if ui
-                                            .add(egui::Button::new(label).truncate())
-                                            .on_hover_text(match name {
-                                                Some(name) => {
-                                                    format!("{}\n{evidence}", name_hover(name, raw))
+                        egui::CollapsingHeader::new(format!("{} call sites", view.calls.len()))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                                    for call in view.calls.iter().take(256) {
+                                        if let Some(target) = call.navigation_target() {
+                                            let (name, raw) = self
+                                                .function_names(target)
+                                                .map_or((None, None), |(name, raw)| {
+                                                    (Some(name), raw)
+                                                });
+                                            let evidence = call
+                                                .inferred
+                                                .map(IndirectTarget::description)
+                                                .or_else(|| call.no_return.map(|e| e.description()))
+                                                .unwrap_or_else(|| "Direct call".into());
+                                            let label = format!(
+                                                "{:x} → {:x}{}{}",
+                                                call.address,
+                                                target,
+                                                name.map_or(String::new(), |name| format!(
+                                                    "  {}",
+                                                    crop(name, 80)
+                                                )),
+                                                if call.inferred.is_some() {
+                                                    " [inferred]"
+                                                } else if call.no_return.is_some() {
+                                                    " [no return]"
+                                                } else {
+                                                    ""
                                                 }
-                                                None => evidence,
-                                            })
-                                            .clicked()
-                                        {
-                                            navigate = Some(target);
-                                        }
-                                    } else {
-                                        ui.weak(format!(
-                                            "{:x} → unresolved{}",
-                                            call.address,
-                                            if call.no_return.is_some() {
-                                                " [no return]"
-                                            } else {
-                                                ""
+                                            );
+                                            if ui
+                                                .add(egui::Button::new(label).truncate())
+                                                .on_hover_text(match name {
+                                                    Some(name) => {
+                                                        format!(
+                                                            "{}\n{evidence}",
+                                                            name_hover(name, raw)
+                                                        )
+                                                    }
+                                                    None => evidence,
+                                                })
+                                                .clicked()
+                                            {
+                                                navigate = Some(target);
                                             }
-                                        ))
-                                        .on_hover_text(
-                                            call.no_return.map_or_else(
+                                        } else {
+                                            ui.weak(format!(
+                                                "{:x} → unresolved{}",
+                                                call.address,
+                                                if call.no_return.is_some() {
+                                                    " [no return]"
+                                                } else {
+                                                    ""
+                                                }
+                                            ))
+                                            .on_hover_text(call.no_return.map_or_else(
                                                 || "Unresolved indirect call".into(),
                                                 |e| e.description(),
-                                            ),
-                                        );
+                                            ));
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
                     }
                     if let Some(canvas) = &mut self.canvas {
                         let call_index = self.call_index.as_deref();
                         let info = self.info.as_ref();
                         let menu = |ui: &mut egui::Ui, pc: Option<u64>| {
-                            let call = pc.and_then(|pc| {
-                                view.calls
-                                    .iter()
-                                    .find(|call| call.address == pc)
-                                    .and_then(|call| call.target)
-                            });
-                            if let Some(target) = call
-                                && ui.button(format!("Go to {target:x}")).clicked()
+                            let call =
+                                pc.and_then(|pc| view.calls.iter().find(|call| call.address == pc));
+                            if let Some(call) = call
+                                && let Some(target) = call.navigation_target()
+                                && ui
+                                    .button(if call.inferred.is_some() {
+                                        format!("Go to inferred target {target:x}")
+                                    } else {
+                                        format!("Go to {target:x}")
+                                    })
+                                    .clicked()
                             {
                                 navigate = Some(target);
                                 ui.close();
@@ -10277,8 +10288,11 @@ impl DesktopApp {
                             .iter()
                             .find(|call| call.address == instruction.address);
                         let callee = call
-                            .and_then(|call| call.target)
+                            .and_then(CallSite::navigation_target)
                             .and_then(|target| self.function_names(target));
+                        let inferred = call.and_then(|call| call.inferred);
+                        let suggestion =
+                            inferred.map(|hint| hint.label(callee.map(|(name, _)| name)));
                         let columns = theme::listing_columns(
                             rect.width(),
                             glyph,
@@ -10295,7 +10309,9 @@ impl DesktopApp {
                                 bytes: &instruction.bytes,
                                 mnemonic: &instruction.mnemonic,
                                 operands: &instruction.operands,
-                                callee: callee.map(|(name, _)| name),
+                                callee: suggestion
+                                    .as_deref()
+                                    .or_else(|| callee.map(|(name, _)| name)),
                                 comment: self
                                     .annotation_browser
                                     .comments
@@ -10329,6 +10345,9 @@ impl DesktopApp {
                                 crate::annotation_display::preview(&note.label, 80),
                                 crate::annotation_display::preview(&note.comment, 400)
                             ));
+                        }
+                        if let Some(hint) = inferred {
+                            hover.push(hint.description());
                         }
                         if let Some(evidence) = call.and_then(|call| call.no_return) {
                             hover.push(evidence.description());
@@ -15495,6 +15514,7 @@ mod tests {
                 blocks: vec![],
                 edges: vec![],
                 calls: vec![CallSite {
+                    inferred: None,
                     address: 0x1004,
                     target: Some(0x1040),
                     no_return: None,
@@ -16328,6 +16348,7 @@ mod tests {
         let mut app = semantic_app();
         edit_view(&mut app, |view| {
             view.calls = vec![CallSite {
+                inferred: None,
                 address: 0x1004,
                 target: Some(0x1040),
                 no_return: None,

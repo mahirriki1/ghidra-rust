@@ -888,10 +888,50 @@ impl TryFrom<EdgeRecord> for Edge {
 #[serde(into = "CallRecord", try_from = "CallRecord")]
 pub struct CallSite {
     pub address: u64,
+    /// Direct machine call only. No discovery or ABI decision may promote
+    /// a display-time indirect target to an established direct edge.
     pub target: Option<u64>,
+    pub inferred: Option<IndirectTarget>,
     /// Why this call has no normal return. A local exception landing pad
     /// can still be reachable. Absent in projects predating this analysis.
     pub no_return: Option<NoReturnEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectTarget {
+    pub target: u64,
+    /// None for a constant established entirely in registers.
+    pub pointer_slot: Option<u64>,
+}
+
+impl IndirectTarget {
+    pub fn label(self, name: Option<&str>) -> String {
+        name.map_or_else(
+            || format!("? {:#x}", self.target),
+            |name| format!("? {}", crate::annotation_display::preview(name, 128)),
+        )
+    }
+
+    pub fn description(self) -> String {
+        match self.pointer_slot {
+            Some(slot) => format!(
+                "Inferred indirect call to {:#x} through read-only slot {slot:#x}",
+                self.target
+            ),
+            None => format!(
+                "Inferred indirect call to {:#x} from a constant in this block",
+                self.target
+            ),
+        }
+    }
+}
+
+impl CallSite {
+    pub fn navigation_target(&self) -> Option<u64> {
+        self.target
+            .or_else(|| self.inferred.map(|hint| hint.target))
+    }
 }
 
 // Old project readers deserialize calls before comparing cache fingerprints.
@@ -901,6 +941,8 @@ pub struct CallSite {
 struct CallRecord {
     address: u64,
     target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inferred: Option<IndirectTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_return: Option<NoReturnEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -916,6 +958,7 @@ impl From<CallSite> for CallRecord {
         Self {
             address: call.address,
             target: call.target,
+            inferred: call.inferred,
             no_return,
             no_return_via,
         }
@@ -936,6 +979,7 @@ impl TryFrom<CallRecord> for CallSite {
         Ok(Self {
             address: record.address,
             target: record.target,
+            inferred: record.inferred,
             no_return,
         })
     }
@@ -1374,6 +1418,7 @@ mod tests {
     #[test]
     fn wrapper_evidence_is_additive_for_previous_call_readers() {
         let record = CallSite {
+            inferred: None,
             address: 0x1000,
             target: Some(0x1100),
             no_return: Some(NoReturnEvidence::InferredWrapper { callee: 0x1200 }),

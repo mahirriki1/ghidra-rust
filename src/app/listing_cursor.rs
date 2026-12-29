@@ -236,7 +236,7 @@ pub(super) fn follow_target(
     let instruction = listing.get(listing.position(pc)?)?;
     let target = match unique(
         view.calls.iter().filter(|call| call.address == pc),
-        |call| call.target,
+        |call| call.navigation_target(),
     ) {
         Some(target) => target?,
         None => {
@@ -551,6 +551,7 @@ mod tests {
 
     fn call(address: u64, target: Option<u64>) -> CallSite {
         CallSite {
+            inferred: None,
             address,
             target,
             no_return: None,

@@ -225,7 +225,7 @@ fn instruction_action(view: &FunctionView, address: u64, double_clicked: bool) -
             .calls
             .iter()
             .find(|call| call.address == address)
-            .and_then(|call| call.target)
+            .and_then(|call| call.navigation_target())
     {
         return GraphAction::Navigate(target);
     }
@@ -1887,11 +1887,13 @@ mod tests {
         let mut view = fixture();
         view.calls = vec![
             CallSite {
+                inferred: None,
                 address: 0x401149,
                 target: Some(0x402000),
                 no_return: None,
             },
             CallSite {
+                inferred: None,
                 address: 0x40115d,
                 target: None,
                 no_return: None,
@@ -2035,11 +2037,13 @@ mod tests {
             }],
             calls: vec![
                 CallSite {
+                    inferred: None,
                     address: late_call,
                     target: Some(0x30_0000),
                     no_return: None,
                 },
                 CallSite {
+                    inferred: None,
                     address: late_call + 4,
                     target: None,
                     no_return: None,

@@ -906,7 +906,7 @@ fn address_target(sections: &[SectionInfo], target: u64, pointer_bytes: u32) -> 
         && mapped_range(sections, target, 1, pointer_bytes, false)
 }
 
-fn transfer(opcode: OpCode) -> bool {
+pub(crate) fn transfer(opcode: OpCode) -> bool {
     use OpCode::*;
     matches!(
         opcode,
@@ -914,7 +914,7 @@ fn transfer(opcode: OpCode) -> bool {
     )
 }
 
-fn supported(operation: &PcodeOperation) -> bool {
+pub(crate) fn supported(operation: &PcodeOperation) -> bool {
     use OpCode::*;
     if operation.inputs.len() > MAX_DATA_OPERATION_INPUTS {
         return false;

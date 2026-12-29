@@ -140,28 +140,27 @@ pub(super) fn recover_graph_budgeted(
     walk.finish(data)
 }
 
-/// Like [`recover_graph_budgeted`], also resolving switch tables through the
-/// engine when the walk reaches an indirect jump. `entry` must already be an
-/// engine function for recovery to run.
-pub(super) fn recover_graph_switched(
+/// Graph and Listing share this walk. Keep a bounded record of the p-code
+/// already decoded here, never a second decode allowance or discovery pass.
+pub(super) fn recover_displayed(
     program: &mut Program,
     bounds: &Bounds<'_>,
     entry: u64,
     remaining: &mut usize,
-    budget: &mut SwitchBudget,
+    budget: Option<&mut SwitchBudget>,
     no_return: &Arc<crate::no_return::NoReturnIndex>,
-    mut data: Option<&mut crate::data_analysis::DataCollector<'_>>,
-) -> Result<GraphRecovery, String> {
-    recover_walk_switched(
-        program,
-        bounds,
-        entry,
-        remaining,
-        budget,
-        no_return,
-        data.as_deref_mut(),
-    )?
-    .finish(data)
+    capture: bool,
+) -> Result<(GraphRecovery, Option<super::native::Trace>), String> {
+    let mut walk = Walk::new(program, bounds.sections, entry, no_return, None)?;
+    walk.trace = capture.then(super::native::Trace::default);
+    walk.run(program, bounds, remaining, None);
+    if let Some(budget) = budget
+        && walk.switches(program, bounds.sections, budget)
+    {
+        walk.run(program, bounds, remaining, None);
+    }
+    let trace = walk.trace.take();
+    Ok((walk.finish(None)?, trace))
 }
 
 /// Completes the same switch-aware walk without constructing display blocks
@@ -226,6 +225,7 @@ impl SwitchBudget {
 /// An instruction-flow walk that can pause at unresolved indirect jumps,
 /// accept validated switch destinations, and resume with the same budget.
 pub(super) struct Walk {
+    trace: Option<super::native::Trace>,
     pub(super) entry: u64,
     pub(super) alignment: u64,
     pub(super) pending: VecDeque<u64>,
@@ -271,6 +271,7 @@ impl Walk {
             data.begin_function();
         }
         Ok(Self {
+            trace: None,
             entry,
             alignment,
             pending: VecDeque::from([entry]),
@@ -466,6 +467,9 @@ impl Walk {
                         self.pending.push_back(*target);
                     }
                 }
+            }
+            if let Some(trace) = &mut self.trace {
+                trace.observe(pcode);
             }
             nodes.insert(
                 address,
@@ -799,6 +803,7 @@ pub(super) fn flow(
                     continue;
                 }
                 calls.push(CallSite {
+                    inferred: None,
                     address: code.address,
                     target: if operation.opcode == OpCode::Call {
                         direct

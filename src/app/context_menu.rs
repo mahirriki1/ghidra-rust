@@ -1056,6 +1056,7 @@ mod tests {
             }],
             edges: vec![],
             calls: vec![CallSite {
+                inferred: None,
                 address: 0x1001,
                 target: Some(0x1040),
                 no_return: None,
