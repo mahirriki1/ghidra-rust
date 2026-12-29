@@ -426,10 +426,7 @@ impl Manager {
                 } else {
                     (
                         theme::MUTED,
-                        format!(
-                            "Save the project with {} after closing to keep type changes.",
-                            crate::help::SAVE_KEYS
-                        ),
+                        "Save the project after closing to keep type changes.".into(),
                     )
                 };
                 ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate())

@@ -1,0 +1,249 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Dialog {
+    filter: String,
+    selected: usize,
+    focus: bool,
+    edit: Option<Bindings>,
+    listening: Option<Action>,
+    error: Option<String>,
+}
+
+impl Dialog {
+    pub(super) fn palette() -> Self {
+        Self {
+            focus: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn editor(bindings: Bindings) -> Self {
+        Self {
+            edit: Some(bindings),
+            ..Self::palette()
+        }
+    }
+
+    fn capture(&mut self, context: &egui::Context) {
+        let Some(action) = self.listening else { return };
+        let press = context.input_mut(|input| {
+            let key = input.events.iter().find_map(Chord::pressed);
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                )
+            });
+            key
+        });
+        let Some(key) = press else { return };
+        self.listening = None;
+        if key != Chord::plain(Key::Escape) {
+            self.error = self.edit.as_mut().unwrap().set(action, Some(key)).err();
+        }
+    }
+
+    fn binding(&mut self, ui: &mut egui::Ui, action: Action) {
+        let edit = self.edit.as_mut().unwrap();
+        let key = edit.get(action);
+        ui.horizontal(|ui| {
+            let label = if self.listening == Some(action) {
+                "Press a key…".into()
+            } else {
+                key.map_or_else(|| "Unbound".into(), Chord::label)
+            };
+            if ui
+                .add_sized([140., 22.], egui::Button::new(label))
+                .clicked()
+            {
+                ui.memory_mut(|m| m.stop_text_input());
+                self.listening = Some(action);
+                self.error = None;
+            }
+            if ui
+                .add_enabled(key.is_some(), egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.error = edit.set(action, None).err();
+                self.listening = None;
+            }
+            if ui
+                .add_enabled(key != action.default_key(), egui::Button::new("Reset"))
+                .clicked()
+            {
+                self.error = edit.set(action, action.default_key()).err();
+                self.listening = None;
+            }
+            ui.add(egui::Label::new(action.label()).truncate())
+                .on_hover_text(action.group());
+        });
+    }
+
+    fn matches(&self, action: Action, bindings: &Bindings) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let text = format!(
+            "{} {} {}",
+            action.group(),
+            action.label(),
+            bindings.label(action)
+        )
+        .to_lowercase();
+        self.filter
+            .split_whitespace()
+            .all(|part| text.contains(&part.to_lowercase()))
+    }
+}
+
+impl DesktopApp {
+    pub(super) fn command_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.commands.dialog.take() else {
+            return;
+        };
+        let editing = dialog.edit.is_some();
+        let mut next = None;
+        let mut close = false;
+        let mut apply = false;
+        let modal = egui::Modal::new(egui::Id::unique("desktop-commands")).show(context, |ui| {
+            ui.set_width((context.content_rect().width() - 48.).clamp(280., 560.));
+            ui.horizontal(|ui| {
+                ui.heading(if editing {
+                    "Configure shortcuts"
+                } else {
+                    "Command palette"
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button("×").on_hover_text("Close (Escape)").clicked();
+                });
+            });
+            dialog.capture(context);
+            let take = |key| {
+                context.input_mut(|input| {
+                    let Some(index) = input
+                        .events
+                        .iter()
+                        .position(|event| Chord::pressed(event) == Some(Chord::plain(key)))
+                    else {
+                        return false;
+                    };
+                    input.events.remove(index);
+                    true
+                })
+            };
+            let up = !editing && take(Key::ArrowUp);
+            let down = !editing && take(Key::ArrowDown);
+            let enter = !editing && take(Key::Enter);
+            let field = ui.add_enabled(
+                dialog.listening.is_none(),
+                TextEdit::singleline(&mut dialog.filter)
+                    .id(egui::Id::unique("desktop-command-filter"))
+                    .desired_width(f32::INFINITY)
+                    .char_limit(96)
+                    .hint_text("Search actions or shortcuts"),
+            );
+            if std::mem::take(&mut dialog.focus) || up || down {
+                field.request_focus();
+            }
+            if field.changed() {
+                dialog.selected = 0;
+            }
+            let bindings = dialog.edit.as_ref().unwrap_or(&self.commands.bindings);
+            let mut rows: Vec<_> = Action::ALL
+                .iter()
+                .copied()
+                .filter(|&a| editing || a != Action::Palette)
+                .filter(|&a| dialog.matches(a, bindings))
+                .map(|a| (a, self.action_available(a)))
+                .collect();
+            if !editing {
+                rows.sort_by_key(|(_, available)| available.is_err());
+            }
+            let count = rows
+                .iter()
+                .take_while(|(_, available)| available.is_ok())
+                .count();
+            let last = count.saturating_sub(1);
+            dialog.selected = dialog.selected.min(last);
+            if up {
+                dialog.selected = dialog.selected.checked_sub(1).unwrap_or(last);
+            }
+            if down {
+                dialog.selected = if dialog.selected == last {
+                    0
+                } else {
+                    dialog.selected + 1
+                };
+            }
+            let max_height = (context.content_rect().height() * 0.55).clamp(90., 390.);
+            ScrollArea::vertical()
+                .id_salt(("command-list", editing))
+                .max_height(max_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.weak("No matching commands");
+                    }
+                    for (index, (action, available)) in rows.into_iter().enumerate() {
+                        ui.push_id(action.label(), |ui| {
+                            if editing {
+                                dialog.binding(ui, action);
+                                return;
+                            }
+                            let selected = index == dialog.selected && available.is_ok();
+                            let label = format!("{}  ·  {}", action.group(), action.label());
+                            let button = egui::Button::new(label)
+                                .selected(selected)
+                                .min_size(egui::vec2(ui.available_width() - 2., 24.))
+                                .shortcut_text(self.commands.bindings.label(action));
+                            let response = ui.add_enabled(available.is_ok(), button);
+                            if let Err(reason) = available {
+                                response.on_disabled_hover_text(reason);
+                            } else if response.clicked() || (selected && enter) {
+                                next = Some(action);
+                            } else if selected && (down || up || field.changed()) {
+                                response.scroll_to_me(None);
+                            }
+                        });
+                    }
+                });
+            if let Some(error) = &dialog.error {
+                ui.colored_label(theme::WARNING, error);
+            }
+            ui.separator();
+            if editing {
+                ui.horizontal(|ui| {
+                    if ui.button("Restore defaults").clicked() {
+                        dialog = Dialog::editor(Bindings::default());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(dialog.listening.is_none(), egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                });
+                ui.weak(
+                    "Select a shortcut, then press the new combination. Escape cancels capture.",
+                );
+            } else {
+                ui.weak("↑ ↓  Select     Enter  Run     Esc  Close");
+            }
+        });
+        if close || modal.should_close() {
+            context.memory_mut(|m| m.stop_text_input());
+        } else if let Some(action) = next {
+            context.memory_mut(|m| m.stop_text_input());
+            self.run_action(action, context);
+        } else if apply {
+            context.memory_mut(|m| m.stop_text_input());
+            self.save_bindings(dialog.edit.take().unwrap(), context);
+        } else {
+            self.commands.dialog = Some(dialog);
+        }
+    }
+}

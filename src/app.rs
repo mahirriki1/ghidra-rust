@@ -101,7 +101,10 @@ const UNDO_BYTES: usize = 4 * 1024 * 1024;
 /// Per-frame work for the function filter, keeping typing responsive.
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
+mod commands;
 mod context_menu;
+mod preferences;
+use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -161,87 +164,6 @@ struct BrowserDialog {
     generation: u64,
     /// Exact source snapshot a menu-origin draft was opened against.
     menu_context: Option<context_menu::MenuDraft>,
-}
-
-#[derive(Clone, Copy)]
-enum Shortcut {
-    Help,
-    Rename,
-    GoTo,
-    Comment,
-    ToggleGraph,
-    Back,
-    Forward,
-    PreviousFunction,
-    NextFunction,
-    Types,
-    ApplyType,
-    Save,
-    Undo,
-    Xrefs,
-    SearchMemory,
-    SearchText,
-}
-
-fn shortcut(event: &egui::Event) -> Option<Shortcut> {
-    let egui::Event::Key {
-        key,
-        pressed: true,
-        repeat: false,
-        modifiers,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    let plain = !modifiers.alt
-        && !modifiers.ctrl
-        && !modifiers.shift
-        && !modifiers.mac_cmd
-        && !modifiers.command;
-    if plain {
-        return match key {
-            egui::Key::F1 => Some(Shortcut::Help),
-            egui::Key::L => Some(Shortcut::Rename),
-            egui::Key::T => Some(Shortcut::ApplyType),
-            egui::Key::G => Some(Shortcut::GoTo),
-            egui::Key::Semicolon => Some(Shortcut::Comment),
-            egui::Key::Space => Some(Shortcut::ToggleGraph),
-            egui::Key::X => Some(Shortcut::Xrefs),
-            egui::Key::S => Some(Shortcut::SearchMemory),
-            _ => None,
-        };
-    }
-    if modifiers.alt
-        && !modifiers.ctrl
-        && !modifiers.shift
-        && !modifiers.mac_cmd
-        && !modifiers.command
-    {
-        return match key {
-            egui::Key::ArrowLeft => Some(Shortcut::Back),
-            egui::Key::ArrowRight => Some(Shortcut::Forward),
-            _ => None,
-        };
-    }
-    // Ctrl, not Command: on macOS Command+Up/Down keep their own meaning.
-    if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd {
-        match key {
-            egui::Key::ArrowUp => return Some(Shortcut::PreviousFunction),
-            egui::Key::ArrowDown => return Some(Shortcut::NextFunction),
-            _ => {}
-        }
-    }
-    if (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift {
-        return match key {
-            egui::Key::S => Some(Shortcut::Save),
-            egui::Key::T => Some(Shortcut::Types),
-            egui::Key::Z => Some(Shortcut::Undo),
-            egui::Key::F => Some(Shortcut::SearchText),
-            _ => None,
-        };
-    }
-    None
 }
 
 /// Where a binary opens: `main`, else its entry point, else its lowest known
@@ -851,6 +773,7 @@ enum Intent {
 }
 
 enum FileEvent {
+    PreferencesSaved(Result<Box<preferences::Snapshot>, String>),
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -934,6 +857,8 @@ struct SignatureChange {
 }
 
 pub struct DesktopApp {
+    commands: commands::Commands,
+    preferences: preferences::Preferences,
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     live_debugger: crate::debugger::live_panel::LivePanel,
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1164,11 +1089,15 @@ impl DesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let _startup = crate::performance::span("gui_state_creation");
         theme::install(&cc.egui_ctx);
-        Self::empty(initial_path)
+        let mut app = Self::empty(initial_path);
+        app.start_desktop_preferences(&cc.egui_ctx);
+        app
     }
 
     fn empty(initial_path: Option<PathBuf>) -> Self {
         Self {
+            commands: Default::default(),
+            preferences: Default::default(),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             live_debugger: Default::default(),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -5492,6 +5421,7 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            FileEvent::PreferencesSaved(result) => self.finish_preferences(result, false),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {
@@ -6742,55 +6672,6 @@ impl DesktopApp {
         self.navigate_location(entry, Some(entry), false, context);
     }
 
-    fn handle_shortcuts(&mut self, context: &egui::Context) {
-        if self.navigation_shortcuts_blocked(context) {
-            return;
-        }
-        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-        self.live_debugger.shortcuts(context);
-        let action = context.input_mut(|input| {
-            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
-                let action = shortcut(event)?;
-                (self.info.is_some() || matches!(action, Shortcut::Help)).then_some((index, action))
-            })?;
-            input.events.remove(index);
-            Some(action)
-        });
-        match action {
-            Some(Shortcut::Help) => self.help_dialog = Some(crate::help::HelpDialog::Shortcuts),
-            Some(Shortcut::Rename) => self.begin_rename(),
-            Some(Shortcut::GoTo) => self.begin_go_to(),
-            Some(Shortcut::Comment) if self.selected.is_some() => {
-                self.annotations_open = true;
-                self.focus_comment = true;
-            }
-            Some(Shortcut::ToggleGraph) => {
-                // The Graph shows the function the Program cursor is in.
-                self.flush_cursor_follow(context);
-                self.tab = match self.tab {
-                    Tab::Listing => Tab::Graph,
-                    Tab::Graph => Tab::Listing,
-                    other => other,
-                }
-            }
-            Some(Shortcut::Back) => self.history_step(false, context),
-            Some(Shortcut::Forward) => self.history_step(true, context),
-            Some(Shortcut::PreviousFunction) => self.step_function(false, context),
-            Some(Shortcut::NextFunction) => self.step_function(true, context),
-            Some(Shortcut::Save) => self.save_project(false, context),
-            Some(Shortcut::Types) => self.begin_type_manager(),
-            Some(Shortcut::ApplyType) => self.apply_selected_type(),
-            Some(Shortcut::Undo) => self.undo(context),
-            Some(Shortcut::Xrefs) => self.show_selection_xrefs(),
-            Some(Shortcut::SearchMemory) => self.open_search_dialog(DialogKind::Memory),
-            Some(Shortcut::SearchText) => self.open_search_dialog(DialogKind::Text),
-            _ => {}
-        }
-        if action.is_some() {
-            context.request_repaint();
-        }
-    }
-
     fn browser_dialog(&mut self, context: &egui::Context) {
         let Some(mut dialog) = self.browser_dialog.take() else {
             return;
@@ -6879,271 +6760,7 @@ impl DesktopApp {
         let loaded = self.info.is_some();
         egui::MenuBar::new().ui(ui, |ui| {
             theme::brand_mark(ui);
-            ui.menu_button("File", |ui| {
-                if ui.button("Open binary…").clicked() {
-                    self.request_intent(Intent::OpenDialog, &context);
-                    ui.close();
-                }
-                if ui.button("Open project…").clicked() {
-                    self.request_intent(Intent::OpenProjectDialog, &context);
-                    ui.close();
-                }
-                ui.add_enabled_ui(loaded && self.file_job.is_none(), |ui| {
-                    if ui
-                        .add(egui::Button::new("Save project…").shortcut_text("Ctrl+S"))
-                        .clicked()
-                    {
-                        self.save_project(false, &context);
-                        ui.close();
-                    }
-                    if ui.button("Save project as…").clicked() {
-                        self.save_project(true, &context);
-                        ui.close();
-                    }
-                    ui.checkbox(&mut self.embed_binary, "Include binary in project")
-                        .on_hover_text(
-                            "Embed binary for portability; otherwise locate it on reopen.",
-                        );
-                    ui.separator();
-                    if ui.button("Export annotations (JSON)…").clicked() {
-                        self.save_annotations(&context);
-                        ui.close();
-                    }
-                    if ui.button("Open annotations…").clicked() {
-                        self.request_intent(Intent::LoadAnnotations, &context);
-                        ui.close();
-                    }
-                });
-                if ui
-                    .add_enabled(loaded, egui::Button::new("Close binary"))
-                    .clicked()
-                {
-                    self.request_intent(Intent::Close, &context);
-                    ui.close();
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                if ui
-                    .add_enabled(
-                        !self.undo.is_empty(),
-                        egui::Button::new("Undo annotation").shortcut_text("Ctrl+Z"),
-                    )
-                    .clicked()
-                {
-                    self.undo(&context);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.selected.is_some(),
-                        egui::Button::new("Rename function / label…").shortcut_text("L"),
-                    )
-                    .clicked()
-                {
-                    self.begin_rename();
-                    ui.close();
-                }
-                self.apply_type_menu(ui);
-                if ui
-                    .add_enabled(
-                        self.selected.is_some(),
-                        egui::Button::new("Edit comment…").shortcut_text(";"),
-                    )
-                    .clicked()
-                {
-                    self.annotations_open = true;
-                    self.focus_comment = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Navigation", |ui| {
-                if ui
-                    .add_enabled(loaded, egui::Button::new("Go to…").shortcut_text("G"))
-                    .clicked()
-                {
-                    self.begin_go_to();
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.history_index > 0,
-                        egui::Button::new("Back").shortcut_text("Alt+Left"),
-                    )
-                    .clicked()
-                {
-                    self.history_step(false, &context);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.history_index + 1 < self.history.len(),
-                        egui::Button::new("Forward").shortcut_text("Alt+Right"),
-                    )
-                    .clicked()
-                {
-                    self.history_step(true, &context);
-                    ui.close();
-                }
-                ui.separator();
-                let blocked = self.navigation_commands_blocked();
-                for (forward, label, keys) in [
-                    (false, "Previous function", "Ctrl+Up"),
-                    (true, "Next function", "Ctrl+Down"),
-                ] {
-                    if ui
-                        .add_enabled(
-                            !blocked && self.adjacent_function(forward).is_some(),
-                            egui::Button::new(label).shortcut_text(keys),
-                        )
-                        .clicked()
-                    {
-                        self.step_function(forward, &context);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("Search", |ui| {
-                let enabled = self.search_available();
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Memory…").shortcut_text("S"))
-                    .clicked()
-                {
-                    self.open_search_dialog(DialogKind::Memory);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new("Program text…").shortcut_text(crate::help::FIND_KEYS),
-                    )
-                    .clicked()
-                {
-                    self.open_search_dialog(DialogKind::Text);
-                    ui.close();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                for (tab, label) in [
-                    (Tab::Listing, "Listing"),
-                    (Tab::Graph, "Function Graph"),
-                    (Tab::Strings, "Defined Strings"),
-                    (Tab::Crypto, "FindCrypt"),
-                    (Tab::Decode, "String Decoder"),
-                    (Tab::Hex, "Hex / Memory Map"),
-                    (Tab::References, "References"),
-                    (Tab::Search, "Search"),
-                ] {
-                    if tab == Tab::Search && self.searches.current.is_none() {
-                        continue;
-                    }
-                    if ui.selectable_value(&mut self.tab, tab, label).clicked() {
-                        if tab == Tab::Hex {
-                            self.focus_hex();
-                        }
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                self.type_manager_menu(ui);
-                ui.checkbox(&mut self.annotations_open, "Annotations");
-                #[cfg(feature = "test-hooks")]
-                ui.checkbox(&mut self.debugger.open, "Debugger simulator");
-                ui.checkbox(&mut self.auto_decompile, "Automatic decompilation");
-            });
-            ui.menu_button("Analysis", |ui| {
-                ui.add_enabled_ui(loaded, |ui| {
-                    let debug_enabled = self.debug_actions_enabled();
-                    let macho = self.info.as_ref().is_some_and(|i| i.format == "Mach-O");
-                    if ui
-                        .add_enabled(
-                            debug_enabled && macho,
-                            egui::Button::new("Load debug info…"),
-                        )
-                        .clicked()
-                    {
-                        self.choose_debug_info(&context);
-                        ui.close();
-                    }
-                    let mut enabled = self.use_debug_info;
-                    if ui
-                        .add_enabled(
-                            debug_enabled,
-                            egui::Checkbox::new(&mut enabled, "Use debug info"),
-                        )
-                        .changed()
-                    {
-                        self.set_debug_info(enabled, &context);
-                        ui.close();
-                    }
-
-                    if ui.button("Auto analyze…").clicked() {
-                        self.analyze_prompt = Some(AnalyzePrompt {
-                            generation: self.generation,
-                            first_open: false,
-                        });
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(self.graph.is_some(), egui::Button::new("Refresh function"))
-                        .clicked()
-                    {
-                        self.refresh_function(&context);
-                        ui.close();
-                    }
-                    for (label, request) in [
-                        ("Discover functions", Request::Discover),
-                        ("Find strings", self.string_request()),
-                        ("Find cryptographic constants", Request::Crypto),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.request(request, &context);
-                            ui.close();
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            self.discovery.is_some() || self.call_index.is_some(),
-                            egui::Button::new("Rediscover from scratch"),
-                        )
-                        .on_hover_text("Discard discovery results and reanalyze known functions.")
-                        .clicked()
-                    {
-                        self.rediscover(&context);
-                        ui.close();
-                    }
-                });
-                if ui
-                    .add_enabled(
-                        self.analysis_cancellable(),
-                        egui::Button::new("Cancel analysis"),
-                    )
-                    .clicked()
-                {
-                    self.cancel_analysis();
-                    ui.close();
-                }
-            });
-            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-            self.live_debugger.menu(ui);
-            ui.menu_button("Help", |ui| {
-                if ui.button("Check for updates…").clicked() {
-                    self.help_dialog = None;
-                    self.updater.open = true;
-                    ui.close();
-                }
-                if ui
-                    .add(egui::Button::new("Keyboard shortcuts").shortcut_text("F1"))
-                    .clicked()
-                {
-                    self.help_dialog = Some(crate::help::HelpDialog::Shortcuts);
-                    ui.close();
-                }
-                if ui.button("About Ghidra Rust").clicked() {
-                    self.help_dialog = Some(crate::help::HelpDialog::About);
-                    ui.close();
-                }
-            });
+            self.command_menus(ui);
             // Paint inside the unused part of the title bar so dragging still
             // works across the filename on borderless Windows windows.
             let mut title = ui.available_rect_before_wrap();
@@ -7189,7 +6806,7 @@ impl DesktopApp {
                 )
                 .clicked()
             {
-                self.sidebar_hidden = !self.sidebar_hidden;
+                self.run_action(Command::Sidebar, &context);
             }
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             {
@@ -7198,32 +6815,52 @@ impl DesktopApp {
                     .workspaces(ui, !self.navigation_commands_blocked());
             }
             ui.separator();
-            if Icon::Open.button(ui, "Open binary…", true, false).clicked() {
-                self.request_intent(Intent::OpenDialog, &context);
+            if Icon::Open
+                .button(
+                    ui,
+                    &self.commands.tooltip(Command::Open),
+                    !self.navigation_commands_blocked(),
+                    false,
+                )
+                .clicked()
+            {
+                self.run_action(Command::Open, &context);
             }
             if Icon::Save
                 .button(
                     ui,
-                    "Save project (Ctrl+S)",
+                    &self.commands.tooltip(Command::Save),
                     loaded && self.file_job.is_none(),
                     false,
                 )
                 .clicked()
             {
-                self.save_project(false, &context);
+                self.run_action(Command::Save, &context);
             }
             ui.separator();
             // Each history list arrow sits flush against its button.
-            if theme::history_button(ui, false, self.history_index > 0).clicked() {
-                self.history_step(false, &context);
+            if theme::history_button_with_hint(
+                ui,
+                false,
+                self.history_index > 0,
+                &self.commands.tooltip(Command::Back),
+            )
+            .clicked()
+            {
+                self.run_action(Command::Back, &context);
             }
             ui.spacing_mut().item_spacing.x = 0.0;
             self.history_menu(ui, false, &context);
             ui.spacing_mut().item_spacing.x = spacing;
-            if theme::history_button(ui, true, self.history_index + 1 < self.history.len())
-                .clicked()
+            if theme::history_button_with_hint(
+                ui,
+                true,
+                self.history_index + 1 < self.history.len(),
+                &self.commands.tooltip(Command::Forward),
+            )
+            .clicked()
             {
-                self.history_step(true, &context);
+                self.run_action(Command::Forward, &context);
             }
             ui.spacing_mut().item_spacing.x = 0.0;
             self.history_menu(ui, true, &context);
@@ -10758,6 +10395,7 @@ impl DesktopApp {
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
+        self.poll_preferences();
         if let Some(path) = self.initial_path.take() {
             self.request_intent(Intent::OpenPath(path), &context);
         }
@@ -10769,7 +10407,7 @@ impl DesktopApp {
                     .first()
                     .map(|file| file.path().to_owned())
             })
-            .filter(|_| !self.updater.installing() && self.type_manager.is_none())
+            .filter(|_| !self.navigation_commands_blocked() && !self.updater.installing())
         {
             self.request_intent(Intent::OpenPath(path), &context);
         }
@@ -10875,7 +10513,7 @@ impl DesktopApp {
             });
         self.annotations_open = annotations_open;
         if let Some(dialog) = self.help_dialog
-            && !dialog.show(&context)
+            && !dialog.show(&context, self.commands.help())
         {
             self.help_dialog = None;
         }
@@ -13938,13 +13576,17 @@ mod tests {
             egui::Modifiers::SHIFT,
             egui::Modifiers::ALT,
         ] {
-            assert!(shortcut(&key_event(egui::Key::L, modifiers)).is_none());
+            assert!(
+                commands::Bindings::default()
+                    .lookup(&key_event(egui::Key::L, modifiers))
+                    .is_none()
+            );
         }
         let mut repeat = key_event(egui::Key::L, egui::Modifiers::NONE);
         if let egui::Event::Key { repeat, .. } = &mut repeat {
             *repeat = true;
         }
-        assert!(shortcut(&repeat).is_none());
+        assert!(commands::Bindings::default().lookup(&repeat).is_none());
         let context = egui::Context::default();
         let mut app = keyboard_app();
         app.begin_rename();
@@ -21621,8 +21263,18 @@ mod tests {
         // X still belongs to the selection, and Help lists both search keys.
         keyboard_frame(&context, &mut app, tap(egui::Key::X, egui::Modifiers::NONE));
         assert_eq!(app.tab, Tab::References);
-        assert!(crate::help::SHORTCUTS.contains(&("S", "Search memory")));
-        assert!(crate::help::SHORTCUTS.contains(&(crate::help::FIND_KEYS, "Search program text")));
+        assert!(app.commands.help().contains(&("S".into(), "Search memory")));
+        assert!(
+            app.commands.help().contains(&(
+                if cfg!(target_os = "macos") {
+                    "Cmd+F"
+                } else {
+                    "Ctrl+F"
+                }
+                .into(),
+                "Search program text"
+            ))
+        );
     }
 
     #[test]

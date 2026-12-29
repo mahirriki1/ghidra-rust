@@ -253,12 +253,21 @@ pub fn brand_mark(ui: &mut Ui) -> egui::Response {
 
 /// A toolbar history button drawn without depending on an arrow font glyph.
 pub fn history_button(ui: &mut Ui, forward: bool, enabled: bool) -> egui::Response {
-    let label = if forward { "Forward" } else { "Back" };
     let tooltip = if forward {
         "Forward (Alt+Right)"
     } else {
         "Back (Alt+Left)"
     };
+    history_button_with_hint(ui, forward, enabled, tooltip)
+}
+
+pub(crate) fn history_button_with_hint(
+    ui: &mut Ui,
+    forward: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let label = if forward { "Forward" } else { "Back" };
     let response = ui.add_enabled(
         enabled,
         egui::Button::new("")

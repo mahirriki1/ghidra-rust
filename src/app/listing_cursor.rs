@@ -310,7 +310,8 @@ impl super::DesktopApp {
     /// The operation and dialog guards shared by the shortcuts and by menu
     /// commands, which run from a popup and so omit input ownership.
     pub(super) fn navigation_commands_blocked(&self) -> bool {
-        self.opening.is_some()
+        self.commands.open()
+            || self.opening.is_some()
             || self.file_job.is_some()
             || self.intent.is_some()
             || self.browser_dialog.is_some()
@@ -403,13 +404,12 @@ impl super::DesktopApp {
             return;
         }
         let page = page_rows(self.listing_cursor.available - viewport.chrome);
-        let loaded = self.info.is_some();
         // A same-batch command (dialog, history, tab switch) wins.
         let command = context.input(|input| {
-            input.events.iter().any(|event| {
-                super::shortcut(event)
-                    .is_some_and(|action| loaded || matches!(action, super::Shortcut::Help))
-            })
+            input
+                .events
+                .iter()
+                .any(|event| self.shortcut(event).is_some())
         });
         let held = if command { 0 } else { self.listing_cursor.held };
         if self.program_scope() {

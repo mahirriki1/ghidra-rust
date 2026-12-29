@@ -53,17 +53,11 @@ impl DesktopApp {
         project::type_abi(info)
     }
 
-    pub(in crate::app) fn type_manager_menu(&mut self, ui: &mut egui::Ui) {
-        let availability = self.manager_abi();
-        let item = ui.add_enabled(
-            availability.is_ok(),
-            egui::Button::new("Data Type Manager…").shortcut_text(crate::help::TYPE_KEYS),
-        );
-        if let Err(reason) = availability {
-            item.on_disabled_hover_text(reason);
-        } else if item.clicked() {
-            self.begin_type_manager();
-            ui.close();
+    pub(in crate::app) fn type_action_available(&self, assignment: bool) -> Result<(), String> {
+        if assignment {
+            self.type_selection().map(|_| ())
+        } else {
+            self.manager_abi().map(|_| ())
         }
     }
 
@@ -213,20 +207,6 @@ impl DesktopApp {
             Ok(Selection::Global(global)) => self.begin_global_type(global),
             Ok(Selection::Memory(address)) => self.begin_memory_type(address),
             Err(error) => self.status = error,
-        }
-    }
-
-    pub(in crate::app) fn apply_type_menu(&mut self, ui: &mut egui::Ui) {
-        let target = self.type_selection();
-        let item = ui.add_enabled(
-            target.is_ok(),
-            egui::Button::new("Set data type…").shortcut_text("T"),
-        );
-        if let Err(error) = target {
-            item.on_disabled_hover_text(error);
-        } else if item.clicked() {
-            self.apply_selected_type();
-            ui.close();
         }
     }
 

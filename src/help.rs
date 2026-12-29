@@ -2,22 +2,8 @@
 use crate::theme;
 use eframe::egui::{self, RichText};
 
-/// Display catalog, also available to future command/navigation surfaces.
-pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
-    ("F1", "Keyboard shortcuts"),
-    ("L", "Rename function / label / local"),
-    ("G", "Go to address, name or file(offset)"),
-    (";", "Edit comment"),
-    ("X", "Xrefs to selection"),
-    ("S", "Search memory"),
-    (FIND_KEYS, "Search program text"),
-    ("Space", "Toggle Listing / Graph"),
-    ("Alt+Left / Right", "Back / forward"),
-    ("Ctrl+Up / Down", "Previous / next function"),
-    ("T", "Set variable or memory type"),
-    (TYPE_KEYS, "Data Type Manager"),
-    (SAVE_KEYS, "Save project"),
-    (UNDO_KEYS, "Undo annotation"),
+// These keys belong to the active listing or debugger, never to the global registry.
+const LOCAL_SHORTCUTS: &[(&str, &str)] = &[
     ("Up / Down", "Listing: previous / next row"),
     ("PageUp / PageDown", "Listing: previous / next page"),
     (
@@ -28,22 +14,6 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Listing: follow target or toggle data expansion"),
 ];
 
-#[cfg(target_os = "macos")]
-pub(crate) const TYPE_KEYS: &str = "Cmd+T";
-#[cfg(not(target_os = "macos"))]
-pub(crate) const TYPE_KEYS: &str = "Ctrl+T";
-#[cfg(target_os = "macos")]
-pub(crate) const SAVE_KEYS: &str = "Cmd+S";
-#[cfg(not(target_os = "macos"))]
-pub(crate) const SAVE_KEYS: &str = "Ctrl+S";
-#[cfg(target_os = "macos")]
-pub(crate) const FIND_KEYS: &str = "Cmd+F";
-#[cfg(not(target_os = "macos"))]
-pub(crate) const FIND_KEYS: &str = "Ctrl+F";
-#[cfg(target_os = "macos")]
-const UNDO_KEYS: &str = "Cmd+Z";
-#[cfg(not(target_os = "macos"))]
-const UNDO_KEYS: &str = "Ctrl+Z";
 const ABOUT_SCOPE: &str = "Experimental · x86 / x86-64 / AArch64";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +25,23 @@ pub(crate) enum HelpDialog {
 impl HelpDialog {
     /// Returns whether the dialog should stay open. Modal owns Escape/focus,
     /// just like the existing browser and analysis dialogs.
-    pub fn show(self, context: &egui::Context) -> bool {
+    pub fn show(self, context: &egui::Context, mut shortcuts: Vec<(String, &'static str)>) -> bool {
+        shortcuts.extend(
+            LOCAL_SHORTCUTS
+                .iter()
+                .map(|&(keys, action)| (keys.to_owned(), action)),
+        );
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        shortcuts.extend([
+            ("F5 / F6".into(), "Debugger: resume / pause"),
+            ("F9".into(), "Debugger: toggle breakpoint"),
+            ("F10 / F11".into(), "Debugger: step over / step into"),
+            ("Shift+F11".into(), "Debugger: step out"),
+            ("Shift+F5".into(), "Debugger: end session"),
+        ]);
         let modal = egui::Modal::new(egui::Id::unique("help-dialog")).show(context, |ui| {
             let (key_width, width) = match self {
-                Self::Shortcuts => shortcut_dimensions(ui),
+                Self::Shortcuts => shortcut_dimensions(ui, &shortcuts),
                 Self::About => (0.0, text_width(ui, ABOUT_SCOPE)),
             };
             ui.set_width(width);
@@ -78,7 +61,9 @@ impl HelpDialog {
             ui.separator();
             match self {
                 Self::Shortcuts => {
-                    shortcut_table(ui, key_width);
+                    egui::ScrollArea::vertical()
+                        .max_height(context.content_rect().height() * 0.7)
+                        .show(ui, |ui| shortcut_table(ui, key_width, &shortcuts));
                 }
                 Self::About => {
                     ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
@@ -130,16 +115,16 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
         .x
 }
 
-fn shortcut_dimensions(ui: &egui::Ui) -> (f32, f32) {
+fn shortcut_dimensions(ui: &egui::Ui, shortcuts: &[(String, &str)]) -> (f32, f32) {
     let padding = ui.spacing().button_padding.x * 2.0;
-    let key_width = SHORTCUTS
+    let key_width = shortcuts
         .iter()
         .map(|(keys, _)| keys.len())
         .max()
         .unwrap_or_default() as f32
         * theme::glyph_width(ui)
         + padding;
-    let action_width = SHORTCUTS
+    let action_width = shortcuts
         .iter()
         .map(|(_, action)| text_width(ui, action))
         .fold(0.0_f32, f32::max)
@@ -147,7 +132,7 @@ fn shortcut_dimensions(ui: &egui::Ui) -> (f32, f32) {
     (key_width, key_width + action_width)
 }
 
-fn shortcut_table(ui: &mut egui::Ui, key_width: f32) {
+fn shortcut_table(ui: &mut egui::Ui, key_width: f32, shortcuts: &[(String, &str)]) {
     let header = ui.scope(|ui| {
         theme::column_header(ui, &[("Shortcut", 0.0), ("Action", key_width)], 0.0);
     });
@@ -157,17 +142,17 @@ fn shortcut_table(ui: &mut egui::Ui, key_width: f32) {
     let (body, _) = ui.allocate_exact_size(
         egui::vec2(
             ui.available_width(),
-            theme::ROW_HEIGHT * SHORTCUTS.len() as f32,
+            theme::ROW_HEIGHT * shortcuts.len() as f32,
         ),
         egui::Sense::hover(),
     );
-    for (index, (keys, action)) in SHORTCUTS.iter().enumerate() {
+    for (index, (keys, action)) in shortcuts.iter().enumerate() {
         let row = egui::Rect::from_min_size(
             body.min + egui::vec2(0.0, index as f32 * theme::ROW_HEIGHT),
             egui::vec2(body.width(), theme::ROW_HEIGHT),
         );
         let (key_cell, action_cell) = row.split_left_right_at_x(row.left() + key_width);
-        theme::cell_text(ui, key_cell, *keys, theme::TEXT);
+        theme::cell_text(ui, key_cell, keys.as_str(), theme::TEXT);
         theme::cell_text(
             ui,
             action_cell,

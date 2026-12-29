@@ -1,0 +1,259 @@
+//! Bounded desktop settings. Project data, file names and navigation do not
+//! belong here. A failed or future-version read disables writes for this run.
+use super::*;
+use commands::{Bindings, Override};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+};
+
+const MAX_BYTES: u64 = 64 * 1024;
+const VERSION: u16 = 1;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    version: u16,
+    shortcuts: Vec<Override>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Snapshot {
+    path: Option<PathBuf>,
+    previous: Option<Vec<u8>>,
+    bindings: Bindings,
+}
+
+type Job = Result<Box<Snapshot>, String>;
+
+pub(super) struct Preferences {
+    current: Option<Box<Snapshot>>,
+    loading: Option<Receiver<Job>>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        // Tests and benchmark instances start with isolated in-memory defaults.
+        Self {
+            current: Some(Box::default()),
+            loading: None,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn ready(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
+fn directory() -> Result<PathBuf, String> {
+    let absolute = |var| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    #[cfg(windows)]
+    let base = absolute("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let base = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")));
+    let base = base.ok_or("No absolute user configuration directory")?;
+    let directory = base.join("ghidra-rust");
+    #[cfg(windows)]
+    crate::windows::validate_local_path(&directory).map_err(|e| e.to_string())?;
+    Ok(directory)
+}
+
+fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(windows)]
+    crate::windows::validate_local_path(path).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let mut bytes = Vec::new();
+    crate::session::open_regular_file(path, MAX_BYTES)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Desktop preferences exceed 64 KiB".into());
+    }
+    Ok(Some(bytes))
+}
+
+impl Snapshot {
+    fn load(path: PathBuf) -> Job {
+        let previous = read(&path)?;
+        let mut settings = Self {
+            path: Some(path),
+            previous,
+            ..Self::default()
+        };
+        if let Some(bytes) = &settings.previous {
+            let data: Settings = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            if data.version != VERSION {
+                return Err(format!(
+                    "Unsupported desktop settings version {}",
+                    data.version
+                ));
+            }
+            settings.bindings = Bindings::from_overrides(&data.shortcuts)?;
+        }
+        Ok(Box::new(settings))
+    }
+
+    fn save(mut self: Box<Self>, guards: &[BinaryProtection]) -> Job {
+        let Some(path) = &self.path else {
+            return Ok(self);
+        };
+        let contents = serde_json::to_vec_pretty(&Settings {
+            version: VERSION,
+            shortcuts: self.bindings.overrides(),
+        })
+        .map_err(|e| e.to_string())?;
+        if contents.len() as u64 > MAX_BYTES {
+            return Err("Desktop preferences exceed 64 KiB".into());
+        }
+        let dir = path.parent().ok_or("Missing preferences directory")?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+        let destination = dir.join(path.file_name().ok_or("Missing preferences name")?);
+        let check = || -> Result<(), String> {
+            if read(&destination)? != self.previous {
+                return Err("Desktop preferences changed on disk. Restart before saving.".into());
+            }
+            for guard in guards {
+                crate::session::safe_destination(&destination, guard)?;
+            }
+            Ok(())
+        };
+        check()?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        temporary
+            .write_all(&contents)
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        check()?;
+        if self.previous.is_some() {
+            let temp_path = temporary.into_temp_path();
+            crate::session::atomic_replace(&temp_path, &destination).map_err(|e| e.to_string())?;
+        } else {
+            temporary
+                .persist_noclobber(&destination)
+                .map_err(|e| e.to_string())?;
+        }
+        self.previous = Some(contents);
+        Ok(self)
+    }
+}
+
+impl DesktopApp {
+    pub(super) fn start_desktop_preferences(&mut self, context: &egui::Context) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.preferences.current = None;
+        let context = context.clone();
+        match std::thread::Builder::new()
+            .name("desktop-preferences".into())
+            .spawn(move || {
+                let result = directory().and_then(|dir| Snapshot::load(dir.join("desktop.json")));
+                let _ = tx.send(result);
+                context.request_repaint();
+            }) {
+            Ok(_) => self.preferences.loading = Some(rx),
+            Err(error) => self.status = format!("Cannot read desktop preferences: {error}"),
+        }
+    }
+
+    pub(super) fn poll_preferences(&mut self) {
+        let Some(rx) = &self.preferences.loading else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The settings reader stopped".into()),
+        };
+        self.preferences.loading = None;
+        self.finish_preferences(result, true);
+    }
+
+    pub(super) fn finish_preferences(&mut self, result: Job, loading: bool) {
+        match result {
+            Ok(settings) => {
+                self.commands.bindings = settings.bindings.clone();
+                self.preferences.current = Some(settings);
+                if !loading {
+                    self.status = "Desktop preferences saved".into();
+                }
+            }
+            Err(error) => self.status = format!("Desktop preferences unchanged: {error}"),
+        }
+    }
+
+    pub(super) fn save_bindings(&mut self, bindings: Bindings, context: &egui::Context) {
+        let Some(mut next) = self.preferences.current.clone() else {
+            return;
+        };
+        next.bindings = bindings;
+        self.save_preferences(next, context);
+    }
+
+    fn save_preferences(&mut self, settings: Box<Snapshot>, context: &egui::Context) {
+        if settings.path.is_none() {
+            self.finish_preferences(Ok(settings), false);
+            return;
+        }
+        let guards: Vec<_> = self.binary_protection.iter().cloned().collect();
+        self.file_task(context, move || {
+            FileEvent::PreferencesSaved(settings.save(&guards))
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commands::Action;
+
+    #[test]
+    fn preferences_reopen_and_refuse_stale_writes_or_an_input_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut next = Snapshot::load(path.clone()).unwrap();
+        next.bindings.set(Action::Save, None).unwrap();
+        let first = next.save(&[]).unwrap();
+        let reloaded = Snapshot::load(path.clone()).unwrap();
+        assert_eq!(reloaded.bindings.get(Action::Save), None);
+        let alias = dir.path().join("protected");
+        fs::hard_link(&path, &alias).unwrap();
+        let guard = BinaryProtection::open(&alias).unwrap();
+        assert!(reloaded.save(&[guard]).is_err());
+        let valid = fs::read(&path).unwrap();
+        assert_eq!(Some(&valid), first.previous.as_ref());
+        fs::write(&path, b"separate edit").unwrap();
+        assert!(first.save(&[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"separate edit");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn invalid_or_newer_settings_cannot_supply_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        for bytes in [
+            r#"{"version":2,"shortcuts":[]}"#,
+            r#"{"version":1,"shortcuts":[],"script":"unused"}"#,
+            r#"{"version":1,"shortcuts":[{"action":"save","key":{"bound":"F5"}}]}"#,
+            r#"{"version":1,"shortcuts":[{"action":"save","key":{"bound":"G"}}]}"#,
+            r#"{"version":1,"shortcuts":[{"action":"save","key":"unbound"},{"action":"save","key":"unbound"}]}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(Snapshot::load(path.clone()).is_err());
+        }
+        fs::write(&path, vec![0u8; MAX_BYTES as usize + 1]).unwrap();
+        assert!(Snapshot::load(path).is_err());
+    }
+}

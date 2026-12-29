@@ -1,0 +1,159 @@
+use super::*;
+use crate::app::tests::{key_event, keyboard_app};
+use egui::Modifiers;
+
+fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+    let down = key_event(key, modifiers);
+    let mut up = down.clone();
+    if let egui::Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    vec![down, up]
+}
+
+fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<String> {
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200., 800.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| app.draw(ui),
+    );
+    out.shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn palette_keyboard_search_runs_one_action_and_leaves_the_listing_alone() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    frame(
+        &mut app,
+        &ctx,
+        tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    assert!(app.commands.open());
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let labels = frame(&mut app, &ctx, vec![egui::Event::Text("view graph".into())]);
+    assert!(
+        labels.iter().any(|s| s.contains("Function Graph")),
+        "{labels:?}"
+    );
+    frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert_eq!(app.tab, Tab::Graph);
+    assert!(!app.commands.open());
+    assert_eq!(app.selected, Some(0x1000));
+    assert!(app.browser_dialog.is_none());
+}
+
+#[test]
+fn palette_does_not_open_in_fields_or_file_jobs_or_invoke_disabled_items() {
+    let mut app = DesktopApp::empty(None);
+    let ctx = egui::Context::default();
+    let palette = || tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    app.file_job = Some(receiver);
+    frame(&mut app, &ctx, palette());
+    assert!(!app.commands.open());
+    app.file_job = None;
+    drop(sender);
+    let entry = egui::Id::unique("toolbar-go-to");
+    ctx.memory_mut(|m| m.request_focus(entry));
+    frame(&mut app, &ctx, palette());
+    assert!(!app.commands.open());
+    ctx.memory_mut(|m| m.surrender_focus(entry));
+    frame(&mut app, &ctx, palette());
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![egui::Event::Text("rename".into())]);
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(app.commands.open());
+    assert!(app.browser_dialog.is_none());
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    assert!(!app.commands.open());
+}
+
+#[test]
+fn shortcuts_are_reversible_and_help_shows_the_active_bindings() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let mut keys = app.commands.bindings.clone();
+    keys.set(Action::GoTo, Some(Chord::ctrl(Key::J))).unwrap();
+    keys.set(Action::Rename, None).unwrap();
+    keys.set(Action::ToggleGraph, Some(Chord::plain(Key::G)))
+        .unwrap();
+    let decoded = Bindings::from_overrides(&keys.overrides()).unwrap();
+    app.save_bindings(decoded, &ctx);
+    assert!(
+        app.commands
+            .help()
+            .contains(&("Ctrl+J".to_owned(), "Go to…"))
+    );
+    frame(&mut app, &ctx, tap(Key::L, Modifiers::NONE));
+    assert!(app.browser_dialog.is_none());
+    frame(&mut app, &ctx, tap(Key::G, Modifiers::NONE));
+    assert_eq!(app.tab, Tab::Graph);
+    frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert!(matches!(
+        app.browser_dialog.unwrap().kind,
+        BrowserDialogKind::GoTo
+    ));
+}
+
+#[test]
+fn binding_collisions_and_reserved_local_controls_never_displace_an_action() {
+    let mut keys = Bindings::default();
+    for key in [
+        Chord::ctrl(Key::S),
+        Chord::plain(Key::G),
+        Chord::plain(Key::Enter),
+        Chord::plain(Key::ArrowDown),
+        Chord::ctrl(Key::End),
+        Chord::ctrl(Key::Y),
+        Chord::ctrl(Key::Z).shifted(),
+        Chord::plain(Key::F5),
+        Chord::plain(Key::F9),
+        Chord::plain(Key::F11).shifted(),
+        Chord::alt(Key::F4),
+    ] {
+        assert!(keys.set(Action::Rename, Some(key)).is_err(), "{key:?}");
+    }
+    assert_eq!(
+        keys.lookup(&key_event(Key::L, Modifiers::NONE)),
+        Some(Action::Rename)
+    );
+    assert_eq!(
+        keys.lookup(&key_event(Key::S, Modifiers::COMMAND)),
+        Some(Action::Save)
+    );
+    assert!(
+        keys.lookup(&key_event(
+            Key::ArrowDown,
+            Modifiers {
+                mac_cmd: true,
+                command: true,
+                ..Modifiers::NONE
+            }
+        ))
+        .is_none()
+    );
+    assert_eq!(
+        keys.lookup(&key_event(Key::ArrowDown, Modifiers::CTRL)),
+        Some(Action::NextFunction)
+    );
+    assert_eq!(keys, Bindings::default());
+}
