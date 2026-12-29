@@ -54,6 +54,12 @@ The Rust functions follow this crate's release version.
 
 ## Manifest contract
 
+Associate `*.grext` with the [local JSON Schema](desktop-extensions-v1.schema.json)
+in an editor that supports Draft 2020-12. Set the association in the editor
+because the manifest rejects extra fields, including `$schema`. The schema
+checks the structure and character counts. Run `check-extension` as well to
+verify encoded byte limits, uniqueness, hexadecimal syntax and wildcard rules.
+
 ```json
 {
   "api_version": 1,

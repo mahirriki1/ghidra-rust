@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ghidra-rust:desktop-extensions:v1",
+  "title": "Ghidra Rust search extension API v1",
+  "description": "A UTF-8 manifest up to 16 KiB. Run check-extension to check byte counts, unique command IDs and titles, and literal encodings.",
+  "$ref": "#/$defs/manifest",
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_version", "id", "name", "commands"],
+      "properties": {
+        "api_version": { "type": "integer", "const": 1 },
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/label" },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/command" }
+        }
+      }
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[a-z][a-z0-9_.-]*$"
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[!-~](?:[ -~]*[!-~])?$"
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "search"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "title": { "$ref": "#/$defs/label" },
+        "search": {
+          "oneOf": [
+            { "$ref": "#/$defs/hex" },
+            { "$ref": "#/$defs/ascii" },
+            { "$ref": "#/$defs/utf16_le" },
+            { "$ref": "#/$defs/text" }
+          ]
+        }
+      }
+    },
+    "hex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "pattern"],
+      "properties": {
+        "kind": { "const": "hex" },
+        "pattern": {
+          "description": "1 to 256 two-digit hexadecimal bytes or ?? wildcards separated by ASCII whitespace. Include at least one concrete byte.",
+          "type": "string",
+          "pattern": "^[\\x00-\\x7F]+$",
+          "minLength": 2,
+          "maxLength": 768
+        }
+      }
+    },
+    "ascii": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "text", "match_case"],
+      "properties": {
+        "kind": { "const": "ascii" },
+        "text": {
+          "type": "string",
+          "pattern": "^[\\x00-\\x7F]+$",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "match_case": { "type": "boolean" }
+      }
+    },
+    "utf16_le": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "text", "match_case"],
+      "properties": {
+        "kind": { "const": "utf16_le" },
+        "text": {
+          "description": "Both the UTF-8 input and the encoded UTF-16LE literal must fit in 256 bytes.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "match_case": { "type": "boolean" }
+      }
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "source", "query", "match_case"],
+      "properties": {
+        "kind": { "const": "text" },
+        "source": { "enum": ["all", "names", "imports", "exports", "strings", "labels", "comments"] },
+        "query": {
+          "description": "Search loaded metadata for a literal up to 256 UTF-8 bytes.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "match_case": { "type": "boolean" }
+      }
+    }
+  }
+}

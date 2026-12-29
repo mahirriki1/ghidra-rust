@@ -24,6 +24,7 @@
 - Install reviewed JSON search extensions with Search → Search extensions.
   API v1 adds named memory and loaded-text searches to the command palette.
   It has no executable callbacks, startup hooks or project mutation commands.
+  A local JSON Schema describes the versioned manifest for editor validation.
   The check-extension example validates a package offline and can print one
   selected command as a read-only headless v1 search request.
 - Compare open programs at equal file offsets or by unique inventory names.

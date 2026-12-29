@@ -23,6 +23,13 @@ impl Schema {
         Self(serde_json::from_str(SCHEMA).expect("schema is JSON"))
     }
 
+    fn extensions() -> Self {
+        Self(
+            serde_json::from_str(include_str!("../docs/desktop-extensions-v1.schema.json"))
+                .expect("extension schema is JSON"),
+        )
+    }
+
     fn v2() -> Self {
         Self(serde_json::from_str(SCHEMA_V2).expect("v2 schema is JSON"))
     }
@@ -222,16 +229,27 @@ impl Schema {
                     }
                 }
                 "pattern" => {
-                    // Only this exact pattern is supported, so the schema
-                    // cannot rely on an unchecked regular expression.
-                    assert_eq!(
-                        rule.as_str(),
-                        Some(r"^[\x00-\x7F]+$"),
-                        "unsupported pattern"
-                    );
+                    // Match only the three published patterns. A new one must
+                    // have an independent check before a test can use it.
                     let Some(text) = value.as_str() else { continue };
-                    if text.is_empty() || !text.is_ascii() {
-                        return Err(format!("{path}: {text:?} is not ASCII"));
+                    let valid = match rule.as_str().unwrap() {
+                        r"^[\x00-\x7F]+$" => !text.is_empty() && text.is_ascii(),
+                        "^[a-z][a-z0-9_.-]*$" => {
+                            let mut chars = text.chars();
+                            matches!(chars.next(), Some('a'..='z'))
+                                && chars
+                                    .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-'))
+                        }
+                        "^[!-~](?:[ -~]*[!-~])?$" => {
+                            !text.is_empty()
+                                && !text.starts_with(' ')
+                                && !text.ends_with(' ')
+                                && text.chars().all(|c| (' '..='~').contains(&c))
+                        }
+                        other => panic!("unsupported pattern {other}"),
+                    };
+                    if !valid {
+                        return Err(format!("{path}: {text:?} violates {rule}"));
                     }
                 }
                 "$schema" | "$id" | "$defs" | "title" | "description" => {}
@@ -693,15 +711,67 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
 }
 
 #[test]
+fn extension_schema_checks_the_example_and_rejects_invalid_command_shapes() {
+    use ghidra_rust::extensions::Package;
+
+    let schema = Schema::extensions();
+    let example: Value = serde_json::from_slice(include_bytes!(
+        "../examples/extensions/fixture-inspection.grext"
+    ))
+    .unwrap();
+    let check = |manifest: &Value| schema.validate(&schema.0, manifest, "$");
+    check(&example).unwrap();
+    for (field, wrong) in [
+        ("/api_version", json!(2)),
+        ("/id", json!("bad/id")),
+        ("/name", json!("trailing space ")),
+        ("/commands", json!([])),
+        ("/commands/0/id", json!("Name")),
+        ("/commands/0/title", json!("a\nb")),
+        ("/commands/0/search/source", json!("files")),
+        ("/commands/1/search/pattern", json!("\u{e9}\u{e9}")),
+        ("/commands/2/search/text", json!("\u{e5}")),
+        ("/commands/2/search/kind", json!("code")),
+        ("/commands/2/search/match_case", json!("yes")),
+        (
+            "/commands/2/search",
+            json!({"kind":"text","query":"x","source":"all"}),
+        ),
+        (
+            "/commands/2/search",
+            json!({"kind":"hex","pattern":"01","path":"ignored"}),
+        ),
+    ] {
+        let mut bad = example.clone();
+        *bad.pointer_mut(field).unwrap() = wrong;
+        assert!(check(&bad).is_err(), "{field}");
+        assert!(
+            Package::from_slice(&serde_json::to_vec(&bad).unwrap()).is_err(),
+            "{field}"
+        );
+    }
+    // Length in Unicode scalars is not the encoded length. This passes
+    // structural validation while the official reader rejects 260 UTF-16LE bytes.
+    let mut large = example;
+    large["commands"][0]["search"] = json!({
+        "kind":"utf16_le","match_case":true,"text":"\u{1f600}".repeat(65)
+    });
+    check(&large).unwrap();
+    assert!(Package::from_slice(&serde_json::to_vec(&large).unwrap()).is_err());
+}
+
+#[test]
 fn package_frames_escape_controls_and_validate_utf16_and_every_text_source() {
     use ghidra_rust::extensions::Package;
     let schema = Schema::load();
+    let extensions = Schema::extensions();
     let query = "first\nsecond\u{202e}\u{2028}é";
     let check = |search: Value| {
         let manifest = json!({
             "api_version":1, "id":"review", "name":"Review",
             "commands":[{"id":"check", "title":"Check", "search":search}]
         });
+        extensions.assert("manifest", &manifest);
         let package = Package::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
         let command = package.commands().next().unwrap();
         assert_eq!(
