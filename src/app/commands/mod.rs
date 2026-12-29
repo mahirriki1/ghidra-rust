@@ -9,6 +9,10 @@ mod keys;
 use keys::Chord;
 pub(super) use keys::{Bindings, Override};
 
+pub(super) fn plain_escape(event: &egui::Event) -> bool {
+    Chord::pressed(event) == Some(Chord::plain(Key::Escape))
+}
+
 macro_rules! actions {
     ($($id:ident, $group:literal, $label:literal $(, $shortcut:expr)?;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]

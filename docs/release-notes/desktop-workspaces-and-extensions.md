@@ -1,6 +1,8 @@
 - Search desktop commands with Ctrl+Shift+P, navigate the results with the
   arrow keys and press Enter to run an available action. Configure shortcuts
   in View and see the current bindings in Help, the palette and menus.
+- Escape dismisses the initial analysis prompt without launching scans.
+  A backdrop click or held key leaves the prompt open.
 - Move or hide the sidebar and decompiler, resize splitters, switch the tree
   order and save up to 12 named layouts. The classic dark arrangement remains
   the default. Preferences and extensions stay outside analyst projects.

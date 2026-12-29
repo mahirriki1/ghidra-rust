@@ -47,6 +47,38 @@ fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
 }
 
 #[test]
+fn escape_declines_the_analysis_prompt_without_leaking_shortcuts() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![key_event(Key::Escape, Modifiers::NONE)],
+    );
+    app.analyze_prompt = Some(AnalyzePrompt {
+        generation: app.generation,
+        first_open: true,
+    });
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    assert!(app.analyze_prompt.is_some(), "a held key must be ignored");
+    frame(
+        &mut app,
+        &ctx,
+        tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+    );
+    assert!(app.analyze_prompt.is_some());
+    assert!(!app.commands.open());
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    assert!(app.analyze_prompt.is_none());
+    assert!(app.analysis_plan.is_none());
+    assert!(!app.commands.open());
+}
+
+#[test]
 fn configure_dialog_captures_only_the_next_key_and_applies_the_valid_draft() {
     let mut app = keyboard_app();
     let ctx = egui::Context::default();

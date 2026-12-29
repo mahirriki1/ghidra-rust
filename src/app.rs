@@ -5812,8 +5812,9 @@ impl DesktopApp {
             self.start_auto_analysis();
             self.pump_analysis(context);
         } else if dismiss
-            // A stray click beside the one-time prompt should not dismiss it.
-            || modal.should_close() && context.input(|input| input.key_pressed(egui::Key::Escape))
+            // Check first since ModalResponse consumes Escape. Backdrop
+            // clicks and held keys must leave this one-time prompt open.
+            || context.input(|input| input.events.iter().any(commands::plain_escape)) && modal.should_close()
         {
             self.analyze_prompt = None;
         }

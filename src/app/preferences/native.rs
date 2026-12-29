@@ -337,6 +337,10 @@ impl Run {
                 if !matches!(self.app.intent, Some(Intent::Close)) {
                     return Err("Missing unsaved close prompt".into());
                 }
+                // Egui gives Escape to the preceding frame's topmost modal.
+                if ctx.memory(|m| m.top_modal_layer().is_none()) {
+                    return Ok(());
+                }
                 self.tap(Key::Escape, Modifiers::NONE);
                 CancelClose
             }
