@@ -1,0 +1,182 @@
+use super::*;
+use crate::app::tests::keyboard_app;
+use sha2::{Digest, Sha256};
+use std::fs;
+
+fn fixture(path: &Path, bytes: &[u8], functions: &[(u64, &str)]) -> DesktopApp {
+    let mut app = keyboard_app();
+    fs::write(path, bytes).unwrap();
+    let protection = BinaryProtection::open(path).unwrap();
+    let info = app.info.as_mut().unwrap();
+    info.source_identity = FileIdentity::from_file(protection.retained_file());
+    info.path = path.to_string_lossy().into_owned();
+    info.sha256 = format!("{:x}", Sha256::digest(bytes));
+    info.file_len = bytes.len() as u64;
+    info.sections[0].size = info.file_len;
+    info.sections[0].file_size = info.file_len;
+    info.functions = functions
+        .iter()
+        .map(|&(address, name)| FunctionInfo {
+            address,
+            name: name.to_owned(),
+        })
+        .collect();
+    app.binary_protection = Some(protection.bind_snapshot(info).unwrap());
+    app
+}
+
+fn image(app: &DesktopApp) -> Image {
+    let mut input = Image::begin(app).unwrap();
+    while !input.capture(app.info.as_ref().unwrap()) {}
+    input
+}
+
+fn programs() -> (tempfile::TempDir, DesktopApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut left = fixture(&dir.path().join("left"), b"prefix-a", &[(0x1000, "named")]);
+    let right = fixture(&dir.path().join("right"), b"prefix-b", &[(0x1000, "named")]);
+    left.workspace.parked.push(Parked::new(1, right));
+    (dir, left)
+}
+
+#[test]
+fn byte_comparison_spans_pages_clips_entry_prefixes_and_preserves_unmatched_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vec![0; 65_540];
+    let mut b = a.clone();
+    a[65_534..].fill(11);
+    b[65_534..].fill(12);
+    b.extend([13, 14]);
+    let left = fixture(
+        &dir.path().join("old"),
+        &a,
+        &[(0x1000, "FUN_1000"), (0x10ffe, "boundary")],
+    );
+    let right = fixture(
+        &dir.path().join("new"),
+        &b,
+        &[(0x10ffe, "boundary"), (0x11004, "new_tail")],
+    );
+    let report = images::compare([image(&left), image(&right)], &AtomicBool::new(false)).unwrap();
+    assert_eq!((report.changed, report.runs), (8, 2));
+    assert_eq!(report.deltas[0].offset, 65_534);
+    assert_eq!(report.deltas[0].len, 6);
+    assert!(report.deltas[1].left.is_empty());
+    assert_eq!(report.deltas[1].right, [13, 14]);
+    assert_eq!(report.names.len(), 2);
+    let prefix = &report.names[0];
+    assert_eq!(prefix.name, "boundary");
+    assert_eq!(prefix.left.as_ref().unwrap().bytes, [11; 6]);
+    assert_eq!(prefix.right.as_ref().unwrap().bytes, [12; 6]);
+    assert_eq!(prefix.description(), "Changed prefix");
+    assert_eq!(report.names[1].description(), "Right only");
+}
+
+#[test]
+fn counts_cover_the_full_input_when_display_is_capped_and_ambiguous_names_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = fixture(
+        &dir.path().join("a"),
+        &[2; 10_000],
+        &[
+            (0x1000, "duplicate"),
+            (0x1001, "duplicate"),
+            (0x1002, "unique"),
+        ],
+    );
+    let b: Vec<u8> = [1, 2].into_iter().cycle().take(10_000).collect();
+    let right = fixture(
+        &dir.path().join("b"),
+        &b,
+        &[(0x1000, "duplicate"), (0x1003, "unique")],
+    );
+    let report = images::compare([image(&left), image(&right)], &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.runs, 5_000);
+    assert_eq!(report.changed, 5_000);
+    assert_eq!(report.deltas.len(), 4_096);
+    assert_eq!(report.ambiguous, 1);
+    assert_eq!(report.names.len(), 1);
+    assert_eq!(report.names[0].name, "unique");
+    assert_eq!(report.names[0].description(), "Moved · changed prefix");
+}
+
+#[test]
+fn canceled_changed_and_unbound_sources_never_produce_a_report() {
+    let (_dir, mut app) = programs();
+    let other = app.program_by_id(1).unwrap();
+    let result = images::compare([image(&app), image(other)], &AtomicBool::new(true));
+    assert!(result.err().unwrap().contains("canceled"));
+    let mut a = image(&app);
+    app.info.as_mut().unwrap().functions_truncated = true;
+    assert!(a.capture(app.info.as_ref().unwrap()));
+    let info = app.info.as_mut().unwrap();
+    info.sha256 = "f".repeat(64);
+    assert!(Image::begin(&app).is_err());
+    // Rebind a fixture descriptor to intentionally wrong worker metadata.
+    // Even matching identity and length must not be enough to publish bytes.
+    app.binary_protection = Some(
+        app.binary_protection
+            .take()
+            .unwrap()
+            .bind_snapshot(app.info.as_ref().unwrap())
+            .unwrap(),
+    );
+    let other = app.program_by_id(1).unwrap();
+    let result = images::compare([image(&app), image(other)], &AtomicBool::new(false));
+    assert!(result.err().unwrap().contains("changed"));
+}
+
+#[test]
+fn comparison_follows_only_unique_mapped_offsets_and_rejects_stale_revisions() {
+    let (_dir, mut app) = programs();
+    let ctx = egui::Context::default();
+    let mut view = Comparison {
+        ids: [0, 1],
+        ..Default::default()
+    };
+    view.start(&app).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view.busy() {
+        view.advance(&app, &ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(view.stage, Stage::Ready(_)), "{:?}", view.message);
+    assert!(
+        view.follow(&mut app, 1, Destination::Byte(8), &ctx)
+            .is_err()
+    );
+    assert_eq!(app.workspace.active, 0);
+    view.follow(&mut app, 1, Destination::Byte(7), &ctx)
+        .unwrap();
+    assert_eq!(app.workspace.active, 1);
+    assert_eq!(app.data_location, Some((0x1007, 1)));
+    assert_eq!(app.tab, Tab::Hex);
+    app.revision += 1;
+    assert!(
+        view.follow(&mut app, 0, Destination::Function(0x1000), &ctx)
+            .is_err()
+    );
+    view.advance(&app, &ctx);
+    assert!(matches!(view.stage, Stage::Idle));
+    assert_eq!(app.workspace.active, 1);
+}
+
+#[test]
+fn headless_dialog_blocks_tab_shortcuts_and_forgets_canceled_capture() {
+    let (_dir, mut app) = programs();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    app.run_action(Command::ComparePrograms, &ctx);
+    assert!(app.comparing());
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+    app.run_action(Command::NextProgram, &ctx);
+    assert_eq!(app.workspace.active, 0);
+    let mut dialog = std::mem::take(&mut app.workspace.comparison);
+    dialog.start(&app).unwrap();
+    assert!(dialog.busy());
+    dialog.clear();
+    dialog.advance(&app, &ctx);
+    assert!(!dialog.busy());
+    assert!(dialog.bound.is_none());
+}

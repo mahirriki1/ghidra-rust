@@ -58,7 +58,7 @@ Literals must be nonempty. The normal search limits apply, including 256
 pattern bytes, a 256-byte UTF-8 input limit for text and UTF-16 literals,
 and a 256-byte encoded limit for UTF-16. Starting a command replaces the
 current search in that program. The worker searches mapped image bytes.
-Text search uses the same revision-bound loaded data as **Search → Search program text**.
+Text search uses the same revision-bound loaded data as **Search → Program text…**.
 
 Files are limited to 16 KiB and 1–16 commands. The local catalog accepts up
 to eight packages and 64 commands including disabled ones. Its indented

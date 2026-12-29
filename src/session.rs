@@ -162,7 +162,6 @@ impl BinaryProtection {
         self.identity == other.identity
     }
 
-    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     pub(crate) fn retained_file(&self) -> &File {
         &self._file
     }

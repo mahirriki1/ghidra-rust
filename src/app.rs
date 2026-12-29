@@ -10460,6 +10460,7 @@ impl DesktopApp {
         }
         self.layout_dialog(&context);
         self.extension_dialog(&context);
+        self.comparison_dialog(&context);
         self.unsaved_window(&context);
         self.analyze_window(&context);
         self.file_dialogs.show(&context);

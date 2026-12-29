@@ -313,6 +313,7 @@ impl super::DesktopApp {
         self.commands.open()
             || self.docks.dialog_open()
             || self.extensions.open
+            || self.comparing()
             || self.opening.is_some()
             || self.file_job.is_some()
             || self.intent.is_some()

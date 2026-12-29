@@ -5,11 +5,14 @@ use super::*;
 use crate::save_guards::Capture;
 use std::mem::swap;
 
+mod compare;
+
 const MAX_PROGRAMS: usize = 4;
 const LIMIT: &str = "Four programs are already open. Close a program first.";
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    comparison: compare::Comparison,
     active: u64,
     serial: u64,
     parked: Vec<Parked>,

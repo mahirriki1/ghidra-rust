@@ -1,0 +1,349 @@
+//! Compare the exact two images already admitted by the worker. No container
+//! parsing, path reopen, whole-image copy or guessed function boundary.
+use super::super::*;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const PAGE: usize = 64 * 1024;
+const MAX_RUNS: usize = 4_096;
+const MAX_ENTRIES: usize = 32_768;
+const MAX_NAMES: usize = 2 * 1024 * 1024;
+const BATCH: usize = 512;
+const SAMPLE: usize = 16;
+
+#[derive(Default)]
+pub(super) struct Delta {
+    pub offset: u64,
+    pub len: u64,
+    pub left: Vec<u8>,
+    pub right: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Report {
+    pub changed: u64,
+    pub runs: u64,
+    previous: Option<(u64, bool, bool)>,
+    pub deltas: Vec<Delta>,
+    pub names: Vec<Pair>,
+    pub ambiguous: usize,
+    pub omitted: Option<&'static str>,
+}
+
+impl Report {
+    fn difference(&mut self, offset: u64, left: Option<u8>, right: Option<u8>) {
+        self.changed += 1;
+        let sides = (left.is_some(), right.is_some());
+        let previous = self.previous.replace((offset + 1, sides.0, sides.1));
+        if previous != Some((offset, sides.0, sides.1)) {
+            self.runs += 1;
+            if self.runs <= MAX_RUNS as u64 {
+                self.deltas.push(Delta {
+                    offset,
+                    ..Delta::default()
+                });
+            }
+        }
+        if self.runs <= MAX_RUNS as u64 {
+            let delta = self.deltas.last_mut().expect("started a run");
+            delta.len += 1;
+            if delta.len <= SAMPLE as u64 {
+                delta.left.extend(left);
+                delta.right.extend(right);
+            }
+        }
+    }
+}
+
+pub(super) struct Pair {
+    pub name: String,
+    pub left: Option<Site>,
+    pub right: Option<Site>,
+}
+
+pub(super) struct Site {
+    pub address: u64,
+    offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Pair {
+    pub fn description(&self) -> &'static str {
+        match (&self.left, &self.right) {
+            (Some(a), Some(b)) => {
+                let len = a.bytes.len().min(b.bytes.len());
+                match (a.address == b.address, a.bytes[..len] == b.bytes[..len]) {
+                    (true, true) => "Same entry prefix",
+                    (false, true) => "Moved · same prefix",
+                    (true, false) => "Changed prefix",
+                    (false, false) => "Moved · changed prefix",
+                }
+            }
+            (Some(_), None) => "Left only",
+            (None, Some(_)) => "Right only",
+            (None, None) => unreachable!(),
+        }
+    }
+}
+
+struct Inventory {
+    entries: Vec<(String, Site)>,
+    index: usize,
+    budget: usize,
+}
+
+pub(super) struct Image {
+    protection: BinaryProtection,
+    // Dropped after the retained handle, including on error or cancellation.
+    _extraction: Option<EmbeddedBinary>,
+    hash: String,
+    length: u64,
+    digest: Sha256,
+    inventory: Result<Inventory, &'static str>,
+}
+
+const TOO_LARGE: &str =
+    "Name comparison omitted. An inventory exceeds 32,768 functions or 2 MiB of names.";
+const INVALID: &str = "Name comparison omitted. A function entry cannot be verified.";
+
+fn eligible(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !matches!(name, "entry" | "_start")
+        && !["FUN_", "sub_", "LAB_", "thunk_FUN_"].iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+}
+
+impl Image {
+    pub fn begin(app: &DesktopApp) -> Result<Self, String> {
+        let info = app.info.as_ref().ok_or("Program is no longer open")?;
+        let protection = app
+            .binary_protection
+            .as_ref()
+            .ok_or("No verified input file")?;
+        protection.verify_identity(info)?;
+        protection.ensure_bound(&info.sha256)?;
+        if info.file_len > crate::analysis::MAX_IMAGE_BYTES {
+            return Err("Comparison exceeds the image limit".into());
+        }
+        let inventory = if info.functions_truncated {
+            Err("Name comparison omitted. A function inventory is truncated.")
+        } else if info.functions.len() > MAX_ENTRIES {
+            Err(TOO_LARGE)
+        } else {
+            Ok(Inventory {
+                entries: Vec::new(),
+                index: 0,
+                budget: MAX_NAMES,
+            })
+        };
+        Ok(Self {
+            protection: protection.clone(),
+            _extraction: app.project_binary.clone(),
+            hash: info.sha256.clone(),
+            length: info.file_len,
+            digest: Sha256::new(),
+            inventory,
+        })
+    }
+
+    // Pace name and entry capture over frames. An incomplete inventory cannot
+    // prove uniqueness, so a single budget failure omits the whole name pass.
+    pub fn capture(&mut self, info: &BinaryInfo) -> bool {
+        let Ok(inventory) = &mut self.inventory else {
+            return true;
+        };
+        let end = (inventory.index + BATCH).min(info.functions.len());
+        for i in inventory.index..end {
+            let function = &info.functions[i];
+            let address = function.address;
+            let Some(remaining) = inventory.budget.checked_sub(function.name.len()) else {
+                self.inventory = Err(TOO_LARGE);
+                return true;
+            };
+            inventory.budget = remaining;
+            if !eligible(&function.name) {
+                continue;
+            }
+            if !crate::call_analysis::code_address(info, address) {
+                self.inventory = Err(INVALID);
+                return true;
+            }
+            let idx = info.sections.partition_point(|s| s.address <= address);
+            let section = &info.sections[idx - 1];
+            let Some(offset) = section.file_offset_at(address) else {
+                self.inventory = Err(INVALID);
+                return true;
+            };
+            let extent = section.file_size.min(section.size) - (address - section.address);
+            let next = info
+                .functions
+                .get(i + 1)
+                .map_or(u64::MAX, |f| f.address.saturating_sub(address));
+            let len = extent.min(next).min(SAMPLE as u64);
+            if len == 0
+                || offset
+                    .checked_add(len)
+                    .is_none_or(|end| end > info.file_len)
+            {
+                self.inventory = Err(INVALID);
+                return true;
+            }
+            inventory.entries.push((
+                function.name.clone(),
+                Site {
+                    address,
+                    offset,
+                    bytes: vec![0; len as usize],
+                },
+            ));
+        }
+        inventory.index = end;
+        end == info.functions.len()
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        self.check_length()?;
+        if let Ok(inventory) = &mut self.inventory {
+            inventory
+                .entries
+                .sort_unstable_by_key(|(_, site)| site.offset);
+            inventory.index = 0;
+        }
+        Ok(())
+    }
+
+    fn check_length(&self) -> Result<(), String> {
+        let length = self
+            .protection
+            .retained_file()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len();
+        if length != self.length {
+            return Err("The input length changed after analysis. Reopen the program.".into());
+        }
+        Ok(())
+    }
+
+    fn page(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, String> {
+        let len = self.length.saturating_sub(offset).min(buffer.len() as u64) as usize;
+        let file = self.protection.retained_file();
+        let mut filled = 0;
+        while filled < len {
+            let pos = offset + filled as u64;
+            let out = &mut buffer[filled..len];
+            #[cfg(unix)]
+            let count = std::os::unix::fs::FileExt::read_at(file, out, pos);
+            #[cfg(windows)]
+            let count = std::os::windows::fs::FileExt::seek_read(file, out, pos);
+            #[cfg(not(any(unix, windows)))]
+            let count: std::io::Result<usize> = Err(std::io::Error::other("Unsupported platform"));
+            match count {
+                Ok(0) => return Err("A comparison input was truncated".into()),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Could not read comparison input: {e}")),
+            }
+        }
+        self.digest.update(&buffer[..len]);
+        if let Ok(inventory) = &mut self.inventory {
+            let end = offset + len as u64;
+            for (_, site) in &mut inventory.entries[inventory.index..] {
+                if site.offset >= end {
+                    break;
+                }
+                let start = offset.max(site.offset);
+                let stop = end.min(site.offset + site.bytes.len() as u64);
+                if start < stop {
+                    site.bytes[(start - site.offset) as usize..(stop - site.offset) as usize]
+                        .copy_from_slice(
+                            &buffer[(start - offset) as usize..(stop - offset) as usize],
+                        );
+                }
+            }
+            while inventory
+                .entries
+                .get(inventory.index)
+                .is_some_and(|(_, site)| site.offset + site.bytes.len() as u64 <= end)
+            {
+                inventory.index += 1;
+            }
+        }
+        Ok(len)
+    }
+
+    fn finish(self) -> Result<Result<Inventory, &'static str>, String> {
+        self.check_length()?;
+        if format!("{:x}", self.digest.finalize()) != self.hash {
+            return Err("An input changed after analysis. Reopen it before comparing.".into());
+        }
+        Ok(self.inventory)
+    }
+}
+
+fn compare_names(
+    left: Inventory,
+    right: Inventory,
+    report: &mut Report,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut names = BTreeMap::<String, (Option<Site>, Option<Site>, bool)>::new();
+    for (is_left, inventory) in [(true, left), (false, right)] {
+        for (name, site) in inventory.entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Comparison canceled".into());
+            }
+            let entry = names.entry(name).or_default();
+            let side = if is_left { &mut entry.0 } else { &mut entry.1 };
+            if side.replace(site).is_some() {
+                entry.2 = true;
+            }
+        }
+    }
+    for (name, (left, right, duplicate)) in names {
+        if duplicate {
+            report.ambiguous += 1;
+        } else {
+            report.names.push(Pair { name, left, right });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn compare(
+    [mut left, mut right]: [Image; 2],
+    cancel: &AtomicBool,
+) -> Result<Report, String> {
+    let mut report = Report::default();
+    let (mut a, mut b) = (vec![0; PAGE], vec![0; PAGE]);
+    left.prepare()?;
+    right.prepare()?;
+    for offset in (0..left.length.max(right.length)).step_by(PAGE) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Comparison canceled".into());
+        }
+        let na = left.page(offset, &mut a)?;
+        let nb = right.page(offset, &mut b)?;
+        let (a, b) = (&a[..na], &b[..nb]);
+        if a == b {
+            continue;
+        }
+        for index in 0..na.max(nb) {
+            let (x, y) = (a.get(index).copied(), b.get(index).copied());
+            if x != y {
+                report.difference(offset + index as u64, x, y);
+            }
+        }
+    }
+    match (left.finish()?, right.finish()?) {
+        (Ok(a), Ok(b)) => compare_names(a, b, &mut report, cancel)?,
+        (Err(reason), _) | (_, Err(reason)) => report.omitted = Some(reason),
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Comparison canceled".into());
+    }
+    Ok(report)
+}

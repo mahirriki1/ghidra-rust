@@ -35,6 +35,7 @@ actions! {
     Palette, "View", "Command palette…", Chord::ctrl(Key::P).shifted();
     ConfigureKeys, "View", "Configure shortcuts…";
     Extensions, "Search", "Search extensions…";
+    ComparePrograms, "Analysis", "Compare programs…";
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…", Chord::ctrl(Key::O);
@@ -170,7 +171,7 @@ impl DesktopApp {
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
             Open | OpenProject => return self.can_open_program(),
             Close => return self.program_switchable(),
-            NextProgram | PreviousProgram => {
+            NextProgram | PreviousProgram | ComparePrograms => {
                 self.program_switchable()?;
                 self.multiple_programs()
             }
@@ -214,6 +215,7 @@ impl DesktopApp {
         match action {
             Palette => self.commands.dialog = Some(dialogs::Dialog::palette()),
             Extensions => self.extensions.open = true,
+            ComparePrograms => self.open_comparison(),
             ConfigureKeys => {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
             }
@@ -406,7 +408,7 @@ impl DesktopApp {
             ui.checkbox(&mut self.debugger.open, "Debugger simulator");
         });
         ui.menu_button("Analysis", |ui| {
-            self.items(ui, &[DebugInfo, UseDebugInfo, Analyze]);
+            self.items(ui, &[DebugInfo, UseDebugInfo, Analyze, ComparePrograms]);
             ui.separator();
             self.items(
                 ui,
