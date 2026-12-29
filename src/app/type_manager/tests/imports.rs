@@ -10,6 +10,111 @@ use std::{fs, path::Path};
 
 const ROOT: CategoryId = CategoryId::ROOT;
 
+#[cfg(windows)]
+fn settle_debug_worker(ctx: &egui::Context, app: &mut DesktopApp) {
+    let until = Instant::now() + crate::model::WORKER_REQUEST_TIMEOUT;
+    loop {
+        app.poll_worker(ctx);
+        app.analyze_prompt = None;
+        frame(ctx, app, vec![]);
+        if app.worker_idle() && app.file_job.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Worker failed to settle: {}",
+            app.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(ctx, app);
+}
+
+#[cfg(windows)]
+#[test]
+fn debug_transfer_uses_local_chooser_active_worker_and_a_single_undo() {
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS") else {
+        return;
+    };
+    let pdb = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("debug.dll");
+    fs::copy(binary, &path).unwrap();
+    fs::copy(pdb, dir.path().join("chosen.pdb")).unwrap();
+    let ctx = context();
+    let mut app = DesktopApp::empty(None);
+    app.auto_decompile = false;
+    app.start_open(path, false, None, &ctx);
+    settle_debug_worker(&ctx, &mut app);
+    assert!(app.debug_names.is_empty() && app.debug_source.is_none());
+    app.choose_debug_info(&ctx);
+    open(&ctx, &mut app, "chosen.pdb");
+    settle_debug_worker(&ctx, &mut app);
+    let source = app.debug_source.as_ref().expect("Matching PDB selected");
+    assert!(source.pdb_age.is_some());
+    let hash = source.sha256.clone();
+    let entry = app
+        .debug_names
+        .iter()
+        .find(|n| n.name == "plus_weight")
+        .unwrap()
+        .entry;
+    assert_eq!(app.pdb_name(entry), Some("plus_weight"));
+    let client = app.worker_epoch;
+    let selected = app.selected;
+    import(&ctx, &mut app);
+    click(&ctx, &mut app, "Debug info");
+    click(&ctx, &mut app, "Review loaded companion");
+    assert!(matches!(
+        app.pending.as_ref().map(|p| &p.request),
+        Some(Request::DebugTypes { .. })
+    ));
+    settle_debug_worker(&ctx, &mut app);
+    assert!(app.types.pristine());
+    select_only(&ctx, &mut app, "Packet");
+    click(&ctx, &mut app, "Apply import");
+    settle(&ctx, &mut app);
+    let id = app.types.store().find(ROOT, "Packet").unwrap().id;
+    assert_eq!(app.worker_epoch, client);
+    assert_eq!(app.selected, selected);
+    let source = &app.types.provenance(id).unwrap().sources[0];
+    assert_eq!(source.kind, SourceKind::Pdb);
+    assert_eq!(source.sha256, hash);
+    assert!(app.types.store().find(ROOT, "Link").is_some());
+    click(&ctx, &mut app, "Undo");
+    settle(&ctx, &mut app);
+    assert!(app.types.store().is_empty());
+    click(&ctx, &mut app, "Redo");
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.provenance(id).unwrap().sources[0].sha256, hash);
+    assert_eq!(app.pdb_name(entry), Some("plus_weight"));
+}
+
+#[cfg(windows)]
+#[test]
+fn debug_transfer_discards_a_reply_when_the_selection_changes() {
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_DWARF") else {
+        return;
+    };
+    let ctx = context();
+    let mut app = DesktopApp::empty(None);
+    app.auto_decompile = false;
+    app.start_open(binary.into(), false, None, &ctx);
+    settle_debug_worker(&ctx, &mut app);
+    import(&ctx, &mut app);
+    click(&ctx, &mut app, "Debug info");
+    click(&ctx, &mut app, "Review embedded DWARF");
+    assert!(matches!(
+        app.pending.as_ref().map(|p| &p.request),
+        Some(Request::DebugTypes { .. })
+    ));
+    app.selection_generation = app.selection_generation.wrapping_add(1);
+    settle_debug_worker(&ctx, &mut app);
+    assert!(app.type_manager.as_ref().unwrap().transfer.is_none());
+    assert!(app.types.pristine() && app.file_job.is_none());
+    assert!(app.client.is_some());
+}
+
 fn labels(ctx: &egui::Context, app: &mut DesktopApp) -> Vec<String> {
     rendered_text(&frame(ctx, app, vec![]))
 }

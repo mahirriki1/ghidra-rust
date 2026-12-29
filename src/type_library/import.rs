@@ -57,7 +57,8 @@ impl ImportOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Decision {
     Add,
     Rename,
@@ -124,7 +125,11 @@ impl Catalog {
         ImportOptions {
             destination,
             selected: self.ids().collect(),
-            policy: ConflictPolicy::ReplaceEmptyOrRenameAndAdd,
+            policy: if self.is_debug_source() {
+                ConflictPolicy::RenameAndAdd
+            } else {
+                ConflictPolicy::ReplaceEmptyOrRenameAndAdd
+            },
             overrides: BTreeMap::new(),
         }
     }

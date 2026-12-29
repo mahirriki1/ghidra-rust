@@ -829,6 +829,9 @@ impl ProjectData {
         }
         if let Some(source) = &self.debug_source {
             source.validate()?;
+            if source.pdb_age.is_some() && self.info.format != "PE" {
+                return Err("A PDB source hint requires a PE image".into());
+            }
         }
 
         // Legacy projects allowed 4 KiB names and no aggregate name budget.

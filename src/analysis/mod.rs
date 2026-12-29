@@ -1013,13 +1013,14 @@ impl LoadedProgram {
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
     ) -> Result<Self, String> {
-        Self::open_with_companion_policy(path, debug_options, true)
+        Self::open_with_companion_policy(path, debug_options, true, true)
     }
 
     pub(crate) fn open_with_companion_policy(
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
         automatic_companion: bool,
+        allow_pdb: bool,
     ) -> Result<Self, String> {
         let path = Path::new(path);
         #[cfg(windows)]
@@ -1170,7 +1171,12 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let debug = if debug_options.enabled {
+            if info.format == "PE"
+                && allow_pdb
+                && let Some(path) = &debug_options.companion_path
             {
+                crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+            } else if info.format == "Mach-O" {
                 let companion = debug_options
                     .companion_path
                     .as_ref()
@@ -1185,12 +1191,15 @@ impl LoadedProgram {
                 } else {
                     crate::debug_info::DebugIndex::build(&snapshot, &info)
                 }
+            } else {
+                crate::debug_info::DebugIndex::build(&snapshot, &info)
             }
         } else {
             Default::default()
         };
         if debug_options.enabled
             && debug_options.companion_path.is_some()
+            && (allow_pdb || info.format == "Mach-O")
             && debug
                 .summary
                 .as_ref()
@@ -1199,14 +1208,25 @@ impl LoadedProgram {
         {
             warning(
                 &mut info.warnings,
-                "Debug companion rejected: UUID, architecture, file format, or file validation did not match.",
+                if info.format == "PE" {
+                    "Debug companion rejected: PE CodeView GUID, age, architecture or PDB stream validation failed."
+                } else {
+                    "Debug companion rejected: UUID, architecture, file format, or file validation did not match."
+                },
             );
         }
         if let Some(summary) = &debug.summary {
             match summary.status {
                 crate::debug_info::DebugStatus::Partial => warning(
                     &mut info.warnings,
-                    "DWARF indexing is partial; unsupported functions retain inference.",
+                    match summary.format {
+                        crate::debug_info::DebugFormat::Dwarf => {
+                            "DWARF indexing is partial; unsupported functions retain inference."
+                        }
+                        crate::debug_info::DebugFormat::Pdb => {
+                            "PDB indexing is partial. Unsupported types or symbols were skipped and affected functions retain inference."
+                        }
+                    },
                 ),
                 crate::debug_info::DebugStatus::Unsupported => warning(
                     &mut info.warnings,
@@ -2841,6 +2861,7 @@ impl LoadedProgram {
                 | Request::TryPreparedDebug { .. }
                 | Request::RenderDebugOnce { .. }
                 | Request::SearchMemory { .. }
+                | Request::DebugTypes { .. }
                 | Request::Bytes { .. }
                 | Request::Strings
                 | Request::StringsWithOptions { .. }
@@ -2857,6 +2878,13 @@ impl LoadedProgram {
             self.debug_program_digest = None;
         }
         match request {
+            Request::DebugTypes { binding } => Ok(Response::DebugTypes {
+                recovered: self.debug.recover(
+                    &self.info.sha256,
+                    binding,
+                    crate::project::type_abi(&self.info)?,
+                )?,
+            }),
             request @ Request::SearchMemory { .. } => self.search_memory(request),
             Request::Listing { binding, entries } => Ok(Response::Listing {
                 binding,

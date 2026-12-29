@@ -246,6 +246,9 @@ fn examples() -> Vec<Value> {
         json!({"kind":"search_text","query":"main","sources":["names","labels"]}),
         json!({"kind":"listing","address":4198400,"length":256}),
         json!({"kind":"data","address":4198400}),
+        json!({"kind":"debug_info","start":4198400,"limit":20}),
+        json!({"kind":"debug_types","source":"companion","selected":[1,7]}),
+        json!({"kind":"import_debug_types","token":"3-0123456789abcdef"}),
     ]
 }
 
@@ -282,11 +285,18 @@ fn schema_commands_serde_and_documented_examples_agree() {
         json!({"kind":"search_text","query":"","sources":["names"]}),
         json!({"kind":"search_text","query":"x","sources":["files"]}),
         json!({"kind":"listing","address":1,"length":65537}),
+        json!({"kind":"debug_info","path":"a.pdb"}),
+        json!({"kind":"debug_types","source":"auto"}),
+        json!({"kind":"debug_types","source":"embedded","selected":[0]}),
+        json!({"kind":"import_debug_types","token":"","file":"a.pdb"}),
         json!({"kind":"open","path":"/etc/passwd"}),
     ] {
         assert!(schema.check("command", &command).is_err(), "{command}");
     }
     for command in [
+        json!({"kind":"debug_info","path":"a.pdb"}),
+        json!({"kind":"debug_types","source":"auto"}),
+        json!({"kind":"import_debug_types","token":"test","file":"a.pdb"}),
         json!({"kind":"functions","path":"/etc/passwd"}),
         json!({"kind":"xrefs","address":1,"direction":"sideways"}),
         json!({"kind":"search_memory","pattern":{"kind":"regex","text":"a+"}}),
@@ -600,6 +610,125 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
     rows.iter()
         .map(|row| row[field].as_u64().unwrap())
         .collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
+    use std::ffi::OsStr;
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS") else {
+        return;
+    };
+    let pdb = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap();
+    let binary = std::path::Path::new(&binary);
+    let query = json!({"kind":"debug_types", "source":"companion"});
+    let mut read = Console::path(binary, &[OsStr::new("--debug-info"), &pdb]);
+    let page = read.ok(json!({"kind":"debug_info","limit":1}));
+    assert_eq!(page["format"], "pdb");
+    assert_eq!(page["allow_import"], false);
+    assert!(page["next"].is_u64());
+    assert!(page["companion"]["pdb_age"].is_u64());
+    assert!(page["companion"].get("path").is_none());
+    assert!(read.ok(query.clone())["token"].is_null());
+    assert_eq!(
+        read.error(json!({"kind":"import_debug_types","token":"x"})),
+        "invalid_request"
+    );
+    assert_eq!(
+        read.error(json!({"kind":"debug_types","source":"embedded"})),
+        "command_failed"
+    );
+    read.ok(json!({"kind":"debug_info"}));
+    read.finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("records.grproj");
+    let args: &[&OsStr] = &[
+        OsStr::new("--debug-info"),
+        &pdb,
+        OsStr::new("--allow-debug-type-imports"),
+        OsStr::new("--output-project"),
+        output.as_os_str(),
+    ];
+    let mut write = Console::path(binary, args);
+    let info = write.ok(json!({"kind":"debug_info"}));
+    let entry = info["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "plus_weight")
+        .unwrap()["entry"]
+        .clone();
+    let function = json!({"kind":"function", "address":entry});
+    let before = write.ok(function.clone());
+    let text = before["analysis"]["text"].as_str().unwrap();
+    assert_eq!(
+        before["analysis"]["semantics"]["prototype_source"], "debug_info",
+        "{text}"
+    );
+    assert!(
+        text.contains("quantity") && text.contains("weight"),
+        "{text}"
+    );
+    assert_eq!(write.ok(function.clone())["analysis"]["cache_hit"], true);
+    let full = write.ok(query.clone());
+    let packet = full["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Packet")
+        .unwrap();
+    assert_eq!(packet["definition"]["struct"]["size"], 40);
+    let selected = json!([packet["incoming"]]);
+    let mut subset =
+        json!({"kind":"debug_types", "source":"companion","selected": selected, "limit":1});
+    let start = write.ok(subset.clone());
+    assert!(start["token"].is_null() && start["next"].is_string());
+    let apply = |token: &Value| json!({"kind":"import_debug_types","token":token});
+    assert_eq!(write.error(apply(&full["token"])), "invalid_request");
+    assert_eq!(write.error(apply(&start["next"])), "invalid_request");
+    assert_eq!(
+        write.error(json!({"kind":"debug_types","source":"companion","cursor":start["next"]})),
+        "invalid_request"
+    );
+    subset["cursor"] = start["next"].clone();
+    subset["limit"] = json!(1024);
+    let last = write.ok(subset.clone());
+    assert!(last["next"].is_null() && last["token"].is_string());
+    assert_eq!(write.error(subset), "invalid_request");
+    let token = &last["token"];
+    let changes = write.ok(apply(token));
+    assert_eq!(changes["changes"], last["changes"]);
+    assert_eq!(write.error(apply(token)), "invalid_request");
+    assert_eq!(write.ok(function.clone())["analysis"]["cache_hit"], false);
+    assert_eq!(
+        write.ok(json!({"kind":"debug_types","source":"companion","selected":selected}))["changes"],
+        0
+    );
+    write.ok(json!({"kind":"save_project"}));
+    write.finish();
+
+    // Reopening an embedded project never authorizes its saved PDB path.
+    let mut reopened = Console::start(&[OsStr::new("--project"), output.as_os_str()]);
+    let info = reopened.ok(json!({"kind":"debug_info"}));
+    assert!(info["companion"].is_null() && info["format"].is_null());
+    let fallback = reopened.ok(function);
+    assert_eq!(fallback["analysis"]["cache_hit"], false);
+    assert_ne!(
+        fallback["analysis"]["semantics"]["prototype_source"],
+        "debug_info"
+    );
+    reopened.finish();
+    let loaded = ghidra_rust::project::ProjectData::load(&output).unwrap();
+    assert!(
+        loaded
+            .data
+            .types
+            .store()
+            .find(ghidra_rust::type_store::CategoryId::ROOT, "Packet")
+            .is_some()
+    );
+    assert!(loaded.data.session.signatures.is_empty());
 }
 
 #[test]

@@ -18,6 +18,7 @@ use crate::result_store::{ResultOrigin, Shared};
 use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
+pub mod debug;
 pub mod protocol;
 pub mod queries;
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -51,6 +52,8 @@ pub struct Options {
     pub output_project: Option<PathBuf>,
     pub use_debug_info: Option<bool>,
     pub debug_info: Option<PathBuf>,
+    /// Opt in to adding reviewed debug definitions to this session.
+    pub allow_debug_type_imports: bool,
     /// May shorten, but never extend, the production worker deadline.
     pub worker_timeout: Duration,
     pub cancellation: CancellationToken,
@@ -75,6 +78,7 @@ impl Default for Options {
             output_project: None,
             use_debug_info: None,
             debug_info: None,
+            allow_debug_type_imports: false,
             worker_timeout: WORKER_REQUEST_TIMEOUT,
             cancellation: CancellationToken::default(),
             worker_arguments: Vec::new(),
@@ -127,6 +131,30 @@ impl std::error::Error for Error {}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    DebugInfo {
+        #[serde(default)]
+        start: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    DebugTypes {
+        source: crate::debug_info::recovery::Source,
+        #[serde(
+            default,
+            deserialize_with = "crate::bounded::vec::<_, _, {crate::debug_info::recovery::MAX_RECORDS}>"
+        )]
+        selected: Vec<crate::type_store::TypeId>,
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ImportDebugTypes {
+        #[serde(
+            deserialize_with = "crate::bounded::string::<_, {queries::MAX_CONTINUATION_BYTES}>"
+        )]
+        token: String,
+    },
     Info {},
     Annotations {},
     Function {
@@ -250,6 +278,11 @@ pub struct FunctionAnalysis {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Output {
+    DebugInfo(Box<debug::InfoPage>),
+    DebugTypes(Box<debug::TypesPage>),
+    DebugTypesImported {
+        changes: usize,
+    },
     Info {
         info: Box<BinaryInfo>,
         use_debug_info: bool,
@@ -313,6 +346,9 @@ pub enum Output {
 /// stop before a debug-enabled function's baseline retries that function once
 /// with ordinary inference only and records no skip.
 pub struct Analyzer {
+    debug_summary: Option<crate::debug_info::DebugSummary>,
+    debug_review: Option<debug::Review>,
+    debug_review_id: u64,
     worker: Option<ReapingWorker>,
     data: ProjectData,
     /// The protection bound when the session opened. Replacement workers must
@@ -409,8 +445,7 @@ struct Opened {
     info: BinaryInfo,
     macho_legacy: Option<MachoLegacySections>,
     protection: BinaryProtection,
-    debug_state: String,
-    debug_source: Option<crate::debug_info::companion::DebugSource>,
+    debug: Option<crate::debug_info::DebugSummary>,
     symbols: Option<SymbolNameSummary>,
 }
 
@@ -457,8 +492,7 @@ fn open_worker(
         .bind_snapshot(&info)
         .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
     Ok(Opened {
-        debug_source: debug.as_ref().and_then(|d| d.source.clone()),
-        debug_state: debug.map_or_else(String::new, |d| d.state),
+        debug,
         info,
         macho_legacy,
         protection,
@@ -651,10 +685,11 @@ impl Analyzer {
             mut info,
             macho_legacy,
             protection,
-            debug_state,
-            debug_source,
+            debug,
             symbols,
         } = opened;
+        let debug_source = debug.as_ref().and_then(|d| d.source.clone());
+        let debug_state = debug.as_ref().map_or_else(String::new, |d| d.state.clone());
         if !enabled && let Some(project) = &project {
             crate::debug_info::inherit_fallback(&mut info, &project.data.info);
         }
@@ -731,6 +766,9 @@ impl Analyzer {
         let replay_status = replay(&mut worker, &data, &options)?;
         queries.opened(&data);
         let mut analyzer = Self {
+            debug_summary: debug,
+            debug_review: None,
+            debug_review_id: 0,
             worker: Some(worker),
             data,
             protection,
@@ -846,6 +884,7 @@ impl Analyzer {
         let recoverable = matches!(
             request,
             Request::Bytes { .. }
+                | Request::DebugTypes { .. }
                 | Request::Linkage { .. }
                 | Request::SymbolNames { .. }
                 | Request::Listing { .. }
@@ -897,6 +936,8 @@ impl Analyzer {
     /// Stops and reaps the worker. Retained results, scans, annotations and
     /// committed discovery survive; per-worker state does not.
     fn stop(&mut self) {
+        self.debug_review = None;
+        self.debug_summary = None;
         drop(self.worker.take());
         self.peer_context = None;
         self.inventory = None;
@@ -990,6 +1031,14 @@ impl Analyzer {
             self.active()?;
         }
         match command {
+            Command::DebugInfo { start, limit } => self.debug_info_page(start, limit),
+            Command::DebugTypes {
+                source,
+                selected,
+                cursor,
+                limit,
+            } => self.debug_types_page(source, selected, cursor, limit),
+            Command::ImportDebugTypes { token } => self.import_debug_types(token),
             Command::Info {} => {
                 let mut info = self.data.info.clone();
                 info.source_identity = None;
@@ -1714,9 +1763,12 @@ impl Analyzer {
         self.protection
             .inherit_debug_sources(&opened.protection)
             .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
-        if self.data.debug_state != opened.debug_state {
-            self.data.debug_state = opened.debug_state;
-            self.data.debug_source = opened.debug_source;
+        self.debug_review = None;
+        self.debug_summary = opened.debug;
+        self.data.debug_source = self.debug_summary.as_ref().and_then(|d| d.source.clone());
+        let state = self.debug_summary.as_ref().map_or("", |d| d.state.as_str());
+        if self.data.debug_state != state {
+            self.data.debug_state = state.to_owned();
             // SaveProject also reads the last displayed render directly.
             // Its locals and mappings belong to the previous debug state.
             self.code = None;

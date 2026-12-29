@@ -17,6 +17,11 @@ $previousFixture = $env:GHIDRA_RUST_TEST_PE
 $previousDwarfFixture = $env:GHIDRA_RUST_TEST_PE_DWARF
 $previousCallerFixture = $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER
 $previousCppFixture = $env:GHIDRA_RUST_TEST_PE_CPP
+$previousRecords = $env:GHIDRA_RUST_TEST_RECORDS
+$previousRecordsPdb = $env:GHIDRA_RUST_TEST_RECORDS_PDB
+$previousRecordsDwarf = $env:GHIDRA_RUST_TEST_RECORDS_DWARF
+$previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
+$previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
 Push-Location $root
 try {
     $compiler = & rustc -vV
@@ -100,6 +105,41 @@ try {
         & cmd.exe /d /c "`"$vcvars`" && cl /nologo /Od /LD /Fo`"$fixtureDir\demangle.obj`" /Fe`"$cppFixture`" `"$cppSource`" /link /INCREMENTAL:NO"
         if ($LASTEXITCODE -ne 0) { throw 'Building the original C++ DLL fixture failed.' }
         $env:GHIDRA_RUST_TEST_PE_CPP = $cppFixture
+
+        # Identical original declarations with CodeView and embedded DWARF.
+        # Do not execute either DLL. Both have no entry and no CRT dependency.
+        $declarations = Join-Path $root 'tests\fixtures\debug_records.cpp'
+        $records = Join-Path $fixtureDir 'records.dll'
+        $pdb = Join-Path $fixtureDir 'records.pdb'
+        $dwarf = Join-Path $fixtureDir 'records-dwarf.dll'
+        & cmd.exe /d /c "`"$vcvars`" && cl /nologo /std:c++17 /Z7 /Od /GS- /GR- /c `"$declarations`" /Fo`"$fixtureDir\records.obj`" && link /nologo /dll /noentry /nodefaultlib /debug:full /incremental:no /opt:noref /pdb:`"$pdb`" /out:`"$records`" `"$fixtureDir\records.obj`""
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $pdb)) { throw 'Building the matched PE and PDB fixtures failed.' }
+        & $clang --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fno-exceptions -fno-rtti -g -gdwarf-4 -O0 -c $declarations -o "$fixtureDir\records-dwarf.obj"
+        if ($LASTEXITCODE -ne 0) { throw 'Compiling the DWARF declaration fixture failed.' }
+        & $lld /dll /nodefaultlib /noentry /debug:dwarf /opt:noref "/out:$dwarf" "$fixtureDir\records-dwarf.obj"
+        if ($LASTEXITCODE -ne 0) { throw 'Linking the DWARF declaration fixture failed.' }
+        $env:GHIDRA_RUST_TEST_RECORDS = $records
+        $env:GHIDRA_RUST_TEST_RECORDS_PDB = $pdb
+        $env:GHIDRA_RUST_TEST_RECORDS_DWARF = $dwarf
+
+        # Cross-compile the same freestanding declarations without an SDK.
+        # Rust's LLD supports these targets on the native Windows host.
+        $sysroot = & rustc --print sysroot
+        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Rust linker.' }
+        $rustLld = Join-Path $sysroot "lib\rustlib\$target\bin\rust-lld.exe"
+        $darwin = Join-Path $fixtureDir 'darwin'
+        $elf = Join-Path $fixtureDir 'records.elf'
+        $flags = @('-ffreestanding', '-fno-stack-protector', '-fno-exceptions', '-fno-rtti', '-g', '-O0', '-c')
+        & $clang --target=x86_64-apple-darwin @flags -gdwarf-4 $declarations -o "$darwin.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Compiling the x86-64 Darwin fixture failed.' }
+        & $rustLld -flavor darwin -arch x86_64 -platform_version macos 11.0 11.0 -e _plus_weight -o $darwin "$darwin.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Linking the x86-64 Darwin fixture failed.' }
+        & $clang --target=x86_64-linux-gnu @flags -gdwarf-5 $declarations -o "$elf.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Compiling the DWARF 5 ELF fixture failed.' }
+        & $rustLld -flavor gnu -e plus_weight -o $elf "$elf.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Linking the DWARF 5 ELF fixture failed.' }
+        $env:GHIDRA_RUST_TEST_X64_MACHO = $darwin
+        $env:GHIDRA_RUST_TEST_RECORDS_ELF = $elf
     }
 
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = & python "$PSScriptRoot/embed-notices.py" --target $target
@@ -131,6 +171,8 @@ try {
         # pipes explicitly; the debug/console-subsystem test cannot establish this.
         & cargo test --release --locked --target $target --features test-hooks --test debug_info
         if ($LASTEXITCODE -ne 0) { throw 'Release DWARF PE fixture tests failed.' }
+        & cargo test --release --locked --target $target --features test-hooks --test debug_records
+        if ($LASTEXITCODE -ne 0) { throw 'Release debug declaration tests failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test windows_worker
         if ($LASTEXITCODE -ne 0) { throw 'Windows release worker/project test failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test aarch64
@@ -152,6 +194,11 @@ try {
     $env:GHIDRA_RUST_EMBEDDED_NOTICES = $previousNotices
     $env:GHIDRA_RUST_TEST_PE = $previousFixture
     $env:GHIDRA_RUST_TEST_PE_CPP = $previousCppFixture
+    $env:GHIDRA_RUST_TEST_RECORDS = $previousRecords
+    $env:GHIDRA_RUST_TEST_RECORDS_PDB = $previousRecordsPdb
+    $env:GHIDRA_RUST_TEST_RECORDS_DWARF = $previousRecordsDwarf
+    $env:GHIDRA_RUST_TEST_X64_MACHO = $previousDarwin
+    $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     Pop-Location

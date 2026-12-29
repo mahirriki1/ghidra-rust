@@ -815,6 +815,7 @@ fn function_display<'a>(
 fn request_task(request: &Request) -> &'static str {
     match request {
         Request::Open { .. } => "Opening binary",
+        Request::DebugTypes { .. } => "Reading debug types",
         Request::Graph { .. } => "Building graph",
         Request::Decompile { .. }
         | Request::DecompileWithLocals { .. }
@@ -1058,6 +1059,7 @@ pub struct DesktopApp {
     code_chars: usize,
     auto_decompile: bool,
     debug_source: Option<crate::debug_info::companion::DebugSource>,
+    debug_names: Vec<crate::debug_info::DebugName>,
     debug_path: Option<PathBuf>,
     debug_open_override: Option<bool>,
     debug_fallback_pending: bool,
@@ -1267,6 +1269,7 @@ impl DesktopApp {
             code_chars: 0,
             auto_decompile: true,
             debug_source: None,
+            debug_names: Vec::new(),
             debug_path: None,
             debug_open_override: None,
             debug_fallback_pending: false,
@@ -1818,11 +1821,28 @@ impl DesktopApp {
             && self.signature_replay.is_none()
     }
 
+    fn debug_companion_warning(&self) -> Option<&str> {
+        self.info
+            .as_ref()?
+            .warnings
+            .iter()
+            .find(|w| {
+                w.starts_with("Debug companion rejected:")
+                    || w.starts_with("PDB indexing is partial.")
+            })
+            .map(String::as_str)
+    }
+
     fn choose_debug_info(&mut self, context: &egui::Context) {
-        if !self.debug_actions_enabled() || self.info.as_ref().is_none_or(|i| i.format != "Mach-O")
-        {
+        if !self.debug_actions_enabled() {
             return;
         }
+        let kind = match self.info.as_ref().map(|i| i.format.as_str()) {
+            Some("Mach-O") => FileDialogKind::OpenDebugInfo,
+            Some("PE") => FileDialogKind::OpenPdb,
+            _ => return,
+        };
+        let directory = self.dialog_directory();
         let sender = self.file_dialogs.sender();
         let generation = self.generation;
         let revision = self.revision;
@@ -1832,14 +1852,15 @@ impl DesktopApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_owned());
         self.file_task(context, move || {
-            let path =
-                request_file(&sender, FileDialogKind::OpenDebugInfo, None).and_then(|path| {
-                    if path.extension().is_some_and(|e| e == "dSYM") {
-                        name.map(|name| path.join("Contents/Resources/DWARF").join(name))
-                    } else {
-                        Some(path)
-                    }
-                });
+            let path = request_file(&sender, kind, directory).and_then(|path| {
+                if kind == FileDialogKind::OpenDebugInfo
+                    && path.extension().is_some_and(|e| e == "dSYM")
+                {
+                    name.map(|name| path.join("Contents/Resources/DWARF").join(name))
+                } else {
+                    Some(path)
+                }
+            });
             FileEvent::DebugChosen {
                 generation,
                 revision,
@@ -3253,7 +3274,17 @@ impl DesktopApp {
         }
         self.debug_fallback_pending = false;
         self.debug_open_restore = None;
-        let (state, source) = debug.map(|d| (d.state, d.source)).unwrap_or_default();
+        let (state, source, names) = debug
+            .map(|d| (d.state, d.source, d.names))
+            .unwrap_or_default();
+        if !self.debug_names.is_empty() || !names.is_empty() {
+            self.symbol_revision = self.symbol_revision.wrapping_add(1);
+        }
+        self.debug_names = names;
+        if enabled && source.is_none() {
+            // Never retry a rejected path on subsequent worker restarts.
+            self.debug_path = None;
+        }
         // Save Project captures the displayed code separately from the
         // result store. A replacement can lose its debug source even on a
         // byte read. If a type edit already cleared the render, leave its
@@ -3623,6 +3654,11 @@ impl DesktopApp {
     fn receive(&mut self, pending: Pending, response: Response, context: &egui::Context) {
         let _trace_context = crate::performance::context(pending.id);
         let _adoption = crate::performance::span("gui_reply_adoption");
+        if let Request::DebugTypes { binding } = pending.request {
+            self.receive_debug_types(pending.id, binding, response);
+            self.dispatch_queued(context);
+            return;
+        }
         if let Response::Error { message } = response {
             if matches!(pending.request, Request::Bytes { .. }) {
                 let origin = RequestOrigin {
@@ -3982,6 +4018,14 @@ impl DesktopApp {
                         .find(|w| crate::debug_info::is_fallback_warning(w))
                         .unwrap()
                         .as_str()
+                } else if let Some(reason) = self.debug_companion_warning() {
+                    reason
+                } else if self
+                    .debug_source
+                    .as_ref()
+                    .is_some_and(|s| s.pdb_age.is_some())
+                {
+                    "Matching PDB loaded. Review types in Data Type Manager → Import → Debug info."
                 } else {
                     "Binary loaded"
                 }
@@ -4545,9 +4589,15 @@ impl DesktopApp {
         };
         match response {
             Response::Opened {
-                info, macho_legacy, ..
+                info,
+                macho_legacy,
+                debug,
+                ..
             } => {
                 validate_info(info, MAX_FUNCTION_NAME_BYTES, true)?;
+                if let Some(debug) = debug {
+                    debug.validate_for(info)?;
+                }
                 if let Some(legacy) = macho_legacy {
                     crate::project::validate_macho_legacy(info, legacy)?;
                 }
@@ -4642,6 +4692,10 @@ impl DesktopApp {
                 if let Some(raw) = raw {
                     key.push('\0');
                     key.push_str(&raw.to_lowercase());
+                }
+                if let Some(pdb) = self.pdb_name(function.address) {
+                    key.push('\0');
+                    key.push_str(&pdb.to_lowercase());
                 }
                 self.filter_keys.push(key);
             }
@@ -7044,14 +7098,33 @@ impl DesktopApp {
                 ui.add_enabled_ui(loaded, |ui| {
                     let debug_enabled = self.debug_actions_enabled();
                     let macho = self.info.as_ref().is_some_and(|i| i.format == "Mach-O");
+                    let pe = self.info.as_ref().is_some_and(|i| i.format == "PE");
+                    if let Some(source) = &self.debug_source {
+                        let description = if source.pdb_age.is_some() {
+                            format!("Matching PDB · {} function names", self.debug_names.len())
+                        } else { "Matching dSYM".to_string() };
+                        ui.weak(description).on_hover_text(source.description());
+                    }
+                    if let Some(reason) = self.debug_companion_warning() {
+                        ui.colored_label(theme::WARNING, if reason.starts_with("PDB indexing") {
+                            "Partial PDB index"
+                        } else { "Debug companion rejected" }).on_hover_text(reason);
+                    }
                     if ui
                         .add_enabled(
-                            debug_enabled && macho,
-                            egui::Button::new("Load debug info…"),
+                            debug_enabled && (macho || pe),
+                            egui::Button::new(if pe { "Load PDB…" } else { "Load debug info…" }),
                         )
+                        .on_hover_text("Choose a local companion. Verify the PE CodeView GUID and age or the Mach-O UUID before use.")
                         .clicked()
                     {
                         self.choose_debug_info(&context);
+                        ui.close();
+                    }
+                    if pe && self.debug_path.is_some()
+                        && ui.add_enabled(debug_enabled, egui::Button::new("Unload PDB")).clicked() {
+                        self.debug_path = None;
+                        self.set_debug_info(self.use_debug_info, &context);
                         ui.close();
                     }
                     let mut enabled = self.use_debug_info;
@@ -7801,9 +7874,13 @@ impl DesktopApp {
                     RichText::new(label).monospace(),
                     theme::TEXT,
                 );
-                let detail = witness
+                let mut detail = witness
                     .map(|w| format!("\n{}", w.hover_text()))
                     .unwrap_or_default();
+                if let Some(name) = self.pdb_name(function.address) {
+                    detail.push_str("\nPDB · ");
+                    detail.push_str(name);
+                }
                 let response = response.on_hover_text(format!(
                     "{:x}  {}{}",
                     function.address,
@@ -8217,6 +8294,12 @@ impl DesktopApp {
                     ui.close();
                 }
             });
+            if let Some(name) = self.pdb_name(entry)
+                && let Some(source) = &self.debug_source
+            {
+                ui.add(egui::Label::new(RichText::new(format!("PDB · {name}")).weak()).truncate())
+                    .on_hover_text(format!("{name}\n{}", source.description()));
+            }
             if let Some(status) = self
                 .signature_unapplied
                 .iter()
@@ -8247,10 +8330,7 @@ impl DesktopApp {
                     },
                 );
                 if let Some(source) = &self.debug_source {
-                    label.on_hover_text(format!(
-                        "{}\n{}\n{}",
-                        source.path, source.uuid, source.sha256
-                    ));
+                    label.on_hover_text(source.description());
                 }
             }
         }
@@ -8699,6 +8779,14 @@ impl DesktopApp {
     }
 
     /// [`function_display`] for an exact inventory entry.
+    fn pdb_name(&self, address: u64) -> Option<&str> {
+        let i = self
+            .debug_names
+            .binary_search_by_key(&address, |name| name.entry)
+            .ok()?;
+        Some(&self.debug_names[i].name)
+    }
+
     fn function_names(&self, address: u64) -> Option<(&str, Option<&str>)> {
         let function = function_at(&self.info.as_ref()?.functions, address)?;
         Some(function_display(
@@ -22663,6 +22751,7 @@ mod tests {
             format: DebugFormat::Dwarf,
             status: DebugStatus::Applied,
             source: None,
+            names: Vec::new(),
         };
         app.debug_state = debug.state.clone();
         let code = app.code.clone().unwrap();

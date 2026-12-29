@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n\
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
-Options: --no-debug-info, --use-debug-info, --debug-info PATH\n\
+Options: --no-debug-info, --use-debug-info, --debug-info PATH, --allow-debug-type-imports\n\
+--debug-info selects a matching local PDB or dSYM file. No automatic PDB lookup.\n\
+--allow-debug-type-imports enables copying reviewed declarations into this session.\n\
 --use-debug-info re-enables debug info for a saved project and clears its per-function skips.\n\
 Reads API v1 JSON lines from stdin and writes JSON replies to stdout.\n\
 Example: {\"api_version\":1,\"id\":1,\"command\":{\"kind\":\"info\"}}\n\
@@ -40,8 +42,16 @@ fn main() -> std::process::ExitCode {
         let mut project = None;
         let mut output = None;
         let mut debug_info = None;
+        let mut allow_debug_type_imports = false;
         let mut use_debug_info = None;
         while let Some(arg) = args.next() {
+            if arg == "--allow-debug-type-imports" {
+                if allow_debug_type_imports {
+                    return Err(invalid("Options may be specified only once"));
+                }
+                allow_debug_type_imports = true;
+                continue;
+            }
             if arg == "--no-debug-info" || arg == "--use-debug-info" {
                 if use_debug_info.is_some() {
                     return Err(invalid("Options may be specified only once"));
@@ -80,6 +90,7 @@ fn main() -> std::process::ExitCode {
                 output_project: output,
                 use_debug_info,
                 debug_info,
+                allow_debug_type_imports,
                 ..Default::default()
             },
         )

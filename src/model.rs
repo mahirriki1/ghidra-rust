@@ -50,7 +50,8 @@ pub const MAX_SYMBOL_NAME_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_FUNCTION_NAME_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Largest encoded worker reply, excluding its newline. Fits the largest
 /// function inventory (19.7 MB) with either all three reference classes
-/// (about 6.3 MB) or worst-case section metadata (6.8 MB).
+/// (about 6.3 MB) or worst-case section metadata (6.8 MB) plus the live
+/// PDB name index (under 4.6 MB even when each name byte needs escaping).
 pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 /// Largest byte range one `Bytes` request may read.
 pub const MAX_BYTE_READ: usize = 64 * 1024;
@@ -1071,6 +1072,9 @@ pub struct CryptoMatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    DebugTypes {
+        binding: crate::debug_info::recovery::Binding,
+    },
     Open {
         #[serde(default)]
         debug: crate::debug_info::DebugOptions,
@@ -1229,6 +1233,9 @@ pub struct SignatureStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    DebugTypes {
+        recovered: crate::debug_info::recovery::Recovered,
+    },
     Opened {
         #[serde(default)]
         debug: Option<crate::debug_info::DebugSummary>,

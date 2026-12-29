@@ -22,6 +22,7 @@ use std::time::Duration;
 pub enum FileDialogKind {
     OpenBinary,
     OpenDebugInfo,
+    OpenPdb,
     OpenProject,
     LocateProjectBinary,
     SaveProject,
@@ -47,6 +48,7 @@ impl FileDialogKind {
         match self {
             Self::OpenBinary => "Open binary",
             Self::OpenDebugInfo => "Load debug info",
+            Self::OpenPdb => "Load matching local PDB",
             Self::OpenProject => "Open project (.grproj)",
             Self::LocateProjectBinary => "Locate project binary",
             Self::SaveProject => "Save project (.grproj)",

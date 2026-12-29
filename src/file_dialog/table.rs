@@ -91,12 +91,14 @@ pub(super) enum TypeFilter {
     TypeLibraries,
     Annotations,
     Pe,
+    Pdb,
 }
 
 impl TypeFilter {
     /// The choices for `kind`; the first is the default.
     pub(super) fn choices(kind: FileDialogKind) -> &'static [Self] {
         match kind {
+            FileDialogKind::OpenPdb => &[Self::Pdb, Self::All],
             FileDialogKind::OpenDebugInfo
             | FileDialogKind::OpenBinary
             | FileDialogKind::LocateProjectBinary => &[Self::All, Self::Pe],
@@ -125,6 +127,7 @@ impl TypeFilter {
             Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
+            Self::Pdb => "Program databases (*.pdb)",
         }
     }
 
@@ -137,6 +140,7 @@ impl TypeFilter {
             Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
             Self::Pe => &["exe", "dll", "sys"],
+            Self::Pdb => &["pdb"],
         }
     }
 

@@ -3,6 +3,7 @@
 //! Imported references always resolve to built-ins or project-local records.
 mod archive;
 mod c;
+mod debug;
 mod graph;
 mod import;
 mod standard;

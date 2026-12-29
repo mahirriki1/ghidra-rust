@@ -14,6 +14,8 @@ pub enum SourceKind {
     Header,
     Standard,
     Library,
+    Dwarf,
+    Pdb,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,12 +62,12 @@ impl Source {
             return Err("Invalid type source SHA-256".into());
         }
         match (&self.version, self.kind) {
-            (None, SourceKind::Header) => (),
+            (None, SourceKind::Header | SourceKind::Dwarf | SourceKind::Pdb) => (),
             (Some(version), SourceKind::Standard | SourceKind::Library) => check_release(version)?,
             _ => return Err("Type source version does not match its kind".into()),
         }
         match (self.kind, self.line) {
-            (SourceKind::Library, None)
+            (SourceKind::Library | SourceKind::Dwarf | SourceKind::Pdb, None)
             | (SourceKind::Header | SourceKind::Standard, Some(1..)) => Ok(()),
             _ => Err("Invalid declaration line for type source".into()),
         }

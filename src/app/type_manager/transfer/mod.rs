@@ -8,6 +8,7 @@ pub(super) use details::provenance;
 
 use super::{Item, Manager, browser::Browser, next_draft_id};
 use crate::{
+    debug_info::recovery::{Binding, Source as DebugSource},
     theme,
     type_library::{Header, MAX_HEADER_BYTES, MAX_HEADERS, Standard},
     type_store::{Abi, CategoryId},
@@ -26,6 +27,7 @@ enum Source {
     Headers,
     Library,
     Standard,
+    Debug,
 }
 
 enum Action {
@@ -39,6 +41,8 @@ pub(super) struct Transfer {
     id: u64,
     binding: Option<(u64, u64, u64)>,
     running: Option<u64>,
+    waiting: Option<(u64, u64)>,
+    debug_binding: Option<Binding>,
     request: Option<Job>,
     error: Option<String>,
     destination: CategoryId,
@@ -55,6 +59,8 @@ impl Transfer {
             id: next_draft_id(),
             binding: None,
             running: None,
+            waiting: None,
+            debug_binding: None,
             request: None,
             error: None,
             destination,
@@ -75,6 +81,7 @@ impl Transfer {
                     (Source::Headers, "C headers"),
                     (Source::Library, "Type library"),
                     (Source::Standard, "Standard types"),
+                    (Source::Debug, "Debug info"),
                 ],
             ) {
                 self.error = None;
@@ -86,6 +93,21 @@ impl Transfer {
         });
         ui.separator();
         match self.source {
+            Source::Debug => {
+                ui.add_space(12.);
+                ui.heading("Recover debug types");
+                ui.label("Review structures, classes, unions and enums from the active worker before importing local copies.");
+                ui.add_space(8.);
+                if ui.button("Review embedded DWARF").clicked() {
+                    self.request = Some(Job::Debug(DebugSource::Embedded));
+                }
+                if ui.button("Review loaded companion").clicked() {
+                    self.request = Some(Job::Debug(DebugSource::Companion));
+                }
+                ui.add_space(8.);
+                ui.weak("Use Analysis to enable debug info or load a matching local PDB or dSYM. No files are downloaded.");
+                ui.weak("Review inferred alignments and declaration-only entries. Conflicting definitions are renamed by default.");
+            }
             Source::Headers => self.headers(ui),
             Source::Library => {
                 ui.add_space(12.);
@@ -235,7 +257,7 @@ impl Manager {
             ui.set_width(size.x);
             ui.set_height(size.y);
             ui.push_id(state.id, |ui| {
-                if state.running.is_some() {
+                if state.running.is_some() || state.waiting.is_some() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -265,10 +287,14 @@ impl Manager {
                     });
                 });
                 ui.separator();
-                if state.running.is_some() {
+                if state.running.is_some() || state.waiting.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Waiting for file selection or type processing…");
+                        ui.label(if state.waiting.is_some() {
+                            "Reading debug types from the analysis worker…"
+                        } else {
+                            "Waiting for file selection or type processing…"
+                        });
                     });
                     return;
                 }
@@ -288,7 +314,7 @@ impl Manager {
                 }
             });
         });
-        if state.running.is_some() {
+        if state.running.is_some() || state.waiting.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -301,6 +327,7 @@ impl Manager {
         match action {
             Some(Action::Back) => {
                 state.review = None;
+                state.debug_binding = None;
                 state.error = None;
             }
             Some(Action::Cancel) => self.transfer = None,

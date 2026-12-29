@@ -86,6 +86,15 @@ impl BinaryProtection {
         })
     }
 
+    /// A rejected, explicitly chosen companion remains an input for output
+    /// protection. This does not authorize it as a debug source.
+    pub(crate) fn protect_debug_input(&self, path: &Path, file: &File) -> Result<(), String> {
+        self.add_debug_guard(Self::from_open_file(
+            path,
+            file.try_clone().map_err(|e| e.to_string())?,
+        )?)
+    }
+
     /// Retain the independently verified, already-opened companion inode.
     pub(crate) fn retain_debug_file(
         &self,
@@ -101,6 +110,10 @@ impl BinaryProtection {
             return Err("Debug companion replaced while opening".into());
         }
         guard.verify_sha256(&source.sha256)?;
+        self.add_debug_guard(guard)
+    }
+
+    fn add_debug_guard(&self, guard: Self) -> Result<(), String> {
         let mut guards = self
             .debug_guards
             .lock()

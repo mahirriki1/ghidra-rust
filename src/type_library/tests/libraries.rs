@@ -356,13 +356,18 @@ fn selected_library_copies_nested_categories_and_local_edits_without_assignments
 #[test]
 fn darwin_x64_libraries_do_not_cross_the_elf_boundary() {
     let abi = Abi::X64Darwin;
-    let catalog = read(
-        "struct Frame { char kind; long count; long double weight; void *next; };",
+    let project = ProjectTypes::default();
+    let catalog = parse_headers(
+        &[header(
+            "struct Frame { char kind; long count; long double weight; void *next; };",
+        )],
         abi,
+        &project,
+        ROOT,
     )
     .unwrap();
     let types = catalog
-        .preview(&ProjectTypes::default(), abi, &catalog.all(ROOT))
+        .preview(&project, abi, &catalog.all(ROOT))
         .unwrap()
         .after;
     let frame = id(types.store(), "Frame");

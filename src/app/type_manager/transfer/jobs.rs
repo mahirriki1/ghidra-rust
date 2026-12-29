@@ -3,7 +3,9 @@
 use super::{super::checks::Preflight, Manager, Transfer, export::Scope, review::Review};
 use crate::{
     app::{DesktopApp, FileEvent},
+    debug_info::recovery::{Binding, Recovered, Source},
     file_dialog::{FileDialogKind, FileDialogRequest, request_file},
+    model::{Request, Response},
     session::BinaryProtection,
     type_library::{self, Export, Header, MAX_HEADER_BYTES, Standard},
     type_store::{Abi, CategoryId, history::ProjectTypes},
@@ -15,6 +17,8 @@ use std::{
 };
 
 pub(super) enum Job {
+    Debug(Source),
+    ReviewDebug(Box<(Binding, Recovered)>),
     Header,
     Parse(Vec<Arc<Header>>, String),
     Library,
@@ -53,6 +57,11 @@ impl Context {
     fn run(self, job: Job) -> Result<Option<Output>, String> {
         let choose = |kind| request_file(&self.sender, kind, self.directory.clone());
         let catalog = match job {
+            Job::Debug(_) => return Err("Debug input must come from the analysis worker".into()),
+            Job::ReviewDebug(payload) => {
+                let (binding, reply) = *payload;
+                type_library::Catalog::from_debug(reply, &binding, self.abi)?
+            }
             Job::Header => {
                 return choose(FileDialogKind::OpenHeader)
                     .map(|path| type_library::read_header(&path).map(Output::Header))
@@ -110,6 +119,57 @@ impl Context {
 }
 
 impl DesktopApp {
+    fn debug_type_binding(&self, source: Source) -> Result<Binding, String> {
+        if !self.use_debug_info {
+            return Err("Enable debug info in the Analysis menu and try again.".into());
+        }
+        let info = self.info.as_ref().ok_or("No binary is loaded")?;
+        Binding::new(
+            &info.sha256,
+            &self.debug_state,
+            self.debug_source.as_ref(),
+            source,
+        )
+    }
+
+    pub(in crate::app) fn receive_debug_types(
+        &mut self,
+        id: u64,
+        expected: Binding,
+        response: Response,
+    ) {
+        let binding = self.transfer_binding();
+        let current = self.debug_type_binding(expected.source);
+        let Some(manager) = self.type_manager.as_mut() else {
+            return;
+        };
+        let Some(state) = manager.transfer.as_mut() else {
+            return;
+        };
+        if state.waiting != Some((self.worker_epoch, id)) {
+            return;
+        }
+        state.waiting = None;
+        if state.binding != Some(binding)
+            || !manager.types.same_snapshot(&self.types)
+            || current.as_ref().ok() != Some(&expected)
+        {
+            state.error = Some("Project, selection or debug source changed. Review again.".into());
+            return;
+        }
+        match response {
+            Response::DebugTypes { recovered } => {
+                state.debug_binding = Some(expected.clone());
+                state.request = Some(Job::ReviewDebug(Box::new((expected, recovered))));
+            }
+            Response::Error { message } => state.error = Some(crate::app::crop(&message, 4096)),
+            _ => {
+                state.error = Some("Unexpected debug type response. Worker stopped.".into());
+                self.stop_worker();
+            }
+        }
+    }
+
     fn transfer_binding(&self) -> (u64, u64, u64) {
         (self.generation, self.selection_generation, self.revision)
     }
@@ -118,10 +178,20 @@ impl DesktopApp {
         let Some(state) = manager.transfer.as_mut() else {
             return;
         };
-        if state.binding != Some(self.transfer_binding()) {
+        if state.binding != Some(self.transfer_binding())
+            || state
+                .debug_binding
+                .as_ref()
+                .is_some_and(|b| self.debug_type_binding(b.source).as_ref().ok() != Some(b))
+        {
             manager.transfer = None;
             manager.checks.error =
                 Some("Project or selection changed. Start a new type preview.".into());
+        } else if state.waiting.is_some_and(|(epoch, id)| {
+            epoch != self.worker_epoch || self.pending.as_ref().is_none_or(|p| p.id != id)
+        }) {
+            state.waiting = None;
+            state.error = Some("The worker stopped before debug type recovery completed.".into());
         } else if state.running.is_some() && self.file_job.is_none() {
             state.running = None;
             state.error = Some("The type file operation stopped unexpectedly".into());
@@ -142,6 +212,35 @@ impl DesktopApp {
         };
         if self.file_job.is_some() {
             state.error = Some("Wait for the current file operation to finish".into());
+            return;
+        }
+        if let Job::Debug(source) = job {
+            if !self.worker_idle() {
+                state.error = Some(
+                    if self.client.is_none() {
+                        "Reopen the binary or enable debug info to restart the worker."
+                    } else {
+                        "Wait for the current analysis request to finish, then try again."
+                    }
+                    .into(),
+                );
+                return;
+            }
+            let binding = match self.debug_type_binding(source) {
+                Ok(binding) => binding,
+                Err(message) => {
+                    state.error = Some(message);
+                    return;
+                }
+            };
+            self.send_direct(Request::DebugTypes { binding });
+            if let Some(pending) = &self.pending {
+                state.waiting = Some((self.worker_epoch, pending.id));
+                state.error = None;
+            } else {
+                state.error = Some(self.status.clone());
+            }
+            ctx.request_repaint();
             return;
         }
         let context = Context {

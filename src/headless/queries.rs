@@ -5,7 +5,8 @@
 //! Every query reads the controller's verified state or bounded worker
 //! replies validated exactly as the desktop validates them, and returns at
 //! most [`MAX_PAGE_RECORDS`] records per reply. Nothing here writes the
-//! session, the project or the image; mutations belong to a later API version.
+//! session, the project or the image. Host-authorized debug imports are
+//! implemented by the controller in `debug`.
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -52,6 +53,9 @@ pub const COMMANDS: &[&str] = &[
     "search_text",
     "listing",
     "data",
+    "debug_info",
+    "debug_types",
+    "import_debug_types",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,7 +71,7 @@ pub enum XrefDirection {
 /// while deserializing and parsed only against the query it continues.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Continuation(String);
+pub struct Continuation(pub(super) String);
 
 impl<'de> Deserialize<'de> for Continuation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -80,6 +84,10 @@ impl<'de> Deserialize<'de> for Continuation {
 /// unbound so a client may change `limit` between pages.
 #[derive(Clone, Copy, Debug, Hash)]
 enum Scope {
+    DebugTypes {
+        review: u64,
+        import: bool,
+    },
     Symbols {
         revision: u64,
     },
@@ -701,6 +709,10 @@ impl Queries {
         format!("{offset:x}-{:016x}", self.mac(scope, offset))
     }
 
+    pub(super) fn debug_ticket(&self, review: u64, offset: usize, import: bool) -> String {
+        self.seal(Scope::DebugTypes { review, import }, offset)
+    }
+
     fn mac(&self, scope: Scope, offset: usize) -> u64 {
         let mut hasher = self.keys.build_hasher();
         scope.hash(&mut hasher);
@@ -790,7 +802,7 @@ fn over_budget(what: &str) -> Error {
     )
 }
 
-fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
+pub(super) fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
     match limit {
         None => Ok(MAX_PAGE_RECORDS),
         Some(limit) if (1..=MAX_PAGE_RECORDS).contains(&limit) => Ok(limit),
