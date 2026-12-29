@@ -10,6 +10,14 @@ use ghidra_decompiler::{fspec::ProtoParameter, program::Program};
 use object::{Object, ObjectSection, ObjectSymbol};
 use std::{collections::BTreeMap, process::Command};
 
+fn compiler_available() -> bool {
+    if cfg!(windows) && std::env::var_os("GHIDRA_RUST_TEST_PROTOTYPE_CLANG").is_none() {
+        eprintln!("Use scripts/build-windows.ps1 for the compiled prototype fixtures");
+        return false;
+    }
+    true
+}
+
 struct Fixture {
     program: Program,
     abi: Abi,
@@ -54,24 +62,26 @@ impl Fixture {
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("prototype.o");
-        let compilation = Command::new("clang")
-            .args([
-                "-target",
-                triple,
-                "-O1",
-                "-ffreestanding",
-                "-fno-stack-protector",
-                "-fno-optimize-sibling-calls",
-                "-c",
-            ])
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/prototype_abi.c"
-            ))
-            .arg("-o")
-            .arg(&path)
-            .output()
-            .unwrap();
+        let compilation = Command::new(
+            std::env::var_os("GHIDRA_RUST_TEST_PROTOTYPE_CLANG").unwrap_or_else(|| "clang".into()),
+        )
+        .args([
+            "-target",
+            triple,
+            "-O1",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-optimize-sibling-calls",
+            "-c",
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/prototype_abi.c"
+        ))
+        .arg("-o")
+        .arg(&path)
+        .output()
+        .unwrap();
         assert!(
             compilation.status.success(),
             "{triple}: {}",
@@ -195,6 +205,7 @@ impl Fixture {
                 "{name}"
             );
             assert_eq!(proto.get_extra_pop(), extra_pop, "{name}");
+            assert_eq!(proto.has_this_pointer(), model == "__thiscall", "{name}");
             assert!(
                 proto.is_model_locked()
                     && proto.is_input_locked(arch)
@@ -320,6 +331,9 @@ fn check_piece(arch: &Architecture, actual: &ProtoParameter, expected: &str) {
 
 #[test]
 fn sysv_and_microsoft_x64_use_distinct_banks_joins_and_result_pointers() {
+    if !compiler_available() {
+        return;
+    }
     let mut f = Fixture::new(Abi::X64Gcc);
     f.install(&[
         f.signature("weighted", SystemV, F64, &[F32, I32, F64]),
@@ -387,11 +401,48 @@ fn sysv_and_microsoft_x64_use_distinct_banks_joins_and_result_pointers() {
     );
 
     let mut f = Fixture::new(Abi::X64Windows);
+    let (template, _) = f
+        .types
+        .commit(f.abi, |tx| {
+            use BuiltinId::{Double, Float, Int};
+            tx.insert(TypeRecord::new(
+                "Weight",
+                Kind::FunctionDef(FunctionShape {
+                    ret: Ty::builtin(Double),
+                    params: [Int, Double, Int, Float, Int]
+                        .into_iter()
+                        .map(|id| Param {
+                            name: String::new(),
+                            ty: Ty::builtin(id),
+                        })
+                        .collect(),
+                    varargs: false,
+                    convention: Convention::Stdcall,
+                }),
+            ))
+        })
+        .unwrap();
+    let weighted =
+        FunctionSignature::from_definition(f.functions["win_weighted"], &f.types, f.abi, template)
+            .unwrap();
+    assert_eq!(weighted.convention, MicrosoftX64);
+    assert!(CallingConvention::declared(Convention::Stdcall, Abi::X64Gcc).is_err());
+    let mut member = f.signature("next_meter", Thiscall, f.meter, &[f.meter, I32]);
+    member.return_type.pointer_depth = 1;
+    member.parameters[0].ty.pointer_depth = 1;
     f.install(&[
+        member,
         f.signature("add_bias", Default, f.meter, &[f.meter, I32]),
         f.signature("rotate_packet", MicrosoftX64, f.packet, &[f.packet, U64]),
-        f.signature("win_weighted", Default, F64, &[I32, F64, I32, F32, I32]),
+        weighted,
     ]);
+    f.check(
+        "next_meter",
+        "__thiscall",
+        8,
+        "RAX:8",
+        &["this RCX:8", "RDX:4"],
+    );
     f.check("add_bias", "__fastcall", 8, "RAX:8", &["RCX:8", "RDX:4"]);
     f.check(
         "rotate_packet",
@@ -411,9 +462,12 @@ fn sysv_and_microsoft_x64_use_distinct_banks_joins_and_result_pointers() {
 
 #[test]
 fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
+    if !compiler_available() {
+        return;
+    }
     for abi in [Abi::Aarch64Default, Abi::Aarch64Windows, Abi::Aarch64Apple] {
         let mut f = Fixture::new(abi);
-        f.install(&[
+        let signatures = [
             f.signature("weighted", Default, F64, &[F32, I32, F64]),
             f.signature("shift_sample", Default, f.sample, &[f.sample, F32]),
             f.signature("rotate_packet", Default, f.packet, &[f.packet, U64]),
@@ -424,7 +478,8 @@ fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
                 I32,
                 &[I32, I32, I32, I32, I32, I32, I32, I32, U8, U8],
             ),
-        ]);
+        ];
+        f.install(&signatures);
         f.check("weighted", "__cdecl", 0, "q0:8", &["q0:4", "x0:4", "q1:8"]);
         f.check(
             "shift_sample",
@@ -433,6 +488,28 @@ fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
             "q0:4+q1:4+q2:4",
             &["q0:4+q1:4+q2:4", "q3:4"],
         );
+        let split = f.program.architecture().split_datatype_config;
+        let (text, _, _) = crate::decompile::render_with_context(
+            &mut f.program,
+            f.functions["shift_sample"],
+            &[crate::model::SectionInfo {
+                name: ".text".into(),
+                address: 0x1000,
+                size: f.code.len() as u64,
+                file_offset: 0,
+                file_size: f.code.len() as u64,
+                executable: true,
+            }],
+            &[],
+            &state_digest(&signatures),
+            true,
+        )
+        .unwrap();
+        assert!(
+            text.contains("Sample") && text.contains("shift_sample"),
+            "{text}"
+        );
+        assert_eq!(f.program.architecture().split_datatype_config, split);
         f.check(
             "rotate_packet",
             "__cdecl",
@@ -475,6 +552,9 @@ fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
 
 #[test]
 fn x86_actual_return_instructions_and_engine_purge_agree_after_replacements() {
+    if !compiler_available() {
+        return;
+    }
     let mut f = Fixture::new(Abi::X86Windows);
     f.ret("weighted", 0);
     f.ret("std_weighted", 16);
@@ -533,6 +613,15 @@ fn x86_actual_return_instructions_and_engine_purge_agree_after_replacements() {
         "EAX:4",
         &["this ECX:4", "stack+4:4"],
     );
+    let edit = f.signature("object_scale", Cdecl, I32, &[I32, I32]);
+    apply(&mut f.program, &[edit], f.abi.language()).unwrap();
+    f.check(
+        "object_scale",
+        "__cdecl",
+        4,
+        "EAX:4",
+        &["stack+4:4", "stack+8:4"],
+    );
 
     for (cc, model, pop, args) in [
         (
@@ -567,6 +656,7 @@ fn x86_actual_return_instructions_and_engine_purge_agree_after_replacements() {
         f.signature("reg_one", Regparm1, I32, &[I32, I32]),
         f.signature("reg_two", Regparm2, I32, &[I32, I32, I32]),
         f.signature("reg_three", Regparm3, I32, &[I32, I32, I32, I32]),
+        f.signature("reg_mixed", Regparm3, I32, &[F32, I32, F64, I32, I32]),
         f.signature("add_bias", Cdecl, f.meter, &[f.meter, I32]),
     ]);
     f.check("reg_one", "__regparm1", 4, "EAX:4", &["EAX:4", "stack+4:4"]);
@@ -585,12 +675,79 @@ fn x86_actual_return_instructions_and_engine_purge_agree_after_replacements() {
         &["EAX:4", "EDX:4", "ECX:4", "stack+4:4"],
     );
     f.check(
+        "reg_mixed",
+        "__regparm3",
+        4,
+        "EAX:4",
+        &["stack+4:4", "EAX:4", "stack+8:8", "EDX:4", "ECX:4"],
+    );
+    f.check(
         "add_bias",
         "__cdecl",
         8,
         "indirect EAX:4",
         &["hidden stack+4:4", "stack+8:8", "stack+16:4"],
     );
+}
+
+#[test]
+fn i386_darwin_and_windows_distinguish_direct_and_hidden_record_results() {
+    if !compiler_available() {
+        return;
+    }
+    for abi in [Abi::X86Darwin, Abi::X86Windows] {
+        let mut f = Fixture::new(abi);
+        let (gain, _) = f
+            .types
+            .commit(abi, |tx| {
+                tx.insert(TypeRecord::new(
+                    "Gain",
+                    structure(&[("value", BuiltinId::Float)]),
+                ))
+            })
+            .unwrap();
+        let gain = f.signature("add_gain", Cdecl, Project(gain), &[Project(gain), F32]);
+        let mut signatures = vec![
+            f.signature("add_bias", Cdecl, f.meter, &[f.meter, I32]),
+            f.signature("shift_sample", Cdecl, f.sample, &[f.sample, F32]),
+        ];
+        if abi == Abi::X86Darwin {
+            assert!(
+                StoragePlan::for_signature(&gain, &f.types, abi)
+                    .unwrap_err()
+                    .contains("x87")
+            );
+        } else {
+            signatures.push(gain);
+        }
+        let purge = if abi == Abi::X86Darwin { 4 } else { 0 };
+        f.ret("add_bias", 0);
+        f.ret("shift_sample", purge);
+        f.install(&signatures);
+        f.check(
+            "add_bias",
+            "__cdecl",
+            4,
+            "EAX:4+EDX:4",
+            &["stack+4:8", "stack+12:4"],
+        );
+        if abi == Abi::X86Windows {
+            f.check(
+                "add_gain",
+                "__cdecl",
+                4,
+                "EAX:4",
+                &["stack+4:4", "stack+8:4"],
+            );
+        }
+        f.check(
+            "shift_sample",
+            "__cdecl",
+            4 + i32::from(purge),
+            "indirect EAX:4",
+            &["hidden stack+4:4", "stack+8:12", "stack+20:4"],
+        );
+    }
 }
 
 #[test]
@@ -655,6 +812,9 @@ fn template_keeps_named_types_and_native_pointers_but_not_a_live_link_to_the_dra
 
 #[test]
 fn incompatible_models_and_ambiguous_objects_never_silently_change_abi() {
+    if !compiler_available() {
+        return;
+    }
     let mut f = Fixture::new(Abi::X86Windows);
     for invalid in [
         f.signature("weighted", Regparm3, F64, &[F32]),

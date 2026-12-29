@@ -522,6 +522,11 @@ fn x86(
     let mut stack = Stack::new(4);
     let mut next = 0;
     let regparm = matches!(convention, Regparm1 | Regparm2 | Regparm3);
+    // Darwin i386 can return a one-float structure through ST0. The
+    // engine's float-extension join requires a scalar floating type.
+    if abi == Abi::X86Darwin && output.aggregate() && output.hfa_width() == Some(output.size) {
+        return Err("Single floating-field aggregate returns on i386 Darwin require unsupported x87 storage".into());
+    }
     let (output, hidden) = if output.size == 0 {
         (Storage::direct(Location::Void), None)
     } else if output.float() {

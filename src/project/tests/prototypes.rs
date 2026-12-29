@@ -221,9 +221,7 @@ fn sibling_extensions_keep_legacy_signatures_inline_and_cannot_be_silently_disca
         );
         drop(db);
         if !SUPPORTED_EXTENSIONS.contains(&sibling) {
-            let error = ProjectData::load(&path)
-                .err()
-                .expect("unsupported extension");
+            let error = ProjectData::load(&path).expect_err("unsupported extension");
             assert!(
                 error.contains("Unsupported project extension") && error.contains(sibling),
                 "{error}"

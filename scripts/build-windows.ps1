@@ -22,6 +22,8 @@ $previousRecordsPdb = $env:GHIDRA_RUST_TEST_RECORDS_PDB
 $previousRecordsDwarf = $env:GHIDRA_RUST_TEST_RECORDS_DWARF
 $previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
 $previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
+$previousPrototypeClang = $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG
+$previousPrototypeLink = $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK
 Push-Location $root
 try {
     $compiler = & rustc -vV
@@ -74,6 +76,10 @@ try {
         if (!(Test-Path -LiteralPath $clang) -or !(Test-Path -LiteralPath $lld)) {
             throw 'DWARF PE tests require the VS Build Tools bundled LLVM clang and lld-link (C++ Clang tools for Windows).'
         }
+        # The prototype tests compile their own freestanding ABI fixtures in
+        # per-test temporary directories, including cross-target objects.
+        $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $clang
+        $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK = $lld
         $dwarfFixture = Join-Path $fixtureDir 'sample-dwarf.exe'
         # /DEBUG:DWARF retains .debug_* sections and the COFF symbol table;
         # exported exact entries also make the original fixture navigable.
@@ -201,5 +207,7 @@ try {
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
+    $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $previousPrototypeClang
+    $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK = $previousPrototypeLink
     Pop-Location
 }

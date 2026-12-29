@@ -3,6 +3,10 @@ use crate::type_store::{
     Abi, BuiltinId, Composite, Convention, Field, FunctionShape, Kind, Param, Ty, TypeRecord,
 };
 
+#[cfg(windows)]
+#[path = "../../../tests/support/prototype_image.rs"]
+mod prototype_image;
+
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::install(&ctx);
@@ -33,8 +37,9 @@ fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
 }
 
 fn populate(app: &mut DesktopApp) {
+    let abi = signatures::layout_abi(app.info.as_ref().unwrap()).unwrap();
     app.types
-        .commit(Abi::X64Gcc, |tx| {
+        .commit(abi, |tx| {
             let object = tx.insert(TypeRecord::new(
                 "RefinedMeter",
                 Kind::Struct(Composite::packed(vec![
@@ -72,11 +77,16 @@ fn edit(app: &mut DesktopApp, ctx: &egui::Context) {
     frame(app, ctx, vec![]);
     click(app, ctx, "LookupMeter");
     frame(app, ctx, vec![]);
+    let registers = match app.signature_editor.as_ref().unwrap().abi {
+        Abi::X64Windows => ["RAX:8", "RCX:8", "RDX:4"],
+        Abi::X64Gcc => ["RAX:8", "RDI:8", "RSI:4"],
+        other => panic!("unexpected fixture ABI {other:?}"),
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let output = frame(app, ctx, vec![]);
         let text = rendered_text(&output);
-        if ["RAX:8", "RDI:8", "RSI:4"]
+        if registers
             .iter()
             .all(|label| text.iter().any(|t| t == label))
         {
@@ -113,7 +123,8 @@ fn picker_edits_the_draft_and_only_the_current_storage_preview_enables_apply() {
     assert_eq!(before.parameters[0].name, "samples");
     click(&mut app, &ctx, "int32_t");
     frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![egui::Event::Text("double".into())]);
+    // Leave the search field distinct from the matching row we will click.
+    frame(&mut app, &ctx, vec![egui::Event::Text("doub".into())]);
     click(&mut app, &ctx, "double");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -139,11 +150,17 @@ fn picker_edits_the_draft_and_only_the_current_storage_preview_enables_apply() {
     assert!(!app.dirty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn real_desktop_replay_refreshes_manual_code_and_undo_restores_the_selected_caller() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let Some(binary) = prototype_image::build(dir.path(), "x86_64-pc-windows-msvc") else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
     let binary = dir.path().join("signature");
+    #[cfg(target_os = "linux")]
     assert!(
         std::process::Command::new("gcc")
             .args([

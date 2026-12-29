@@ -26,8 +26,12 @@ impl CallingConvention {
                 CallingConvention::Default
             }
             Convention::Cdecl => CallingConvention::Cdecl,
+            // The Windows x64 spec declares __stdcall as an alias of
+            // __fastcall. On x64 ELF the same name denotes System V.
+            Convention::Stdcall | Convention::Fastcall if abi == Abi::X64Windows => {
+                CallingConvention::MicrosoftX64
+            }
             Convention::Stdcall => CallingConvention::Stdcall,
-            Convention::Fastcall if abi == Abi::X64Windows => CallingConvention::MicrosoftX64,
             Convention::Fastcall => CallingConvention::Fastcall,
             Convention::Thiscall => CallingConvention::Thiscall,
             Convention::Vectorcall => return Err("__vectorcall is unsupported".into()),
