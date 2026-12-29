@@ -507,12 +507,33 @@ impl DesktopApp {
         } else {
             "Updated listing"
         };
-        self.status = format!("{action} at {address:#x}. Run Auto Analyze to rebuild references.");
+        self.status = format!(
+            "{action} at {address:#x}. Use Analysis → Discover functions to rebuild references."
+        );
     }
 
-    pub(super) fn show_defined_address(&mut self, pc: u64, record: bool, context: &egui::Context) {
-        let start = self.definitions.unit_at(pc).map_or(pc, |s| s.start);
-        if let Some(owner) = self.definitions.owner(start) {
+    pub(super) fn show_defined_address(
+        &mut self,
+        start: u64,
+        record: bool,
+        context: &egui::Context,
+    ) {
+        if self
+            .definitions
+            .unit_at(start)
+            .is_some_and(|s| s.start != start)
+        {
+            if record {
+                self.record_destination(
+                    Place::Data {
+                        address: start,
+                        length: 1,
+                    },
+                    start,
+                );
+            }
+            self.open_data(start, 1, context);
+        } else if let Some(owner) = self.definitions.instruction_owner(start) {
             self.navigate_to(owner, Some(start), record, context);
         } else {
             if record {

@@ -181,11 +181,32 @@ impl Draft {
         })
     }
 
+    fn select_element(&mut self, element: BuiltinId) {
+        use BuiltinId::*;
+        let size = |id| match id {
+            UInt16 | Int16 => 2,
+            UInt32 | Int32 | Float => 4,
+            UInt64 | Int64 | Double => 8,
+            _ => 1,
+        };
+        // Expand the suggested scalar size, never a Hex selection or a
+        // hand-entered array range.
+        if self.element != element
+            && self.target.length.is_none()
+            && let Ok(span) = parse_span(&self.start, &self.end)
+            && span.length() == size(self.element)
+            && let Some(end) = span.start.checked_add(size(element))
+        {
+            self.end = format!("{end:#x}");
+        }
+        self.element = element;
+    }
+
     fn fields(&mut self, ui: &mut egui::Ui) {
         let entry = self.target.owner.unwrap_or(self.target.address);
         if self.action == Action::Remove {
             ui.monospace(format!("Entry {entry:#x}"));
-            ui.label("Remove this function from the inventory and keep its decoded instructions. Discovery will skip this entry until you create it again.");
+            ui.label("Remove this function from the inventory and keep its unambiguous instructions. Discovery will skip this entry until you create it again.");
             ui.weak("Labels, comments, signatures and local overrides are retained. Function-specific overrides become inactive.");
             return;
         }
@@ -224,7 +245,7 @@ impl Draft {
                         );
                     });
             }
-            ui.weak("Body ranges cannot overlap another function. Instructions excluded from the body remain defined.");
+            ui.weak("Body ranges cannot overlap another function. Unambiguous instructions excluded from the body remain defined.");
         } else {
             if self.action == Action::Disassemble {
                 ui.checkbox(&mut self.automatic, "Decode one instruction");
@@ -246,7 +267,7 @@ impl Draft {
             match self.action {
                 Action::Data => {
                     use BuiltinId::*;
-                    let previous = self.element;
+                    let mut selected = self.element;
                     egui::ComboBox::from_label("Element type")
                         .selected_text(self.element.name())
                         .show_ui(ui, |ui| {
@@ -254,22 +275,10 @@ impl Draft {
                                 UInt8, UInt16, UInt32, UInt64, Int8, Int16, Int32, Int64, Char,
                                 Float, Double,
                             ] {
-                                ui.selectable_value(&mut self.element, id, id.name());
+                                ui.selectable_value(&mut selected, id, id.name());
                             }
                         });
-                    if previous != self.element && self.target.length.is_none() {
-                        let size = match self.element {
-                            UInt16 | Int16 => 2,
-                            UInt32 | Int32 | Float => 4,
-                            UInt64 | Int64 | Double => 8,
-                            _ => 1,
-                        };
-                        if let Some(end) =
-                            strict_hex(self.start.trim()).and_then(|pc| pc.checked_add(size))
-                        {
-                            self.end = format!("{end:#x}");
-                        }
-                    }
+                    self.select_element(selected);
                     ui.weak("Multiple elements form an array. Use Set data type (T) on the object for project types, structures and pointers.");
                 }
                 Action::Clear => {
@@ -304,10 +313,7 @@ fn parse_span(start: &str, end: &str) -> Result<Span, String> {
 
 impl DesktopApp {
     pub(in crate::app) fn manual_instruction(&self, pc: u64) -> Option<&Instruction> {
-        self.manual_code
-            .binary_search_by_key(&pc, |i| i.address)
-            .ok()
-            .map(|i| &self.manual_code[i])
+        crate::listing_edits::instruction_at(&self.manual_code, pc)
     }
 
     pub(in crate::app) fn listing_target(&self, address: u64, length: Option<u64>) -> Target {
@@ -535,6 +541,26 @@ mod tests {
         );
         body.parts = "0xffffffffffffffff..0x10000000000000000".into();
         assert!(body.change().is_err());
+    }
+
+    #[test]
+    fn choosing_a_scalar_respects_an_analysts_array_end() {
+        let app = crate::app::tests::keyboard_app();
+        let mut draft = Draft::new(&app, app.listing_target(0x1080, None), Action::Data);
+        draft.select_element(BuiltinId::UInt32);
+        assert_eq!(draft.end, "0x1084");
+        draft.end = "0x1090".into();
+        draft.select_element(BuiltinId::UInt64);
+        assert!(matches!(
+            draft.change(),
+            Ok(Change::Data {
+                element: BuiltinId::UInt64,
+                span: Span {
+                    start: 0x1080,
+                    end: 0x1090
+                }
+            })
+        ));
     }
 
     #[test]

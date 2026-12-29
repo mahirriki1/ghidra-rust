@@ -373,6 +373,27 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     assert_eq!(app.tab, Tab::Listing);
     assert_eq!(app.selected, Some(first));
     assert!(app.view().is_none());
+    let standalone = dir.path().join("standalone.grproj");
+    app.project_path = Some(standalone.clone());
+    app.embed_binary = true;
+    app.save_project(false, &context);
+    settle(&mut app);
+    assert!(!app.dirty(), "{}", app.status);
+    app.clear_binary();
+    app.open_project(standalone, &context);
+    settle(&mut app);
+    assert_eq!(app.selected, Some(first));
+    assert!(app.view().is_none() && app.decompiled().is_empty());
+    assert!(app.manual_instruction(first).is_some());
+    assert!(function_at(&app.info.as_ref().unwrap().functions, first).is_none());
+    assert!(!app.dirty());
+    app.set_listing_scope(ListingScope::Function);
+    app.go_to(&format!("{first:x}"), &context).unwrap();
+    settle(&mut app);
+    assert!(app.program_scope());
+    assert_eq!(app.selected, Some(first));
+    assert_eq!(app.tab, Tab::Listing);
+    assert!(app.view().is_none());
     apply(
         &mut app,
         Change::Function {
@@ -412,6 +433,18 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     );
     assert_eq!(app.listing().len(), 4);
     assert_eq!(app.observed_owner(second), Some(first));
+    // The immediate in the five-byte MOV belongs to the same body, but
+    // byte navigation must stay exact and must never select a new PC.
+    assert_eq!(app.observed_owner(second + 1), None);
+    app.go_to(&format!("{:x}", second + 1), &context).unwrap();
+    settle(&mut app);
+    assert_eq!(app.tab, Tab::Hex);
+    assert_eq!(app.hex.focused_span(), Some((second + 1, 1)));
+    app.go_to(&format!("{second:x}"), &context).unwrap();
+    settle(&mut app);
+    assert_eq!(app.tab, Tab::Listing);
+    assert_eq!(app.selected, Some(second));
+    assert_eq!(app.view().unwrap().address, first);
     app.refresh_function(&context);
     settle(&mut app);
     assert_eq!(app.listing().len(), 4);
@@ -443,6 +476,16 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
         },
     );
     assert_eq!(app.types.store().memory_at(second).unwrap().2, 4);
+    let revision = app.revision;
+    app.submit_listing_change(Change::Disassemble(select(second, second + 6)), &context);
+    settle(&mut app);
+    assert!(
+        app.status.contains("Clear the data object"),
+        "{}",
+        app.status
+    );
+    assert_eq!(revision, app.revision);
+    assert!(app.manual_instruction(second).is_none());
     app.undo(&context);
     settle(&mut app);
     assert!(app.types.store().memory_at(second).is_none());

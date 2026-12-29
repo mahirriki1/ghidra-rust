@@ -47,7 +47,9 @@ covers four bytes. Edits change the project and leave the input untouched.
   clearing or defining data. The reservation remains after clearing a type.
 - **Clear code / data…** requires whole instructions and whole typed objects.
   A click on a field defaults to its enclosing object. The affected
-  executable bytes remain undefined through refresh and discovery. Use
+  executable bytes remain undefined through refresh and discovery. A
+  scanned string can still appear in search results without defining those
+  bytes in the listing. Use
   **Disassemble…** to make them code again. Labels, comments and decoded
   notes remain at their original addresses.
 - **Create function…** starts by following control flow from a listing row
@@ -60,8 +62,8 @@ covers four bytes. Edits change the project and leave the input untouched.
   respecting other definitions. Refresh keeps the saved boundaries.
   Pseudocode follows reachable paths and can end in
   an artificial halt where a boundary cuts flow. Shrinking a body leaves
-  the excluded instructions in the listing.
-- **Remove function…** keeps retained instructions, labels and comments.
+  unambiguous excluded instructions in the listing.
+- **Remove function…** keeps unambiguous instructions, labels and comments.
   Signature and local overrides stay with their original address and may
   apply again if the function is recreated. Discovery can report incoming
   calls to the removed entry, marks coverage partial and skips promotion of
@@ -69,7 +71,9 @@ covers four bytes. Edits change the project and leave the input untouched.
 
 A range cannot take another active entry, split an instruction or take a
 known instruction from another function body. Shrink or remove that function
-first. An explicitly defined body takes precedence over later automatic
+first. If two automatic functions decode overlapping bytes differently, the
+surviving function keeps its interpretation when you shrink or remove the
+other one. An explicitly defined body takes precedence over later automatic
 recovery. The worker checks the complete proposal against the opened image
 again before adoption. A failed edit leaves prior definitions in place.
 Changing definitions retires dependent graph, pseudocode and reference
@@ -594,8 +598,9 @@ of a row. Pointer-table evidence is rebuilt by discovery after reopening a proje
 
 ### Program-listing destinations
 
-Known code entries or observed instructions open in their function. In
-**Program** scope, other mapped addresses generally land at the exact row.
+Known code entries or observed instructions open in their function. Go To
+opens a standalone manual instruction in **Program** scope. In that scope,
+other mapped addresses generally land at the exact row.
 A jump into undefined bytes expands the relevant pages, and a zero-filled
 tail can get a row at that address without reading any bytes. An address
 inside a decoded instruction usually opens in Hex. **Show in Listing** from
@@ -777,7 +782,8 @@ cannot drop work from a different build.
 
 The `listing` record stores instruction lengths and address ranges.
 Its SHA-256 must match `listing_context` in the project metadata. The
-worker re-decodes instructions on reopen and rejects mismatched boundaries.
+worker re-decodes instructions on reopen. The reader rejects mismatched
+boundaries and any saved graph whose bytes disagree with those instructions.
 Code-only edits do not require a type layout. Older versions start without
 manual listing decisions.
 

@@ -358,27 +358,59 @@ impl DesktopApp {
         source: MenuSource,
         chosen: &mut Option<(MenuSource, MenuCommand)>,
     ) {
-        let mut first = true;
-        for group in self.menu_items(source) {
-            if group.is_empty() {
-                continue;
+        let groups = self.menu_items(source);
+        let count = groups.iter().map(Vec::len).sum::<usize>();
+        // Keep the new actions and existing copy tools reachable on a short
+        // display. Compact only the popup, leaving all listing rows untouched.
+        let height = ui.ctx().content_rect().height();
+        let mut scroll = false;
+        if groups[1]
+            .iter()
+            .any(|item| matches!(item.command, MenuCommand::Listing(_)))
+        {
+            // Leave room for the frame, separators and fractional-DPI rounding.
+            let pitch = ((height - 40.0) / count as f32).floor();
+            if pitch < ui.spacing().interact_size.y + ui.spacing().item_spacing.y {
+                let minimum = ui
+                    .text_style_height(&egui::TextStyle::Button)
+                    .ceil()
+                    .max(16.);
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.y = 0.;
+                spacing.interact_size.y = spacing.interact_size.y.min(pitch.max(minimum));
+                scroll = pitch < minimum;
             }
-            if !first {
-                ui.separator();
-            }
-            first = false;
-            for item in group {
-                let response = ui.add_enabled(item.enabled, egui::Button::new(item.label));
-                let response = match &item.hover {
-                    Some(hover) if item.enabled => response.on_hover_text(hover),
-                    Some(hover) => response.on_disabled_hover_text(hover),
-                    None => response,
-                };
-                if response.clicked() {
-                    *chosen = Some((source, item.command));
-                    ui.close();
+        }
+        let draw = |ui: &mut egui::Ui| {
+            let mut first = true;
+            for group in groups {
+                if group.is_empty() {
+                    continue;
+                }
+                if !first {
+                    ui.separator();
+                }
+                first = false;
+                for item in group {
+                    let response = ui.add_enabled(item.enabled, egui::Button::new(item.label));
+                    let response = match &item.hover {
+                        Some(hover) if item.enabled => response.on_hover_text(hover),
+                        Some(hover) => response.on_disabled_hover_text(hover),
+                        None => response,
+                    };
+                    if response.clicked() {
+                        *chosen = Some((source, item.command));
+                        ui.close();
+                    }
                 }
             }
+        };
+        if scroll {
+            egui::ScrollArea::vertical()
+                .max_height((height - 24.0).max(1.0))
+                .show(ui, draw);
+        } else {
+            draw(ui);
         }
     }
 
@@ -1954,7 +1986,7 @@ mod tests {
     fn menus_fit_narrow_fractional_screens_and_keep_fixed_rows() {
         let mut desk = Desk::new(menu_app());
         desk.context.set_pixels_per_point(1.25);
-        // Short enough that the 11-item row menu needs nearly all of it.
+        // The full instruction menu exceeds this height at normal spacing.
         desk.size = egui::vec2(360.0, 260.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, desk.size);
         let rows = |output: &egui::FullOutput| {
@@ -1967,6 +1999,9 @@ mod tests {
         let menu = desk.open(Pane::Listing, "00001007", 7);
         for item in [
             "Comment…",
+            "Clear code / data…",
+            "Edit function body…",
+            "Remove function…",
             "Copy address",
             "Copy file offset",
             "Copy instruction",

@@ -62,7 +62,7 @@ impl DesktopApp {
                 view.as_ref()
                     .filter(|view| holds(view, pc))
                     .map(|view| view.address)
-                    .or_else(|| self.definitions.owner(pc))
+                    .or_else(|| self.definitions.instruction_owner(pc))
             }) {
                 Some(Destination::Code { owner, .. }) => Some(owner),
                 _ => None,

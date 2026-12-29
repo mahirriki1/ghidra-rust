@@ -4635,7 +4635,7 @@ impl DesktopApp {
                     &ranges()?,
                     self.info.as_ref().ok_or("No binary is open")?,
                 )?;
-                self.definitions.validate_view(view)
+                self.definitions.validate_live_view(view, &self.manual_code)
             }
             Response::Decompiled {
                 address, mappings, ..
@@ -4666,7 +4666,8 @@ impl DesktopApp {
                     }
                     if let Some(view) = &outcome.view {
                         validate_view(view, &mapped, info)?;
-                        self.definitions.validate_view(view)?;
+                        self.definitions
+                            .validate_live_view(view, &self.manual_code)?;
                     }
                 }
                 Ok(())
@@ -6567,6 +6568,9 @@ impl DesktopApp {
                     self.tab = Tab::Graph;
                 }
             }
+            Destination::Data { address, .. } if self.manual_instruction(address).is_some() => {
+                self.show_defined_address(address, true, context);
+            }
             Destination::Data { address, length } => {
                 self.open_search_data(address, length, context);
             }
@@ -8038,7 +8042,7 @@ impl DesktopApp {
         context: &egui::Context,
     ) {
         self.update_comment_rows();
-        let owner = self.definitions.owner(address).or(owner);
+        let owner = self.definitions.instruction_owner(address).or(owner);
         let explicit = owner.is_some();
         let current_owner = self
             .view()
@@ -11750,7 +11754,7 @@ impl DesktopApp {
     /// The function whose recovered CFG, genuine semantic mapping or recorded
     /// history observed exactly `pc` as an instruction.
     fn observed_owner(&self, pc: u64) -> Option<u64> {
-        if let Some(owner) = self.definitions.owner(pc) {
+        if let Some(owner) = self.definitions.instruction_owner(pc) {
             return Some(owner);
         }
         self.view()
