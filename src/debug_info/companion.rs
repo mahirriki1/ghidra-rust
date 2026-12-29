@@ -44,13 +44,23 @@ struct Identity {
     uuid: [u8; 16],
 }
 
+fn cpu_subtype(cpu: u32, subtype: u32) -> u32 {
+    // ld64.lld marks linked x86-64 images LIB64. A companion can omit
+    // this capability while describing the same baseline processor.
+    if cpu == macho::CPU_TYPE_X86_64 {
+        subtype & !macho::CPU_SUBTYPE_LIB64
+    } else {
+        subtype
+    }
+}
+
 /// Scan every command. Looking up only the first UUID could accept a
 /// duplicate or overlook a malformed command following a matching UUID.
 fn identity(bytes: &[u8]) -> Option<Identity> {
     let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0).ok()?;
     let order = header.endian().ok()?;
     let cpu = header.cputype(order);
-    let subtype = header.cpusubtype(order);
+    let subtype = cpu_subtype(cpu, header.cpusubtype(order));
     let mut remaining = header.sizeofcmds(order);
     if !matches!(
         (cpu, subtype),
@@ -148,7 +158,9 @@ fn select(bytes: &[u8], expected: Identity) -> Option<&[u8]> {
                 return None;
             }
             ranges.push((start, end));
-            if arch.cputype() == expected.cpu && arch.cpusubtype() == expected.subtype {
+            if arch.cputype() == expected.cpu
+                && cpu_subtype(expected.cpu, arch.cpusubtype()) == expected.subtype
+            {
                 if found.is_some() {
                     return None;
                 }
@@ -178,7 +190,7 @@ impl DebugSource {
     pub(crate) fn pdb_state(&self) -> Option<String> {
         let age = self.pdb_age?;
         Some(format!(
-            "debug-pdb-v1:{:x}",
+            "debug-pdb-v2:{:x}",
             Sha256::digest(format!(
                 "{}:{}:{age}:{}",
                 super::DEBUG_FINGERPRINT,
@@ -245,6 +257,19 @@ mod tests {
         }
         bytes.extend_from_slice(&[uuid; 16]);
         bytes
+    }
+
+    #[test]
+    fn only_x64_lib64_is_an_optional_capability() {
+        let cpu = macho::CPU_TYPE_X86_64;
+        let all = macho::CPU_SUBTYPE_X86_64_ALL;
+        let lib64 = macho::CPU_SUBTYPE_LIB64;
+        let plain = identity(&thin(cpu, all, 9)).unwrap();
+        assert!(identity(&thin(cpu, all | lib64, 9)) == Some(plain));
+        for unsupported in [8, 8 | lib64, all | 0x40000000] {
+            assert!(identity(&thin(cpu, unsupported, 9)).is_none());
+        }
+        assert!(identity(&thin(macho::CPU_TYPE_ARM64, lib64, 9)).is_none());
     }
 
     #[test]
