@@ -1042,15 +1042,17 @@ impl LoadedProgram {
         if file_metadata.len() > MAX_IMAGE_BYTES {
             return Err("This prototype limits executable files to 128 MiB.".into());
         }
-        // Bounded reading also handles a file growing after the metadata check.
+        // Reserve once. One extra byte detects growth without letting a
+        // changing file double the allocation at the end of a large read.
         let reading = crate::performance::span("open_read");
-        let mut bytes = Vec::new();
+        let length = file_metadata.len();
+        let mut bytes = Vec::with_capacity(length as usize + 1);
         (&mut file)
-            .take(MAX_IMAGE_BYTES + 1)
+            .take(length + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("Cannot read executable: {e}"))?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err("Executable grew beyond the 128 MiB prototype limit while reading.".into());
+        if bytes.len() as u64 != length {
+            return Err("Executable length changed while reading. Reopen the file.".into());
         }
         reading.finish(bytes.len() as u64);
         let metadata_time = crate::performance::span("open_metadata_hash");
@@ -1082,12 +1084,19 @@ impl LoadedProgram {
                 "Engine language does not match the validated binary architecture and ABI.".into(),
             );
         }
-        // At this engine pin the initialized object loader and the builder
-        // each own a Vec. Record logical payloads separately from allocator
-        // capacity and resident process memory. The scan copy is traced above.
+        // At this pin ObjectArchitecture::build_loader clones the original
+        // Vec into the loader. Once Program::from_image has also installed
+        // the translator and symbols, only initialization and engine XML
+        // restore need the builder. Workers never restore engine XML. Keep
+        // both the initialized loader and our independently hashed scan bytes.
+        let arch = program.architecture();
+        if arch.loader.is_none() || arch.translate.is_none() {
+            return Err("Engine image initialization is incomplete.".into());
+        }
+        arch.builder = None;
+        // Logical payloads, excluding allocator capacity and temporary copies.
         #[cfg(feature = "performance")]
         {
-            let arch = program.architecture();
             crate::performance::event(
                 "open_loader_bytes",
                 info.file_len * u64::from(arch.loader.is_some()),
@@ -5730,7 +5739,17 @@ pub(crate) mod tests {
                 .iter()
                 .any(|hit| hit.algorithm.starts_with("ChaCha / Salsa"))
         );
-        let expected_text = loaded.program.decompile(0x401000).unwrap();
+        // Compare against the pinned engine's normal initialization, with
+        // the original builder and the unmodified fixture still attached.
+        let mut reference = Program::from_image(
+            &path.to_string_lossy(),
+            elf_fixture(),
+            Some(loaded.target.language),
+        )
+        .unwrap();
+        assert!(reference.architecture().builder.is_some());
+        assert!(loaded.program.architecture().builder.is_none());
+        let expected_text = reference.decompile(0x401000).unwrap();
         let Response::Decompiled { text, mappings, .. } = loaded
             .handle(Request::Decompile { address: 0x401000 })
             .unwrap()
