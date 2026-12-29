@@ -378,7 +378,7 @@ impl Review {
         let cols = [
             ("Source", 26.),
             ("Action", width * 0.48),
-            ("Result", width * 0.73),
+            ("Local name", width * 0.73),
         ];
         theme::column_header(ui, &cols, 0.);
         if self.visible.is_empty() {
