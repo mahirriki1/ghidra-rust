@@ -87,8 +87,13 @@ def build(source=ROOT):
     lines = command("cargo", "+1.98.1", "build", "--release", "--locked", "--bin", "ghidra-rust",
                     "--features", "capture,performance", "--target-dir", output,
                     "--message-format=json-render-diagnostics", cwd=source)
-    artifacts = [r for r in map(json.loads, lines.splitlines()) if r.get("executable")
-                 and r.get("target", {}).get("name") == "ghidra-rust"]
+    package = [r for r in map(json.loads, lines.splitlines())
+               if r.get("target", {}).get("name") in ("ghidra-rust", "ghidra_rust")]
+    if source != ROOT:
+        rebuilt = {r["target"]["name"] for r in package if r.get("fresh") is False}
+        require(rebuilt == {"ghidra-rust", "ghidra_rust"},
+                "Cargo reused application artifacts from another revision, use a clean CARGO_TARGET_DIR")
+    artifacts = [r for r in package if r.get("executable") and r["target"]["name"] == "ghidra-rust"]
     require(len(artifacts) == 1 and sorted(artifacts[0]["features"]) == ["capture", "performance"]
             and not artifacts[0]["profile"]["debug_assertions"], "expected release capture,performance build")
     return Path(artifacts[0]["executable"]), artifacts[0]["profile"]
@@ -492,13 +497,21 @@ def stage(directory, revision=None):
     require(not directory.exists(), "expected a new staging directory")
     if revision:
         # Build trusted local commits without switching branches or disturbing edits.
+        require(hasattr(tarfile, "data_filter") and hasattr(tarfile.TarInfo, "replace"),
+                "staging a revision requires Python 3.12+ or backported tarfile extraction filters")
         commit = command("git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
         with tempfile.TemporaryDirectory() as temp:
             archive = Path(temp) / "source.tar"
             source = Path(temp) / "source"
             subprocess.run(["git", "archive", "--format=tar", "--output", archive, commit], cwd=ROOT, check=True)
+
+            def fresh_source(member, destination):
+                # Archive timestamps predate shared target artifacts. Use
+                # extraction times for all local crates and their build inputs.
+                return tarfile.data_filter(member, destination).replace(mtime=None)
+
             with tarfile.open(archive) as files:
-                files.extractall(source, filter="data")
+                files.extractall(source, filter=fresh_source)
             hook = "src/app/desktop_benchmark.rs"
             require(digest(source / hook) == digest(ROOT / hook), "different native measurement scenario")
             exe, build_meta = build_info(source, commit)

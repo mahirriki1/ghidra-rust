@@ -293,6 +293,19 @@ class DesktopResourceTests(unittest.TestCase):
 
 
 class StagedBuildTests(unittest.TestCase):
+    def test_archived_revision_cannot_reuse_a_different_builds_library(self):
+        app = dict(target=dict(name="ghidra-rust"), fresh=False, executable="fixture",
+                   features=["performance", "capture"], profile=dict(debug_assertions=False))
+        lib = dict(target=dict(name="ghidra_rust"), fresh=True)
+        for target in [lib, app]:
+            with self.subTest(target=target["target"]["name"]):
+                lib["fresh"] = app["fresh"] = False
+                target["fresh"] = True
+                output = "\n".join(map(json.dumps, [lib, app]))
+                with patch.object(desktop, "command", return_value=output):
+                    with self.assertRaisesRegex(ValueError, "reused"):
+                        desktop.build(Path("archive"))
+
     def test_staging_copies_a_verified_build_and_detects_substitutions(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
