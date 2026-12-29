@@ -7,14 +7,24 @@ use std::collections::BTreeMap;
 
 const S_END: u16 = 0x0006;
 const S_FRAMEPROC: u16 = 0x1012;
+const S_THUNK32: u16 = 0x1102;
+const S_BLOCK32: u16 = 0x1103;
 const S_REGREL32: u16 = 0x1111;
 const CV_AMD64_RSP: u16 = 335;
 const S_LPROC32: u16 = 0x110f;
 const S_GPROC32: u16 = 0x1110;
+const S_SEPCODE: u16 = 0x1132;
 const S_LOCAL: u16 = 0x113e;
 const S_PUB32: u16 = 0x110e;
+const S_LPROC32_ID: u16 = 0x1146;
+const S_GPROC32_ID: u16 = 0x1147;
+const S_INLINESITE: u16 = 0x114d;
+const S_INLINESITE_END: u16 = 0x114e;
+const S_PROC_ID_END: u16 = 0x114f;
+const S_INLINESITE2: u16 = 0x115d;
 const MAX_SYMBOLS: usize = 500_000;
 const MAX_MODULES: usize = 16_384;
+const MAX_SCOPES: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct Procedure {
@@ -194,31 +204,59 @@ impl Symbols<'_> {
         if stream.u32()? != 4 {
             return None;
         }
-        let mut active: Option<(u64, usize, Procedure)> = None;
+        let mut active: Option<(u64, Procedure)> = None;
+        let mut scopes = Vec::new();
         let mut frame = None;
         let mut saw_frame = false;
         while !stream.0.is_empty() {
             let position = data.len() - stream.0.len();
             let (kind, mut record) = self.next(&mut stream)?;
-            if let Some((_, end, _)) = active.as_ref() {
-                if position > *end || (position == *end && (kind != S_END || !record.0.is_empty()))
+            if let Some(&(end, terminator)) = scopes.last() {
+                if position > end
+                    || (position == end && (kind != terminator || !record.0.is_empty()))
                 {
                     return None;
                 }
-                if position == *end {
-                    let (address, _, proc) = active.take()?;
-                    self.records
-                        .entry(address)
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some(proc));
+                if position == end {
+                    scopes.pop();
+                    if scopes.is_empty() {
+                        let (address, proc) = active.take()?;
+                        self.records
+                            .entry(address)
+                            .and_modify(|v| *v = None)
+                            .or_insert(Some(proc));
+                    }
                     continue;
+                }
+                // S_LOCAL's parameter bit belongs to its enclosing scope. It
+                // can describe the parameters of an inlined callee, including
+                // a callee with exactly the same types as its caller.
+                match kind {
+                    S_BLOCK32 | S_THUNK32 | S_SEPCODE | S_INLINESITE | S_INLINESITE2 => {
+                        let nested = u32_at(record.0, 4)? as usize;
+                        if scopes.len() >= MAX_SCOPES
+                            || nested < data.len() - stream.0.len()
+                            || nested >= end
+                        {
+                            return None;
+                        }
+                        let terminator = if matches!(kind, S_INLINESITE | S_INLINESITE2) {
+                            S_INLINESITE_END
+                        } else {
+                            S_END
+                        };
+                        scopes.push((nested, terminator));
+                        continue;
+                    }
+                    S_END | S_PROC_ID_END | S_INLINESITE_END | S_LPROC32 | S_GPROC32
+                    | S_LPROC32_ID | S_GPROC32_ID => return None,
+                    _ if scopes.len() > 1 => continue,
+                    _ => (),
                 }
             }
             match kind {
-                S_LPROC32 | S_GPROC32 => {
-                    if active.is_some() {
-                        return None;
-                    }
+                S_LPROC32 | S_GPROC32 | S_LPROC32_ID | S_GPROC32_ID => {
+                    let id_based = matches!(kind, S_LPROC32_ID | S_GPROC32_ID);
                     record.take(4)?;
                     let end = record.u32()? as usize;
                     record.take(4)?;
@@ -241,11 +279,13 @@ impl Symbols<'_> {
                     self.bytes += name.len();
                     frame = None;
                     saw_frame = false;
+                    scopes.push((end, if id_based { S_PROC_ID_END } else { S_END }));
                     active = Some((
                         address,
-                        end,
                         Procedure {
-                            ty,
+                            // A function ID indexes IPI, not TPI. It can
+                            // contribute a name or reveal a folded address.
+                            ty: if id_based { 0 } else { ty },
                             name: name.into(),
                             parameters: vec![],
                             homes: BTreeMap::new(),
@@ -253,7 +293,7 @@ impl Symbols<'_> {
                     ));
                 }
                 S_FRAMEPROC if self.info.architecture == "x86-64" => {
-                    let Some((_, _, proc)) = &mut active else {
+                    let Some((_, proc)) = &mut active else {
                         continue;
                     };
                     let size = record.u32()?;
@@ -267,7 +307,7 @@ impl Symbols<'_> {
                     proc.homes.clear();
                 }
                 S_REGREL32 => {
-                    let (Some(frame), Some((_, _, proc))) = (frame, &mut active) else {
+                    let (Some(frame), Some((_, proc))) = (frame, &mut active) else {
                         continue;
                     };
                     let offset = record.u32()?;
@@ -288,7 +328,7 @@ impl Symbols<'_> {
                         .or_insert_with(|| Some((ty, name.into())));
                 }
                 S_LOCAL => {
-                    let Some((_, _, proc)) = &mut active else {
+                    let Some((_, proc)) = &mut active else {
                         continue;
                     };
                     let ty = record.u32()?;
@@ -356,6 +396,115 @@ impl Symbols<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{FunctionInfo, SectionInfo};
+
+    fn record(data: &mut Vec<u8>, kind: u16, body: &[u8]) -> usize {
+        let start = data.len();
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(&kind.to_le_bytes());
+        data.extend_from_slice(body);
+        data.resize(data.len().next_multiple_of(4), 0);
+        let len = (data.len() - start - 2) as u16;
+        data[start..start + 2].copy_from_slice(&len.to_le_bytes());
+        start
+    }
+
+    fn close(data: &mut Vec<u8>, start: usize, kind: u16) {
+        let end = record(data, kind, &[]) as u32;
+        data[start + 8..start + 12].copy_from_slice(&end.to_le_bytes());
+    }
+
+    fn begin_function(data: &mut Vec<u8>, kind: u16) -> usize {
+        let mut body = vec![0; 35];
+        body[12] = 16;
+        body[24..28].copy_from_slice(&0x1007_u32.to_le_bytes());
+        body[32] = 1;
+        body.extend_from_slice(b"compute\0");
+        record(data, kind, &body)
+    }
+
+    fn read(data: &[u8]) -> Option<BTreeMap<u64, Procedure>> {
+        let info = BinaryInfo {
+            path: "sample.dll".into(),
+            architecture: "x86-64".into(),
+            format: "PE".into(),
+            entry: 0x1000,
+            file_len: 0x800,
+            source_identity: None,
+            sha256: "0".repeat(64),
+            sections: vec![SectionInfo {
+                name: ".text".into(),
+                address: 0x1000,
+                size: 0x400,
+                file_offset: 0x400,
+                file_size: 0x400,
+                executable: true,
+            }],
+            functions: vec![FunctionInfo {
+                address: 0x1000,
+                name: "compute".into(),
+            }],
+            functions_truncated: false,
+            warnings: vec![],
+        };
+        let mut symbols = Symbols {
+            info: &info,
+            sections: BTreeMap::from([(1, (0x1000, 0x400))]),
+            records: BTreeMap::new(),
+            bytes: 0,
+            remaining: MAX_SYMBOLS,
+        };
+        symbols.module(data)?;
+        Some(symbols.finish(true))
+    }
+
+    #[test]
+    fn inline_parameters_are_not_caller_evidence_and_scopes_have_checked_ends() {
+        let mut data = 4_u32.to_le_bytes().to_vec();
+        let outer = begin_function(&mut data, S_GPROC32);
+        let block = record(&mut data, S_BLOCK32, &[0; 20]);
+        let inline = record(&mut data, S_INLINESITE, &[0; 12]);
+        record(&mut data, S_LOCAL, b"\x74\0\0\0\x01\0callee\0");
+        let terminator = data.len();
+        close(&mut data, inline, S_INLINESITE_END);
+        close(&mut data, block, S_END);
+        record(&mut data, S_LOCAL, b"\x74\0\0\0\x01\0caller\0");
+        close(&mut data, outer, S_END);
+        let parsed = read(&data).unwrap();
+        assert_eq!(parsed[&0x1000].parameters, [(0x74, "caller".into())]);
+        let mut crossing = data.clone();
+        crossing[inline + 8..inline + 12].copy_from_slice(&data[outer + 8..outer + 12]);
+        assert!(read(&crossing).is_none());
+        data[terminator + 2..terminator + 4].copy_from_slice(&S_END.to_le_bytes());
+        assert!(read(&data).is_none());
+    }
+
+    #[test]
+    fn function_ids_supply_only_names_and_veto_ambiguous_tpi_procedures() {
+        let mut data = 4_u32.to_le_bytes().to_vec();
+        let id = begin_function(&mut data, S_LPROC32_ID);
+        close(&mut data, id, S_PROC_ID_END);
+        let parsed = read(&data).unwrap();
+        assert_eq!(parsed[&0x1000].name, "compute");
+        assert_eq!(parsed[&0x1000].ty, 0);
+        let ordinary = begin_function(&mut data, S_GPROC32);
+        close(&mut data, ordinary, S_END);
+        assert!(read(&data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn excessive_inline_nesting_discards_the_procedure() {
+        let mut data = 4_u32.to_le_bytes().to_vec();
+        let outer = begin_function(&mut data, S_GPROC32);
+        let starts: Vec<_> = (0..MAX_SCOPES)
+            .map(|_| record(&mut data, S_INLINESITE2, &[0; 16]))
+            .collect();
+        for start in starts.into_iter().rev() {
+            close(&mut data, start, S_INLINESITE_END);
+        }
+        close(&mut data, outer, S_END);
+        assert!(read(&data).is_none());
+    }
 
     #[test]
     fn fixed_frame_home_slots_exclude_locals_return_addresses_and_other_registers() {

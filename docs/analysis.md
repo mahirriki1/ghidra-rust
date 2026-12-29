@@ -440,13 +440,14 @@ These checks establish correspondence. They cannot authenticate a publisher.
 
 The reader handles a subset of modern TPI type records and module procedure
 symbols. Parameter names require matching type records and unambiguous
-parameter evidence, including fixed x64 stack homes where available. A
-missing type stream can leave just names. Missing symbol data can leave
-usable declarations. An incomplete module scan disables PDB prototypes
-because duplicate entries could be hidden. Legacy NB10, OMAP address
-remapping, member function
-prototypes and external type resolution are unsupported. A mismatched PDB
-leaves embedded debug data or inference available.
+parameter evidence, including fixed x64 stack homes where available.
+Parameters inside inlined calls and nested blocks are excluded. The reader
+checks scope ends and limits nesting to 64 scopes. Procedure IDs and public
+symbols can supply names alone. Missing symbol data can leave usable
+declarations. An incomplete module scan disables PDB prototypes because
+duplicate entries could be hidden. Legacy NB10, OMAP address remapping,
+member function prototypes and external type resolution are unsupported.
+A mismatched PDB leaves embedded debug data or inference available.
 
 ### Mach-O companions
 
