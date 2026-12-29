@@ -16,16 +16,16 @@ pub(super) struct Image {
 }
 
 impl Image {
-    pub(super) fn new(bytes: &[u8], info: &BinaryInfo) -> Self {
+    pub(super) fn new(bytes: &[u8], info: &BinaryInfo, pe: Option<&crate::pe::PeMetadata>) -> Self {
         match info.format.as_str() {
-            "PE" => Self::pe(bytes, info),
+            "PE" => pe.and_then(|metadata| Self::pe(bytes, info, metadata)),
             "ELF" => Self::elf(bytes, info),
             _ => None,
         }
         .unwrap_or_default()
     }
 
-    fn pe(bytes: &[u8], info: &BinaryInfo) -> Option<Self> {
+    fn pe(bytes: &[u8], info: &BinaryInfo, pe: &crate::pe::PeMetadata) -> Option<Self> {
         use object::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
         let file = object::File::parse(bytes).ok()?;
         if file.format() != object::BinaryFormat::Pe {
@@ -67,7 +67,7 @@ impl Image {
             return None;
         }
         Some(Self {
-            read_only,
+            read_only: pe.import_writes.exclude(&read_only),
             pe_base: Some(file.relative_address_base()),
         })
     }

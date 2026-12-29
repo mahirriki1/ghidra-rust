@@ -1085,6 +1085,7 @@ impl LoadedProgram {
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = crate::pe::parse(&bytes, &info.sections)?;
         pe_time.finish(0);
+        let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
         let mut program =
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1228,7 +1229,6 @@ impl LoadedProgram {
                 _ => (),
             }
         }
-        let native = native::Image::new(&snapshot, &info);
         Ok(Self {
             macho_legacy,
             native,
