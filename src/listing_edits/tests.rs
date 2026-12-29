@@ -3,7 +3,7 @@ use crate::model::{BasicBlock, FunctionInfo};
 use crate::program_listing::{Expansions, Position, ProgramRows, Rank, Row};
 use crate::type_store::{BuiltinId, Ty, history::ProjectTypes};
 
-fn info() -> BinaryInfo {
+pub(super) fn info() -> BinaryInfo {
     BinaryInfo {
         architecture: "x86-64".into(),
         format: "ELF".into(),
@@ -405,6 +405,7 @@ fn replay_rejects_wrong_image_digest_and_boundary_even_when_counts_match() {
     let loaded = Definitions::decode(&bytes, &image).unwrap();
     assert_eq!(loaded.digest(), defs.digest());
     let reply = |sha: &str, hash: &str, pc| Response::ListingSynced {
+        data: Default::default(),
         binary_sha256: sha.into(),
         context: hash.into(),
         instructions: vec![one(pc)],

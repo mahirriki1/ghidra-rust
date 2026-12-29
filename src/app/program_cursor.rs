@@ -133,6 +133,10 @@ impl DesktopApp {
             context.request_repaint();
         }
         if let Some(row) = toggle {
+            if self.pointer_active(row) {
+                self.follow_manual_pointer(row.position().address, context);
+                return 0;
+            }
             self.toggle_program_row(row);
             context.request_repaint();
         }

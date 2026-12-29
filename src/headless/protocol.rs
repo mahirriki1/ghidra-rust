@@ -1,6 +1,6 @@
 //! Versioned public JSON-lines framing. The internal worker protocol is never
 //! exposed directly, and every reply is encoded completely before publication.
-use super::{API_VERSION, Analyzer, Command, Error, ErrorCode, Output};
+use super::{API_VERSION, Analyzer, Command, Error, ErrorCode, LISTING_API_VERSION, Output};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
@@ -36,9 +36,27 @@ enum Outcome {
 /// frames close the stream so their remainder can never be mistaken for a
 /// second command.
 pub fn serve(
+    input: impl BufRead,
+    output: impl Write,
+    analyzer: &mut Analyzer,
+) -> Result<(), Error> {
+    serve_versions(input, output, analyzer, API_VERSION)
+}
+
+/// Host opt-in. Version 1 frames remain read-only, including on this stream.
+pub fn serve_with_listing(
+    input: impl BufRead,
+    output: impl Write,
+    analyzer: &mut Analyzer,
+) -> Result<(), Error> {
+    serve_versions(input, output, analyzer, LISTING_API_VERSION)
+}
+
+fn serve_versions(
     mut input: impl BufRead,
     mut output: impl Write,
     analyzer: &mut Analyzer,
+    maximum: u16,
 ) -> Result<(), Error> {
     let mut last_id = 0;
     loop {
@@ -63,25 +81,48 @@ pub fn serve(
             write_reply(&mut output, None, Err(error))?;
             return Err(Error::new(ErrorCode::InvalidRequest, "Oversized API frame"));
         }
-        let id = available_id(&line).filter(|&id| id > last_id);
-        let parsed = parse(&line, last_id);
+        let (id, version) = frame_header(&line, maximum);
+        let id = id.filter(|&id| id > last_id);
+        let parsed = parse_version(&line, last_id, maximum);
         if let Some(id) = id {
             last_id = id;
         }
-        let response = parsed.and_then(|request| analyzer.execute(request.command));
-        write_reply(&mut output, id, response)?;
+        let mut response = parsed.and_then(|request| analyzer.execute(request.command));
+        if let Ok(Output::Hello(hello)) = &mut response {
+            hello.api_versions.maximum = maximum;
+            if version == LISTING_API_VERSION {
+                hello.commands.extend(["preview_data", "edit_listing"]);
+            }
+        }
+        write_versioned(&mut output, id, version, response)?;
     }
 }
 
+#[cfg(test)]
 fn parse(line: &[u8], last_id: u64) -> Result<Request, Error> {
+    parse_version(line, last_id, API_VERSION)
+}
+
+fn parse_version(line: &[u8], last_id: u64, maximum: u16) -> Result<Request, Error> {
     crate::bounded::check_json(line, 4096, 4096)
         .map_err(|e| Error::new(ErrorCode::InvalidRequest, e))?;
     let request: Request = serde_json::from_slice(line)
         .map_err(|e| Error::new(ErrorCode::InvalidRequest, e.to_string()))?;
-    if request.api_version != API_VERSION {
+    if !(API_VERSION..=maximum).contains(&request.api_version) {
         return Err(Error::new(
             ErrorCode::UnsupportedVersion,
-            "Unsupported API version; expected 1",
+            "Unsupported API version for this session. Use hello to check the range",
+        ));
+    }
+    if request.api_version == API_VERSION
+        && matches!(
+            request.command,
+            Command::EditListing { .. } | Command::PreviewData { .. }
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "Listing commands require API 2 with --listing-edits",
         ));
     }
     if request.id == 0 || request.id <= last_id {
@@ -93,12 +134,18 @@ fn parse(line: &[u8], last_id: u64) -> Result<Request, Error> {
     Ok(request)
 }
 
-fn available_id(line: &[u8]) -> Option<u64> {
-    crate::bounded::check_json(line, 4096, 4096).ok()?;
-    serde_json::from_slice::<serde_json::Value>(line)
-        .ok()?
-        .get("id")?
-        .as_u64()
+fn frame_header(line: &[u8], maximum: u16) -> (Option<u64>, u16) {
+    if crate::bounded::check_json(line, 4096, 4096).is_ok()
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
+    {
+        let version = value["api_version"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| (API_VERSION..=maximum).contains(v))
+            .unwrap_or(API_VERSION);
+        return (value["id"].as_u64(), version);
+    }
+    (None, API_VERSION)
 }
 
 pub fn write_error(output: &mut impl Write, error: Error) -> Result<(), Error> {
@@ -110,12 +157,21 @@ fn write_reply(
     id: Option<u64>,
     result: Result<Output, Error>,
 ) -> Result<(), Error> {
+    write_versioned(output, id, API_VERSION, result)
+}
+
+fn write_versioned(
+    output: &mut impl Write,
+    id: Option<u64>,
+    api_version: u16,
+    result: Result<Output, Error>,
+) -> Result<(), Error> {
     let outcome = match result {
         Ok(result) => Outcome::Success { result },
         Err(error) => Outcome::Failure { error },
     };
     let reply = Reply {
-        api_version: API_VERSION,
+        api_version,
         id,
         outcome,
     };
@@ -123,7 +179,7 @@ fn write_reply(
     if serde_json::to_writer(&mut buffer, &reply).is_err() {
         buffer.0.clear();
         let reply = Reply {
-            api_version: API_VERSION,
+            api_version,
             id,
             outcome: Outcome::Failure {
                 error: Error::new(
@@ -163,6 +219,39 @@ impl Write for Capped {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_requires_both_host_opt_in_and_version_two() {
+        let frame = |version, operation| {
+            serde_json::to_vec(&serde_json::json!({
+                "api_version":version,"id":3,"command":{"kind":"edit_listing","edit":operation}
+            }))
+            .unwrap()
+        };
+        let undo = serde_json::json!({"operation":"undo"});
+        assert_eq!(
+            parse(&frame(2, undo.clone()), 0).unwrap_err().code,
+            ErrorCode::UnsupportedVersion
+        );
+        assert_eq!(
+            parse_version(&frame(1, undo.clone()), 0, 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(parse_version(&frame(2, undo.clone()), 0, 2).is_ok());
+        assert!(parse_version(&frame(2, undo), 3, 2).is_err());
+        for malformed in [
+            serde_json::json!({"operation":"clear","span":{"start":9,"end":11},"path":"input.bin"}),
+            serde_json::json!({"operation":"array","span":{"start":1,"end":2},"element":{"builtin":"uint8_t"},"dimensions":[1,1,1,1,1,1,1,1,1]}),
+            serde_json::json!({"operation":"define","item":{"span":{"start":5,"end":15},"format":{"kind":"string","encoding":"guess","terminated":false}}}),
+        ] {
+            assert_eq!(
+                parse_version(&frame(2, malformed), 0, 2).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
+    }
+
     #[test]
     fn commands_reject_version_replay_unknown_fields_and_path_operations() {
         let frame = |version, id, command| {

@@ -3,6 +3,9 @@
 //! fresh worker. The live project and undo stack survive a failed installation.
 
 mod dialog;
+mod pointers;
+mod refresh;
+mod verify;
 
 use super::{DesktopApp, Edit, Pending, Tab, crop, program_listing::ListingScope};
 use crate::linkage_ui::Place;
@@ -21,7 +24,7 @@ struct Binding {
     revision: u64,
     inventory: u64,
     epoch: u64,
-    evidence: Option<(u64, u64)>,
+    evidence: Option<(u64, u64, u64)>,
 }
 
 impl Binding {
@@ -41,7 +44,11 @@ impl Binding {
     // known instructions once we actually snapshot them for conflict checks.
     fn for_edit(app: &DesktopApp) -> Self {
         Self {
-            evidence: Some((app.results.graph_epoch(), app.program.cache.epoch())),
+            evidence: Some((
+                app.results.graph_epoch(),
+                app.program.cache.epoch(),
+                app.reference_revision,
+            )),
             ..Self::new(app)
         }
     }
@@ -77,6 +84,9 @@ pub(super) struct State {
     preparing: Option<Preparation>,
     installing: Option<Box<Installation>>,
     replay: Option<Box<Replay>>,
+    checking: Option<Box<verify::TypeCheck>>,
+    warnings: Vec<String>,
+    refresh: Option<Binding>,
 }
 
 impl State {
@@ -90,6 +100,9 @@ impl State {
 
     pub(super) fn stopped(&mut self) {
         self.replay = None;
+        self.checking = None;
+        self.warnings.clear();
+        self.refresh = None;
         if self.busy() {
             self.decode = None;
             self.preparing = None;
@@ -104,6 +117,9 @@ impl State {
 pub(super) struct Applied {
     address: u64,
     undo: bool,
+    redo: bool,
+    refresh: Option<Box<crate::discovery::Refresh>>,
+    saved: bool,
     departure: Option<Place>,
 }
 
@@ -120,9 +136,28 @@ impl DesktopApp {
         if self.listing_edit.busy() {
             return;
         }
-        if let Some(selection) = change.selection() {
+        if change.selection().is_some() || matches!(change, Change::Formatted(_)) {
             let Some(info) = &self.info else { return };
-            if let Err(error) = selection.validate(info) {
+            let validation = match &change {
+                Change::Formatted(item) => {
+                    if let Some(resolved) = self
+                        .listing_edit
+                        .draft
+                        .as_ref()
+                        .and_then(|draft| draft.preview_for(*item))
+                    {
+                        self.prepare_listing_change(
+                            Some((Change::Formatted(resolved), Vec::new())),
+                            false,
+                            context,
+                        );
+                        return;
+                    }
+                    item.validate(info)
+                }
+                _ => change.selection().unwrap().validate(info),
+            };
+            if let Err(error) = validation {
                 self.listing_error(error);
                 return;
             }
@@ -144,7 +179,7 @@ impl DesktopApp {
             });
             self.poll_listing_change(context);
         } else {
-            self.prepare_listing_change(Some((change, Vec::new())), context);
+            self.prepare_listing_change(Some((change, Vec::new())), false, context);
         }
     }
 
@@ -162,12 +197,36 @@ impl DesktopApp {
             || pending.selection != self.selection_generation
             || pending.revision != self.revision
         {
-            self.listing_error("The selection or program changed. Disassembly was discarded.");
+            self.listing_error("The selection or program changed. The preview was discarded.");
             return;
         }
         let Some(info) = &self.info else { return };
         match response {
             Response::Error { message } => self.listing_error(message),
+            Response::DataPreview {
+                binary_sha256,
+                context: digest,
+                item,
+                value,
+            } if binary_sha256 == info.sha256
+                && digest == self.definitions.digest()
+                && matches!(pending.request, Request::PreviewData { item: requested } if item == requested)
+                && matches!(decode.change, Change::Formatted(expected) if expected == item) =>
+            {
+                match item.resolved(info, &value) {
+                    Ok(resolved) => {
+                        if let Some(draft) = &mut self.listing_edit.draft {
+                            draft.accept_preview(item, resolved, value);
+                            self.status =
+                                "Preview ready. Review the selected extent before applying.".into();
+                        }
+                    }
+                    Err(error) => {
+                        self.stop_worker();
+                        self.listing_error(error);
+                    }
+                }
+            }
             Response::Disassembled {
                 binary_sha256,
                 context: digest,
@@ -177,26 +236,27 @@ impl DesktopApp {
                 && matches!(pending.request, Request::Disassemble { ref selection }
                         if Some(selection) == decode.change.selection()) =>
             {
-                self.prepare_listing_change(Some((decode.change, instructions)), context);
+                self.prepare_listing_change(Some((decode.change, instructions)), false, context);
             }
             _ => {
                 self.stop_worker();
                 self.listing_error(
-                    "Disassembly belongs to a different image or edit. Nothing was changed.",
+                    "Preview belongs to a different image or edit. Nothing was changed.",
                 );
             }
         }
     }
 
-    pub(super) fn undo_listing_change(&mut self, context: &egui::Context) {
+    pub(super) fn history_listing_change(&mut self, redo: bool, context: &egui::Context) {
         if !self.listing_edit.active() && !self.navigation_commands_blocked() {
-            self.prepare_listing_change(None, context);
+            self.prepare_listing_change(None, redo, context);
         }
     }
 
     fn prepare_listing_change(
         &mut self,
         operation: Option<(Change, Vec<Instruction>)>,
+        redo: bool,
         context: &egui::Context,
     ) {
         let Some(info) = self.info.clone() else {
@@ -205,7 +265,10 @@ impl DesktopApp {
         let binding = Binding::for_edit(self);
         let definitions = self.definitions.clone();
         let types = self.types.clone();
-        let undo = self.undo.back().and_then(|edit| edit.listing.clone());
+        let undo = self
+            .edit_stack(redo)
+            .back()
+            .and_then(|edit| edit.listing.clone());
         let label = match &operation {
             Some((Change::Function { entry, .. }, _)) => self
                 .session
@@ -216,6 +279,13 @@ impl DesktopApp {
         };
         let graph = self.graph.clone();
         let stored = self.results.resident_graphs();
+        let code = self.results.resident_decompilations();
+        let prior = self.discovery_saved.clone();
+        let pass = self
+            .discovery
+            .as_ref()
+            .and_then(crate::discovery::Discovery::previous_pass);
+        let validation = super::info_without_functions(&info);
         let listing: Vec<_> = self
             .program
             .cache
@@ -227,19 +297,44 @@ impl DesktopApp {
         let spawn = std::thread::Builder::new()
             .name("listing-edit".into())
             .spawn(move || {
-                let known = graph
-                    .iter()
-                    .map(|g| g.view())
-                    .chain(stored.iter().map(|graph| graph.view()))
-                    .chain(listing.iter().map(|body| body.view()));
+                let known = || {
+                    graph
+                        .iter()
+                        .map(|g| g.view())
+                        .chain(stored.iter().map(|graph| graph.view()))
+                        .chain(listing.iter().map(|body| body.view()))
+                };
                 let ready = match operation {
                     Some((change, decoded)) => {
-                        definitions.prepare(info, types, change, &decoded, known, label)
+                        definitions.prepare(info, types, change, &decoded, known(), label)
                     }
                     None => undo
-                        .ok_or_else(|| "Listing undo is no longer available".to_owned())
-                        .and_then(|edit| edit.undo(info, types)),
+                        .filter(|edit| edit.applies_to(&definitions, &types, redo))
+                        .ok_or_else(|| "Listing history changed. No edit was applied".to_owned())
+                        .and_then(|edit| {
+                            if redo {
+                                edit.restore(info, types, true)
+                            } else {
+                                edit.undo(info, types)
+                            }
+                        }),
                 };
+                let ready = ready.and_then(|mut prepared| {
+                    let impact = prepared.scope.impact(
+                        &validation,
+                        &prepared.functions,
+                        known(),
+                        code.iter().map(|c| &***c),
+                        prior.as_ref().map(|snapshot| &snapshot.report),
+                    );
+                    prepared.prepare_refresh(
+                        &validation,
+                        prior.as_deref(),
+                        pass.as_deref(),
+                        impact,
+                    )?;
+                    Ok(prepared)
+                });
                 let _ = sender.send(ready);
                 repaint.request_repaint();
             });
@@ -269,16 +364,13 @@ impl DesktopApp {
                     "The selection or program changed. Recheck the requested range.",
                 );
             } else if !self.send_inventory_sync() {
-                let selection = self
-                    .listing_edit
-                    .decode
-                    .as_ref()
-                    .unwrap()
-                    .change
-                    .selection()
-                    .unwrap()
-                    .clone();
-                self.send_direct(Request::Disassemble { selection });
+                let request = match &self.listing_edit.decode.as_ref().unwrap().change {
+                    Change::Formatted(item) => Request::PreviewData { item: *item },
+                    other => Request::Disassemble {
+                        selection: other.selection().unwrap().clone(),
+                    },
+                };
+                self.send_direct(request);
                 if let Some(decode) = &mut self.listing_edit.decode {
                     decode.sent = self.pending.as_ref().map(|pending| pending.id);
                 }
@@ -323,11 +415,11 @@ impl DesktopApp {
 
     /// Keep the Open reply private until a matching, freshly decoded listing
     /// has arrived. This also applies to replacement workers after cancellation.
-    pub(super) fn verify_listing_open(
+    fn decode_listing_open(
         &mut self,
         pending: Pending,
         response: Response,
-    ) -> Option<(Pending, Response, Vec<Instruction>)> {
+    ) -> Option<(Pending, Response, crate::listing_edits::Decoded)> {
         if matches!(pending.request, Request::SyncListing { .. }) {
             let Some(replay) = self.listing_edit.replay.take() else {
                 self.stop_worker();
@@ -369,7 +461,7 @@ impl DesktopApp {
             } else if let Some(opening) = &self.opening_project {
                 &opening.project.data.definitions
             } else {
-                return Some((pending, response, Vec::new()));
+                return Some((pending, response, Default::default()));
             };
             if let Some(request) = definitions.sync_request(&info.sha256) {
                 let expected = if opening.preserve {
@@ -394,7 +486,7 @@ impl DesktopApp {
                 return None;
             }
         }
-        Some((pending, response, Vec::new()))
+        Some((pending, response, Default::default()))
     }
 
     pub(super) fn listing_install_current(&self) -> bool {
@@ -410,14 +502,22 @@ impl DesktopApp {
         let install = self.listing_edit.installing.take()?;
         let Prepared {
             definitions,
+            scope: _,
+            impact,
+            inventory,
+            refresh,
             types,
             functions,
             address,
             undo,
+            redo,
         } = install.prepared;
         let applied = Applied {
             address,
             undo: undo.is_none(),
+            redo,
+            refresh,
+            saved: self.saved_references,
             // Capture this before resetting the Program cursor and data span.
             // A drag in Hex may differ from the span used to open that pane.
             departure: (self.tab == Tab::Hex)
@@ -427,25 +527,44 @@ impl DesktopApp {
                 .or_else(|| self.current_place()),
         };
         self.listing_edit.draft = None;
-        if let Some(edit) = undo {
-            self.undo.push_back(Edit {
-                listing: Some(Box::new(edit)),
-                address,
-                before: None,
-                function_name: None,
-                local: None,
-                signature: None,
-            });
-            self.trim_undo();
-        } else {
-            self.undo.pop_back();
-        }
+        let inverse = undo.unwrap_or_else(|| {
+            self.edit_stack_mut(redo)
+                .pop_back()
+                .and_then(|edit| edit.listing)
+                .expect("verified history binding")
+                .inverse(
+                    &self.definitions,
+                    self.info.as_ref().expect("verified open"),
+                )
+        });
+        let untouched = applied.refresh.is_none().then(|| {
+            (
+                self.call_index.take(),
+                self.discovery_saved.take(),
+                self.discovery
+                    .take()
+                    .filter(|s| s.targeted() && s.remaining() == 0),
+                self.discovery_summary.take(),
+            )
+        });
         self.invalidate_signature_analysis();
+        if let Some((index, saved, state, summary)) = untouched {
+            self.set_call_index(index);
+            self.discovery_saved = saved;
+            self.discovery = state;
+            self.discovery_summary = summary;
+            self.saved_references = applied.saved;
+        }
         self.signature_restore_pc = None;
         self.signature_recovery = None;
         self.cancel_upgrade();
-        self.program.reset();
-        self.results.set_listing_bytes(0);
+        let previous = self.results.current_context().cloned();
+        self.results
+            .listing_edited(definitions.digest(), inventory, &impact);
+        self.program
+            .listing_edited(previous.as_ref(), self.results.current_context(), &impact);
+        self.results.set_listing_bytes(self.program.cache.bytes());
+        self.peer_functions = None;
         self.decision_book = Default::default();
         self.comment_owners.clear();
         self.result_scope = None;
@@ -453,18 +572,27 @@ impl DesktopApp {
         self.editor_address = None;
         self.xref_target = None;
         self.xref_choices = None;
-        self.type_warnings.clear();
+        self.type_warnings = std::mem::take(&mut self.listing_edit.warnings);
         self.selected_call = None;
         self.selected_call_byte = None;
         self.pending_type_refresh = None;
         self.queue.clear();
         self.discovery_bytes = None;
         self.listing_cursor.deactivate();
-        if self.types.assignment_digest() != types.assignment_digest() {
-            self.results.types_changed();
-            self.trim_typed_listing_undo(types.undo_depth());
-        }
         self.types = types;
+        self.program
+            .members
+            .retain(|base| self.types.store().memory_types().contains_key(base));
+        let edit = Edit {
+            listing: Some(Box::new(inverse)),
+            address,
+            ..Default::default()
+        };
+        if applied.undo {
+            self.record_inverse(edit, redo);
+        } else {
+            self.record_edit(edit);
+        }
         self.definitions = definitions;
         self.info.as_mut().expect("verified open").functions = functions;
         self.revision = self.revision.wrapping_add(1);
@@ -476,9 +604,14 @@ impl DesktopApp {
         let Applied {
             address,
             undo,
+            redo,
+            refresh,
+            saved,
             departure,
         } = applied;
-        self.update_result_inputs(crate::function_results::Invalidation::Inventory);
+        if self.results.current_context().is_none() {
+            self.update_result_inputs(crate::function_results::Invalidation::Inventory);
+        }
         if self
             .info
             .as_ref()
@@ -502,12 +635,17 @@ impl DesktopApp {
             self.record_departure(departure, destination, owner.unwrap_or(address));
             self.show_defined_address(address, false, context);
         }
-        let action = if undo {
+        let action = if redo {
+            "Redid listing edit"
+        } else if undo {
             "Undid listing edit"
         } else {
             "Updated listing"
         };
-        self.status = format!("{action} at {address:#x}. Run Auto Analyze to rebuild references.");
+        self.status = format!("{action} at {address:#x}.");
+        if let Some(refresh) = refresh {
+            self.begin_listing_refresh(*refresh, saved, context);
+        }
     }
 
     pub(super) fn show_defined_address(&mut self, pc: u64, record: bool, context: &egui::Context) {
@@ -526,32 +664,6 @@ impl DesktopApp {
             }
             self.set_listing_scope(ListingScope::Program);
             self.land_in_listing(start, 1, Some(Rank::Body), true, context);
-        }
-    }
-
-    /// A separate Type Manager edit may consume the manager's undo entry for
-    /// an object. Older listing snapshots must never overwrite those changes.
-    pub(super) fn forget_typed_listing_undo(&mut self) {
-        self.trim_typed_listing_undo(0);
-    }
-
-    fn trim_typed_listing_undo(&mut self, mut available: usize) {
-        if let Some(last) = self.undo.iter().rposition(|e| {
-            if !e.listing.as_ref().is_some_and(|u| u.changes_types()) {
-                return false;
-            }
-            if available == 0 {
-                return true;
-            }
-            available -= 1;
-            false
-        }) {
-            let mut index = 0;
-            self.undo.retain(|edit| {
-                let keep = index > last || edit.listing.is_none();
-                index += 1;
-                keep
-            });
         }
     }
 

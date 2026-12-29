@@ -18,7 +18,7 @@ enum Selection {
 }
 
 impl DesktopApp {
-    fn type_edit_available(&self) -> bool {
+    pub(in crate::app) fn type_edit_available(&self) -> bool {
         // A restarted worker drops its queue. Do not lose a navigation or
         // a manual request that automatic decompilation would not reissue.
         let needs_worker = |request: &Request| {
@@ -87,6 +87,25 @@ impl DesktopApp {
 
     pub(in crate::app) fn begin_type_manager(&mut self) {
         self.open_type_editor(None);
+    }
+
+    pub(in crate::app) fn begin_type_history(&mut self, redo: bool) {
+        if !self.manager_history_allowed(redo) || self.type_manager.is_some() {
+            return;
+        }
+        self.open_type_editor(None);
+        if let Some(manager) = &mut self.type_manager {
+            manager.history_only = true;
+            manager.history_allowed[usize::from(redo)] = true;
+            manager.act(
+                if redo {
+                    super::Action::Redo
+                } else {
+                    super::Action::Undo
+                },
+                false,
+            );
+        }
     }
 
     pub(in crate::app) fn begin_local_type(&mut self, index: usize) {
@@ -251,13 +270,46 @@ impl DesktopApp {
         }
         let location = manager.editor.as_ref().and_then(|editor| editor.location);
         let from_decompiler = manager.editing_displayed_code();
+        manager.history_allowed = [
+            self.manager_history_allowed(false),
+            self.manager_history_allowed(true),
+        ];
         let close = manager.show(ctx, self.type_edit_available());
+        if close && manager.history_only && self.types.same_snapshot(&manager.types) {
+            self.status = manager
+                .checks
+                .error
+                .clone()
+                .unwrap_or_else(|| "Type history cancelled".into());
+        }
         if !self.types.same_snapshot(&manager.types) {
             let restart = self.types.assignment_digest() != manager.types.assignment_digest();
             let had_code = self.code.is_some();
             let selected_data = self.program_memory_address();
-            self.forget_typed_listing_undo();
-            self.types = manager.types.clone();
+            // A successful undo or redo transfers exactly one transaction
+            // identity. A new edit always allocates a fresh identity.
+            let movement = [false, true].into_iter().find(|&redo| {
+                self.types.step(redo).is_some()
+                    && self.types.step(redo) == manager.types.step(!redo)
+            });
+            if let Some(redo) = movement {
+                if !self.manager_history_allowed(redo) {
+                    self.status = "Project history changed. The type edit was cancelled.".into();
+                    return;
+                }
+                let source = self
+                    .edit_stack_mut(redo)
+                    .pop_back()
+                    .expect("checked history");
+                self.types = manager.types.clone();
+                self.record_inverse(source, redo);
+            } else {
+                self.types = manager.types.clone();
+                self.record_edit(crate::app::Edit {
+                    types: self.types.step(false).cloned(),
+                    ..Default::default()
+                });
+            }
             self.revision = self.revision.wrapping_add(1);
             self.results.types_changed();
             self.clear_decompilation();

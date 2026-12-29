@@ -30,7 +30,7 @@ fn decode(program: &mut LoadedProgram, selection: Selection) -> Result<Vec<Instr
 fn install(program: &mut LoadedProgram, defs: &Definitions) -> Result<Vec<Instruction>, String> {
     let request = defs.sync_request(&program.info.sha256).unwrap();
     let reply = program.handle(request)?;
-    defs.accept(&program.info, reply)
+    Ok(defs.accept(&program.info, reply)?.instructions)
 }
 
 #[test]

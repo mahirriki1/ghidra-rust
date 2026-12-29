@@ -148,6 +148,11 @@ impl LoadedProgram {
             .map(|s| self.decode_unit(s.start))
             .collect::<Result<Vec<_>, _>>()?;
         definitions.check_decoded(&self.info, &instructions)?;
+        let data = crate::listing_edits::data::Replay::decode(
+            definitions.formats(),
+            &self.info,
+            &self.snapshot,
+        )?;
         let mut functions = self.info.functions.clone();
         definitions.project_inventory(&mut functions, &[])?;
         self.inventory.take_certificate(&self.info.functions);
@@ -162,6 +167,7 @@ impl LoadedProgram {
         self.definitions = definitions;
         self.set_inventory(functions);
         Ok(Response::ListingSynced {
+            data,
             binary_sha256,
             context,
             instructions,

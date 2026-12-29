@@ -2871,6 +2871,7 @@ impl LoadedProgram {
                 | Request::TryPreparedDebug { .. }
                 | Request::RenderDebugOnce { .. }
                 | Request::SearchMemory { .. }
+                | Request::PreviewData { .. }
                 | Request::Bytes { .. }
                 | Request::Strings
                 | Request::StringsWithOptions { .. }
@@ -2889,6 +2890,12 @@ impl LoadedProgram {
         match request {
             request @ Request::SearchMemory { .. } => self.search_memory(request),
             Request::Disassemble { selection } => self.disassemble_selection(selection),
+            Request::PreviewData { item } => Ok(Response::DataPreview {
+                binary_sha256: self.info.sha256.clone(),
+                context: self.definitions.digest().to_owned(),
+                item,
+                value: item.decode(&self.info, &self.snapshot)?,
+            }),
             Request::SyncListing {
                 binary_sha256,
                 context,

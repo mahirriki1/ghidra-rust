@@ -2,6 +2,9 @@
 //! views. Only boundaries and decisions are durable. Instruction text and bytes
 //! always come from a worker decoding the current immutable image.
 
+pub mod data;
+mod impact;
+pub(crate) use impact::{Impact, Scope};
 mod transaction;
 pub(crate) use transaction::{Change, Edit, Prepared, ranges};
 
@@ -20,6 +23,30 @@ const MAX_RANGES: usize = 1024;
 /// A canonical definition document fits one existing 60 KiB worker frame.
 pub(crate) const MAX_DOCUMENT: usize = 48 * 1024;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
+pub(crate) const HISTORY_LIMIT: usize = 32;
+const HISTORY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Charge both directions. Moving a small edit can produce a larger inverse
+/// so retire distant records first even when no new action was recorded.
+pub(crate) fn trim_history<T>(
+    undo: &mut std::collections::VecDeque<T>,
+    redo: &mut std::collections::VecDeque<T>,
+    newest_redo: bool,
+    size: fn(&T) -> usize,
+) {
+    let mut bytes = undo.iter().chain(redo.iter()).map(size).sum::<usize>();
+    while undo.len() + redo.len() > HISTORY_LIMIT || bytes > HISTORY_BYTES {
+        let remove_redo = redo.len() > undo.len() || redo.len() == undo.len() && !newest_redo;
+        let retired = if remove_redo {
+            redo.pop_front()
+        } else {
+            undo.pop_front()
+        };
+        if let Some(edit) = retired {
+            bytes -= size(&edit);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -256,6 +283,13 @@ pub struct Record {
     bodies: Vec<Part>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_RANGES>")]
     removed: Vec<u64>,
+    // Preserve the hashes of pre-format records by omitting an empty list.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, MAX_RANGES>"
+    )]
+    formats: Vec<data::Formatted>,
 }
 
 #[derive(Debug, Default)]
@@ -269,6 +303,12 @@ struct Index {
 /// An immutable project snapshot. Cheap clones share all indexes.
 #[derive(Clone, Debug, Default)]
 pub struct Definitions(Arc<Index>);
+
+#[derive(Default)]
+pub(crate) struct Decoded {
+    pub(crate) instructions: Vec<Instruction>,
+    pub(crate) data: data::Values,
+}
 
 impl Definitions {
     pub fn is_empty(&self) -> bool {
@@ -285,6 +325,7 @@ impl Definitions {
             + (self.0.record.cleared.len() + self.0.record.removed.len() + self.0.record.runs.len())
                 * 64
             + self.0.record.bodies.len() * 384
+            + self.0.record.formats.len() * 64
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
@@ -312,6 +353,7 @@ impl Definitions {
             || record.cleared.len() > MAX_RANGES
             || record.bodies.len() > MAX_RANGES
             || record.removed.len() > MAX_RANGES
+            || record.formats.len() > MAX_RANGES
             || record.lengths.len() > MAX_INSTRUCTIONS
         {
             return Err(format!(
@@ -345,7 +387,11 @@ impl Definitions {
         }
         let mut end = 0;
         for &span in &record.cleared {
-            span.executable(info)?;
+            if span.section(&info.sections)?.executable {
+                span.executable(info)?;
+            } else if info.architecture == "x86" && span.end > 1 << 32 {
+                return Err("Cleared data exceeds the 32-bit address space".into());
+            }
             if span.start < end
                 || units
                     .range(..span.end)
@@ -358,6 +404,22 @@ impl Definitions {
                 ));
             }
             end = span.end;
+        }
+        data::check_formats(&record.formats, info)?;
+        for item in &record.formats {
+            let span = item.span;
+            if span.section(&info.sections)?.executable {
+                let i = record.cleared.partition_point(|s| s.end <= span.start);
+                if !record
+                    .cleared
+                    .get(i)
+                    .is_some_and(|s| s.start <= span.start && s.end >= span.end)
+                {
+                    return Err(
+                        "Executable data needs a cleared range covering the full object".into(),
+                    );
+                }
+            }
         }
         if !record.removed.is_sorted_by(|a, b| a < b)
             || record
@@ -415,6 +477,10 @@ impl Definitions {
         })))
     }
 
+    pub(crate) fn formats(&self) -> &[data::Formatted] {
+        &self.0.record.formats
+    }
+
     pub(crate) fn sync_request(&self, sha256: &str) -> Option<Request> {
         (!self.is_empty()).then(|| Request::SyncListing {
             binary_sha256: sha256.to_owned(),
@@ -423,15 +489,12 @@ impl Definitions {
         })
     }
 
-    pub(crate) fn accept(
-        &self,
-        info: &BinaryInfo,
-        reply: Response,
-    ) -> Result<Vec<Instruction>, String> {
+    pub(crate) fn accept(&self, info: &BinaryInfo, reply: Response) -> Result<Decoded, String> {
         let Response::ListingSynced {
             binary_sha256,
             context,
             instructions,
+            data,
         } = reply
         else {
             return Err("Unexpected listing synchronization response".into());
@@ -440,7 +503,10 @@ impl Definitions {
             return Err("Listing acknowledgement belongs to a different image or edit".into());
         }
         self.check_decoded(info, &instructions)?;
-        Ok(instructions)
+        Ok(Decoded {
+            instructions,
+            data: data.check(self.formats(), info)?,
+        })
     }
 
     pub(crate) fn check_decoded(
@@ -515,6 +581,13 @@ impl Definitions {
         let parts = &self.0.record.bodies;
         let part = parts.get(parts.partition_point(|p| p.span.end <= pc))?;
         part.span.contains(pc).then_some(part.entry)
+    }
+
+    pub(crate) fn suppresses(&self, start: u64, end: u64) -> bool {
+        let spans = &self.0.record.cleared;
+        spans
+            .get(spans.partition_point(|s| s.end <= start))
+            .is_some_and(|s| s.start < end)
     }
 
     pub(crate) fn cleared(&self, pc: u64) -> Option<Span> {

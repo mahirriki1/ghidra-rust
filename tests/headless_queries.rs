@@ -76,6 +76,14 @@ impl Schema {
         for (keyword, rule) in rules {
             match keyword.as_str() {
                 "$ref" => {
+                    if let Some(name) = rule
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("headless-v1.schema.json#/$defs/")
+                    {
+                        Self::load().check(name, value)?;
+                        continue;
+                    }
                     let pointer = rule.as_str().unwrap().trim_start_matches('#');
                     let target = self
                         .0
@@ -320,6 +328,53 @@ fn schema_commands_serde_and_documented_examples_agree() {
     let mut wrong = reply;
     wrong["result"]["total"] = json!(-1);
     assert!(schema.check("reply", &wrong).is_err());
+}
+
+#[test]
+fn listing_schema_keeps_edits_out_of_v1_and_checks_the_published_examples() {
+    let read = Schema::load();
+    let edits =
+        Schema(serde_json::from_str(include_str!("../docs/headless-v2.schema.json")).unwrap());
+    let mut documented = 0;
+    for line in include_str!("../docs/headless-listing.md")
+        .lines()
+        .filter(|s| s.starts_with("{\"api_version\""))
+    {
+        let value: Value = serde_json::from_str(line).unwrap();
+        if let Some(command) = value.get("command") {
+            edits.assert("request", &value);
+            serde_json::from_value::<ghidra_rust::headless::Command>(command.clone()).unwrap();
+            if matches!(
+                command["kind"].as_str(),
+                Some("preview_data" | "edit_listing")
+            ) {
+                assert!(read.check("command", command).is_err());
+            }
+        } else {
+            edits.assert("reply", &value);
+        }
+        documented += 1;
+    }
+    assert!(documented >= 10);
+    for malformed in [
+        json!({"operation":"define","item":{"span":{"start":12,"end":20},"format":{"kind":"pointer","width":3,"order":"little"}}}),
+        json!({"operation":"array","span":{"start":4,"end":8},"element":{"builtin":"uint8_t"},"dimensions":[2,0]}),
+        json!({"operation":"undo","path":"untrusted"}),
+    ] {
+        assert!(edits.check("edit", &malformed).is_err());
+    }
+    read.assert(
+        "xref_row",
+        &json!({"kind":"pointer","source":4198400,"target":4210688}),
+    );
+    read.assert(
+        "data_definition",
+        &json!({
+            "base":4198400,"size":4,"name":"uint32_t",
+            "format":{"kind":"pointer","width":4,"order":"big"},
+            "pointer":{"source":4198400,"value":4210688,"mapped":true}
+        }),
+    );
 }
 
 struct Fixture {

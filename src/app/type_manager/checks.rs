@@ -143,7 +143,7 @@ impl Checks {
                 drop(retired);
                 let ready = change.prepare(types, abi).and_then(|prepared| {
                     let store = prepared.types.store();
-                    if store.has_assignments() {
+                    if store.has_assignments() || !definitions.formats().is_empty() {
                         let (architecture, sections) = image
                             .as_deref()
                             .ok_or("Open a binary before applying types")?;

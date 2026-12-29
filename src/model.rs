@@ -1148,6 +1148,10 @@ pub enum Request {
     Disassemble {
         selection: crate::listing_edits::Selection,
     },
+    /// Interpret one explicitly bounded selection without changing the image.
+    PreviewData {
+        item: crate::listing_edits::data::Formatted,
+    },
     /// Install definitions on a fresh worker before any analysis or type replay.
     #[doc(hidden)]
     SyncListing {
@@ -1304,6 +1308,14 @@ pub enum Response {
         measured: crate::analysis::managed::Binding,
         outcome: crate::analysis::managed::PeerOutcome,
     },
+    DataPreview {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        item: crate::listing_edits::data::Formatted,
+        value: crate::listing_edits::data::Value,
+    },
     Disassembled {
         #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
         binary_sha256: String,
@@ -1314,6 +1326,7 @@ pub enum Response {
     },
     #[doc(hidden)]
     ListingSynced {
+        data: crate::listing_edits::data::Replay,
         #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
         binary_sha256: String,
         #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]

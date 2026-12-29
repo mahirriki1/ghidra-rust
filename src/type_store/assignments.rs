@@ -176,11 +176,12 @@ impl TypeStore {
         sections: &[SectionInfo],
         definitions: &crate::listing_edits::Definitions,
     ) -> Result<(), String> {
-        if !self.has_assignments() {
+        if !self.has_assignments() && definitions.formats().is_empty() {
             return Ok(());
         }
         let (width, _) = crate::architecture::properties(architecture)
             .ok_or("Unknown architecture for applied types")?;
+        crate::listing_edits::data::check_storage(definitions.formats(), self, width)?;
         validate_data_sections(sections)?;
         for id in self.local_types().keys() {
             if (width == 4 && id.function > u64::from(u32::MAX))

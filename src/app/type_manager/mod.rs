@@ -12,6 +12,7 @@ mod links;
 mod number;
 mod other;
 mod picker;
+pub(super) use picker::choose_base;
 
 use crate::theme;
 use crate::type_store::{Abi, BuiltinId, CategoryId, Kind, TypeId, history::ProjectTypes};
@@ -60,6 +61,8 @@ pub(super) struct Manager {
     generation: u64,
     abi: Abi,
     types: ProjectTypes,
+    history_allowed: [bool; 2],
+    history_only: bool,
     browser: Browser,
     draft: Draft,
     composite: composite::State,
@@ -98,6 +101,8 @@ impl Manager {
             generation,
             abi,
             types,
+            history_allowed: [false; 2],
+            history_only: false,
             browser,
             draft: Draft::Home,
             composite: Default::default(),
@@ -225,10 +230,10 @@ impl Manager {
             Action::Delete if self.can_delete() => self
                 .checks
                 .schedule(Operation::Delete(selected), Duration::ZERO),
-            Action::Undo if !self.dirty && self.types.can_undo() => self
+            Action::Undo if !self.dirty && self.history_allowed[0] => self
                 .checks
                 .schedule(Operation::Undo(selected), Duration::ZERO),
-            Action::Redo if !self.dirty && self.types.can_redo() => self
+            Action::Redo if !self.dirty && self.history_allowed[1] => self
                 .checks
                 .schedule(Operation::Redo(selected), Duration::ZERO),
             Action::Close => return true,
@@ -239,6 +244,27 @@ impl Manager {
 
     fn show(&mut self, ctx: &egui::Context, can_publish: bool) -> bool {
         self.checks.poll(ctx, &self.types, self.abi, &self.draft);
+        if self.history_only {
+            let modal = egui::Modal::new(egui::Id::unique("type-history")).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking project types…");
+                    ui.button("Cancel").clicked()
+                })
+                .inner
+            });
+            if modal.inner || modal.should_close() || self.checks.error.is_some() {
+                return true;
+            }
+            if can_publish
+                && !self.checks.pending()
+                && let Some(prepared) = self.checks.ready.take()
+            {
+                self.finish(prepared);
+                return true;
+            }
+            return false;
+        }
         if self.editor.is_some() {
             return self.edit_assignment(ctx, can_publish);
         }
@@ -312,10 +338,19 @@ impl Manager {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
                 action = Some(Action::Apply);
             } else if !ctx.egui_wants_keyboard_input() {
-                for (key, command) in [(egui::Key::Z, Action::Undo), (egui::Key::Y, Action::Redo)] {
-                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                        action = Some(command);
-                    }
+                if let Some(command) = ctx.input_mut(|i| {
+                    let (index, command) =
+                        i.events.iter().enumerate().find_map(|(index, event)| {
+                            match super::shortcut(event)? {
+                                super::Shortcut::Undo => Some((index, Action::Undo)),
+                                super::Shortcut::Redo => Some((index, Action::Redo)),
+                                _ => None,
+                            }
+                        })?;
+                    i.events.remove(index);
+                    Some(command)
+                }) {
+                    action = Some(command);
                 }
             }
         }
@@ -340,14 +375,14 @@ impl Manager {
                 }
                 ui.separator();
                 for (label, enabled, command) in [
-                    ("Redo", self.types.can_redo(), Action::Redo),
-                    ("Undo", self.types.can_undo(), Action::Undo),
+                    ("Redo", self.history_allowed[1], Action::Redo),
+                    ("Undo", self.history_allowed[0], Action::Undo),
                 ] {
                     if ui
                         .add_enabled(enabled && !self.dirty, Button::new(label))
                         .on_hover_text(format!("{label} the last project type change"))
                         .on_disabled_hover_text(
-                            "Apply or revert a draft before using available type history.",
+                            "Finish the draft first. Use the Edit menu for intervening project edits.",
                         )
                         .clicked()
                     {

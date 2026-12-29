@@ -121,7 +121,8 @@ fn desktop_apply_is_atomic_and_type_history_preserves_listing_and_annotations() 
             app.session.as_ref().unwrap().annotations[&0x1004].comment,
             "check tag"
         );
-        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.undo.len(), 1 + usize::from(exists));
+        assert_eq!(app.redo.len(), usize::from(!exists));
     }
     assert_eq!(
         app.queue
@@ -517,6 +518,69 @@ fn variable_app() -> (DesktopApp, crate::semantic::LocalIdentity) {
 
 fn data_app() -> DesktopApp {
     with_data_section(keyboard_app())
+}
+
+#[test]
+fn project_history_interleaves_annotations_and_types_without_crossing_a_new_branch() {
+    use crate::session::Annotation;
+    let ctx = context();
+    let mut app = keyboard_app();
+    let (id, _) = app
+        .types
+        .commit(Abi::X64Gcc, |edit| {
+            edit.add_category(CategoryId::ROOT, "wire")
+        })
+        .unwrap();
+    app.record_edit(crate::app::Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+    let annotation = Annotation {
+        comment: "keep me".into(),
+        ..Default::default()
+    };
+    app.edit_annotation(0x1001, annotation.clone());
+    assert!(!app.manager_history_allowed(false));
+    app.begin_type_manager();
+    frame(&ctx, &mut app, vec![]);
+    let manager = app.type_manager.as_mut().unwrap();
+    manager.act(Action::Undo, false);
+    assert!(!manager.checks.applying);
+    click(&ctx, &mut app, "Close");
+    app.undo(&ctx);
+    assert!(app.manager_history_allowed(false));
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    app.undo(&ctx);
+    settle(&ctx, &mut app);
+    assert!(app.type_manager.is_none());
+    assert!(app.types.store().category(id).is_none());
+    assert_eq!((app.undo.len(), app.redo.len()), (0, 2));
+    frame(
+        &ctx,
+        &mut app,
+        vec![key_event(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)],
+    );
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.store().category(id).unwrap().name, "wire");
+    frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations.get(&0x1001),
+        Some(&annotation)
+    );
+    app.undo(&ctx);
+    app.undo(&ctx);
+    settle(&ctx, &mut app);
+    assert!(app.types.can_redo());
+    app.edit_annotation(0x1002, annotation.clone());
+    assert!(!app.can_redo_edit() && !app.types.can_redo());
+    app.redo(&ctx);
+    assert!(app.types.store().category(id).is_none());
+    app.edit_annotation(0x1003, annotation.clone());
+    app.undo(&ctx);
+    let rev = app.revision;
+    app.edit_annotation(0x1002, annotation);
+    assert_eq!(app.revision, rev);
+    assert!(app.can_redo_edit(), "no-op edits must preserve redo");
 }
 
 fn with_data_section(mut app: DesktopApp) -> DesktopApp {

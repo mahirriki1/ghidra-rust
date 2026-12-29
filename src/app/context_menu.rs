@@ -59,6 +59,7 @@ pub(super) enum MenuSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuCommand {
     Listing(Action),
+    FollowPointer,
     GoTo,
     ShowGraph,
     ShowHex,
@@ -436,6 +437,11 @@ impl DesktopApp {
             return;
         }
         match command {
+            MenuCommand::FollowPointer => {
+                if let MenuSource::Span { address, .. } = source {
+                    self.follow_manual_pointer(address, context);
+                }
+            }
             MenuCommand::Listing(action) => {
                 let target = match source {
                     MenuSource::Instruction { entry, pc } => Target {
@@ -453,8 +459,12 @@ impl DesktopApp {
                         let Some(row) = self.span_row(source) else {
                             return;
                         };
-                        let length = matches!(row, crate::program_listing::Row::Defined { .. })
-                            .then_some(length);
+                        let length = matches!(
+                            row,
+                            crate::program_listing::Row::Defined { .. }
+                                | crate::program_listing::Row::Data { .. }
+                        )
+                        .then_some(length);
                         self.listing_target(address, length)
                     }
                     _ => return,
@@ -927,6 +937,12 @@ impl DesktopApp {
                 }
                 let defined = matches!(row, Row::Defined { .. });
                 let typed = matches!(row, Row::Typed { .. });
+                if typed && let Some(target) = self.pointer_destination(address) {
+                    navigation.push(
+                        MenuItem::new(MenuCommand::FollowPointer, "Follow pointer")
+                            .hover(format!("Go to {target:#x}")),
+                    );
+                }
                 let executable = backed
                     && info
                         .sections
@@ -937,8 +953,16 @@ impl DesktopApp {
                 }
                 if !defined && !typed {
                     edit.push(MenuItem::listing(Action::Data));
+                    edit.push(MenuItem::listing(Action::Array));
+                    if backed {
+                        edit.push(MenuItem::listing(Action::String));
+                        edit.push(MenuItem::listing(Action::Pointer));
+                    }
+                    if self.definitions.cleared(address).is_some() {
+                        edit.push(MenuItem::listing(Action::AllowAnalysis));
+                    }
                 }
-                if typed || defined || executable {
+                if typed || defined || backed {
                     edit.push(MenuItem::listing(Action::Clear));
                 }
                 if !defined {

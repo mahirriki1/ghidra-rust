@@ -466,6 +466,14 @@
     "xref_row": {
       "oneOf": [
         {
+          "type": "object", "required": ["kind", "source", "target"], "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "pointer" },
+            "source": { "$ref": "#/$defs/u64" },
+            "target": { "$ref": "#/$defs/u64" }
+          }
+        },
+        {
           "type": "object", "required": ["kind", "function", "instruction", "target"], "additionalProperties": false,
           "properties": {
             "kind": { "const": "call" },
@@ -616,13 +624,43 @@
         }
       ]
     },
+    "data_format": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["kind", "encoding", "terminated"], "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "string" },
+            "encoding": { "enum": ["ascii", "latin1", "utf8", "utf16_le", "utf16_be", "utf32_le", "utf32_be"] },
+            "terminated": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object", "required": ["kind", "width", "order"], "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "pointer" },
+            "width": { "enum": [2, 4, 8] },
+            "order": { "enum": ["little", "big"] }
+          }
+        }
+      ]
+    },
     "data_definition": {
-      "description": "The entire memory object saved in the project, even when a listing row covers only part of it. Its nonempty span fits in one mapped non-executable section and cannot overlap another definition.",
+      "description": "The entire memory object, including when a row covers only one part. The object fits in one non-executable section or a reserved executable interval. The optional pointer describes the exact slot covering the requested byte.",
       "type": "object", "required": ["base", "size", "name"], "additionalProperties": false,
       "properties": {
         "base": { "$ref": "#/$defs/u64" },
         "size": { "description": "Object size in bytes for the image ABI.", "type": "integer", "minimum": 1, "maximum": 16777216 },
-        "name": { "description": "Type spelling with the category path for user-defined types.", "type": "string", "minLength": 1 }
+        "name": { "description": "Type spelling with the category path for user-defined types.", "type": "string", "minLength": 1 },
+        "format": { "$ref": "#/$defs/data_format" },
+        "preview": { "type": "string", "maxLength": 512 },
+        "pointer": {
+          "type": "object", "required": ["source", "value", "mapped"], "additionalProperties": false,
+          "properties": {
+            "source": { "$ref": "#/$defs/u64" },
+            "value": { "$ref": "#/$defs/u64" },
+            "mapped": { "type": "boolean" }
+          }
+        }
       }
     },
     "span_row": {
@@ -661,7 +699,7 @@
             "kind": { "const": "instruction" },
             "address": { "$ref": "#/$defs/u64" },
             "end": { "$ref": "#/$defs/u64" },
-            "function": { "$ref": "#/$defs/u64" },
+            "function": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
             "bytes": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "$ref": "#/$defs/byte" } },
             "mnemonic": { "type": "string" },
             "operands": { "type": "string" }
@@ -761,7 +799,8 @@
           "properties": {
             "calls": { "$ref": "#/$defs/u64" },
             "accesses": { "$ref": "#/$defs/u64" },
-            "addresses": { "$ref": "#/$defs/u64" }
+            "addresses": { "$ref": "#/$defs/u64" },
+            "pointers": { "$ref": "#/$defs/u64" }
           }
         },
         "evidence": { "$ref": "#/$defs/evidence" }

@@ -18,6 +18,7 @@ use crate::result_store::{ResultOrigin, Shared};
 use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
+pub mod listing;
 pub mod protocol;
 pub mod queries;
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -25,6 +26,8 @@ mod tests;
 
 /// Version of the public console protocol, independent of worker/project formats.
 pub const API_VERSION: u16 = 1;
+/// Enabled by the host only for sessions that accept in-memory listing edits.
+pub const LISTING_API_VERSION: u16 = 2;
 
 #[derive(Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
@@ -129,6 +132,12 @@ impl std::error::Error for Error {}
 pub enum Command {
     Info {},
     Annotations {},
+    PreviewData {
+        item: crate::listing_edits::data::Formatted,
+    },
+    EditListing {
+        edit: listing::ListingEdit,
+    },
     Function {
         address: u64,
         #[serde(default)]
@@ -266,6 +275,16 @@ pub enum Output {
     Annotations {
         session: Box<Session>,
     },
+    DataPreview {
+        item: crate::listing_edits::data::Formatted,
+        value: crate::listing_edits::data::Value,
+    },
+    ListingEdited {
+        address: u64,
+        can_undo: bool,
+        can_redo: bool,
+        refreshed_functions: usize,
+    },
     Function {
         analysis: Box<FunctionAnalysis>,
     },
@@ -342,6 +361,7 @@ pub struct Analyzer {
     linkage: Option<crate::linkage::LinkageFetch>,
     /// Read-only query caches and the revisions that invalidate them.
     queries: queries::Queries,
+    history: listing::History,
 }
 
 /// Synchronously stops and reaps its worker on drop, releasing any retained
@@ -504,8 +524,11 @@ fn start_open_worker(
 
 /// The engine spelling of every controller function name, as replayed.
 fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
-    data.info
-        .functions
+    replay_functions(&data.info.functions)
+}
+
+fn replay_functions(functions: &[FunctionInfo]) -> Vec<FunctionInfo> {
+    functions
         .iter()
         .map(|function| FunctionInfo {
             address: function.address,
@@ -519,6 +542,7 @@ fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
 #[derive(Default)]
 struct ReplayStatus {
     manual_code: Vec<crate::model::Instruction>,
+    manual_data: crate::listing_edits::data::Values,
     unapplied_signatures: Vec<SignatureStatus>,
     type_warnings: Vec<String>,
 }
@@ -528,15 +552,28 @@ fn replay(
     data: &ProjectData,
     options: &Options,
 ) -> Result<ReplayStatus, Error> {
+    replay_with_listing(worker, data, options, None)
+}
+
+fn replay_with_listing(
+    worker: &mut WorkerClient,
+    data: &ProjectData,
+    options: &Options,
+    candidate: Option<&crate::listing_edits::Prepared>,
+) -> Result<ReplayStatus, Error> {
     let mut status = ReplayStatus::default();
-    if let Some(request) = data.definitions.sync_request(&data.info.sha256) {
+    let definitions = candidate.map_or(&data.definitions, |edit| &edit.definitions);
+    let types = candidate.map_or(&data.types, |edit| &edit.types);
+    if let Some(request) = definitions.sync_request(&data.info.sha256) {
         let reply = exchange(worker, request, options).map_err(fatal)?;
-        status.manual_code = data
-            .definitions
+        let decoded = definitions
             .accept(&data.info, reply)
             .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        status.manual_code = decoded.instructions;
+        status.manual_data = decoded.data;
     }
-    let effective = effective_functions(data);
+    let effective =
+        replay_functions(candidate.map_or(&data.info.functions, |edit| &edit.functions));
     for chunk in sync_chunks(&effective) {
         if !matches!(
             exchange(
@@ -555,7 +592,7 @@ fn replay(
             ));
         }
     }
-    if let Some(mut replay) = crate::type_replay::Replay::new(&data.types, &data.info.sha256) {
+    if let Some(mut replay) = crate::type_replay::Replay::new(types, &data.info.sha256) {
         loop {
             let reply = exchange(worker, replay.request(), options).map_err(fatal)?;
             if let Some(warnings) = replay
@@ -750,6 +787,7 @@ impl Analyzer {
         queries.opened(&data);
         let mut analyzer = Self {
             worker: Some(worker),
+            history: Default::default(),
             data,
             protection,
             source,
@@ -864,6 +902,8 @@ impl Analyzer {
         let recoverable = matches!(
             request,
             Request::Bytes { .. }
+                | Request::PreviewData { .. }
+                | Request::Disassemble { .. }
                 | Request::Linkage { .. }
                 | Request::SymbolNames { .. }
                 | Request::Listing { .. }
@@ -1033,6 +1073,11 @@ impl Analyzer {
             Command::Annotations {} => Ok(Output::Annotations {
                 session: Box::new(self.data.session.clone()),
             }),
+            Command::PreviewData { item } => {
+                let (item, value) = self.preview_data(item)?;
+                Ok(Output::DataPreview { item, value })
+            }
+            Command::EditListing { edit } => self.edit_listing(edit),
             Command::Function { address, refresh } => self.function(address, refresh),
             Command::Discover {} => self.discover(),
             Command::Strings { minimum_length } => {
@@ -1650,6 +1695,7 @@ impl Analyzer {
         let snapshot = state.save();
         // Checkpoints keep committed evidence, including after a failed step.
         self.data.discovery = Some(Arc::new(snapshot.clone()));
+        self.history.pass = None;
         self.queries.evidence_changed();
         self.discovery = Some(state);
         result.map(|()| Output::Discovery {

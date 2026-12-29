@@ -96,8 +96,7 @@ pub(crate) fn test_worker() -> std::io::Result<PathBuf> {
 }
 /// Decompiler line pitch: denser than table rows, like a code editor.
 const CODE_ROW_HEIGHT: f32 = 18.0;
-const HISTORY_LIMIT: usize = 32;
-const UNDO_BYTES: usize = 4 * 1024 * 1024;
+use crate::listing_edits::HISTORY_LIMIT;
 /// Per-frame work for the function filter, keeping typing responsive.
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
@@ -106,6 +105,7 @@ mod context_menu;
 mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_trace;
+mod edit_history;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
 mod listing_commands;
@@ -178,6 +178,7 @@ enum Shortcut {
     ApplyType,
     Save,
     Undo,
+    Redo,
     Xrefs,
     SearchMemory,
     SearchText,
@@ -232,11 +233,19 @@ fn shortcut(event: &egui::Event) -> Option<Shortcut> {
             _ => {}
         }
     }
+    if (modifiers.command || modifiers.ctrl)
+        && !modifiers.alt
+        && modifiers.shift
+        && *key == egui::Key::Z
+    {
+        return Some(Shortcut::Redo);
+    }
     if (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift {
         return match key {
             egui::Key::S => Some(Shortcut::Save),
             egui::Key::T => Some(Shortcut::Types),
             egui::Key::Z => Some(Shortcut::Undo),
+            egui::Key::Y => Some(Shortcut::Redo),
             egui::Key::F => Some(Shortcut::SearchText),
             _ => None,
         };
@@ -829,6 +838,7 @@ fn request_task(request: &Request) -> &'static str {
         Request::SyncTypes { .. } => "Applying project types",
         Request::SyncListing { .. } => "Checking listing definitions",
         Request::Disassemble { .. } => "Disassembling selection",
+        Request::PreviewData { .. } => "Previewing data",
         Request::SyncSignatures { .. } => "Applying function signatures",
         Request::Rename { .. } => "Renaming function",
         Request::Bytes { .. } => "Reading bytes",
@@ -906,9 +916,12 @@ struct ProjectOpen {
     function_results: Vec<crate::project::PreparedFunction>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Edit {
     listing: Option<Box<crate::listing_edits::Edit>>,
+    types: Option<crate::type_store::history::Step>,
+    // Signature history is moved off its stack until worker acknowledgement.
+    from_redo: bool,
     address: u64,
     before: Option<Annotation>,
     function_name: Option<String>,
@@ -957,6 +970,7 @@ pub struct DesktopApp {
     session: Option<Session>,
     definitions: crate::listing_edits::Definitions,
     manual_code: Vec<Instruction>,
+    manual_data: crate::listing_edits::data::Values,
     listing_edit: listing_commands::State,
     types: crate::type_store::history::ProjectTypes,
     type_manager: Option<Box<type_manager::Manager>>,
@@ -977,6 +991,7 @@ pub struct DesktopApp {
     saved_result_revision: u64,
     result_scope: Option<u64>,
     undo: VecDeque<Edit>,
+    redo: VecDeque<Edit>,
     /// Retained per-function results; the displayed ones are shared, not copied.
     results: FunctionResults,
     graph: Option<Shared<PreparedGraph>>,
@@ -1194,6 +1209,7 @@ impl DesktopApp {
             session: None,
             definitions: Default::default(),
             manual_code: Vec::new(),
+            manual_data: Default::default(),
             listing_edit: Default::default(),
             types: Default::default(),
             type_manager: None,
@@ -1212,6 +1228,7 @@ impl DesktopApp {
             saved_result_revision: 0,
             result_scope: None,
             undo: VecDeque::new(),
+            redo: VecDeque::new(),
             results: FunctionResults::default(),
             graph: None,
             code: None,
@@ -1466,6 +1483,7 @@ impl DesktopApp {
         self.result_revision = 0;
         self.saved_result_revision = 0;
         self.undo.clear();
+        self.redo.clear();
         self.clear_views();
         self.status = "Binary closed".into();
     }
@@ -1473,6 +1491,7 @@ impl DesktopApp {
     fn clear_views(&mut self) {
         self.definitions = Default::default();
         self.manual_code = Vec::new();
+        self.manual_data = Default::default();
         self.listing_edit = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
@@ -1638,7 +1657,7 @@ impl DesktopApp {
                     .map_or(change.function, |(function, _)| function),
             );
             if let Some(edit) = change.undone {
-                self.undo.push_back(edit);
+                self.restore_source(edit);
             }
             self.signature_error = Some("Signature change was not committed; the worker stopped. The saved signature state is unchanged.".into());
         }
@@ -2848,7 +2867,11 @@ impl DesktopApp {
             });
             self.discovery_summary = Some(
                 discovery_summary(
-                    "Discovery",
+                    if state.targeted() {
+                        "Listing refresh"
+                    } else {
+                        "Discovery"
+                    },
                     state.report.functions_examined,
                     state.remaining(),
                     state.batches,
@@ -2869,6 +2892,7 @@ impl DesktopApp {
     /// Discard all discovery results, including saved ones, and start again
     /// from the current function inventory.
     fn rediscover(&mut self, context: &egui::Context) {
+        self.forget_listing_refresh();
         if self.pending.as_ref().is_some_and(|pending| {
             matches!(
                 pending.request,
@@ -2915,6 +2939,7 @@ impl DesktopApp {
     }
 
     fn finish_discovery(&mut self) {
+        self.forget_listing_refresh();
         if self.discovery_running {
             crate::performance::event("discovery_action_adopted", self.generation);
         }
@@ -2928,6 +2953,10 @@ impl DesktopApp {
 
     fn start_discovery(&mut self, context: &egui::Context) {
         if self.info.is_none() {
+            return;
+        }
+        if self.refreshing_listing() {
+            self.rediscover(context);
             return;
         }
         self.begin_discovery_activity(Instant::now());
@@ -3010,6 +3039,10 @@ impl DesktopApp {
         if update.generation != self.generation {
             return;
         }
+        let targeted = update.state.targeted();
+        if targeted && !self.listing_refresh_current() {
+            return;
+        }
         let index = update
             .publication
             .as_ref()
@@ -3066,6 +3099,17 @@ impl DesktopApp {
             self.set_call_index(Some(index));
         }
         match update.publication {
+            Ok(Some(publication)) if targeted => {
+                // The disposable worker may discover more functions, but this
+                // pass only republishes references for the requested owners.
+                self.set_call_index(Some(publication.index));
+                self.worker_inventory = None;
+                self.inventory_synced = false;
+                self.status =
+                    "Updated affected references. Full analysis remains available.".into();
+                self.program_evidence_commit(evidence_current);
+                self.grant_listing_turn();
+            }
             Ok(Some(publication)) => {
                 self.set_call_index(Some(publication.index));
                 let changed = publication.functions.is_some();
@@ -3138,6 +3182,14 @@ impl DesktopApp {
             || !self.queue.is_empty()
             || self.discovery_bytes.is_some()
             || self.client.is_none()
+        {
+            return;
+        }
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|state| state.targeted())
+            && !self.listing_refresh_current()
         {
             return;
         }
@@ -3653,11 +3705,15 @@ impl DesktopApp {
     fn receive(&mut self, pending: Pending, response: Response, context: &egui::Context) {
         let _trace_context = crate::performance::context(pending.id);
         let _adoption = crate::performance::span("gui_reply_adoption");
-        if matches!(pending.request, Request::Disassemble { .. }) {
+        if matches!(
+            pending.request,
+            Request::Disassemble { .. } | Request::PreviewData { .. }
+        ) {
             self.receive_disassembly(pending, response, context);
             return;
         }
-        if matches!(pending.request, Request::SyncListing { .. })
+        if (matches!(pending.request, Request::SyncListing { .. })
+            || self.listing_edit.checking_types())
             && let Response::Error { message } = &response
         {
             self.stop_worker();
@@ -3722,8 +3778,7 @@ impl DesktopApp {
             self.status = format!("Invalid worker response: {error}; worker stopped");
             return;
         }
-        let Some((pending, response, manual_code)) = self.verify_listing_open(pending, response)
-        else {
+        let Some((pending, response, decoded)) = self.verify_listing_open(pending, response) else {
             return;
         };
         if let Request::Bytes {
@@ -3915,6 +3970,7 @@ impl DesktopApp {
                     self.generation = self.generation.wrapping_add(1);
                     self.clear_views();
                     self.undo.clear();
+                    self.redo.clear();
                     self.revision = 0;
                     self.saved_revision = 0;
                     self.result_revision = 0;
@@ -3932,7 +3988,8 @@ impl DesktopApp {
                     self.project_binary = None;
                 }
                 let applied = self.adopt_listing_change();
-                self.manual_code = manual_code;
+                self.manual_code = decoded.instructions;
+                self.manual_data = decoded.data;
                 if let Some(project) = &project {
                     self.session = Some(project.project.data.session.clone());
                     self.types = project.project.data.types.clone();
@@ -4010,10 +4067,15 @@ impl DesktopApp {
                             .map(|session| session.signatures.clone())
                     })
                     .unwrap_or_default();
-                let types = self
-                    .info
-                    .as_ref()
-                    .and_then(|info| crate::type_replay::Replay::new(&self.types, &info.sha256));
+                // A listing transaction installed its exact candidate types
+                // before publication. Each worker accepts only one transfer.
+                let types = if applied.is_some() {
+                    None
+                } else {
+                    self.info
+                        .as_ref()
+                        .and_then(|info| crate::type_replay::Replay::new(&self.types, &info.sha256))
+                };
                 if types.is_some() || !signatures.is_empty() || self.signature_change.is_some() {
                     self.signature_replay = Some(SignatureReplay {
                         types,
@@ -4288,7 +4350,7 @@ impl DesktopApp {
                             && unapplied.iter().any(|s| s.function == change.function)
                     {
                         if let Some(edit) = change.undone {
-                            self.undo.push_back(edit);
+                            self.restore_source(edit);
                         }
                         self.stop_worker();
                         self.signature_recovery = Some(change.function);
@@ -4304,16 +4366,15 @@ impl DesktopApp {
                         // Only an acknowledged state becomes the result context.
                         self.results.signatures_committed(&session.signatures);
                     }
-                    if change.undone.is_none() {
-                        self.undo.push_back(Edit {
-                            listing: None,
-                            address: change.function,
-                            before: None,
-                            function_name: None,
-                            local: None,
-                            signature: Some((change.function, change.before)),
-                        });
-                        self.trim_undo();
+                    let inverse = Edit {
+                        address: change.function,
+                        signature: Some((change.function, change.before)),
+                        ..Default::default()
+                    };
+                    if let Some(source) = change.undone {
+                        self.record_inverse(inverse, source.from_redo);
+                    } else {
+                        self.record_edit(inverse);
                     }
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -4342,6 +4403,14 @@ impl DesktopApp {
                 {
                     self.stop_worker();
                     self.status = "Stale discovery reply rejected".into();
+                    return;
+                }
+                if self
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|state| state.targeted())
+                    && !self.listing_refresh_current()
+                {
                     return;
                 }
                 let Some(state) = self.discovery.take() else {
@@ -4814,6 +4883,9 @@ impl DesktopApp {
         let Some(session) = &mut self.session else {
             return;
         };
+        if session.annotations.get(&address) == Some(&annotation) {
+            return;
+        }
         let old_label = session
             .annotations
             .get(&address)
@@ -4838,94 +4910,14 @@ impl DesktopApp {
                     .find(|function| function.address == address)
             })
             .map(|function| function.name.clone());
-        self.undo.push_back(Edit {
-            listing: None,
+        self.record_edit(Edit {
             address,
             before,
             function_name,
-            local: None,
-            signature: None,
+            ..Default::default()
         });
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
         self.annotation_edited();
         self.program_evidence_annotation(address);
-    }
-
-    fn undo(&mut self, context: &egui::Context) {
-        if self.undo.back().is_some_and(|edit| edit.listing.is_some()) {
-            self.undo_listing_change(context);
-            return;
-        }
-        let Some(mut edit) = self.undo.pop_back() else {
-            return;
-        };
-        if let Some((function, before)) = edit.signature.clone() {
-            if let Err(error) = self.stage_signature(function, before, Some(edit.clone()), context)
-            {
-                self.undo.push_back(edit);
-                self.status = error;
-            }
-            return;
-        }
-        if let Some((identity, before)) = edit.local.take() {
-            if let Some(session) = &mut self.session {
-                session.local_renames.retain(|r| r.identity != identity);
-                if let Some(before) = before {
-                    session.local_renames.push(before);
-                }
-                self.annotation_edited();
-                self.refresh_local_function(identity.function, context);
-            }
-            return;
-        }
-        if let Some(session) = &mut self.session {
-            let old_label = session
-                .annotations
-                .get(&edit.address)
-                .map(|a| a.label.clone())
-                .unwrap_or_default();
-            let new_label = edit.before.as_ref().map(|a| a.label.as_str()).unwrap_or("");
-            let name_changed = old_label != new_label;
-            match edit.before {
-                Some(annotation) => {
-                    session.annotations.insert(edit.address, annotation);
-                }
-                None => {
-                    session.annotations.remove(&edit.address);
-                }
-            }
-            self.editor_address = None;
-            let name = session
-                .annotations
-                .get(&edit.address)
-                .map(|annotation| annotation.label.clone())
-                .filter(|label| !label.is_empty())
-                .or(edit.function_name)
-                .unwrap_or_else(|| format!("FUN_{:x}", edit.address));
-            self.annotation_edited();
-            if name_changed
-                && self.info.as_ref().is_some_and(|info| {
-                    info.functions
-                        .iter()
-                        .any(|function| function.address == edit.address)
-                })
-            {
-                self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-                self.result_revision = self.result_revision.wrapping_add(1);
-                self.request(
-                    Request::Rename {
-                        address: edit.address,
-                        name,
-                    },
-                    context,
-                );
-            }
-            self.program_evidence_annotation(edit.address);
-        }
     }
 
     fn dialog_directory(&self) -> Option<PathBuf> {
@@ -5769,6 +5761,7 @@ impl DesktopApp {
                         self.program.evidence.replace_annotations();
                         self.session_path = Some(path);
                         self.undo.clear();
+                        self.redo.clear();
                         if signature_changed || names_changed {
                             // A different worker inventory or prototype set
                             // requires a fresh replay below.
@@ -6059,14 +6052,6 @@ impl DesktopApp {
             .unwrap_or_default()
     }
 
-    fn trim_undo(&mut self) {
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
-    }
-
     fn pump_signature_replay(&mut self) {
         if self.pending.is_some() || self.opening.is_some() || self.client.is_none() {
             return;
@@ -6119,6 +6104,7 @@ impl DesktopApp {
     /// Prototypes can change caller types and CFG recovery. Retain only the
     /// immutable byte scans and exact inventory; every engine result is rebuilt.
     fn invalidate_signature_analysis(&mut self) {
+        self.forget_listing_refresh();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.keep_for_signature_restore();
         self.graph = None;
@@ -6171,6 +6157,9 @@ impl DesktopApp {
             .find(|s| s.function == function)
             .cloned();
         if before == replacement {
+            if undone.is_some() {
+                return Err("The requested signature is already applied".into());
+            }
             return Ok(());
         }
         if replacement.as_ref().is_some_and(|s| s.function != function) {
@@ -6405,19 +6394,11 @@ impl DesktopApp {
         crate::semantic::validate_renames(&updated, None)?;
         session.local_renames = updated;
         session.upgrade_version();
-        self.undo.push_back(Edit {
-            listing: None,
+        self.record_edit(Edit {
             address: identity.function,
-            before: None,
-            function_name: None,
             local: Some((identity.clone(), before)),
-            signature: None,
+            ..Default::default()
         });
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
         self.annotation_edited();
         self.refresh_local_function(identity.function, context);
         Ok(())
@@ -6881,6 +6862,7 @@ impl DesktopApp {
             Some(Shortcut::Types) => self.begin_type_manager(),
             Some(Shortcut::ApplyType) => self.apply_selected_type(),
             Some(Shortcut::Undo) => self.undo(context),
+            Some(Shortcut::Redo) => self.redo(context),
             Some(Shortcut::Xrefs) => self.show_selection_xrefs(),
             Some(Shortcut::SearchMemory) => self.open_search_dialog(DialogKind::Memory),
             Some(Shortcut::SearchText) => self.open_search_dialog(DialogKind::Text),
@@ -7023,22 +7005,18 @@ impl DesktopApp {
                 }
             });
             ui.menu_button("Edit", |ui| {
-                if ui
-                    .add_enabled(
-                        !self.undo.is_empty(),
-                        egui::Button::new(
-                            if self.undo.back().is_some_and(|e| e.listing.is_some()) {
-                                "Undo listing edit"
-                            } else {
-                                "Undo annotation"
-                            },
-                        )
-                        .shortcut_text("Ctrl+Z"),
-                    )
-                    .clicked()
-                {
-                    self.undo(&context);
-                    ui.close();
+                for (redo, enabled, keys) in [
+                    (false, self.can_undo_edit(), "Ctrl+Z"),
+                    (true, self.can_redo_edit(), "Ctrl+Y"),
+                ] {
+                    let label = self.history_label(redo);
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
+                        .clicked()
+                    {
+                        self.history_step_edit(redo, &context);
+                        ui.close();
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -9703,6 +9681,11 @@ impl DesktopApp {
             });
         }
         let scope = self.reference_scope(ui);
+        if let Some((address, _)) = scope
+            && self.pointer_references(ui, address)
+        {
+            return;
+        }
         if self.reference_data {
             self.data_references_panel(ui, scope);
             return;
@@ -11958,7 +11941,8 @@ fn is_project_path(path: &std::path::Path) -> bool {
 }
 
 fn edit_size(edit: &Edit) -> usize {
-    edit.listing.as_ref().map_or(0, |edit| edit.bytes())
+    std::mem::size_of::<Edit>()
+        + edit.listing.as_ref().map_or(0, |edit| edit.bytes())
         + edit.local.as_ref().map_or(0, |(id, before)| {
             id.engine.len()
                 + id.verification.len()
@@ -12313,6 +12297,44 @@ mod tests {
         assert_eq!(app.session.as_ref().unwrap().signatures, [signature]);
         assert_eq!((app.revision, app.undo.len()), (3, 1));
         assert!(app.signature_recovery.is_none());
+        let mut redo = app.redo.pop_back().unwrap();
+        redo.from_redo = true;
+        assert!(redo.signature.as_ref().unwrap().1.is_none());
+        let _ = signature_ack(&mut app, vec![], Some(redo));
+        app.stop_worker();
+        assert_eq!((app.revision, app.undo.len(), app.redo.len()), (3, 1, 1));
+        assert_eq!(app.session.as_ref().unwrap().signatures.len(), 1);
+        let redo = app.redo.pop_back().unwrap();
+        let (pending, reply) = signature_ack(&mut app, vec![], Some(redo));
+        app.receive(pending, reply, &context);
+        assert_eq!((app.revision, app.undo.len(), app.redo.len()), (4, 2, 0));
+        assert!(app.session.as_ref().unwrap().signatures.is_empty());
+    }
+
+    #[test]
+    fn intervening_project_edit_cannot_resurrect_a_staged_signature_redo() {
+        let mut app = keyboard_app();
+        let ctx = egui::Context::default();
+        let sig = test_signature();
+        let redo = Edit {
+            from_redo: true,
+            signature: Some((sig.function, Some(sig.clone()))),
+            ..Default::default()
+        };
+        let (pending, reply) = signature_ack(&mut app, vec![sig], Some(redo));
+        app.edit_annotation(
+            0x1000,
+            Annotation {
+                comment: "new branch".into(),
+                ..Default::default()
+            },
+        );
+        app.receive(pending, reply, &ctx);
+        assert!(app.session.as_ref().unwrap().signatures.is_empty());
+        assert!(app.redo.is_empty());
+        assert_eq!(app.undo.len(), 1);
+        app.undo(&ctx);
+        assert!(app.session.as_ref().unwrap().annotations.is_empty());
     }
 
     #[test]
@@ -12485,12 +12507,9 @@ mod tests {
             let mut replacement = committed.clone();
             replacement.parameters[0].ty.pointer_depth = 2;
             let undo = Edit {
-                listing: None,
                 address: 0x1000,
-                before: None,
-                function_name: None,
-                local: None,
                 signature: Some((0x1000, Some(committed.clone()))),
+                ..Default::default()
             };
             let (pending, mut reply) = signature_ack(&mut app, vec![replacement], Some(undo));
             match failure {

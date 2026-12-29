@@ -90,6 +90,71 @@ pub(super) fn check(data: &ProjectData) {
 }
 
 #[test]
+fn string_and_pointer_decisions_survive_both_project_modes_without_saving_values() {
+    use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, guard) = sample(dir.path());
+    for (start, length, format) in [
+        (
+            0x1001,
+            6,
+            Format::String {
+                encoding: Encoding::Ascii,
+                terminated: false,
+            },
+        ),
+        (
+            0x1008,
+            6,
+            Format::Pointer {
+                width: 2,
+                order: ByteOrder::Big,
+            },
+        ),
+    ] {
+        let span = Span::new(start, length).unwrap();
+        apply(
+            &mut data,
+            Change::Formatted(Formatted { span, format }),
+            &[],
+        );
+    }
+    let canonical = data.definitions.encode().unwrap();
+    assert!(!String::from_utf8_lossy(&canonical).contains("xample"));
+    let destination = dir.path().join("formatted.grproj");
+    for embedded in [false, true] {
+        data.save(&destination, &guard, embedded).unwrap();
+        let loaded = ProjectData::load(&destination).unwrap();
+        assert_eq!(loaded.data.definitions.encode().unwrap(), canonical);
+        assert_eq!(
+            loaded.data.types.store().memory_at(0x100d).unwrap().0,
+            0x1008
+        );
+        assert_eq!(
+            loaded.data.session.annotations[&0x1000].comment,
+            "saved note"
+        );
+        let mut edited = loaded.data;
+        edited.info.source_identity = data.info.source_identity;
+        assert!(
+            edited
+                .edit_types(|edit| edit.set_memory_type(0x1001, None))
+                .is_err()
+        );
+        edited.save(&destination, &guard, embedded).unwrap();
+        assert_eq!(
+            ProjectData::load(&destination)
+                .unwrap()
+                .data
+                .definitions
+                .encode()
+                .unwrap(),
+            canonical
+        );
+    }
+}
+
+#[test]
 fn version_nine_binds_disjoint_code_cleared_data_and_annotations_in_both_storage_modes() {
     let dir = tempfile::tempdir().unwrap();
     let (mut data, guard) = sample(dir.path());

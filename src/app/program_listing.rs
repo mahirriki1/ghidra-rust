@@ -254,6 +254,26 @@ impl ProgramPane {
         };
     }
 
+    /// Discard derived rows and outstanding reads. The immutable image,
+    /// independent bodies and analyst expansion choices have not changed.
+    pub(super) fn listing_edited(
+        &mut self,
+        before: Option<&Arc<ProgramContext>>,
+        after: Option<&Arc<ProgramContext>>,
+        impact: &crate::listing_edits::Impact,
+    ) {
+        let mut cache = std::mem::take(&mut self.cache);
+        let bytes = std::mem::take(&mut self.bytes);
+        let expanded = std::mem::take(&mut self.expanded);
+        let members = std::mem::take(&mut self.members);
+        self.reset();
+        cache.listing_edited(before, after, impact);
+        self.cache = cache;
+        self.bytes = bytes;
+        self.members = members;
+        self.expanded = expanded;
+    }
+
     /// Where `position` was drawn last frame, in points below the view's
     /// top, when it was in the materialized window.
     fn drawn_distance(&self, position: Position) -> Option<f32> {
@@ -547,10 +567,11 @@ impl DesktopApp {
     /// Data and address references to exactly `address` in the current
     /// report: the references that make it a split mark.
     fn xref_count(&self, address: u64) -> usize {
-        self.call_index.as_deref().map_or(0, |calls| {
-            calls.data_incoming.get(&address).map_or(0, Vec::len)
-                + calls.address_incoming.get(&address).map_or(0, Vec::len)
-        })
+        self.manual_data.incoming(address).len()
+            + self.call_index.as_deref().map_or(0, |calls| {
+                calls.data_incoming.get(&address).map_or(0, Vec::len)
+                    + calls.address_incoming.get(&address).map_or(0, Vec::len)
+            })
     }
 
     /// What a split mark at `address` shows on the row starting there: the
@@ -894,6 +915,7 @@ impl DesktopApp {
         let mut stop = None;
         let mut toggled = None;
         let mut witness = None;
+        let mut pointer = None;
         let bytes = &self.program.bytes;
         let evidence = &self.program.evidence.index;
         let anchored = theme::anchored_rows(
@@ -1238,7 +1260,9 @@ impl DesktopApp {
                     if response.clicked() {
                         stop = Some(*row);
                     }
-                    if toggle {
+                    if response.double_clicked() && self.pointer_active(*row) {
+                        pointer = Some(start);
+                    } else if toggle {
                         toggled = Some(*row);
                     }
                     let source = super::MenuSource::Span {
@@ -1465,6 +1489,9 @@ impl DesktopApp {
         }
         if let Some(entry) = witness {
             self.follow_witness(entry, context);
+        }
+        if let Some(source) = pointer {
+            self.follow_manual_pointer(source, context);
         }
         if let Some((owner, target)) = follow {
             self.follow_row_target(owner, target, context);

@@ -15,8 +15,25 @@ pub struct ProjectTypes {
     payload: Option<Arc<AssignmentPayload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
-    undo: VecDeque<Arc<[u8]>>,
-    redo: VecDeque<Arc<[u8]>>,
+    undo: VecDeque<Snapshot>,
+    redo: VecDeque<Snapshot>,
+}
+
+/// Both directions of one edit share this identity. Encoded bytes are not
+/// a reliable history key because undo retains the highest allocated IDs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Step(Arc<()>);
+
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Snapshot {
+    store: Arc<[u8]>,
+    step: Step,
 }
 
 #[derive(Debug)]
@@ -146,6 +163,19 @@ impl ProjectTypes {
         self.undo.len()
     }
 
+    pub(crate) fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    pub(crate) fn step(&self, redo: bool) -> Option<&Step> {
+        let stack = if redo { &self.redo } else { &self.undo };
+        stack.back().map(|snapshot| &snapshot.step)
+    }
+
+    pub(crate) fn discard_redo(&mut self) {
+        self.redo.clear();
+    }
+
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -194,7 +224,10 @@ impl ProjectTypes {
             return Ok((result, false));
         }
         self.redo.clear();
-        self.undo.push_back(before);
+        self.undo.push_back(Snapshot {
+            store: before,
+            step: Step::default(),
+        });
         self.trim_history();
         self.publish(next, abi, after);
         Ok((result, true))
@@ -213,7 +246,8 @@ impl ProjectTypes {
         let Some(bytes) = source.back() else {
             return Ok(false);
         };
-        let mut restored = TypeStore::decode(bytes, abi)?;
+        let step = bytes.step.clone();
+        let mut restored = TypeStore::decode(&bytes.store, abi)?;
         // Undo must never allow a stale handle to alias a later allocation.
         restored.next_id = self.current.next_id;
         restored.next_category = self.current.next_category;
@@ -226,7 +260,10 @@ impl ProjectTypes {
             (&mut self.undo, &mut self.redo)
         };
         from.pop_back();
-        to.push_back(before);
+        to.push_back(Snapshot {
+            store: before,
+            step,
+        });
         self.trim_history();
         self.publish(restored, abi, after);
         Ok(true)
@@ -240,7 +277,7 @@ impl ProjectTypes {
                 .undo
                 .iter()
                 .chain(&self.redo)
-                .map(|v| v.len())
+                .map(|v| v.store.len())
                 .sum::<usize>()
                 > HISTORY_BYTES
         {
@@ -401,7 +438,10 @@ mod tests {
         assert!(!types.can_redo());
 
         // Two near-cap states fit, but no extra states in either direction.
-        let large: Arc<[u8]> = vec![0; MAX_STORE_BYTES].into();
+        let large = Snapshot {
+            store: vec![0; MAX_STORE_BYTES].into(),
+            step: Step::default(),
+        };
         types.undo.push_back(large.clone());
         types.redo.push_back(large);
         types.trim_history();

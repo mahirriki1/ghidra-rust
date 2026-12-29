@@ -150,7 +150,7 @@ impl Search {
     }
 }
 
-fn choose_base(
+pub(in crate::app) fn choose_base(
     ui: &mut Ui,
     ty: &Ty,
     base: &Ty,

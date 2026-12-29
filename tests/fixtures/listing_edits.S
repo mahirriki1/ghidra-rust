@@ -41,6 +41,12 @@ ordinary:
     .byte 0x22, 0x33, 0x44, 0x55
 .data
     .long 1234
+    /* Offsets 4, 12, 24, 64 and 76 are stable for both object formats. */
+    .byte 0x63, 0x61, 0x66, 0xc3, 0xa9, 0, 0xff, 0xff
+    .byte 0, 0x41, 0xd8, 0x3d, 0xde, 0, 0, 0, 0xdc, 0, 0, 0
+    .quad main, ordinary, main, 0, 0x7fffffff
+    .short 1, 2, 3, 4, 5, 6
+    .byte 0, 0, 0, 0x41, 0, 0, 0, 0
 #ifndef _WIN32
 .section .note.GNU-stack,"",@progbits
 #endif

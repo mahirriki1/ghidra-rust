@@ -1,7 +1,7 @@
 //! Atomic listing edits. Run on a background thread with immutable snapshots.
 //! A failed proposal replaces neither the inventory nor any analyst work.
 use super::*;
-use crate::type_store::{BuiltinId, Ty, history::ProjectTypes};
+use crate::type_store::{BuiltinId, Ty, TypeRef, history::ProjectTypes};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Change {
@@ -10,7 +10,14 @@ pub(crate) enum Change {
         span: Span,
         element: BuiltinId,
     },
+    Formatted(data::Formatted),
+    Array {
+        span: Span,
+        element: TypeRef,
+        dimensions: Vec<u32>,
+    },
     Clear(Span),
+    AllowAnalysis(Span),
     Function {
         entry: u64,
         create: bool,
@@ -20,6 +27,67 @@ pub(crate) enum Change {
 }
 
 impl Change {
+    fn storage(&self, types: &ProjectTypes, info: &BinaryInfo, span: Span) -> Result<Ty, String> {
+        let abi = crate::project::type_abi(info)?;
+        match self {
+            Self::Formatted(item) => {
+                item.validate(info)?;
+                item.storage(u64::from(abi.organization().pointer_size()))
+            }
+            Self::Array {
+                element,
+                dimensions,
+                ..
+            } => {
+                let mut layouts = types.store().layouts(abi);
+                let mut ty = Ty::Ref(*element);
+                let stride = layouts.of(&ty)?.size;
+                if stride == 0 || !span.length().is_multiple_of(u64::from(stride)) {
+                    return Err(format!(
+                        "Select a multiple of the {stride}-byte element size"
+                    ));
+                }
+                let count = span.length() as u32 / stride;
+                if dimensions.is_empty() {
+                    ty = Ty::array(ty, count);
+                } else {
+                    if dimensions.len() > data::MAX_DIMENSIONS || dimensions.contains(&0) {
+                        return Err("Use up to eight positive array dimensions".into());
+                    }
+                    let total = dimensions.iter().try_fold(1u32, |n, d| n.checked_mul(*d));
+                    if total != Some(count) {
+                        return Err(format!(
+                            "The selection holds exactly {count} elements of {stride} bytes each"
+                        ));
+                    }
+                    for &n in dimensions.iter().rev() {
+                        ty = Ty::array(ty, n);
+                    }
+                }
+                if u64::from(layouts.of(&ty)?.size) != span.length() {
+                    return Err("The array does not fill this selection".into());
+                }
+                Ok(ty)
+            }
+            Self::Data { element, .. } => {
+                let unit = element
+                    .layout(abi.organization())
+                    .ok_or("Choose a fixed-size type")?
+                    .size;
+                if unit == 0 || !span.length().is_multiple_of(u64::from(unit)) {
+                    return Err(format!(
+                        "Select a multiple of {unit} bytes for {}",
+                        element.name()
+                    ));
+                }
+                let count = span.length() as u32 / unit;
+                let ty = Ty::builtin(*element);
+                Ok(if count > 1 { Ty::array(ty, count) } else { ty })
+            }
+            _ => unreachable!("only a data edit needs storage"),
+        }
+    }
+
     pub(crate) fn selection(&self) -> Option<&Selection> {
         match self {
             Self::Disassemble(s) | Self::Function { selection: s, .. } => Some(s),
@@ -33,14 +101,17 @@ impl Change {
 #[derive(Clone, Debug)]
 pub(crate) struct Edit {
     pub(crate) address: u64,
+    scope: Scope,
     before: Definitions,
     function: Option<Option<FunctionInfo>>,
-    types: Option<(String, String)>,
+    types: Option<crate::type_store::history::Step>,
+    expected: String,
 }
 
 impl Edit {
     pub(crate) fn bytes(&self) -> usize {
         self.before.history_bytes()
+            + self.scope.bytes()
             + 256
             + self
                 .function
@@ -53,17 +124,56 @@ impl Edit {
         self.types.is_some()
     }
 
-    pub(crate) fn undo(
+    pub(crate) fn applies_to(&self, defs: &Definitions, types: &ProjectTypes, redo: bool) -> bool {
+        defs.digest() == self.expected
+            && self
+                .types
+                .as_ref()
+                .is_none_or(|id| Some(id) == types.step(redo))
+    }
+
+    /// Capture only the entry affected by this step. Discoveries and names
+    /// outside it may have changed since the original transaction.
+    pub(crate) fn inverse(&self, defs: &Definitions, info: &BinaryInfo) -> Self {
+        Self {
+            address: self.address,
+            scope: self.scope.clone(),
+            before: defs.clone(),
+            function: self
+                .function
+                .as_ref()
+                .map(|_| function_at(&info.functions, self.address).cloned()),
+            types: self.types.clone(),
+            expected: self.before.digest().to_owned(),
+        }
+    }
+
+    pub(crate) fn undo(&self, info: BinaryInfo, types: ProjectTypes) -> Result<Prepared, String> {
+        self.restore(info, types, false)
+    }
+
+    pub(crate) fn restore(
         &self,
         mut info: BinaryInfo,
         mut types: ProjectTypes,
+        redo: bool,
     ) -> Result<Prepared, String> {
-        if let Some((after, before)) = &self.types
-            && (types.assignment_digest() != after
-                || !types.undo(crate::project::type_abi(&info)?)?
-                || types.assignment_digest() != before)
-        {
-            return Err("Data types changed since this edit. Use Data Type Manager history to restore the object".into());
+        if let Some(step) = &self.types {
+            if types.step(redo) != Some(step) {
+                return Err(
+                    "Data types changed since this edit. Restore the latest project change first"
+                        .into(),
+                );
+            }
+            let abi = crate::project::type_abi(&info)?;
+            let restored = if redo {
+                types.redo(abi)?
+            } else {
+                types.undo(abi)?
+            };
+            if !restored || types.step(!redo) != Some(step) {
+                return Err("The requested type history is no longer available".into());
+            }
         }
         if let Some(original) = &self.function {
             let pos = info
@@ -77,16 +187,30 @@ impl Edit {
                 _ => return Err("Function inventory changed since this edit".into()),
             }
         }
-        Prepared::checked(info, self.before.clone(), types, self.address, None)
+        let mut prepared = Prepared::checked(
+            info,
+            self.before.clone(),
+            types,
+            self.address,
+            self.scope.clone(),
+            None,
+        )?;
+        prepared.redo = redo;
+        Ok(prepared)
     }
 }
 
 pub(crate) struct Prepared {
     pub(crate) definitions: Definitions,
+    pub(crate) scope: Scope,
+    pub(crate) impact: Impact,
+    pub(crate) inventory: (String, String),
+    pub(crate) refresh: Option<Box<crate::discovery::Refresh>>,
     pub(crate) types: ProjectTypes,
     pub(crate) functions: Vec<FunctionInfo>,
     pub(crate) address: u64,
     pub(crate) undo: Option<Edit>,
+    pub(crate) redo: bool,
 }
 
 impl Prepared {
@@ -95,6 +219,7 @@ impl Prepared {
         definitions: Definitions,
         types: ProjectTypes,
         address: u64,
+        scope: Scope,
         undo: Option<Edit>,
     ) -> Result<Self, String> {
         definitions.validate_inventory(&info.functions)?;
@@ -116,10 +241,15 @@ impl Prepared {
         )?;
         Ok(Self {
             definitions,
+            scope,
+            impact: Impact::default(),
+            inventory: crate::function_results::inventory_digests(&info.functions),
+            refresh: None,
             types,
             functions: info.functions,
             address,
             undo,
+            redo: false,
         })
     }
 }
@@ -154,10 +284,7 @@ impl Builder {
 
     fn clear(&mut self, span: Span, sections: &[SectionInfo]) -> Result<(), String> {
         let section = span.section(sections)?;
-        if !section.executable {
-            return Ok(());
-        }
-        if !section.backs(span.start, span.length()) {
+        if section.executable && !section.backs(span.start, span.length()) {
             return Err("Code may only be cleared in file-backed executable bytes".into());
         }
         if let Some(p) = self.record.bodies.iter().find(|p| p.span.overlaps(span)) {
@@ -176,7 +303,11 @@ impl Builder {
         self.units.retain(|&pc, _| !span.contains(pc));
         let mut combined = span;
         self.record.cleared.retain(|s| {
-            if s.end < span.start || s.start > span.end || !section.backs(s.start, s.length()) {
+            if s.end < span.start
+                || s.start > span.end
+                || s.start < section.address
+                || s.end - section.address > section.size
+            {
                 return true;
             }
             combined.start = combined.start.min(s.start);
@@ -185,6 +316,33 @@ impl Builder {
         });
         self.record.cleared.push(combined);
         self.record.cleared.sort_unstable_by_key(|s| s.start);
+        Ok(())
+    }
+
+    fn allow_analysis(&mut self, span: Span) -> Result<(), String> {
+        let i = self.record.cleared.partition_point(|s| s.end <= span.start);
+        let previous = self
+            .record
+            .cleared
+            .get(i)
+            .copied()
+            .filter(|s| s.start <= span.start && span.end <= s.end)
+            .ok_or("Select only bytes explicitly marked undefined")?;
+        self.record.cleared.splice(
+            i..=i,
+            [
+                Span {
+                    start: previous.start,
+                    end: span.start,
+                },
+                Span {
+                    start: span.end,
+                    end: previous.end,
+                },
+            ]
+            .into_iter()
+            .filter(|s| s.start < s.end),
+        );
         Ok(())
     }
 
@@ -307,6 +465,7 @@ impl Definitions {
         } else if !decoded.is_empty() {
             return Err("Unexpected instruction stream for this edit".into());
         }
+        let scope = Scope::changed(self, &change, decoded)?;
         let mut function = None;
         let mut data_undo = None;
         let mut retained = BTreeMap::new();
@@ -315,7 +474,11 @@ impl Definitions {
             for i in view.blocks.iter().flat_map(|block| &block.instructions) {
                 let span = Span::new(i.address, i.bytes.len() as u64)?;
                 match change {
-                    Change::Data { span: selected, .. } if selected.overlaps(span) => {
+                    Change::Data { span: selected, .. }
+                    | Change::Array { span: selected, .. }
+                    | Change::Formatted(data::Formatted { span: selected, .. })
+                        if selected.overlaps(span) =>
+                    {
                         return Err(format!(
                             "Clear the instruction at {:#x} before defining data",
                             i.address
@@ -384,7 +547,9 @@ impl Definitions {
         }
         let address = match change {
             Change::Disassemble(_) => decoded[0].address,
-            Change::Data { span, element } => {
+            Change::Data { span, .. }
+            | Change::Array { span, .. }
+            | Change::Formatted(data::Formatted { span, .. }) => {
                 let abi = crate::project::type_abi(&info)?;
                 if span.length() > MAX_BYTE_READ as u64 {
                     return Err(format!(
@@ -400,29 +565,29 @@ impl Definitions {
                         "Clear the instruction at {pc:#x} before defining data"
                     ));
                 }
-                let unit = element
-                    .layout(abi.organization())
-                    .ok_or("Choose a fixed-size type")?
-                    .size;
-                if unit == 0 || !span.length().is_multiple_of(u64::from(unit)) {
-                    return Err(format!(
-                        "Select a multiple of {unit} bytes for {}",
-                        element.name()
-                    ));
+                let ty = change.storage(&types, &info, span)?;
+                if let Change::Formatted(item) = change {
+                    builder.record.formats.push(item);
+                    builder
+                        .record
+                        .formats
+                        .sort_unstable_by_key(|d| d.span.start);
                 }
-                let count = span.length() as u32 / unit;
-                let mut ty = Ty::builtin(element);
-                if count > 1 {
-                    ty = Ty::array(ty, count);
+                if span.section(&info.sections)?.executable {
+                    builder.clear(span, &info.sections)?;
                 }
-                builder.clear(span, &info.sections)?;
-                let before = types.assignment_digest().to_owned();
                 types.commit(abi, |edit| edit.set_memory_type(span.start, Some(ty)))?;
-                data_undo = Some((types.assignment_digest().to_owned(), before));
+                data_undo = Some(types.step(false).ok_or("Missing data history")?.clone());
+                span.start
+            }
+            Change::AllowAnalysis(span) => {
+                span.section(&info.sections)?;
+                selected_data(&types, span, false)?;
+                builder.allow_analysis(span)?;
                 span.start
             }
             Change::Clear(span) => {
-                let section = span.section(&info.sections)?;
+                span.section(&info.sections)?;
                 let objects = selected_data(&types, span, true)?;
                 if span.length() > MAX_BYTE_READ as u64
                     && !types
@@ -438,16 +603,17 @@ impl Definitions {
                 }
                 if !objects.is_empty() {
                     let abi = crate::project::type_abi(&info)?;
-                    let before = types.assignment_digest().to_owned();
                     types.commit(abi, |edit| {
                         for base in objects {
                             edit.set_memory_type(base, None)?;
                         }
                         Ok(())
                     })?;
-                    data_undo = Some((types.assignment_digest().to_owned(), before));
-                } else if !section.executable {
-                    return Err("The selection is already undefined".into());
+                    data_undo = Some(types.step(false).ok_or("Missing data history")?.clone());
+                    builder
+                        .record
+                        .formats
+                        .retain(|d| !span.contains(d.span.start));
                 }
                 builder.clear(span, &info.sections)?;
                 span.start
@@ -510,10 +676,12 @@ impl Definitions {
         }
         let undo = Edit {
             address,
+            scope: scope.clone(),
             before: self.clone(),
             function,
             types: data_undo,
+            expected: next.digest().to_owned(),
         };
-        Prepared::checked(info, next, types, address, Some(undo))
+        Prepared::checked(info, next, types, address, scope, Some(undo))
     }
 }

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n\
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
-Options: --no-debug-info, --use-debug-info, --debug-info PATH\n\
+Options: --no-debug-info, --use-debug-info, --debug-info PATH, --listing-edits\n\
 --use-debug-info re-enables debug info for a saved project and clears its per-function skips.\n\
 Reads API v1 JSON lines from stdin and writes JSON replies to stdout.\n\
+--listing-edits also accepts API v2 listing previews and project edits.\n\
 Example: {\"api_version\":1,\"id\":1,\"command\":{\"kind\":\"info\"}}\n\
 Project source hints are display-only. External projects need --binary.\n\
 See docs/headless.md for commands, worker limits, and host containment.\n";
@@ -35,6 +36,7 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::SUCCESS;
     }
+    let mut listing_edits = false;
     let result = (|| {
         let mut binary = None;
         let mut project = None;
@@ -42,6 +44,13 @@ fn main() -> std::process::ExitCode {
         let mut debug_info = None;
         let mut use_debug_info = None;
         while let Some(arg) = args.next() {
+            if arg == "--listing-edits" {
+                if listing_edits {
+                    return Err(invalid("Options may be specified only once"));
+                }
+                listing_edits = true;
+                continue;
+            }
             if arg == "--no-debug-info" || arg == "--use-debug-info" {
                 if use_debug_info.is_some() {
                     return Err(invalid("Options may be specified only once"));
@@ -85,17 +94,22 @@ fn main() -> std::process::ExitCode {
         )
     })();
     match result {
-        Ok(mut analyzer) => match headless::protocol::serve(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            &mut analyzer,
-        ) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::ExitCode::FAILURE
+        Ok(mut analyzer) => {
+            let input = std::io::stdin().lock();
+            let output = std::io::stdout().lock();
+            let outcome = if listing_edits {
+                headless::protocol::serve_with_listing(input, output, &mut analyzer)
+            } else {
+                headless::protocol::serve(input, output, &mut analyzer)
+            };
+            match outcome {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(error) => {
             let _ = headless::protocol::write_error(&mut std::io::stdout().lock(), error);
             std::process::ExitCode::FAILURE

@@ -92,6 +92,21 @@ struct InputState {
     locals: BTreeMap<u64, String>,
 }
 
+pub(crate) fn inventory_digests(functions: &[FunctionInfo]) -> (String, String) {
+    let mut inventory = Sha256::new();
+    let mut names = Sha256::new();
+    for function in functions {
+        inventory.update(function.address.to_le_bytes());
+        names.update(function.address.to_le_bytes());
+        names.update((function.name.len() as u64).to_le_bytes());
+        names.update(function.name.as_bytes());
+    }
+    (
+        format!("{:x}", inventory.finalize()),
+        format!("{:x}", names.finalize()),
+    )
+}
+
 impl Inputs {
     fn preparation_bytes(&self) -> usize {
         let mut bytes = crate::result_store::Bytes::of::<Self>()
@@ -116,14 +131,7 @@ impl Inputs {
 
     fn digest(self) -> InputState {
         let _preparation = crate::performance::span("function_result_context_preparation");
-        let mut inventory = Sha256::new();
-        let mut names = Sha256::new();
-        for function in self.functions {
-            inventory.update(function.address.to_le_bytes());
-            names.update(function.address.to_le_bytes());
-            names.update((function.name.len() as u64).to_le_bytes());
-            names.update(function.name.as_bytes());
-        }
+        let (inventory, names) = inventory_digests(&self.functions);
         let mut grouped: BTreeMap<u64, Vec<LocalRename>> = BTreeMap::new();
         for local in self.locals {
             grouped
@@ -132,8 +140,8 @@ impl Inputs {
                 .push(local);
         }
         InputState {
-            inventory: format!("{:x}", inventory.finalize()),
-            names: format!("{:x}", names.finalize()),
+            inventory,
+            names,
             locals: grouped
                 .into_iter()
                 .map(|(function, records)| (function, local_override_state(&records, function)))
@@ -333,7 +341,11 @@ impl FunctionResults {
     }
 
     fn publish_context(&mut self) -> bool {
-        self.store.set_context(Arc::new(ProgramContext {
+        self.store.set_context(self.context())
+    }
+
+    fn context(&self) -> Arc<ProgramContext> {
+        Arc::new(ProgramContext {
             debug_state: self.debug_state.clone(),
             listing_state: self.listing_state.clone(),
             binary_sha256: self.binary_sha256.clone(),
@@ -342,7 +354,23 @@ impl FunctionResults {
             signature_state: self.signature_state.clone(),
             inventory_state: self.inventory_state.clone(),
             function_name_state: self.function_name_state.clone(),
-        }))
+        })
+    }
+
+    /// A listing proposal computed both digests off-thread. The live set of
+    /// graph and decompiler results was frozen by its binding at that point.
+    /// Any later worker reply still needs a new binding, even after A→B→A.
+    pub(crate) fn listing_edited(
+        &mut self,
+        state: &str,
+        inventory: (String, String),
+        impact: &crate::listing_edits::Impact,
+    ) {
+        self.refresh = self.refresh.wrapping_add(1);
+        self.graph_epoch = self.graph_epoch.wrapping_add(1);
+        self.listing_state = state.to_owned();
+        (self.inventory_state, self.function_name_state) = inventory;
+        self.store.listing_edited(self.context(), impact);
     }
 
     fn key(&self, address: u64) -> Option<FunctionKey> {
@@ -387,6 +415,10 @@ impl FunctionResults {
     /// graph older than the most recent functions selected for a project save.
     pub(crate) fn resident_graphs(&self) -> Vec<Shared<PreparedGraph>> {
         self.store.resident_graphs().cloned().collect()
+    }
+
+    pub(crate) fn resident_decompilations(&self) -> Vec<Shared<PreparedDecompilation>> {
+        self.store.resident_decompilations().cloned().collect()
     }
 
     pub(crate) fn graph_epoch(&self) -> u64 {
@@ -462,6 +494,7 @@ impl FunctionResults {
         origin: ResultOrigin,
         protect: Option<u64>,
     ) -> Shared<PreparedDecompilation> {
+        self.graph_epoch = self.graph_epoch.wrapping_add(1);
         let current = self.current(binding);
         let admission = match (current, binding) {
             (true, Some(binding)) => {

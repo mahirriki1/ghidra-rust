@@ -1,19 +1,25 @@
 use super::{Change, DesktopApp, Tab};
 use crate::app::strict_hex;
+use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted, Value};
 use crate::listing_edits::{MAX_PARTS, Selection, Span, ranges};
 use crate::model::{Instruction, MAX_BYTE_READ, MAX_GRAPH_INSTRUCTIONS, function_at};
 use crate::theme;
-use crate::type_store::BuiltinId;
+use crate::type_store::{BuiltinId, TypeRef};
 use eframe::egui;
 
 #[cfg(feature = "capture")]
 mod native;
+mod objects;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Action {
     Disassemble,
     Data,
+    String,
+    Pointer,
+    Array,
     Clear,
+    AllowAnalysis,
     Create,
     Body,
     Remove,
@@ -24,7 +30,11 @@ impl Action {
         match self {
             Self::Disassemble => "Disassemble…",
             Self::Data => "Define data…",
+            Self::String => "Define string…",
+            Self::Pointer => "Define pointer / table…",
+            Self::Array => "Define array…",
             Self::Clear => "Clear code / data…",
+            Self::AllowAnalysis => "Allow automatic analysis…",
             Self::Create => "Create function…",
             Self::Body => "Edit function body…",
             Self::Remove => "Remove function…",
@@ -67,6 +77,13 @@ pub(super) struct Draft {
     automatic: bool,
     parts: String,
     element: BuiltinId,
+    array_element: TypeRef,
+    dimensions: String,
+    encoding: Encoding,
+    terminated: bool,
+    width: u8,
+    order: ByteOrder,
+    preview: Option<(Formatted, Formatted, Value)>,
     pub(super) error: String,
 }
 
@@ -82,7 +99,33 @@ impl Draft {
             address = base;
             length = Some(u64::from(size));
         }
-        let limit = address.checked_add(length.unwrap_or(1));
+        let width = app
+            .info
+            .as_ref()
+            .and_then(|info| crate::architecture::properties(&info.architecture))
+            .map_or(8, |(width, _)| width as u8);
+        if action == Action::AllowAnalysis
+            && length.is_none()
+            && let Some(span) = app.definitions.cleared(address)
+        {
+            length = Some((span.end - address).min(MAX_BYTE_READ as u64));
+        }
+        let limit = address.checked_add(length.unwrap_or_else(|| {
+            match action {
+                Action::Pointer => u64::from(width),
+                Action::String => app
+                    .info
+                    .as_ref()
+                    .and_then(|info| Span::new(address, 1).ok()?.section(&info.sections).ok())
+                    .map_or(1, |s| {
+                        s.file_size
+                            .min(s.size)
+                            .saturating_sub(address - s.address)
+                            .min(MAX_BYTE_READ as u64)
+                    }),
+                _ => 1,
+            }
+        }));
         let mut automatic = length.is_none();
         let mut parts = String::new();
         if action == Action::Body {
@@ -121,6 +164,13 @@ impl Draft {
             automatic,
             parts,
             element: BuiltinId::UInt8,
+            array_element: TypeRef::Builtin(BuiltinId::UInt8),
+            dimensions: String::new(),
+            encoding: Encoding::Utf8,
+            terminated: true,
+            width,
+            order: ByteOrder::Little,
+            preview: None,
             error: String::new(),
         }
     }
@@ -138,6 +188,26 @@ impl Draft {
                 }
             }),
             Action::Clear => Change::Clear(span()?),
+            Action::AllowAnalysis => Change::AllowAnalysis(span()?),
+            Action::Array => Change::Array {
+                span: span()?,
+                element: self.array_element,
+                dimensions: objects::dimensions(&self.dimensions)?,
+            },
+            Action::String | Action::Pointer => Change::Formatted(Formatted {
+                span: span()?,
+                format: if self.action == Action::String {
+                    Format::String {
+                        encoding: self.encoding,
+                        terminated: self.terminated,
+                    }
+                } else {
+                    Format::Pointer {
+                        width: self.width,
+                        order: self.order,
+                    }
+                },
+            }),
             Action::Data => Change::Data {
                 span: span()?,
                 element: self.element,
@@ -181,7 +251,7 @@ impl Draft {
         })
     }
 
-    fn fields(&mut self, ui: &mut egui::Ui) {
+    fn fields(&mut self, ui: &mut egui::Ui, app: &DesktopApp) {
         let entry = self.target.owner.unwrap_or(self.target.address);
         if self.action == Action::Remove {
             ui.monospace(format!("Entry {entry:#x}"));
@@ -272,9 +342,13 @@ impl Draft {
                     }
                     ui.weak("Multiple elements form an array. Use Set data type (T) on the object for project types, structures and pointers.");
                 }
+                Action::String | Action::Pointer | Action::Array => self.object_fields(ui, app),
+                Action::AllowAnalysis => {
+                    ui.label("Release only the selected undefined bytes. Clear any typed objects first. Removed functions stay removed.");
+                }
                 Action::Clear => {
                     ui.label("Clear whole instructions and typed objects. Labels, comments and the original bytes stay intact.");
-                    ui.weak("Cleared executable bytes stay undefined until explicitly disassembled or defined as data. Remove a function or edit its body first.");
+                    ui.weak("These bytes stay undefined until redefined or released with Allow automatic analysis. Remove a function or edit its body first.");
                 }
                 Action::Disassemble => {
                     ui.weak("Decode file-backed executable bytes in order. An incomplete instruction rejects the whole range. No function is created.");
@@ -391,10 +465,16 @@ impl DesktopApp {
         let busy = self.listing_edit.busy();
         let Some(mut draft) = self.listing_edit.draft.take() else {
             if busy {
-                egui::Modal::new(egui::Id::unique("listing-undo")).show(context, |ui| {
-                    ui.spinner();
-                    ui.label("Verifying listing undo…");
-                });
+                let modal =
+                    egui::Modal::new(egui::Id::unique("listing-history")).show(context, |ui| {
+                        ui.spinner();
+                        ui.label("Verifying listing history…");
+                        ui.button("Cancel").clicked()
+                    });
+                if modal.inner || modal.should_close() {
+                    self.stop_worker();
+                    self.status = "Listing history cancelled".into();
+                }
             }
             return;
         };
@@ -419,7 +499,11 @@ impl DesktopApp {
                                 for item in [
                                     Action::Disassemble,
                                     Action::Data,
+                                    Action::String,
+                                    Action::Pointer,
+                                    Action::Array,
                                     Action::Clear,
+                                    Action::AllowAnalysis,
                                     Action::Create,
                                     Action::Body,
                                     Action::Remove,
@@ -436,7 +520,7 @@ impl DesktopApp {
                             draft = Draft::new(self, draft.target, action);
                         }
                         ui.add_space(6.);
-                        draft.fields(ui);
+                        draft.fields(ui, self);
                     });
                     if !draft.error.is_empty() {
                         ui.colored_label(theme::ERROR, &draft.error);
@@ -448,7 +532,12 @@ impl DesktopApp {
                     ui.spinner();
                     ui.label("Verifying the edit…");
                 } else {
-                    apply = ui.button(draft.action.button()).clicked();
+                    let button = if draft.needs_preview() {
+                        "Preview"
+                    } else {
+                        draft.action.button()
+                    };
+                    apply = ui.button(button).clicked();
                 }
                 cancel = ui.button("Cancel").clicked();
             });

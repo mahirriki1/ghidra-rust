@@ -247,7 +247,7 @@ impl BinaryProtection {
     }
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub label: String,
     pub comment: String,
@@ -255,7 +255,7 @@ pub struct Annotation {
     pub decoded: Vec<DecodedAnnotation>,
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedAnnotation {
     pub operation: String,
     pub source_address: u64,

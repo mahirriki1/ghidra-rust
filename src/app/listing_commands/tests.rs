@@ -3,6 +3,9 @@ use crate::app::tests::keyboard_app;
 use crate::listing_edits::{Selection, Span};
 use crate::type_store::BuiltinId;
 
+#[cfg(any(windows, target_os = "linux"))]
+mod roundtrip;
+
 fn select(start: u64, end: u64) -> Selection {
     Selection::Ranges {
         ranges: vec![Span { start, end }],
@@ -57,10 +60,10 @@ fn retired_type_snapshots_do_not_block_annotation_undo_or_revive_old_code() {
         app.adopt_listing_change().unwrap();
     }
     assert_eq!(app.undo.len(), 4);
-    app.trim_typed_listing_undo(1);
+    app.trim_type_history(false, 1);
     assert_eq!(app.undo.len(), 2);
     assert_eq!(app.undo.back().unwrap().address, 0x1084);
-    app.forget_typed_listing_undo();
+    app.trim_type_history(false, 0);
     app.undo(&egui::Context::default());
     assert!(
         !app.session
@@ -166,6 +169,47 @@ fn stale_selection_epoch_inventory_and_revision_cannot_publish_edits_or_consume_
         app.poll_listing_change(&context);
         assert!(app.definitions.is_empty() && app.undo.is_empty());
         assert!(app.status.contains("discarded"));
+    }
+}
+
+#[test]
+fn targeted_refresh_rejects_cancelled_or_obsolete_publications() {
+    let ctx = egui::Context::default();
+    for case in 0..6 {
+        let mut app = keyboard_app();
+        let info = app.info.clone().unwrap();
+        let mut prepared = app
+            .definitions
+            .prepare(
+                info.clone(),
+                app.types.clone(),
+                Change::Clear(Span::new(0x1080, 1).unwrap()),
+                &[],
+                std::iter::empty(),
+                None,
+            )
+            .unwrap();
+        let mut impact = crate::listing_edits::Impact::default();
+        impact.graphs.insert(0x1000);
+        prepared.prepare_refresh(&info, None, None, impact).unwrap();
+        app.begin_listing_refresh(*prepared.refresh.take().unwrap(), false, &ctx);
+        let previous = app.discovery_saved.clone().unwrap();
+        assert!(app.listing_refresh_current());
+        match case {
+            0 => app.worker_epoch += 1,
+            1 => app.revision += 1,
+            2 => app.selection_generation += 1,
+            3 => app.generation += 1,
+            4 => app.source_epochs.bump_inventory(),
+            _ => app.cancel_analysis(),
+        }
+        assert!(!app.listing_refresh_current());
+        assert!(!app.discovery_running && app.discovery.is_none());
+        assert!(Arc::ptr_eq(
+            &previous,
+            app.discovery_saved.as_ref().unwrap()
+        ));
+        assert!(app.undo.is_empty());
     }
 }
 
@@ -282,7 +326,9 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             context
-                .run_ui(egui::RawInput::default(), |_| {})
+                .run_ui(egui::RawInput::default(), |_| {
+                    app.type_manager_window(&context)
+                })
                 .textures_delta
                 .clear();
             app.poll_graph_preparation(&context);
@@ -297,6 +343,7 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
                 && !app.results.preparing()
                 && !app.graph_preparation.awaits(|_| true)
                 && !app.listing_edit.busy()
+                && app.type_manager.is_none()
                 && !app.discovery_running
                 && app.discovery_job.is_none()
                 && app.deferred_discovery.is_none()
@@ -335,6 +382,156 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     let second = main + 80;
     assert!(function_at(&info.functions, first).is_none());
     assert!(function_at(&info.functions, main + 16).is_some());
+    let data = info
+        .sections
+        .iter()
+        .find(|s| s.name == ".data")
+        .unwrap()
+        .address;
+    let table = data + 24;
+    let original_graph = app.results.lookup(main, "").graph.unwrap().0;
+    use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted, Value};
+    for (address, length, format, actual) in [
+        (
+            data + 4,
+            8,
+            Format::String {
+                encoding: Encoding::Utf8,
+                terminated: true,
+            },
+            6,
+        ),
+        (
+            data + 12,
+            12,
+            Format::String {
+                encoding: Encoding::Utf16Be,
+                terminated: true,
+            },
+            8,
+        ),
+        (
+            table,
+            40,
+            Format::Pointer {
+                width: 8,
+                order: ByteOrder::Little,
+            },
+            40,
+        ),
+    ] {
+        let item = Formatted {
+            span: Span::new(address, length).unwrap(),
+            format,
+        };
+        let action = if address == table {
+            Action::Pointer
+        } else {
+            Action::String
+        };
+        app.open_listing_dialog(app.listing_target(address, Some(length)), action);
+        let revision = app.revision;
+        app.submit_listing_change(Change::Formatted(item), &context);
+        settle(&mut app);
+        assert_eq!(app.revision, revision, "preview must not commit");
+        assert_eq!(
+            app.listing_edit
+                .draft
+                .as_ref()
+                .unwrap()
+                .preview_for(item)
+                .unwrap()
+                .span
+                .length(),
+            actual
+        );
+        apply(&mut app, Change::Formatted(item));
+        assert_eq!(
+            app.types.store().memory_at(address).unwrap().2 as u64,
+            actual
+        );
+    }
+    let Some((_, Value::String(text))) = app.manual_data.at(data + 13) else {
+        panic!()
+    };
+    assert_eq!(text.text, "A😀");
+    assert_eq!(
+        app.manual_data.incoming(main),
+        &[(main, table), (main, table + 16)]
+    );
+    assert_eq!(app.pointer_destination(table + 24), None);
+    assert_eq!(app.pointer_destination(table + 32), None);
+    let unchanged = app.results.lookup(main, "").graph.unwrap().0;
+    assert!(Arc::ptr_eq(&original_graph, &unchanged));
+    app.undo(&context);
+    settle(&mut app);
+    assert!(app.manual_data.incoming(main).is_empty());
+    assert!(app.types.store().memory_at(table).is_none());
+    app.redo(&context);
+    settle(&mut app);
+    assert_eq!(app.manual_data.incoming(main).len(), 2);
+    assert!(app.redo.is_empty());
+    app.follow_manual_pointer(table + 8, &context);
+    settle(&mut app);
+    assert_eq!(app.selected, Some(main + 16));
+    app.history_step(false, &context);
+    settle(&mut app);
+    assert_eq!(app.selected, Some(table));
+    // One chronology spans type records and the listing objects that use
+    // them. Exercise the same modal checks as the global history shortcuts.
+    use crate::type_store::{Kind, Ty, TypeRecord, TypeRef};
+    let abi = crate::project::type_abi(app.info.as_ref().unwrap()).unwrap();
+    let (word, _) = app
+        .types
+        .commit(abi, |types| {
+            types.insert(TypeRecord::new(
+                "SampleWord",
+                Kind::typedef(Ty::builtin(BuiltinId::UInt16)),
+            ))
+        })
+        .unwrap();
+    app.record_edit(Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+    apply(
+        &mut app,
+        Change::Array {
+            span: Span::new(data + 64, 12).unwrap(),
+            element: TypeRef::User(word),
+            dimensions: vec![3, 2],
+        },
+    );
+    assert!(!app.manager_history_allowed(false));
+    app.undo(&context);
+    settle(&mut app);
+    assert!(app.types.store().memory_at(data + 64).is_none());
+    assert!(app.manager_history_allowed(false));
+    app.undo(&context);
+    settle(&mut app);
+    assert!(app.types.store().get(word).is_none(), "{}", app.status);
+    app.redo(&context);
+    settle(&mut app);
+    assert!(app.types.store().get(word).is_some(), "{}", app.status);
+    assert!(!app.manager_history_allowed(true));
+    app.redo(&context);
+    settle(&mut app);
+    assert_eq!(
+        app.types.store().memory_at(data + 72),
+        Some((data + 64, &Ty::array(Ty::array(Ty::user(word), 2), 3), 12))
+    );
+    app.undo(&context);
+    settle(&mut app);
+    assert!(app.can_redo_edit());
+    apply(
+        &mut app,
+        Change::Array {
+            span: Span::new(data + 64, 12).unwrap(),
+            element: crate::type_store::TypeRef::Builtin(BuiltinId::UInt16),
+            dimensions: vec![2, 3],
+        },
+    );
+    assert!(!app.can_redo_edit() && !app.types.can_redo());
     app.edit_annotation(
         first,
         Annotation {
@@ -383,6 +580,13 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     );
     assert_eq!(app.view().unwrap().address, first);
     assert_eq!(app.listing().len(), 2);
+    let targeted = app.discovery_saved.as_ref().expect("automatic refresh");
+    assert!(targeted.report.partial);
+    assert_eq!(targeted.done, vec![first]);
+    assert!(Arc::ptr_eq(
+        &original_graph,
+        &app.results.lookup(main, "").graph.unwrap().0
+    ));
     assert_eq!(
         function_at(&app.info.as_ref().unwrap().functions, first)
             .unwrap()
@@ -447,6 +651,20 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     settle(&mut app);
     assert!(app.types.store().memory_at(second).is_none());
     assert!(app.definitions.cleared(second).is_some());
+    assert!(app.can_redo_edit());
+    // A rejected transaction must leave both stacks intact.
+    let revision = app.revision;
+    app.submit_listing_change(
+        Change::Array {
+            span: Span::new(second, 4).unwrap(),
+            element: crate::type_store::TypeRef::Builtin(BuiltinId::UInt32),
+            dimensions: vec![2, 2],
+        },
+        &context,
+    );
+    settle(&mut app);
+    assert_eq!(revision, app.revision);
+    assert!(app.can_redo_edit());
     apply(
         &mut app,
         Change::Data {
@@ -457,6 +675,7 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
             element: BuiltinId::UInt32,
         },
     );
+    assert!(!app.can_redo_edit());
     apply(&mut app, Change::Remove(first));
     assert!(app.view().is_none() && app.manual_instruction(first).is_some());
     assert!(function_at(&app.info.as_ref().unwrap().functions, first).is_none());
@@ -473,6 +692,22 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     app.navigate(main + 16, true, &context);
     settle(&mut app);
     apply(&mut app, Change::Remove(main + 16));
+    let partial = app
+        .discovery_saved
+        .as_ref()
+        .expect("affected caller refresh");
+    partial.validate(app.info.as_ref().unwrap()).unwrap();
+    assert!(
+        partial
+            .report
+            .references
+            .iter()
+            .any(|r| r.caller == main && r.target == main + 16)
+    );
+    assert_eq!(
+        partial.status(main + 16),
+        Some(crate::discovery::Status::Failed)
+    );
     app.start_discovery(&context);
     settle(&mut app);
     let info = app.info.as_ref().unwrap();
@@ -504,6 +739,8 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     app.open_project(path.clone(), &context);
     settle(&mut app);
     assert_eq!(app.definitions.digest(), digest);
+    assert_eq!(app.pointer_destination(table + 8), Some(main + 16));
+    assert_eq!(app.manual_data.incoming(main).len(), 2);
     assert_eq!(
         app.manual_instruction(first).unwrap().bytes,
         [0xb8, 42, 0, 0, 0]
@@ -546,6 +783,46 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
         2
     );
     assert!(!analysis.text.is_empty());
+    let query =
+        |api: &mut Analyzer, command| serde_json::to_value(api.execute(command).unwrap()).unwrap();
+    let string = query(&mut analyzer, ApiCommand::Data { address: data + 5 });
+    assert_eq!(string["definition"]["preview"], "café");
+    let pointer = query(
+        &mut analyzer,
+        ApiCommand::Data {
+            address: table + 10,
+        },
+    );
+    assert_eq!(pointer["definition"]["pointer"]["source"], table + 8);
+    assert_eq!(pointer["definition"]["pointer"]["value"], main + 16);
+    let incoming = query(
+        &mut analyzer,
+        ApiCommand::Xrefs {
+            address: main,
+            direction: crate::headless::queries::XrefDirection::To,
+            cursor: None,
+            limit: None,
+        },
+    );
+    assert_eq!(
+        incoming["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "pointer")
+            .count(),
+        2
+    );
+    let outgoing = query(
+        &mut analyzer,
+        ApiCommand::Xrefs {
+            address: table + 8,
+            direction: crate::headless::queries::XrefDirection::From,
+            cursor: None,
+            limit: None,
+        },
+    );
+    assert_eq!(outgoing["references"][0]["target"], main + 16);
     assert!(
         analyzer
             .execute(ApiCommand::Function {
@@ -575,6 +852,8 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
             .any(|row| row["kind"] == "typed" && row["address"] == second)
     );
     drop(analyzer);
+
+    roundtrip::headless_edits(&binary, dir.path(), main, data);
 
     // The listing digest covers decisions. Even a cache with the same
     // instruction boundaries and binary hash must not replace verified bytes.

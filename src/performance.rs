@@ -423,6 +423,7 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
         SyncFunctions { .. } => "sync_functions",
         SyncTypes { .. } => "sync_types",
         SyncListing { .. } => "sync_listing",
+        PreviewData { .. } => "preview_data",
         Disassemble { .. } => "disassemble",
         SyncSignatures { .. } => "sync_signatures",
         Rename { .. } => "rename",

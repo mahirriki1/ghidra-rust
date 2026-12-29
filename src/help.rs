@@ -17,7 +17,8 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
     ("T", "Set variable or memory type"),
     (TYPE_KEYS, "Data Type Manager"),
     (SAVE_KEYS, "Save project"),
-    (UNDO_KEYS, "Undo annotation or listing edit"),
+    (UNDO_KEYS, "Undo the last project edit"),
+    ("Ctrl+Y / Ctrl+Shift+Z", "Redo a project edit"),
     ("Up / Down", "Listing: previous / next row"),
     ("PageUp / PageDown", "Listing: previous / next page"),
     (

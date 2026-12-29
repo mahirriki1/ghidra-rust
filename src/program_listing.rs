@@ -428,7 +428,10 @@ impl Layout<'_> {
             return Row::Undefined { start, end };
         };
         let admitted = |item: &crate::listing_evidence::Evidence| {
-            start <= item.start && item.end <= end && !(item.start == start && self.is_entry(start))
+            start <= item.start
+                && item.end <= end
+                && !(item.start == start && self.is_entry(start))
+                && !self.rows.definitions.suppresses(item.start, item.end)
         };
         if let Some(item) = evidence.covering(address)
             && admitted(item)
@@ -1083,9 +1086,16 @@ const RUN_INDEX_BYTES: usize = 64;
 
 /// A validated function view retained for the Program listing, with the
 /// program context it was computed under.
-pub struct CachedBody {
+struct BodyContents {
     view: FunctionView,
     index: ListingIndex,
+}
+
+// Background conflict checks can pin a body across publication. Share the
+// immutable instructions and index, but give each snapshot its own context.
+#[derive(Clone)]
+pub struct CachedBody {
+    contents: Arc<BodyContents>,
     context: Option<Arc<ProgramContext>>,
     bytes: usize,
 }
@@ -1098,25 +1108,26 @@ impl CachedBody {
         // Each listed instruction may also hold one entry of the derived
         // `ProgramRows` run index; it is charged here, with its view.
         let bytes = Bytes::of::<Self>()
+            .plus(std::mem::size_of::<BodyContents>())
+            .plus(2 * std::mem::size_of::<usize>())
             .add_total(crate::function_presentation::view_bytes(&view))
             .slots::<(u32, u32)>(index.len())
             .add_total(index.len().checked_mul(RUN_INDEX_BYTES))
             .plus(256)
             .total()?;
         Some(Self {
-            view,
-            index,
+            contents: Arc::new(BodyContents { view, index }),
             context,
             bytes,
         })
     }
 
     pub fn view(&self) -> &FunctionView {
-        &self.view
+        &self.contents.view
     }
 
     pub fn listing(&self) -> Listing<'_> {
-        self.index.listing(&self.view)
+        self.contents.index.listing(&self.contents.view)
     }
 
     /// Whether this view was computed under exactly `context`.
@@ -1165,6 +1176,36 @@ impl ListingCache {
 
     pub fn bodies(&self) -> impl Iterator<Item = (u64, &Arc<CachedBody>)> {
         self.bodies.iter().map(|(&entry, body)| (entry, body))
+    }
+
+    pub(crate) fn listing_edited(
+        &mut self,
+        before: Option<&Arc<ProgramContext>>,
+        after: Option<&Arc<ProgramContext>>,
+        impact: &crate::listing_edits::Impact,
+    ) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.bodies.retain(|entry, body| {
+            if impact.graphs.contains(entry) {
+                self.bytes -= body.bytes;
+                return false;
+            }
+            if before.is_some_and(|previous| body.is_current(previous)) {
+                Arc::make_mut(body).context = after.cloned();
+            }
+            true
+        });
+        self.failed.retain(|entry, context| {
+            if impact.graphs.contains(entry) {
+                return false;
+            }
+            if before.is_some_and(|old| Arc::ptr_eq(context, old))
+                && let Some(next) = after
+            {
+                *context = next.clone();
+            }
+            true
+        });
     }
 
     /// Entries without a view: failed under some context, or blocked.
@@ -1668,6 +1709,18 @@ mod tests {
         cache.fail(0x2000, context.clone());
         assert!(!cache.needs(0x2000, &context), "failures are not retried");
         assert!(cache.needs(0x2000, &newer), "but are under a new context");
+        let leased = cache.get(0x1000).unwrap().clone();
+        let mut impact = crate::listing_edits::Impact::default();
+        impact.graphs.insert(0x2000);
+        cache.listing_edited(Some(&context), Some(&newer), &impact);
+        assert!(leased.is_current(&context));
+        assert!(!cache.needs(0x1000, &newer));
+        assert!(cache.needs(0x2000, &newer));
+        assert_eq!(cache.bytes(), charged);
+        assert!(std::ptr::eq(
+            leased.view(),
+            cache.get(0x1000).unwrap().view()
+        ));
         cache.block(0x3000);
         cache.clear();
         assert!(!cache.needs(0x3000, &newer), "crashes stay blocked");
