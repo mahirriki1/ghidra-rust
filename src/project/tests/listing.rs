@@ -1,4 +1,5 @@
 use super::*;
+use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted};
 use crate::listing_edits::{Change, Selection, Span};
 use crate::type_store::BuiltinId;
 
@@ -89,9 +90,45 @@ pub(super) fn check(data: &ProjectData) {
     assert_eq!(data.types.store().memory_at(0x100b).unwrap().0, 0x100a);
 }
 
+// Use the unclaimed prefix between the entry and first manual instruction.
+fn matrix_objects() -> [Formatted; 2] {
+    [
+        Formatted {
+            span: Span::new(0x1001, 2).unwrap(),
+            format: Format::String {
+                encoding: Encoding::Utf8,
+                terminated: false,
+            },
+        },
+        Formatted {
+            span: Span::new(0x1003, 2).unwrap(),
+            format: Format::Pointer {
+                width: 2,
+                order: ByteOrder::Big,
+            },
+        },
+    ]
+}
+
+pub(super) fn add_for_matrix(data: &mut ProjectData) {
+    add(data);
+    for object in matrix_objects() {
+        apply(data, Change::Formatted(object), &[]);
+    }
+}
+
+pub(super) fn check_for_matrix(data: &ProjectData) {
+    check(data);
+    assert_eq!(data.definitions.formats(), &matrix_objects());
+    for address in [0x1001, 0x1003] {
+        let (base, _, size) = data.types.store().memory_at(address + 1).unwrap();
+        assert_eq!((base, size), (address, 2));
+    }
+    assert_eq!(data.session.annotations[&0x1000].comment, "saved note");
+}
+
 #[test]
 fn string_and_pointer_decisions_survive_both_project_modes_without_saving_values() {
-    use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted};
     let dir = tempfile::tempdir().unwrap();
     let (mut data, guard) = sample(dir.path());
     for (start, length, format) in [

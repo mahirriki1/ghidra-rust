@@ -10,8 +10,8 @@ struct Fixture {
 
 const FIXTURES: &[Fixture] = &[Fixture {
     key: records::LISTING,
-    add: listing::add,
-    check: listing::check,
+    add: listing::add_for_matrix,
+    check: listing::check_for_matrix,
 }];
 
 #[test]
@@ -79,7 +79,12 @@ fn supported_extensions_survive_save_reopen_and_resave_in_both_storage_modes() {
 
 #[test]
 fn unsupported_extensions_are_named_before_a_project_can_be_resaved() {
-    for key in [records::LISTING, records::PROTOTYPES, records::TYPE_SOURCES] {
+    for key in [
+        records::LISTING,
+        records::PROTOTYPES,
+        records::TYPE_SOURCES,
+        "future_listing",
+    ] {
         if SUPPORTED_EXTENSIONS.contains(&key) {
             continue;
         }
@@ -98,10 +103,14 @@ fn unsupported_extensions_are_named_before_a_project_can_be_resaved() {
                 .unwrap();
             drop(db);
             let error = ProjectData::load(&path).unwrap_err();
-            assert!(
-                error.contains("Unsupported project extension") && error.contains(key),
-                "{error}"
-            );
+            if key == "future_listing" {
+                assert!(error.contains("unsupported records"), "{error}");
+            } else {
+                assert!(
+                    error.contains("Unsupported project extension") && error.contains(key),
+                    "{error}"
+                );
+            }
         }
     }
 }
