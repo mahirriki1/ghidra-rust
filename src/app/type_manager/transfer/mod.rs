@@ -49,6 +49,7 @@ pub(super) struct Transfer {
     source: Source,
     headers: Vec<Arc<Header>>,
     paste: String,
+    preprocess: bool,
     review: Option<Box<Review>>,
     export: Option<ExportForm>,
 }
@@ -67,6 +68,7 @@ impl Transfer {
             source: Source::Headers,
             headers: vec![],
             paste: String::new(),
+            preprocess: false,
             review: None,
             export: exporting.then(|| ExportForm::new(selected, destination)),
         }
@@ -175,7 +177,7 @@ impl Transfer {
             {
                 self.request = Some(Job::Header);
             }
-            ui.weak("UTF-8 · up to 32 inputs and 2 MiB total · parsed in order");
+            ui.weak("UTF-8 · up to 32 inputs and 2 MiB total");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add_enabled(
@@ -184,11 +186,22 @@ impl Transfer {
                     )
                     .clicked()
                 {
-                    self.request = Some(Job::Parse(self.headers.clone(), self.paste.clone()));
+                    self.request = Some(Job::Parse(
+                        self.headers.clone(),
+                        self.paste.clone(),
+                        self.preprocess,
+                    ));
                 }
             });
         });
-        ui.label("Includes are ignored. Supply declarations without macros or conditional branches. Remove and add a file again to refresh it.");
+        if ui.checkbox(&mut self.preprocess, "Preprocess selected headers").on_hover_text(
+            "Expand bounded macros and conditionals for this program’s ABI. Includes use exact selected basenames only. No compiler or filesystem search."
+        ).changed() { self.error = None; }
+        ui.label(if self.preprocess {
+            "Pasted text is the root if present, otherwise the first file. Include other selected files by basename, for example #include \"types.h\"."
+        } else {
+            "Parsed in order. Includes are ignored. Supply declarations without macros or conditional branches."
+        });
         if !self.headers.is_empty() {
             let mut remove = None;
             let mut up = None;
@@ -224,7 +237,11 @@ impl Transfer {
         ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Paste declarations");
-            ui.weak("Optional · parsed last · 32 KiB");
+            ui.weak(if self.preprocess {
+                "Optional root · 32 KiB"
+            } else {
+                "Optional · parsed last · 32 KiB"
+            });
             if over {
                 ui.colored_label(
                     theme::ERROR,

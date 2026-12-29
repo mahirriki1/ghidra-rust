@@ -16,6 +16,8 @@ pub enum SourceKind {
     Library,
     Dwarf,
     Pdb,
+    /// Hash of the target ABI and the ordered, explicitly supplied batch.
+    Preprocessed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,13 +64,18 @@ impl Source {
             return Err("Invalid type source SHA-256".into());
         }
         match (&self.version, self.kind) {
-            (None, SourceKind::Header | SourceKind::Dwarf | SourceKind::Pdb) => (),
+            (
+                None,
+                SourceKind::Header | SourceKind::Preprocessed | SourceKind::Dwarf | SourceKind::Pdb,
+            ) => (),
             (Some(version), SourceKind::Standard | SourceKind::Library) => check_release(version)?,
             _ => return Err("Type source version does not match its kind".into()),
         }
         match (self.kind, self.line) {
             (SourceKind::Library | SourceKind::Dwarf | SourceKind::Pdb, None)
-            | (SourceKind::Header | SourceKind::Standard, Some(1..)) => Ok(()),
+            | (SourceKind::Header | SourceKind::Preprocessed | SourceKind::Standard, Some(1..)) => {
+                Ok(())
+            }
             _ => Err("Invalid declaration line for type source".into()),
         }
     }

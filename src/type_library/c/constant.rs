@@ -50,8 +50,28 @@ impl Integer {
     }
 
     fn literal(s: &str, long_bits: u32) -> Result<Self, String> {
+        Self::parse_literal(s, long_bits, 32)
+    }
+
+    pub(super) fn preprocessor(s: &str) -> Result<Self, String> {
+        Self::parse_literal(s, 64, 64)
+    }
+
+    pub(super) fn truth(value: bool) -> Self {
+        Self {
+            value: i128::from(value),
+            bits: 64,
+            unsigned: false,
+        }
+    }
+
+    fn parse_literal(s: &str, long_bits: u32, int_bits: u32) -> Result<Self, String> {
         if s.starts_with('\'') {
-            return Ok(Self::enumerator(s.as_bytes()[1] as i128));
+            return Ok(Self {
+                value: s.as_bytes()[1] as i128,
+                bits: int_bits,
+                unsigned: false,
+            });
         }
         let digits = s.trim_end_matches(['U', 'u', 'L', 'l']);
         let suffix = s[digits.len()..].to_ascii_lowercase();
@@ -79,7 +99,7 @@ impl Integer {
         } else if suffix.contains('l') {
             long_bits
         } else {
-            32
+            int_bits
         };
         for bits in [32, 64] {
             if bits < minimum {
@@ -106,7 +126,7 @@ impl Integer {
         )
     }
 
-    fn cast(self, value: i128) -> Result<Self, String> {
+    pub(super) fn cast(self, value: i128) -> Result<Self, String> {
         let value = if self.unsigned {
             value.rem_euclid(1_i128 << self.bits)
         } else if Self::fits(value, self.bits, false) {
@@ -117,7 +137,7 @@ impl Integer {
         Ok(Self { value, ..self })
     }
 
-    fn binary(self, op: &str, rhs: Self) -> Result<Self, String> {
+    pub(super) fn binary(self, op: &str, rhs: Self) -> Result<Self, String> {
         if matches!(op, "<<" | ">>") {
             if !(0..self.bits as i128).contains(&rhs.value) || self.value < 0 {
                 return Err(
@@ -140,6 +160,12 @@ impl Integer {
         let a = common.cast(self.value)?.value;
         let b = common.cast(rhs.value)?.value;
         let result = match op {
+            "==" => return Ok(Self::truth(a == b)),
+            "!=" => return Ok(Self::truth(a != b)),
+            ">" => return Ok(Self::truth(a > b)),
+            ">=" => return Ok(Self::truth(a >= b)),
+            "<" => return Ok(Self::truth(a < b)),
+            "<=" => return Ok(Self::truth(a <= b)),
             "+" => a + b,
             "-" => a - b,
             "*" if unsigned => (a as u64).wrapping_mul(b as u64) as i128,

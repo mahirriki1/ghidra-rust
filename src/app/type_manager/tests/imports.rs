@@ -179,6 +179,32 @@ fn select_only(ctx: &egui::Context, app: &mut DesktopApp, query: &str) {
 }
 
 #[test]
+fn preprocessing_uses_the_existing_review_and_restores_batch_provenance() {
+    let ctx = context();
+    let mut app = semantic_app();
+    import(&ctx, &mut app);
+    click(&ctx, &mut app, "Preprocess selected headers");
+    paste(
+        &ctx,
+        &mut app,
+        "#define WORDS 3\nstruct Sample { uint32_t data[WORDS]; };",
+    );
+    assert!(app.types.pristine());
+    click(&ctx, &mut app, "Apply import");
+    settle(&ctx, &mut app);
+    let id = app.types.store().find(ROOT, "Sample").unwrap().id;
+    let history = app.types.provenance(id).unwrap().clone();
+    assert_eq!(history.sources[0].kind, SourceKind::Preprocessed);
+    assert_eq!(history.sources[0].line, Some(2));
+    click(&ctx, &mut app, "Undo");
+    settle(&ctx, &mut app);
+    assert!(app.types.store().is_empty());
+    click(&ctx, &mut app, "Redo");
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.provenance(id), Some(&history));
+}
+
+#[test]
 fn standard_subset_is_reviewed_and_undoable_as_one_project_edit() {
     let ctx = context();
     let mut app = semantic_app();

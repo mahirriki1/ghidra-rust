@@ -20,7 +20,7 @@ pub(super) enum Job {
     Debug(Source),
     ReviewDebug(Box<(Binding, Recovered)>),
     Header,
-    Parse(Vec<Arc<Header>>, String),
+    Parse(Vec<Arc<Header>>, String, bool),
     Library,
     Standard(Standard),
     Recheck(Box<Review>),
@@ -67,15 +67,21 @@ impl Context {
                     .map(|path| type_library::read_header(&path).map(Output::Header))
                     .transpose();
             }
-            Job::Parse(headers, paste) => {
+            Job::Parse(headers, paste, preprocess) => {
                 let mut files: Vec<_> = headers.into_iter().map(Arc::unwrap_or_clone).collect();
                 if !paste.trim().is_empty() {
-                    files.push(Header {
+                    let pasted = Header {
                         name: "Pasted.h".into(),
                         text: paste,
-                    });
+                    };
+                    files.insert(if preprocess { 0 } else { files.len() }, pasted);
                 }
-                type_library::parse_headers(&files, self.abi, &self.project, self.destination)?
+                let parse = if preprocess {
+                    type_library::parse_preprocessed_headers
+                } else {
+                    type_library::parse_headers
+                };
+                parse(&files, self.abi, &self.project, self.destination)?
             }
             Job::Library => {
                 let Some(path) = choose(FileDialogKind::OpenTypeLibrary) else {

@@ -1,8 +1,9 @@
-//! A declaration reader, not a C preprocessor. Files form one ordered set of
-//! declarations. Absolute limits apply to the batch, not once per member.
+//! Declaration reader with a separate, opt-in preprocessing pass. Absolute
+//! limits apply to the batch, not once per member.
 mod constant;
 mod declarator;
 mod lex;
+mod preprocess;
 mod specifier;
 
 use super::{Catalog, graph};
@@ -76,12 +77,34 @@ pub fn parse_headers(
     parse(headers, abi, project, destination, None)
 }
 
+/// Parse the first header as a translation unit. Its includes can only
+/// reference the supplied, uniquely named files. No implicit input sources.
+pub fn parse_preprocessed_headers(
+    headers: &[Header],
+    abi: Abi,
+    project: &ProjectTypes,
+    destination: CategoryId,
+) -> Result<Catalog, String> {
+    read(headers, abi, project, destination, None, true)
+}
+
 pub(super) fn parse(
     headers: &[Header],
     abi: Abi,
     project: &ProjectTypes,
     destination: CategoryId,
     standard: Option<(&str, &str)>,
+) -> Result<Catalog, String> {
+    read(headers, abi, project, destination, standard, false)
+}
+
+fn read(
+    headers: &[Header],
+    abi: Abi,
+    project: &ProjectTypes,
+    destination: CategoryId,
+    standard: Option<(&str, &str)>,
+    preprocess: bool,
 ) -> Result<Catalog, String> {
     project.check_abi(abi)?;
     if !(1..=MAX_HEADERS).contains(&headers.len()) {
@@ -101,6 +124,14 @@ pub(super) fn parse(
             .and_modify(|v| *v = None)
             .or_insert(Some(r.id));
     }
+    let mut warnings = Warnings::default();
+    let expanded = preprocess
+        .then(|| preprocess::run(headers, abi, &mut warnings))
+        .transpose()?;
+    let files = expanded
+        .as_ref()
+        .map_or(headers, |e| std::slice::from_ref(&e.header));
+    let map = expanded.as_ref().map(|e| (headers, e.lines.as_slice()));
     let mut parser = Parser {
         abi,
         headers,
@@ -116,11 +147,11 @@ pub(super) fn parse(
         borrowed_ids: Vec::new(),
         adjustment_budget: MAX_TOKENS,
         constants: BTreeMap::new(),
-        warnings: Warnings::default(),
+        warnings,
     };
     let mut remaining = MAX_TOKENS;
-    for (i, header) in headers.iter().enumerate() {
-        parser.tokens = lex::lex(header, i, &mut remaining, &mut parser.warnings)?;
+    for (i, header) in files.iter().enumerate() {
+        parser.tokens = lex::lex(header, i, &mut remaining, &mut parser.warnings, map)?;
         parser.index = 0;
         while !parser.peek().is_empty() {
             if !parser.eat(";") {
@@ -128,7 +159,7 @@ pub(super) fn parse(
             }
         }
     }
-    parser.finish(standard)
+    parser.finish(standard, expanded.as_ref().map(|e| e.digest.as_str()))
 }
 
 struct Definition {
@@ -315,7 +346,7 @@ impl<'a> Parser<'a> {
             "size_t" => Ok(Ty::builtin(BuiltinId::UIntPtr)),
             "ptrdiff_t" => Ok(Ty::builtin(BuiltinId::IntPtr)),
             _ => Err(self.at(token.site, &format!(
-                "Unknown type {name}. Supply the declaration before use. Includes and macros are not expanded."
+                "Unknown type {name}. Supply the declaration before use and check the preprocessing settings."
             ))),
         }
     }
@@ -417,7 +448,11 @@ impl<'a> Parser<'a> {
         required
     }
 
-    fn finish(mut self, standard: Option<(&str, &str)>) -> Result<Catalog, String> {
+    fn finish(
+        mut self,
+        standard: Option<(&str, &str)>,
+        preprocessed: Option<&str>,
+    ) -> Result<Catalog, String> {
         self.name_records()?;
         let project = self.project.store();
         let objects = self.required_objects();
@@ -477,12 +512,16 @@ impl<'a> Parser<'a> {
             .map(|h| Source {
                 kind: if standard.is_some() {
                     SourceKind::Standard
+                } else if preprocessed.is_some() {
+                    SourceKind::Preprocessed
                 } else {
                     SourceKind::Header
                 },
                 name: standard.map_or_else(|| h.name.clone(), |(name, _)| name.to_owned()),
                 version: standard.map(|(_, release)| release.to_owned()),
-                sha256: format!("{:x}", Sha256::digest(h.text.as_bytes())),
+                sha256: preprocessed
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{:x}", Sha256::digest(h.text.as_bytes()))),
                 line: None,
             })
             .collect();
@@ -530,6 +569,7 @@ impl<'a> Parser<'a> {
         })?;
         let label = match standard {
             Some((name, version)) => format!("{name} v{version}"),
+            None if preprocessed.is_some() => format!("Preprocessed · {}", self.headers[0].name),
             None if self.headers.len() == 1 => self.headers[0].name.clone(),
             None => format!("{} headers", self.headers.len()),
         };

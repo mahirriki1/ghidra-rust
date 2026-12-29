@@ -9,7 +9,7 @@ mod import;
 mod standard;
 
 pub use archive::{Export, export, load, read_header};
-pub use c::{Header, MAX_HEADER_BYTES, MAX_HEADERS, parse_headers};
+pub use c::{Header, MAX_HEADER_BYTES, MAX_HEADERS, parse_headers, parse_preprocessed_headers};
 pub use import::{Decision, ImportOptions, ImportPlan, ImportRow};
 pub use standard::Standard;
 

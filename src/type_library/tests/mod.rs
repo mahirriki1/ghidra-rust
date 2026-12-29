@@ -10,6 +10,7 @@ use std::{
 
 mod declarations;
 mod libraries;
+mod preprocessing;
 mod standard;
 
 const ROOT: CategoryId = CategoryId::ROOT;

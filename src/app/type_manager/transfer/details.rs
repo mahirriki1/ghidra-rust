@@ -73,6 +73,9 @@ pub(in crate::app::type_manager) fn provenance(ui: &mut Ui, entry: &Provenance, 
                     for source in &entry.sources {
                         ui.separator();
                         ui.label(format!("{:?}  ·  {}", source.kind, source.label()));
+                        if source.kind == crate::type_store::sources::SourceKind::Preprocessed {
+                            ui.weak("The line identifies the original declaration or macro invocation. The digest covers the target ABI and all selected inputs in order.");
+                        }
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&source.sha256).monospace().small(),

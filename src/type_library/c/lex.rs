@@ -162,6 +162,7 @@ pub(super) fn lex<'a>(
     file: usize,
     remaining: &mut usize,
     warnings: &mut Warnings,
+    map: Option<(&[Header], &[Site])>,
 ) -> Result<Vec<Token<'a>>, String> {
     let mut tokens = Vec::<Token<'a>>::new();
     let mut directives = Directives {
@@ -179,11 +180,19 @@ pub(super) fn lex<'a>(
     };
     let text = header.text.strip_prefix('\u{feff}').unwrap_or(&header.text);
     for (line_no, line) in text.lines().enumerate() {
-        site.line = line_no as u32 + 1;
+        let filename = if let Some((headers, lines)) = map {
+            site = *lines
+                .get(line_no)
+                .ok_or("Missing preprocessing source line")?;
+            &headers[site.file].name
+        } else {
+            site.line = line_no as u32 + 1;
+            &header.name
+        };
         site.column = 1;
         if line.as_bytes().contains(&0) || line.ends_with('\\') {
             return Err(site.error(
-                &header.name,
+                filename,
                 "Embedded NULs and line continuations are unsupported",
             ));
         }
@@ -192,7 +201,7 @@ pub(super) fn lex<'a>(
         while i < line.len() {
             site.column = i as u32 + 1;
             let rest = &line[i..];
-            let fail = |reason: &str| site.error(&header.name, reason);
+            let fail = |reason: &str| site.error(filename, reason);
             if block.is_some() {
                 let Some(end) = rest.find("*/") else { break };
                 block = None;
@@ -276,17 +285,15 @@ pub(super) fn lex<'a>(
         }
         site.column = line.len() as u32 + 1;
     }
+    let filename = map.map_or(&header.name, |(headers, _)| &headers[site.file].name);
     if let Some(start) = block {
         return Err(start.error(&header.name, "Unterminated comment"));
     }
     if !matches!(directives.guard, Guard::None | Guard::Closed) {
-        return Err(site.error(&header.name, "Unterminated include guard"));
+        return Err(site.error(filename, "Unterminated include guard"));
     }
     if !directives.stack.is_empty() {
-        return Err(site.error(
-            &header.name,
-            "Missing #pragma pack(pop) before end of header",
-        ));
+        return Err(site.error(filename, "Missing #pragma pack(pop) before end of header"));
     }
     tokens.push(Token {
         text: "",
