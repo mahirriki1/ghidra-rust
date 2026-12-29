@@ -335,8 +335,9 @@ impl Drop for LiveSession {
 }
 
 impl LiveSession {
-    // Called only when the desktop is exiting, never during frame rendering.
-    pub(crate) fn shutdown(&mut self) {
+    /// Stop the supervisor and wait for its cleanup. This blocks and must
+    /// never be called during frame rendering.
+    pub fn shutdown(&mut self) {
         self.shared.cancelled.store(true, Ordering::Release);
         if let Some(worker) = self.supervisor.take() {
             let _ = worker.join();
