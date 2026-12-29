@@ -1161,8 +1161,50 @@ pub struct DesktopApp {
 impl DesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let _startup = crate::performance::span("gui_state_creation");
+        let mut app = Self::empty(initial_path);
+        app.attach(cc);
+        app
+    }
+
+    fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         theme::install(&cc.egui_ctx);
-        Self::empty(initial_path)
+    }
+
+    /// Start a command-line binary's ordinary async Open while eframe creates
+    /// the window. Project prompts and empty launches still start in eframe.
+    pub fn prepare_launch(
+        initial_path: Option<PathBuf>,
+        restart: crate::updater::RestartSlot,
+    ) -> (Option<egui::Context>, eframe::AppCreator<'static>) {
+        if let Some(path) = initial_path.as_ref()
+            && !is_project_path(path)
+        {
+            let (ctx, mut app) = Self::preload_binary(path.clone());
+            app.restart = restart;
+            return (
+                Some(ctx),
+                Box::new(move |cc| {
+                    app.attach(cc);
+                    Ok(app)
+                }),
+            );
+        }
+        (
+            None,
+            Box::new(move |cc| Ok(Box::new(Self::new(cc, initial_path).with_restart(restart)))),
+        )
+    }
+
+    fn preload_binary(path: PathBuf) -> (egui::Context, Box<Self>) {
+        let _startup = crate::performance::span("gui_state_creation");
+        // Match eframe's desktop defaults. The same context must reach
+        // run_native_ext so every worker wakeup targets the live viewport.
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+        let mut app = Box::new(Self::empty(None));
+        app.request_intent(Intent::OpenPath(path), &ctx);
+        (ctx, app)
     }
 
     fn empty(initial_path: Option<PathBuf>) -> Self {
@@ -22722,11 +22764,20 @@ mod tests {
         assert!(app.debug_path.is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_and_project_launch_wait_for_the_native_ui() {
+        for path in [None, Some(PathBuf::from("example.GRPROJ"))] {
+            let (context, _) = DesktopApp::prepare_launch(path, Default::default());
+            assert!(context.is_none());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn opening_during_first_paint_preserves_dispatch_time_and_rejects_stale_workers() {
         let directory = tempfile::tempdir().unwrap();
         let binary = directory.path().join("sample");
+        #[cfg(target_os = "linux")]
         assert!(
             std::process::Command::new("gcc")
                 .args(["-O0", "-g", "tests/fixtures/sample.c", "-o"])
@@ -22735,14 +22786,20 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let context = egui::Context::default();
-        let mut app = DesktopApp::empty(None);
-        let start = |app: &mut DesktopApp| {
-            app.start_open(binary.clone(), false, None, &context);
-            app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap()
-        };
-        let stale = start(&mut app);
-        let mut current = start(&mut app);
+        #[cfg(windows)]
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
+        let (context, mut app) = DesktopApp::preload_binary(binary.clone());
+        assert!(
+            app.initial_path.is_none(),
+            "first paint must not open twice"
+        );
+        let stale = app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap();
+        assert!(matches!(
+            &stale,
+            FileEvent::WorkerStarted { result: Ok(_), .. }
+        ));
+        app.start_open(binary, false, None, &context);
+        let mut current = app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap();
         app.apply_file_event(stale, &context);
         assert!(app.client.is_none() && app.pending.is_none() && app.opening.is_some());
 

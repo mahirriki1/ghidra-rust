@@ -31,10 +31,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::function_presentation::{Listing, ListingIndex};
+use crate::function_presentation::{IndexedView, Listing, PreparedGraph};
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
 use crate::model::{FunctionInfo, FunctionView, MAX_BYTE_READ, SectionInfo, function_at};
-use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET};
+use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET, Retained};
 use crate::type_store::TypeStore;
 
 mod typed;
@@ -1042,8 +1042,7 @@ const RUN_INDEX_BYTES: usize = 64;
 /// A validated function view retained for the Program listing, with the
 /// program context it was computed under.
 pub struct CachedBody {
-    view: FunctionView,
-    index: ListingIndex,
+    rows: Arc<IndexedView>,
     context: Option<Arc<ProgramContext>>,
     bytes: usize,
 }
@@ -1052,29 +1051,39 @@ impl CachedBody {
     /// `view` must already have passed reply validation. A body without a
     /// context is shown but recomputed when next visible.
     pub fn new(view: FunctionView, context: Option<Arc<ProgramContext>>) -> Option<Self> {
-        let index = ListingIndex::new(&view);
+        Self::from_rows(Arc::new(IndexedView::new(view)), context)
+    }
+
+    pub(crate) fn from_graph(
+        graph: &PreparedGraph,
+        context: Option<Arc<ProgramContext>>,
+    ) -> Option<Self> {
+        Self::from_rows(graph.indexed_view(), context)
+    }
+
+    fn from_rows(rows: Arc<IndexedView>, context: Option<Arc<ProgramContext>>) -> Option<Self> {
+        // Charge the full rows in both stores. Either owner can outlive the
+        // other, and the listing cache must never keep graph geometry alive.
         // Each listed instruction may also hold one entry of the derived
         // `ProgramRows` run index; it is charged here, with its view.
         let bytes = Bytes::of::<Self>()
-            .add_total(crate::function_presentation::view_bytes(&view))
-            .slots::<(u32, u32)>(index.len())
-            .add_total(index.len().checked_mul(RUN_INDEX_BYTES))
+            .add_total(rows.retained_bytes())
+            .add_total(rows.listing().len().checked_mul(RUN_INDEX_BYTES))
             .plus(256)
             .total()?;
         Some(Self {
-            view,
-            index,
+            rows,
             context,
             bytes,
         })
     }
 
     pub fn view(&self) -> &FunctionView {
-        &self.view
+        self.rows.view()
     }
 
     pub fn listing(&self) -> Listing<'_> {
-        self.index.listing(&self.view)
+        self.rows.listing()
     }
 
     /// Whether this view was computed under exactly `context`.
@@ -1219,6 +1228,7 @@ impl ListingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function_presentation::ListingIndex;
     use crate::model::{BasicBlock, Instruction};
 
     static NONE: Expansions = Expansions {
@@ -1592,6 +1602,20 @@ mod tests {
         assert!(scale.fraction(0x9000) < 0.6);
         assert_eq!(scale.address(1.0), Some(0x100000 + (1 << 32) - 1));
         assert_eq!(scale.address(0.0), Some(0x1000));
+    }
+
+    #[test]
+    fn cached_listing_survives_graph_eviction_without_retaining_geometry() {
+        let graph = PreparedGraph::new(view(0x1000, &[(0x1008, 1), (0x1000, 2)]));
+        let geometry = Arc::downgrade(&graph.geometry());
+        let body = CachedBody::from_graph(&graph, None).unwrap();
+        assert!(std::ptr::eq(body.view(), graph.view()));
+        assert!(Arc::ptr_eq(&body.rows, &graph.indexed_view()));
+        assert!(body.bytes >= body.rows.retained_bytes().unwrap() + 2 * RUN_INDEX_BYTES);
+        drop(graph);
+        assert!(geometry.upgrade().is_none());
+        assert_eq!(body.listing().position(0x1008), Some(1));
+        assert_eq!(body.listing().position(0x1001), None);
     }
 
     #[test]
