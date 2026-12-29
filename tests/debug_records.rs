@@ -970,14 +970,18 @@ fn pdb_requires_explicit_selection_and_both_identity_fields() {
     // location cannot authorize an implicit PDB load.
     assert!(open(&binary, None).2.is_none());
     let rsds = bytes.windows(4).position(|s| s == b"RSDS").unwrap();
-    for offset in [4, 20] {
+    for (offset, reason) in [(4, "PE CodeView GUID"), (20, "PE CodeView age")] {
         bytes[rsds + offset] ^= 0x40;
         let altered = dir.path().join(format!("changed-{offset}.dll"));
         std::fs::write(&altered, &bytes).unwrap();
         bytes[rsds + offset] ^= 0x40;
         let (mut client, info, debug) = open(&altered, Some(&pdb));
         assert!(debug.is_none());
-        assert!(info.warnings.iter().any(|s| s.contains("CodeView")));
+        assert!(
+            info.warnings.iter().any(|s| s.contains(reason)),
+            "{:?}",
+            info.warnings
+        );
         let address = info.functions[0].address;
         assert!(matches!(
             request(&mut client, Request::Graph { address }),
@@ -987,7 +991,9 @@ fn pdb_requires_explicit_selection_and_both_identity_fields() {
     let short = dir.path().join("truncated.pdb");
     let bytes = std::fs::read(pdb).unwrap();
     std::fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
-    assert!(open(&binary, Some(&short)).2.is_none());
+    let (_, info, summary) = open(&binary, Some(&short));
+    assert!(summary.is_none());
+    assert!(info.warnings.iter().any(|s| s.contains("MSF 7")));
 }
 
 #[test]
@@ -1023,10 +1029,15 @@ fn real_pdb_stream_failures_preserve_only_verified_evidence() {
         std::fs::write(&damaged, data).unwrap();
         damaged
     };
-    for offset in [dbi + 8, dbi + 58] {
+    for (offset, reason) in [(dbi + 8, "debug stream age"), (dbi + 58, "machine type")] {
         let damaged = damaged(offset);
         let (client, info, summary) = open(&path, Some(&damaged));
         assert!(summary.is_none());
+        assert!(
+            info.warnings.iter().any(|s| s.contains(reason)),
+            "{:?}",
+            info.warnings
+        );
         let protection = client.protection().bind_snapshot(&info).unwrap();
         let alias = damaged.with_extension("json");
         std::fs::hard_link(&damaged, &alias).unwrap();

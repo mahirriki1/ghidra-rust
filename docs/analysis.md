@@ -432,7 +432,9 @@ Graphs, discovery, annotations and imported definitions stay available.
 
 The worker requires a single bounded RSDS CodeView record, a matching
 GUID and age in a PDB 7 (MSF 7) information stream, and matching age and
-machine in the debug information stream (DBI) when present. The desktop
+machine in the debug information stream (DBI) when present. A rejection
+reports the first failed check, such as a GUID or age mismatch, unsupported
+directory, or inconsistent DBI machine type. The desktop
 or headless controller independently verifies the selected file's digest.
 These checks establish correspondence. They cannot authenticate a publisher.
 

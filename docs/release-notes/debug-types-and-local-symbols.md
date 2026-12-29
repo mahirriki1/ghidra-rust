@@ -7,7 +7,9 @@
   opaque types. Imports preserve existing signatures and assignments.
 - Choose a local PDB for a PE image under Analysis. The worker checks the
   CodeView GUID and age before using names, eligible function prototypes
-  and type records. It never follows embedded filenames or downloads symbols.
+  and type records. Rejection messages distinguish identity mismatches,
+  incompatible architectures and invalid stream headers. The loader never
+  follows embedded filenames or downloads symbols.
 - Review partial PDB results when some streams are missing or damaged.
   Reselect the PDB after reopening a project. Copied definitions and source
   history remain available without it.
