@@ -766,6 +766,62 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
     write.ok(json!({"kind":"save_project"}));
     write.finish();
 
+    // A path is not an identity. An identical local copy may reuse the
+    // saved render. A different file with the same GUID and age may not.
+    let copy = dir.path().join("copy.pdb");
+    std::fs::copy(&pdb, &copy).unwrap();
+    let with_pdb = |path: &std::path::Path| {
+        Console::start(&[
+            OsStr::new("--project"),
+            output.as_os_str(),
+            OsStr::new("--debug-info"),
+            path.as_os_str(),
+        ])
+    };
+    let mut same = with_pdb(&copy);
+    assert_eq!(
+        same.ok(json!({"kind":"debug_info"}))["companion"],
+        info["companion"]
+    );
+    let saved = same.ok(function.clone());
+    assert_eq!(saved["analysis"]["cache_hit"], true);
+    assert!(
+        saved["analysis"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("quantity")
+    );
+    same.finish();
+
+    // Change only a local symbol in an independent copy of the original
+    // tiny MSVC fixture. No change to the PE or the PDB identity stream.
+    let mut bytes = std::fs::read(&pdb).unwrap();
+    let names: Vec<_> = bytes
+        .windows(9)
+        .enumerate()
+        .filter_map(|(i, word)| (word == b"quantity\0").then_some(i))
+        .collect();
+    assert!(!names.is_empty());
+    for offset in names {
+        bytes[offset..offset + 8].copy_from_slice(b"duration");
+    }
+    let changed = dir.path().join("changed.pdb");
+    std::fs::write(&changed, bytes).unwrap();
+    let mut replaced = with_pdb(&changed);
+    let fresh = replaced.ok(json!({"kind":"debug_info"}));
+    for key in ["uuid", "pdb_age"] {
+        assert_eq!(fresh["companion"][key], info["companion"][key]);
+    }
+    assert_ne!(fresh["companion"]["sha256"], info["companion"]["sha256"]);
+    let replacement = replaced.ok(function.clone());
+    let text = replacement["analysis"]["text"].as_str().unwrap();
+    assert_eq!(replacement["analysis"]["cache_hit"], false);
+    assert!(
+        text.contains("duration") && !text.contains("quantity"),
+        "{text}"
+    );
+    replaced.finish();
+
     // Reopening an embedded project never authorizes its saved PDB path.
     let mut reopened = Console::start(&[OsStr::new("--project"), output.as_os_str()]);
     let info = reopened.ok(json!({"kind":"debug_info"}));
