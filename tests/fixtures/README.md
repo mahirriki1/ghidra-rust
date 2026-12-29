@@ -53,6 +53,16 @@ that order. Leave the paste box empty. Compare the field offsets to the
 [target-specific example](../../docs/type-imports.md#preprocess-selected-headers).
 Removing the second file should produce a missing include diagnostic.
 
+The `headless` integration suite checks that a local variable assigned the
+imported `Ticket` alias uses that name in fresh worker pseudocode. With an
+OpenGL desktop available, run the same project through the native navigation,
+selection, refresh, save/reopen and worker restart scenario. On Windows set
+`GHIDRA_RUST_TEST_PE` to the compiled `sample.exe` above.
+
+```sh
+cargo test --locked --features capture --test headless type_import::desktop_reopens -- --ignored --nocapture
+```
+
 ## Debug records
 
 [debug_records.cpp](debug_records.cpp) is an original freestanding
