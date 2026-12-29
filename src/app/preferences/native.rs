@@ -29,6 +29,8 @@ enum Step {
     EditRight,
     ConfirmClose,
     CancelClose,
+    SubmitAlias,
+    CheckAlias,
     SaveRight,
     Compare,
     SwitchLeft,
@@ -99,6 +101,10 @@ impl Run {
         let (kind, name) = match self.step {
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
+            Step::SubmitAlias => {
+                self.step = Step::CheckAlias;
+                (SaveProject, "left-alias.grproj")
+            }
             Step::SaveRight => (SaveProject, "external.grproj"),
             Step::OpenRight => (OpenBinary, "right.exe"),
             Step::ReopenLeft => (OpenProject, "embedded.grproj"),
@@ -343,6 +349,18 @@ impl Run {
                 }
                 self.app.embed_binary = false;
                 self.tap(Key::S, Modifiers::CTRL);
+                SubmitAlias
+            }
+            SubmitAlias => return Err("Expected a save chooser for the alias test".into()),
+            CheckAlias => {
+                if !self.app.dirty()
+                    || self.comment() != Some("right comment")
+                    || self.app.project_path.is_some()
+                    || !self.app.status.contains("input binary")
+                {
+                    return Err("A save over the other tab's input alias was not rejected".into());
+                }
+                self.tap(Key::S, Modifiers::CTRL);
                 SaveRight
             }
             SaveRight => {
@@ -480,6 +498,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
     let root = directory.path().to_path_buf();
     let raw = fs::read(fixture).unwrap();
     fs::write(root.join("left.exe"), &raw).unwrap();
+    fs::hard_link(root.join("left.exe"), root.join("left-alias.grproj")).unwrap();
     let mut second = raw.clone();
     second.extend_from_slice(TAIL);
     fs::write(root.join("right.exe"), &second).unwrap();
@@ -533,6 +552,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
     assert_eq!(restored.layouts, layouts());
     assert_eq!(restored.extensions.actions().count(), 3);
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
+    assert_eq!(fs::read(root.join("left-alias.grproj")).unwrap(), raw);
     assert_eq!(fs::read(root.join("right.exe")).unwrap(), second);
     for (name, embedded, expected) in [
         ("embedded.grproj", true, "left comment"),
