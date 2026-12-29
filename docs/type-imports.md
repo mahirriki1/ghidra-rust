@@ -50,13 +50,14 @@ example, add [shared.h](../tests/fixtures/type_import/shared.h) and then
 callback table. [unsupported.h](../tests/fixtures/type_import/unsupported.h)
 demonstrates a diagnostic that blocks the whole batch.
 
-Only the text supplied here is parsed. The importer never searches for,
-opens or downloads an include, runs a compiler, or executes commands from
-a header. Each file starts with natural packing. `#include` produces a
+Only the text supplied here is parsed. The importer never searches for
+additional files, downloads an include, runs a compiler or executes commands
+from a header. With preprocessing off, each file starts with natural packing.
+`#include` produces a
 notice, even if the file was added explicitly. The reader recognizes
 `#pragma once`, an outer `#ifndef` guard with a matching `#define` and
-`#endif`, and the packing syntax below. It does no macro expansion or
-conditional evaluation. Supply the declarations for the intended target,
+`#endif`, and the packing syntax below. This default mode skips macro
+expansion and conditional evaluation. Supply declarations for the intended target,
 replace constants with integers or enumerators, and omit unrelated code.
 Raw SDK header trees often depend on preprocessing and will need excerpts.
 Use only headers and definitions you have permission to use and share.
@@ -68,6 +69,71 @@ be unambiguous. Referenced local types are pinned to the reviewed project
 snapshot. A forward used by value needs a complete definition. For example,
 import **Windows SDK subset** first to use `OVERLAPPED` and `DWORD` in
 `struct Request { OVERLAPPED io; DWORD flags; };`.
+
+## Preprocess selected headers
+
+Enable **Preprocess selected headers** under **C headers**. Pasted text
+becomes the root when present. Otherwise the first selected file is the
+root. The remaining files are available to literal `#include "name.h"` and
+`#include <name.h>` directives by exact, unique basename. An active include
+of a missing file blocks the batch. Unused selections produce a notice.
+
+Try [selected.h](../tests/fixtures/type_import/selected.h) first and
+[slot.h](../tests/fixtures/type_import/slot.h) second with the paste box
+empty. **Parse and preview** should show a five-byte packed `Slot` and a
+`RegisterBank` of 40 bytes on Windows x64, 64 on x86-64 Darwin or Linux,
+and 24 on Windows x86. Repeated inclusion respects `#pragma once`.
+
+The preprocessor supports comments, backslash line splices, include guards,
+object macros, simple nonvariadic function macros on one logical line,
+`#undef`, `#pragma pack` and integer `#if` expressions with `defined`,
+`#ifdef`, `#ifndef`, `#elif`, `#else` and `#endif`. The ABI supplies
+pointer, `long` and `long double` sizes, architecture and platform macros.
+Examples include `_WIN32`, `_WIN64`, `_M_X64`, `__APPLE__`, `__LP64__`
+and `__SIZEOF_POINTER__`. ELF uses Linux target definitions. No host
+environment or compiler version is assumed.
+
+Stringification, token pasting, computed includes, include probes and
+compiler pragmas that could trigger other processing are unsupported.
+Macros cannot introduce new directives. A failing active `#error`,
+unsupported active directive, invalid expansion or exhausted budget blocks
+the batch. Simplify headers that rely on full compiler preprocessing.
+The source history records the original declaration or invocation line
+and a batch digest covering the ABI and every ordered input name and text.
+
+## Recover debug types
+
+1. Enable **Analysis → Use debug info**. For a PE companion choose
+   [Load PDB…](analysis.md#local-pdb-files). For Mach-O, check the
+   [matching dSYM](analysis.md#mach-o-companions).
+2. Choose **Import… → Debug info** and **Review embedded DWARF** or
+   **Review loaded companion**. Check source details, notices, the
+   destination and the proposed names. The worker reads the active
+   immutable snapshot. The review has no symbol search path.
+3. Review the selection and dependencies. Debug imports default to
+   **Rename incoming** on a conflict. Existing labels, assignments and
+   function signatures stay in place. Apply the batch as a single type
+   edit. Undo and redo include its source history and respect dependencies
+   such as a prototype that still uses the type.
+
+Reviewable records include structures, classes represented as structures,
+unions and enums. Supported fields include scalars, pointers, arrays with
+constant bounds, nested records, bitfields with known storage and
+nonvirtual base subobjects with fixed offsets. Recursive pointers use
+local type IDs. A forward declaration resolves only to an unambiguous
+definition in the same scope. Inspect the comments for original names,
+generated names and inferred alignments before embedding a recovered
+layout in another record.
+
+Incomplete or unrepresentable layouts may remain opaque declarations.
+Examples include dynamic member locations, virtual bases, unsupported
+encodings and invalid overlaps. Methods and static members add no data
+fields. Recovery does not reconstruct source-level C++ behavior.
+The worker bounds a review to 65,536 type nodes, 12,288 member entries,
+2,048 named or generated records, 64 notices and the 8 MiB store limit.
+Inspect partial results before applying. DWARF DIE offsets and PDB TPI
+indices are recorded with the source SHA-256. These describe the source
+of a copy and never authorize reopening a file.
 
 ## Review and conflicts
 
@@ -122,7 +188,7 @@ The native format is independent of Ghidra's `.gdt` archives.
 
 **Standard types** offers the following original Apache-2.0 models from
 [data/types](../data/types/). An unavailable set shows the ABI mismatch on
-hover. All sets start at version `1.0.0`.
+hover. The Windows collection is version `1.1.0`. The others are `1.0.0`.
 
 | Collection | Where it applies | Examples |
 | --- | --- | --- |
@@ -130,7 +196,7 @@ hover. All sets start at version `1.0.0`.
 | Linux (glibc) | Linux ELF | Buffers, time and sockets. i386 uses default 32-bit time and file offsets. |
 | ELF | Linux ELF | 32- and 64-bit file, program and section headers, symbols and relocations |
 | Mach-O | Supported Darwin layouts | Mach headers, segments, sections and symbols |
-| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, GUIDs, `OVERLAPPED`, process records, messages and callbacks |
+| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers and callbacks |
 
 These are selected analysis models. Opaque handles share pointer storage.
 They omit SDK macros, implementations and proprietary headers. Verify any
@@ -159,18 +225,25 @@ original build settings cannot be inferred from text alone.
   to program functions. Function pointers and supported calling conventions
   are checked against the ABI. Empty parameter lists mean `(void)`. The
   review reports omitted qualifiers such as `const` and `volatile`.
-- Macros, conditionals beyond an outer guard, line continuations, C++
-  constructs, initializers, function bodies, variable-length arrays, casts
+- In default mode, macros, conditionals beyond an outer guard and line
+  continuations require simplification. In both modes C++ constructs,
+  initializers, function bodies, variable-length arrays, casts
   and `sizeof` expressions require simplified declarations. Parser errors
   identify the file and position where possible. Fatal errors discard the
   batch. Repeated notices are grouped per input and capped at 64.
 
-Processing runs on a background desktop thread, within the desktop process.
+Header processing runs on a background thread within the desktop process.
 The parser accepts up to 32 inputs totaling 2 MiB and 200,000 tokens,
 including at most 32 KiB of pasted text. Declaration nesting is limited to
 16 levels, constant expressions to 24 and packing pushes to 32. The project
 store limits also apply, including 16,384 named records, 4,096 fields or
 enumerators per definition, and an 8 MiB encoded type document.
+
+Preprocessing allows 128 file visits at depth 16, 8,192 directives,
+32 nested conditional levels, 16 KiB per logical line, 2,048 macros,
+256 replacement tokens per macro, 32 parameters and 24 expansion passes.
+Intermediate work is limited to 800,000 copied tokens and 8 MiB of token
+text. Expanded input still has to fit the ordinary parser limits.
 
 ## Persistence and integrity
 

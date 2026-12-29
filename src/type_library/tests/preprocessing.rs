@@ -5,6 +5,35 @@ fn preprocessed(files: &[Header], abi: Abi) -> Result<Catalog, String> {
 }
 
 #[test]
+fn selected_root_expands_only_supplied_files_and_preserves_batch_history() {
+    let files = ["selected.h", "slot.h"].map(|name| read_header(&fixtures().join(name)).unwrap());
+    let error = preprocessed(&files[..1], ABI).expect_err("missing include");
+    assert!(error.contains("Missing selected header slot.h"), "{error}");
+    for (abi, size) in [
+        (Abi::X86Windows, 24),
+        (Abi::X64Windows, 40),
+        (Abi::X64Darwin, 64),
+        (Abi::X64Gcc, 64),
+    ] {
+        let catalog = preprocessed(&files, abi).unwrap();
+        let mut choices = catalog.all(ROOT);
+        choices.selected = [id(catalog.store(), "RegisterBank")].into();
+        let copied = catalog
+            .preview(&ProjectTypes::default(), abi, &choices)
+            .unwrap()
+            .after;
+        let store = copied.store();
+        assert_eq!(layout(store, "Slot", abi), Layout { size: 5, align: 1 });
+        assert_eq!(layout(store, "RegisterBank", abi).size, size);
+        let source = |name| &copied.provenance(id(store, name)).unwrap().sources[0];
+        assert_eq!(source("Slot").name, "slot.h");
+        assert_eq!(source("RegisterBank").line, Some(12));
+        assert_eq!(source("Slot").sha256, source("RegisterBank").sha256);
+        assert_eq!(source("Slot").kind, SourceKind::Preprocessed);
+    }
+}
+
+#[test]
 fn selected_headers_use_target_branches_macros_and_original_source_lines() {
     let root = header(
         r#"#define LENGTH(n) ((n) * 2)
