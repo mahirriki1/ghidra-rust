@@ -20,6 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("sample", "expanded")
 FRAMES = 60
+FRAME_BUDGET_MS = 1000 / 60
 TIMEOUT = 90
 # Relative allowance and minimum increase in milliseconds (or bytes).
 LIMITS = {
@@ -35,12 +36,18 @@ LIMITS = {
     "reopen_ms": (0.15, 20),
     "reopen_open_ms": (0.20, 15),
     "project_bytes": (0.10, 16384),
+}
+# Recompute from raw measurements on every comparison, including old reports.
+DERIVED_LIMITS = {
+    "listing_to_code_ms": (0.25, FRAME_BUDGET_MS),
     "frame_ui_p95_ms": (0.25, 1),
     "frame_interval_p95_ms": (0.20, 3),
+    "frame_ui_max_ms": (0.25, 5),
+    "frame_interval_max_ms": (0.25, FRAME_BUDGET_MS),
 }
 # Aspirational budgets are independent of the same-machine regression check.
 TARGETS = {"startup_ms": 500, "listing_ms": 250, "cached_ms": 16, "text_ms": 100, "idle_cpu_percent": 1,
-           "memory_ms": 100, "reopen_ms": 1000, "frame_interval_p95_ms": 1000 / 60}
+           "memory_ms": 100, "reopen_ms": 1000, "frame_interval_p95_ms": FRAME_BUDGET_MS}
 
 
 def sibling(name):
@@ -247,7 +254,18 @@ def frame_metrics(samples):
                 and all(type(v) is int and 0 < v < TIMEOUT * 1_000_000 for v in pair)
                 and pair[1] <= pair[0], "invalid frame interval or UI duration")
     intervals, ui = zip(*samples)
-    return {"frame_interval_p95_ms": p95_ms(intervals), "frame_ui_p95_ms": p95_ms(ui)}
+    return {"frame_interval_p95_ms": p95_ms(intervals), "frame_ui_p95_ms": p95_ms(ui),
+            "frame_interval_max_ms": max(intervals) / 1000, "frame_ui_max_ms": max(ui) / 1000}
+
+
+def slowest_interval(rows):
+    # Keep the corresponding UI duration. The longest UI callback can be
+    # in a different interval from the longest wait between UI passes.
+    frames = ((pair, row, i) for row in rows for i, pair in enumerate(row["frames_us"]))
+    (interval, ui), row, index = max(frames, key=lambda frame: frame[0][0])
+    return {"repeat": row["repeat"], "interval": index + 1,
+            "during_analysis": index < row["analysis_frames"],
+            "interval_ms": interval / 1000, "ui_ms": ui / 1000}
 
 
 def resource_metrics(data, sampler):
@@ -310,10 +328,9 @@ def validate(doc, *, comparison):
             if "resources" in row:
                 resource_metrics(row["resources"], sampler)
             for k in LIMITS:
-                if not k.startswith("frame_"):
-                    value = field(row, k)
-                    require(value > 0 and (not k.endswith("_ms") or value < TIMEOUT * 1000),
-                            f"invalid measurement for {k}")
+                value = field(row, k)
+                require(value > 0 and (not k.endswith("_ms") or value < TIMEOUT * 1000),
+                        f"invalid measurement for {k}")
             require(row["startup_ms"] <= row["listing_ms"] <= row["first_code_ms"] < TIMEOUT * 1000,
                     "invalid startup sequence")
             require(field(row, "cached_adoption_ms") <= row["cached_ms"], "inconsistent cache timing")
@@ -431,7 +448,9 @@ def summary(doc, baseline=None):
             if "sampler" in source:
                 return [dict(r, **resource_metrics(r["resources"], source["sampler"]))
                         for r in source["runs"] if r["fixture"] == name]
-            return [dict(r, **frame_metrics(r["frames_us"])) for r in source["runs"] if r["fixture"] == name]
+            # Both timestamps share a launch anchor and differ by whole microseconds.
+            return [dict(r, listing_to_code_ms=round(r["first_code_ms"] - r["listing_ms"], 3),
+                         **frame_metrics(r["frames_us"])) for r in source["runs"] if r["fixture"] == name]
 
         current = rows(doc)
         reference = rows(baseline) if baseline is not None else current
@@ -439,15 +458,28 @@ def summary(doc, baseline=None):
         require(all(row["evidence"] == evidence for row in reference), f"{name}: unstable reference evidence")
         changed = [r["repeat"] for r in current if r["evidence"] != evidence]
         metrics = {}
-        for key, limits in (resources.LIMITS if "sampler" in doc else LIMITS).items():
+        checks = resources.LIMITS if "sampler" in doc else {**LIMITS, **DERIVED_LIMITS}
+        for key, limits in checks.items():
             values = [r[key] for r in current]
             if baseline is None:
                 metric = {"candidate": statistics.median(values)}
             else:
                 metric = gate.compare_metric([r[key] for r in reference], values, *limits)
             if key in TARGETS:
-                metric.update(target=TARGETS[key], meets_target=metric["candidate"] < TARGETS[key])
+                target = TARGETS[key]
+                metric.update(target=target, meets_target=metric["candidate"] < target,
+                              target_hits=sum(value < target for value in values))
+                if baseline is not None:
+                    metric["baseline_target_hits"] = sum(r[key] < target for r in reference)
             metrics[key] = metric
+        if baseline is not None and "sampler" not in doc:
+            # Showing the listing earlier can lengthen this gap even when
+            # pseudocode arrives sooner. Also require a consistent delay
+            # from launch, without applying the full startup allowance twice.
+            gap = metrics["listing_to_code_ms"]
+            code = metrics["first_code_ms"]
+            if gap["regression"] and code["higher_pair_fraction"] < 0.9:
+                gap.update(regression=False, gap_only=True)
         if changed or any(m.get("regression") for m in metrics.values()):
             result["status"] = "failed"
         case = result["fixtures"][name] = {
@@ -466,6 +498,8 @@ def summary(doc, baseline=None):
         # its pooled p95 separately, without using it as a fixed-work gate.
         overlap = [pair[0] for r in current for pair in r["frames_us"][:r["analysis_frames"]]]
         case.update(cached_adoption_ms=statistics.median(r["cached_adoption_ms"] for r in current),
+                    slowest_interval=slowest_interval(current),
+                    analysis_over_budget=sum(interval * 60 > 1_000_000 for interval in overlap),
                     analysis_frames=len(overlap), analysis_interval_p95_ms=p95_ms(overlap),
                     frames=len(current) * FRAMES,
                     over_budget=sum(pair[0] * 60 > 1_000_000 for r in current for pair in r["frames_us"]))
@@ -488,8 +522,13 @@ def table(result):
                           f"  |  median RSS / PSS at that snapshot"
                           f"  {group['rss_kib'] / 1024:.2f} / {group['pss_kib'] / 1024:.2f} MiB")
         else:
-            print(f"{name}  |  {case['analysis_frames']}/{case['frames']} frames started during analysis"
-                  f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  {case['over_budget']} over 16.67 ms overall")
+            print(f"{name}  |  {case['analysis_over_budget']}/{case['analysis_frames']} over budget during analysis"
+                  f" (p95 {case['analysis_interval_p95_ms']:.2f} ms)  |  "
+                  f"{case['over_budget']}/{case['frames']} over 16.67 ms overall")
+            slow = case["slowest_interval"]
+            phase = "during" if slow["during_analysis"] else "after"
+            print(f"  Longest interval {slow['interval_ms']:.2f} ms including {slow['ui_ms']:.2f} ms UI"
+                  f" (round {slow['repeat']}, interval {slow['interval']}, started {phase} analysis)")
             print(f"  Cached lookup and adoption took {1000 * case['cached_adoption_ms']:.1f} µs")
         if case["analysis_partial"]:
             print("  Partial discovery in reference")
@@ -498,7 +537,15 @@ def table(result):
         for key, metric in case["metrics"].items():
             before = f"{metric['baseline']:10.2f} -> " if "baseline" in metric else ""
             warning = "FAIL" if metric.get("regression") else "noise" if metric.get("noisy_increase") else ""
-            target = "above target" if metric.get("meets_target") is False else ""
+            if metric.get("gap_only"):
+                warning = "longer gap only"
+            target = ""
+            if "target_hits" in metric:
+                count = result["repeats"]
+                hits = f"{metric['baseline_target_hits']}/{count} -> " if "baseline_target_hits" in metric else ""
+                target = f"under target {hits}{metric['target_hits']}/{count}"
+                if not metric["meets_target"]:
+                    target += " (median at or above target)"
             print(f"  {key:<24} {before}{metric['candidate']:10.2f}  {warning} {target}".rstrip())
     print(result["status"].upper())
 

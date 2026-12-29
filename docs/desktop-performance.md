@@ -60,6 +60,11 @@ The default is three rounds. Use one for a smoke test and at least nine for
 decisions. Comparisons require 3–20 rounds. A comparison failure leaves
 the candidate report available. No report is promoted automatically.
 
+The offline comparison computes frame maxima and listing-to-code delays
+from the original version 1 samples. You can replay two compatible older
+reports together. Record a new reference when the runner changes because
+its source is part of the measurement fingerprint.
+
 ## Workload
 
 One uncounted launch warms a private graphics cache. Each round launches a
@@ -101,6 +106,7 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 | --- | --- |
 | `startup_ms` | Launch to first UI pass, including native initialization and initial open scheduling |
 | `listing_ms`, `first_code_ms` | Launch to the first usable listing and the first pass with both listing and pseudocode |
+| `listing_to_code_ms` | Additional wait for pseudocode from the listing marker, including scheduling and UI work. This can be zero if both arrive in one pass. |
 | `initial_open_ms` | Initial worker Open dispatch through desktop reply adoption |
 | `cached_ms` | Cached navigation request to the pass showing the selected instruction and pseudocode |
 | `cached_adoption_ms` | Lookup and adoption within that navigation, reported separately for diagnosis |
@@ -113,12 +119,23 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 | `reopen_after_open_ms` | Remaining time through the restored UI pass |
 | `frame_ui_p95_ms` | Per-run nearest-rank p95 wall time inside the app UI callback, summing extra layout passes |
 | `frame_interval_p95_ms` | Per-run p95 gap between consecutive completed active UI passes, including rendering and scheduling between them |
+| `frame_ui_max_ms`, `frame_interval_max_ms` | Longest callback time and longest interval within each 60-interval run. They can occur in different frames. |
 
 Open times overlap other metrics. The three reopen components sum to
 `reopen_ms`. Search timings exclude typing and opening the dialog.
 `frames_us` stores 60 pairs of interval and UI duration in microseconds.
-The comparison uses the median of each run's p95. It also reports the
-pooled p95 for intervals that started with analysis active. Their number
+The comparison uses the median of per-run p95s and the median of per-run
+maxima. The nearest-rank p95 selects interval 57 of 60 in sorted order.
+One long pause in every run can leave that statistic unchanged. Checking
+the maxima catches recurring pauses while a single outlier in the suite
+cannot by itself fail a comparison.
+
+For diagnosis, `slowest_interval` locates the longest interval in the
+candidate suite for each fixture. Round and interval numbers start at one.
+Ties use the first occurrence. `ui_ms` covers the callbacks in that specific
+interval. The remaining time can include rendering, scheduling and framework
+work. The runner also reports the pooled p95 and count over budget
+(`analysis_over_budget`) for intervals that started with analysis active. Their number
 varies by machine and load. This subset is diagnostic only. Idle time and
 delayed repaints outside the active sequence do not count.
 
@@ -186,6 +203,7 @@ reference median absolute deviations, the relative allowance and the floor.
 | --- | ---: | ---: |
 | Startup | 15% | 15 ms |
 | Listing and first code | 15% | 25 ms |
+| Listing to first code | 25% | 1/60 s |
 | Initial and reopened worker Open | 20% | 15 ms |
 | Cached navigation to visible result | 20% | 3 ms |
 | Automatic analysis | 20% | 25 ms |
@@ -194,8 +212,18 @@ reference median absolute deviations, the relative allowance and the floor.
 | Project size | 10% | 16 KiB |
 | UI callback p95 | 25% | 1 ms |
 | Active frame interval p95 | 20% | 3 ms |
+| Longest UI callback time per run | 25% | 5 ms |
+| Longest active frame interval per run | 25% | 1/60 s |
 | Each desktop memory measurement | 10% | 4 MiB |
 | Idle CPU | 25% | 0.5 percentage points |
+
+The wait for pseudocode is calculated within each launch before taking
+the median. A faster listing can widen this gap even when pseudocode is
+ready at the same time. A gap regression also requires a later
+`first_code_ms` in at least 90% of all candidate/reference pairs. Otherwise
+the runner labels the sustained gap increase `gap_only` and leaves the
+exit status unchanged for this check. The first-code check still applies
+independently. The gap includes time outside the decompiler.
 
 A changed evidence hash, selection, search coverage or discovery status
 fails even one round. Matching partial discovery can pass. Check accuracy
@@ -207,7 +235,22 @@ detect every host difference. Repeat a flagged pair in reverse order.
 The table separately flags the proposed targets of 500 ms startup, 250 ms
 to listing, 16 ms cached navigation, 100 ms per search, 1 s project reopen,
 1/60 s active frame interval p95 and 1% idle CPU. These targets are advisory.
-A stable workload can miss them.
+A stable workload can miss them. `target_hits` and `baseline_target_hits`
+count rounds strictly below each target alongside the median result.
+For frame pacing, a hit means the run's interval p95 met the budget.
+
+### Replaying the archived Linux runs
+
+The updated comparator replayed five latency comparisons (340 measured
+launches across both fixtures) and three resource comparisons (160 launches).
+These include the repeatability runs below and the
+[scheduling comparisons](desktop-profiling.md#matched-launches). All eight
+retained their passing status. The additional checks raised three noise
+warnings in the serial scheduling comparison. The sample's median longest
+interval rose from 20.35 to 62.86 ms, but only 77.8% of all pairs were
+slower. The longest UI callback times also triggered warnings on both
+fixtures. Neither paired scheduling comparison reproduced these warnings.
+These are reanalyses of saved measurements on a shared host.
 
 ## Linux repeatability check on 2026-12-27
 

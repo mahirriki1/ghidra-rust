@@ -202,6 +202,10 @@ def summarize(rows):
             "swap_return_ms": statistics.median(r[metric] + r["to_swap_return_us"][marker] / 1000 for r in rows),
         }
     samples = [s for r in rows for s in r["frame_parts_us"]]
+    slow = desktop.slowest_interval(rows)
+    run = next(r for r in rows if r["repeat"] == slow["repeat"])
+    breakdown = run["frame_parts_us"][slow["interval"] - 1]
+    slow["parts_ms"] = {name: us / 1000 for name, us in zip(FRAME_PARTS, breakdown)}
     over = [s for s in samples if 60 * sum(s) > 1_000_000]
     totals = [sum(s) for s in samples]
     components = {}
@@ -213,6 +217,7 @@ def summarize(rows):
             "over_budget_share_percent": 100 * sum(s[i] for s in over) / sum(map(sum, over)) if over else None,
         }
     return {"listing_parts_ms": parts, "milestones": milestones, "frames": len(samples),
+            "slowest_interval": slow,
             "open_during_first_render_ms": median_ms(r["open_during_first_render_us"] for r in rows),
             "over_budget": len(over), "interval_p95_ms": desktop.p95_ms(totals), "frame_parts": components}
 
@@ -287,9 +292,14 @@ def table(report):
         print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
         print(f'  {case["frames"]} intervals  |  p95 {case["interval_p95_ms"]:.3f} ms'
               f'  |  {case["over_budget"]} over 16.67 ms')
-        print("  Frame part                    median ms     p95 ms    time share")
+        slow = case["slowest_interval"]
+        phase = "during" if slow["during_analysis"] else "after"
+        print(f"  Longest interval {slow['interval_ms']:.3f} ms"
+              f" (round {slow['repeat']}, interval {slow['interval']}, started {phase} analysis)")
+        print("  Frame part                    median ms     p95 ms    time share    longest interval ms")
         for key, m in case["frame_parts"].items():
-            print(f'  {key:28} {m["median_ms"]:10.3f} {m["p95_ms"]:10.3f} {m["share_percent"]:11.1f}%')
+            print(f'  {key:28} {m["median_ms"]:10.3f} {m["p95_ms"]:10.3f} {m["share_percent"]:11.1f}%'
+                  f' {slow["parts_ms"][key]:22.3f}')
 
 
 def main():
