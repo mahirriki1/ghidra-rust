@@ -474,13 +474,15 @@ fn inspect_disagreeing_names(bytes: &[u8]) {
         .unwrap();
     let name = (section.file_range().unwrap().0 + (entry.address() - section.address())) as usize;
     let directory = tempfile::tempdir().unwrap();
-    for (label, at) in [
-        ("declaration", symbol + b"_ZTVN6sample5".len()),
-        ("type_info", name + b"N6sample5".len()),
+    let declared_name = symbol + b"_ZTVN6sample5".len();
+    for (label, at, replacement) in [
+        ("declaration", declared_name, b"Other"),
+        ("invalid_utf8", declared_name, b"M\xffter"),
+        ("type_info", name + b"N6sample5".len(), b"Other"),
     ] {
         let mut copy = bytes.to_vec();
         assert_eq!(&copy[at..at + 5], b"Meter");
-        copy[at..at + 5].copy_from_slice(b"Other");
+        copy[at..at + 5].copy_from_slice(replacement);
         let path = directory.path().join(format!("{label}.so"));
         std::fs::write(&path, &copy).unwrap();
         let mut sample = Sample::open(&path);
