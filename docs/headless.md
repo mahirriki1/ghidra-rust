@@ -218,6 +218,22 @@ type-editing command. Use the desktop to edit assignments and reopen the
 saved project in a new session. The `annotations` command returns the
 session annotations only. Applying types leaves the input bytes unchanged.
 
+Saved function overrides replay before analysis of any direct caller.
+`annotations` includes formal types, non-default conventions and project
+type bindings. Check `info.unapplied_signatures` for per-entry failures.
+The function result's `semantics.prototype` reports an applied override's
+formal parameter order and return type even when the ABI uses hidden storage.
+Refreshing callers reuses the same verified prototype set.
+
+Rust hosts editing a project offline can create a `FunctionSignature` from
+a project definition with `FunctionSignature::from_definition` or call
+`bind_types(&data.types)` after an explicit draft edit. Inspect
+`StoragePlan::for_signature`, then call
+`data.set_signature(entry, Some(signature))` or pass `None` to remove it.
+The project drops affected analysis before saving. A worker independently
+checks the actual engine storage on reopen. Use `check_types` to verify a
+sidecar against a project without retargeting it.
+
 ### Looking up a memory object
 
 Each `definition` describes the whole object. Its `base` is the first

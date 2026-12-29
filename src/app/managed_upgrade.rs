@@ -413,9 +413,13 @@ impl DesktopApp {
             functions_truncated: info.functions_truncated,
             warnings: Vec::new(),
         };
+        let signatures = self
+            .session
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.signatures.clone());
         Some(Arc::new(managed::PeerContext {
             launch: client.peer_launch(),
-            types: crate::type_replay::Replay::new(&self.types, &info.sha256),
+            types: crate::type_replay::Replay::new(&self.types, &info.sha256, &signatures),
             enabled: self.use_debug_info,
             skip: self.debug_skip.clone(),
             info: Arc::new(image),
@@ -430,11 +434,7 @@ impl DesktopApp {
                     name: name.clone(),
                 })
                 .collect(),
-            signatures: Arc::new(
-                self.session
-                    .as_ref()
-                    .map_or_else(Vec::new, |session| session.signatures.clone()),
-            ),
+            signatures: Arc::new(signatures),
             unapplied: self.signature_unapplied.clone(),
             signature_context: self.committed_signature_context(),
         }))
@@ -933,6 +933,7 @@ mod tests {
     fn prototype(name: &str) -> SemanticInfo {
         SemanticInfo {
             prototype: Some(signatures::InferredSignature {
+                convention: Default::default(),
                 return_type: None,
                 abi: "x86:LE:64:default:gcc".into(),
                 parameters: vec![signatures::InferredParameter {

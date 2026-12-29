@@ -2,7 +2,8 @@
 //! ordinary worker and an optional debug peer replay the same bytes before
 //! the first analysis. Chunking keeps the existing 60 KiB request budget.
 use crate::model::{BinaryInfo, Request, Response};
-use crate::type_store::{MAX_STORE_BYTES, TypeStore, history::ProjectTypes};
+use crate::signatures::FunctionSignature;
+use crate::type_store::{MAX_STORE_BYTES, history::ProjectTypes};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -19,10 +20,16 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
-    pub(crate) fn new(types: &ProjectTypes, image: &str) -> Option<Self> {
+    pub(crate) fn new(
+        types: &ProjectTypes,
+        image: &str,
+        signatures: &[FunctionSignature],
+    ) -> Option<Self> {
+        let (bytes, digest) =
+            types.replay(signatures.iter().any(FunctionSignature::uses_project_types))?;
         Some(Self {
-            bytes: types.assignment_bytes()?,
-            digest: types.assignment_digest().to_owned(),
+            bytes,
+            digest,
             image: image.to_owned(),
             offset: 0,
         })
@@ -76,6 +83,9 @@ pub(crate) struct Receiver {
     total: usize,
     digest: String,
     applied: Option<Arc<crate::decompile::AppliedTypes>>,
+    /// Consumed on the one allowed signature install. Discarded when the
+    /// first analysis starts for projects that only replay assignments.
+    pub(crate) definitions: Option<(ProjectTypes, crate::decompile::TypeCache)>,
 }
 
 impl Receiver {
@@ -149,14 +159,16 @@ impl Receiver {
                 return Err("The transferred project types do not match their digest".into());
             }
             let abi = crate::project::type_abi(info)?;
-            let store = TypeStore::decode(&bytes, abi)?;
-            if !store.has_assignments() {
-                return Err("Empty assignment replay".into());
+            let types = ProjectTypes::loaded(&bytes, abi)?;
+            let store = types.store();
+            if !store.has_assignments() && store.is_empty() {
+                return Err("Empty project type replay".into());
             }
             store.validate_assignments(&info.architecture, &info.sections)?;
-            let applied = crate::decompile::install_types(program, &store, abi)
+            let (applied, cache) = crate::decompile::install_for_replay(program, store, abi)
                 .map_err(|error| format!("Could not install project types: {}", error.explain()))?;
             warnings.extend_from_slice(applied.warnings());
+            self.definitions = Some((types, cache));
             self.applied = Some(Arc::new(applied));
         }
         Ok(Response::TypesSynced {
@@ -204,7 +216,7 @@ mod tests {
 
     fn replay(large: bool) -> Replay {
         let mut types = ProjectTypes::default();
-        assert!(Replay::new(&types, &info().sha256).is_none());
+        assert!(Replay::new(&types, &info().sha256, &[]).is_none());
         types
             .commit(ABI, |edit| {
                 if large {
@@ -220,7 +232,7 @@ mod tests {
                 edit.set_memory_type(0x2008, Some(Ty::builtin(BuiltinId::UInt32)))
             })
             .unwrap();
-        Replay::new(&types, &info().sha256).unwrap()
+        Replay::new(&types, &info().sha256, &[]).unwrap()
     }
 
     #[test]

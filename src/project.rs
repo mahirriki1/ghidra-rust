@@ -34,7 +34,8 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const VERSION: i64 = ASSIGNMENTS_VERSION;
+const PROTOTYPES_VERSION: i64 = 9;
+const VERSION: i64 = PROTOTYPES_VERSION;
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -184,6 +185,16 @@ struct FunctionRecords {
     functions: Vec<SavedFunction>,
 }
 
+/// The v9 prototypes record has the same bounded array encoding as the
+/// worker request. v1–8 keep signatures in the annotation record.
+#[derive(Deserialize)]
+struct Prototypes(
+    #[serde(
+        deserialize_with = "crate::bounded::vec::<_, _, { crate::signatures::MAX_SIGNATURES }>"
+    )]
+    Vec<crate::signatures::FunctionSignature>,
+);
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -332,6 +343,46 @@ pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
 }
 
 impl ProjectData {
+    /// Edit an offline project's formal prototype. Pass a bound signature
+    /// (see FunctionSignature::bind_types) or None to remove an override.
+    /// The next worker independently verifies the entry and engine storage.
+    pub fn set_signature(
+        &mut self,
+        function: u64,
+        replacement: Option<crate::signatures::FunctionSignature>,
+    ) -> Result<(), String> {
+        if crate::model::function_at(&self.info.functions, function).is_none()
+            || !crate::call_analysis::code_address(&self.info, function)
+        {
+            return Err("Choose an exact executable function entry".into());
+        }
+        if let Some(signature) = &replacement {
+            if signature.engine != crate::signatures::SIGNATURE_FINGERPRINT {
+                return Err("Cannot edit a signature for another engine".into());
+            }
+            crate::signatures::StoragePlan::for_signature(
+                signature,
+                &self.types,
+                crate::signatures::layout_abi(&self.info)?,
+            )?;
+        }
+        let signatures =
+            crate::signatures::replacing(&self.session.signatures, function, replacement)?;
+        if signatures != self.session.signatures {
+            self.session.signatures = signatures;
+            self.session.upgrade_version();
+            self.clear_signature_results();
+        }
+        Ok(())
+    }
+
+    fn clear_signature_results(&mut self) {
+        self.view = None;
+        self.function_results.clear();
+        self.discovery = None;
+        self.clear_decompiled_results();
+    }
+
     /// Stage a group of edits on a private copy. Validate the complete graph
     /// before publishing it and invalidating derived results. Run off the GUI thread.
     pub fn edit_types<T>(
@@ -360,8 +411,18 @@ impl ProjectData {
         if !self.types.same_snapshot(&next) {
             next.store()
                 .validate_assignments(&self.info.architecture, &self.info.sections)?;
+            let signatures = crate::signatures::check_type_edit(
+                &self.session.signatures,
+                &next,
+                type_abi(&self.info)?,
+            )?;
+            if signatures != self.session.signatures {
+                self.session.signatures = signatures;
+                self.clear_signature_results();
+            } else {
+                self.clear_decompiled_results();
+            }
             self.types = next;
-            self.clear_decompiled_results();
         }
         Ok(result)
     }
@@ -402,7 +463,9 @@ impl ProjectData {
         } else {
             Some(self.types.encoded(type_abi(&self.info)?)?)
         };
-        let version = if self.types.store().has_assignments() {
+        let version = if self.session.version >= 4 {
+            PROTOTYPES_VERSION
+        } else if self.types.store().has_assignments() {
             ASSIGNMENTS_VERSION
         } else if types.is_some() {
             DEFINITIONS_VERSION
@@ -416,7 +479,7 @@ impl ProjectData {
             use_debug_info: self.use_debug_info,
             debug_skip: self.debug_skip.clone(),
             engine: ENGINE_FINGERPRINT.into(),
-            signature_fingerprint: crate::signatures::SIGNATURE_FINGERPRINT.into(),
+            signature_fingerprint: crate::signatures::STORAGE_FINGERPRINT.into(),
             signature_context: crate::signatures::state_digest(&self.session.signatures),
             mappings: self.mappings.clone(),
             semantics: self.semantics.clone(),
@@ -446,7 +509,18 @@ impl ProjectData {
             MAX_FUNCTION_RESULTS,
         )?;
         check_function_json(&functions)?;
-        let annotations = encode(&self.session, session::MAX_SESSION_BYTES as usize)?;
+        let mut split;
+        let (annotations, prototypes) = if version == PROTOTYPES_VERSION {
+            split = self.session.clone();
+            let signatures = std::mem::take(&mut split.signatures);
+            (
+                &split,
+                Some(encode(&signatures, crate::signatures::MAX_SIGNATURE_BYTES)?),
+            )
+        } else {
+            (&self.session, None)
+        };
+        let annotations = encode(annotations, session::MAX_SESSION_BYTES as usize)?;
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
         let directory = destination
@@ -476,6 +550,14 @@ impl ProjectData {
                 .map_err(sql_error)?;
             db.execute_batch(SCHEMA).map_err(sql_error)?;
             let transaction = db.transaction().map_err(sql_error)?;
+            if let Some(prototypes) = &prototypes {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES ('prototypes',?1)",
+                        params![prototypes],
+                    )
+                    .map_err(sql_error)?;
+            }
             if let Some(bytes) = &types {
                 transaction
                     .execute(
@@ -589,14 +671,14 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
-        let types = if version >= DEFINITIONS_VERSION {
-            let bytes =
-                read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
+        let types = if let Some(bytes) = read_blob(&db, "types", MAX_STORE_BYTES)? {
             if body.type_context != Some(Sha256::digest(&bytes).into()) {
                 return Err("Project type context does not match the type store".into());
             }
             let types = ProjectTypes::loaded(&bytes, type_abi(&body.info)?)?;
-            if types.store().has_assignments() != (version >= ASSIGNMENTS_VERSION) {
+            if version < PROTOTYPES_VERSION
+                && types.store().has_assignments() != (version == ASSIGNMENTS_VERSION)
+            {
                 return Err("Applied types require project version 8".into());
             }
             types
@@ -621,8 +703,22 @@ impl ProjectData {
             .transpose()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
-        let session: Session = serde_json::from_slice(&annotations)
+        let mut session: Session = serde_json::from_slice(&annotations)
             .map_err(|e| format!("Invalid project annotations: {e}"))?;
+        if version == PROTOTYPES_VERSION {
+            if session.version != 4 || !session.signatures.is_empty() {
+                return Err(
+                    "Version 9 requires separate prototypes and version 4 annotations".into(),
+                );
+            }
+            let bytes = read_blob(&db, "prototypes", crate::signatures::MAX_SIGNATURE_BYTES)?
+                .ok_or("Project prototypes are missing")?;
+            session.signatures = serde_json::from_slice::<Prototypes>(&bytes)
+                .map_err(|e| format!("Invalid project prototypes: {e}"))?
+                .0;
+        } else if session.version >= 4 {
+            return Err("Extended signatures require project version 9".into());
+        }
         session.validate()?;
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
@@ -665,10 +761,18 @@ impl ProjectData {
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
+        // The old default x86-32 installer could retain an inferred purge.
+        // Rebuild those callers and graphs while keeping the editable v3
+        // records and identities. Other legacy scalar layouts are unchanged.
+        let storage_compatible = body.signature_fingerprint
+            == crate::signatures::STORAGE_FINGERPRINT
+            || version < PROTOTYPES_VERSION
+                && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
+                && (session.signatures.is_empty() || body.info.architecture != "x86");
         let compatible =
             version >= 4
                 && graph_compatible
-                && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
+                && storage_compatible
                 && body.semantics.locals.iter().all(|v| {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
                 });
@@ -798,6 +902,9 @@ impl ProjectData {
             .store()
             .validate_assignments(&self.info.architecture, &self.info.sections)?;
         self.session.validate_ranges_with(&ranges)?;
+        for signature in &self.session.signatures {
+            signature.check_types(&self.types)?;
+        }
         if self
             .session
             .local_renames
@@ -1049,7 +1156,9 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     // Read at most one key beyond the version's record limit. Check their type
     // and length inside SQL before any Rust String allocation or
     // DISTINCT/ordering over attacker-sized keys.
-    let records = if version >= DEFINITIONS_VERSION {
+    let records = if version == PROTOTYPES_VERSION {
+        8
+    } else if version >= DEFINITIONS_VERSION {
         7
     } else if version >= 5 {
         6
@@ -1058,7 +1167,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     } else {
         4
     };
-    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 8").map_err(sql_error)?;
+    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 9").map_err(sql_error)?;
     let mut rows = statement.query([]).map_err(sql_error)?;
     let mut keys = std::collections::BTreeSet::new();
     let mut count = 0;
@@ -1079,6 +1188,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
         ) && !(version >= 2 && key == "discovery")
             && !(version >= 5 && key == "functions")
             && !(version >= DEFINITIONS_VERSION && key == "types")
+            && !(version == PROTOTYPES_VERSION && key == "prototypes")
         {
             return Err("Project contains unsupported records".into());
         }
@@ -1086,8 +1196,11 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
             return Err("Project contains duplicate records".into());
         }
     }
-    if version >= DEFINITIONS_VERSION && !keys.contains("types") {
+    if matches!(version, DEFINITIONS_VERSION | ASSIGNMENTS_VERSION) && !keys.contains("types") {
         return Err("Project types are missing".into());
+    }
+    if version == PROTOTYPES_VERSION && !keys.contains("prototypes") {
+        return Err("Project prototypes are missing".into());
     }
     if !keys.contains("body") || !keys.contains("annotations") {
         return Err("Project metadata or annotations are missing".into());
@@ -1581,6 +1694,7 @@ fn check_json_budget(bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod prototypes;
     use super::*;
     use crate::model::{FileIdentity, FunctionInfo, SectionInfo};
     use crate::session::Annotation;
@@ -1661,6 +1775,8 @@ mod tests {
             FunctionSignature, SignatureBase, SignatureParameter, SignatureType,
         };
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "saved-abi".into(),
@@ -2946,6 +3062,7 @@ mod tests {
         for mutation in [
             "PRAGMA user_version=0",
             "PRAGMA user_version=9",
+            "PRAGMA user_version=10",
             // Version 1 never had discovery records.
             "DELETE FROM project_data WHERE key='functions'; PRAGMA user_version=1; INSERT INTO project_data VALUES ('discovery',x'7b7d')",
             "INSERT INTO project_data VALUES ('discovery',x'7b7d')",

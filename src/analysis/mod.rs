@@ -71,6 +71,15 @@ impl std::io::Write for EncodedLength {
     }
 }
 
+// Public in-process callers, like disposable workers, must never observe
+// a program after a failed mid-installation or an interrupted type import.
+#[derive(PartialEq, Eq)]
+enum SignatureState {
+    Fresh,
+    Installing,
+    Applied,
+}
+
 pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
@@ -95,7 +104,7 @@ pub struct LoadedProgram {
     search: Option<search::CachedSearch>,
     signatures: Vec<crate::signatures::FunctionSignature>,
     applied_signatures: BTreeSet<u64>,
-    signature_state: Option<String>,
+    signature_state: SignatureState,
     types: crate::type_replay::Receiver,
     analysis_started: bool,
     debug: crate::debug_info::DebugIndex,
@@ -1233,7 +1242,7 @@ impl LoadedProgram {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             analysis_started: false,
             debug,
@@ -1303,6 +1312,16 @@ impl LoadedProgram {
         }
         self.trace_request(&job, label);
         Ok(self.finish(&job, &settled, published))
+    }
+
+    /// The printer can expose an indirect machine-level prototype. Keep the
+    /// exact, acknowledged formal types and ordinals in semantic metadata.
+    fn formal_signature(&self, address: u64, semantics: &mut crate::semantic::SemanticInfo) {
+        if self.applied_signatures.contains(&address)
+            && let Some(signature) = self.signatures.iter().find(|s| s.function == address)
+        {
+            semantics.prototype = Some(crate::signatures::InferredSignature::formal(signature));
+        }
     }
 
     /// Everything before optional debug work: validation, import resolution,
@@ -1412,6 +1431,7 @@ impl LoadedProgram {
             calls_complete,
             ..
         } = reference;
+        self.formal_signature(address, &mut semantics);
         self.no_return
             .exceptions
             .annotate_decompilation(address, &mut semantics);
@@ -1833,10 +1853,14 @@ impl LoadedProgram {
     ) -> Result<Response, String> {
         // Peer workers call this directly to report the start event. They
         // must obey the same transfer gate as ordinary request dispatch.
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() {
             return Err("Complete the pending project type transfer before analysis".into());
         }
         self.analysis_started = true;
+        self.types.definitions = None;
         let ticket = job.ticket;
         let unavailable = |reason| Ok(managed::unavailable(ticket, reason));
         job.check()?;
@@ -2431,6 +2455,7 @@ impl LoadedProgram {
             let target_owns = target_owned
                 && self.debug.state(address).status == crate::debug_info::Status::Verified;
             let mut semantics = render.semantics;
+            self.formal_signature(address, &mut semantics);
             self.no_return
                 .exceptions
                 .annotate_decompilation(address, &mut semantics);
@@ -2811,6 +2836,9 @@ impl LoadedProgram {
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
     ) -> Result<Response, String> {
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() && !matches!(request, Request::SyncTypes { .. }) {
             return Err("Complete the pending project type transfer before analysis".into());
         }
@@ -2827,6 +2855,7 @@ impl LoadedProgram {
                 | Request::DiscoverBatch { .. }
         ) {
             self.analysis_started = true;
+            self.types.definitions = None;
         }
         // Requests that can change names, signatures, the inventory or the
         // engine's functions retire every cached render.
@@ -3071,7 +3100,7 @@ impl LoadedProgram {
                 })
             }
             request @ Request::SyncTypes { .. } => {
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err("Type replacement requires a fresh worker before analysis".into());
                 }
                 self.types.receive(request, &self.info, &mut self.program)
@@ -3087,7 +3116,7 @@ impl LoadedProgram {
                 {
                     return Err("Signature state does not match this binary or its digest".into());
                 }
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err(
                         "Signature replacement requires a fresh worker before analysis".into(),
                     );
@@ -3109,13 +3138,27 @@ impl LoadedProgram {
                         compatible.push(signature.clone());
                     }
                 }
-                crate::signatures::apply(&mut self.program, &compatible, &abi)?;
+                let layout = crate::signatures::layout_abi(&self.info)?;
+                self.signature_state = SignatureState::Installing;
+                crate::signatures::apply_replay(
+                    &mut self.program,
+                    &compatible,
+                    layout,
+                    self.types.definitions.take(),
+                    &mut unapplied,
+                )?;
+                unapplied.sort_unstable_by_key(|status| status.function);
                 self.applied_signatures = compatible
                     .iter()
                     .map(|signature| signature.function)
+                    .filter(|entry| {
+                        unapplied
+                            .binary_search_by_key(entry, |status| status.function)
+                            .is_err()
+                    })
                     .collect();
                 self.signatures = signatures;
-                self.signature_state = Some(context.clone());
+                self.signature_state = SignatureState::Applied;
                 Ok(Response::SignaturesSynced {
                     binary_sha256,
                     context,
@@ -4201,7 +4244,7 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             analysis_started: false,
             debug: Default::default(),
@@ -5243,7 +5286,7 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             analysis_started: false,
             debug: Default::default(),
@@ -6128,6 +6171,8 @@ pub(crate) mod tests {
                 pointer_depth: 0,
             };
             let signatures = vec![FunctionSignature {
+                convention: Default::default(),
+                type_context: String::new(),
                 function: branch,
                 engine: SIGNATURE_FINGERPRINT.into(),
                 abi: "x86:LE:64:default:gcc".into(),

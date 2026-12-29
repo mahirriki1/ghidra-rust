@@ -23,6 +23,7 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Checks {
     image: Option<Arc<(String, Vec<crate::model::SectionInfo>)>>,
+    pub(super) signatures: Arc<[crate::signatures::FunctionSignature]>,
     revision: u64,
     running: Option<Running>,
     queued: Option<(Instant, Operation)>,
@@ -132,6 +133,7 @@ impl Checks {
         };
         let types = types.clone();
         let image = self.image.clone();
+        let signatures = self.signatures.clone();
         let retired = self.retired.take();
         let wake = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
@@ -147,6 +149,7 @@ impl Checks {
                             .ok_or("Open a binary before applying types")?;
                         store.validate_assignments(architecture, sections)?;
                     }
+                    crate::signatures::check_type_edit(&signatures, &prepared.types, abi)?;
                     Ok(prepared)
                 });
                 let _ = tx.send(ready);

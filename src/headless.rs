@@ -547,7 +547,9 @@ fn replay(
             ));
         }
     }
-    if let Some(mut replay) = crate::type_replay::Replay::new(&data.types, &data.info.sha256) {
+    if let Some(mut replay) =
+        crate::type_replay::Replay::new(&data.types, &data.info.sha256, &data.session.signatures)
+    {
         loop {
             let reply = exchange(worker, replay.request(), options).map_err(fatal)?;
             if let Some(warnings) = replay
@@ -578,7 +580,10 @@ fn replay(
             binary_sha256,
             context: actual,
             unapplied,
-        } if binary_sha256 == data.info.sha256 && actual == context => {
+        } if binary_sha256 == data.info.sha256
+            && actual == context
+            && crate::signatures::valid_statuses(&data.session.signatures, &unapplied) =>
+        {
             status.unapplied_signatures = unapplied;
             Ok(status)
         }
@@ -1482,7 +1487,11 @@ impl Analyzer {
         } else {
             let context = Arc::new(managed::PeerContext {
                 launch: worker.peer_launch(),
-                types: crate::type_replay::Replay::new(&self.data.types, &self.data.info.sha256),
+                types: crate::type_replay::Replay::new(
+                    &self.data.types,
+                    &self.data.info.sha256,
+                    &self.data.session.signatures,
+                ),
                 enabled: self.data.use_debug_info,
                 skip: self.data.debug_skip.clone(),
                 info: Arc::new(self.data.info.clone()),

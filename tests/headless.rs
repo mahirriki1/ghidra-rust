@@ -602,6 +602,8 @@ fn headless_replays_saved_function_names_and_signatures_before_analysis() {
         pointer_depth: 0,
     };
     data.session.signatures.push(FunctionSignature {
+        convention: Default::default(),
+        type_context: String::new(),
         function: f.a,
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: ghidra_rust::signatures::current_abi(&data.info).unwrap(),
@@ -1134,3 +1136,7 @@ fn typed_debug_peer_replays_global_fields_and_parameter_types() {
     let refreshed = render(&mut api, true);
     assert_eq!(refreshed.semantics.globals, computed.semantics.globals);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "headless/prototypes.rs"]
+mod prototypes;

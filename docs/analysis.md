@@ -287,12 +287,61 @@ when the worker repeats analysis for a custom local type.
 - **;** edits a comment. Comments appear in the Listing and Graph and beside
   mapped pseudocode where possible. **View → Annotations** browses edits.
   Ctrl+Z undoes annotations outside text fields.
-- **Signature…** edits a function's prototype under the binary's ABI. Choose
-  `void` for a scalar return, signed or unsigned 8-, 16-, 32-, or 64-bit
-  integers, or pointers up to four levels deep. Up to 32 named parameters
-  are supported. Types apply to known direct calls. Variadics, aggregates,
-  floats, alternate calling conventions, and general storage editing are
-  outside the supported subset.
+- **Signature…** edits the open function and updates direct calls to its
+  exact entry. **T** on a parameter retypes the variable in this function only.
+
+### Function prototypes
+
+1. Open a known function and choose **Signature…** in the Decompiler. Start
+   from the existing override or the inferred types. **Use definition…**
+   copies a project function definition. Later changes to that template
+   leave the address-owned copy alone.
+2. Search for a built-in or project type. The picker shows its folder.
+   Use **value** or add up to four native pointer levels. Choose `void` for
+   no result. Name, add, remove or reorder up to 32 fixed parameters.
+   For example, set a return type to `Meter*` to help the caller recover
+   `next_meter(p, i)->bias`. Structures, unions, enums, typedefs, `float`
+   and `double` are supported. Use pointers to forward declarations and
+   named function types.
+3. Choose the calling convention. The preview shows register names with
+   byte counts, low pieces first, and stack offsets from the entry stack
+   pointer. **indirect** means the ABI passes a pointer. A return **via**
+   a hidden pointer leaves the first visible parameter at position one.
+   Some engine output shows the effective pointer or register pieces.
+   Hover the override label or a direct call to see the formal declaration.
+4. **Apply** starts a fresh worker. It verifies the binary, entry, types and
+   installed storage before committing the edit. Known direct callers use
+   these inputs and results on reanalysis, even if opened before the callee.
+   Explicit prototypes take precedence over DWARF. **Remove override** restores
+   inference or eligible debug types. **Ctrl+Z** undoes a committed change.
+
+| Image | Supported choices and storage |
+| --- | --- |
+| x86-64 ELF | System V integer and SSE registers, mixed two-piece records, whole-argument stack spills, or Microsoft x64 |
+| x86-64 PE | Microsoft x64 positional integer and FP registers, shadow space, indirect records and explicit-object `__thiscall` |
+| x86 ELF | `__cdecl` and GCC `regparm(1)` through `regparm(3)` |
+| x86 PE | `__stdcall`, `__cdecl`, `__fastcall` and explicit-object `__thiscall` |
+| x86 Mach-O | C convention with Darwin layout |
+| AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
+
+The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
+cleanup. For `__thiscall`, provide the object pointer first. Unsupported
+cases include variadics, custom register assignments, extended precision,
+by-value arrays, flexible or bitfield records, over-aligned objects beyond
+16 bytes and member-function aggregate returns. Use pointers for unsupported
+record layouts. The editor also rejects ambiguous x86 register conventions
+with hidden results, wide or aggregate arguments in GCC register slots,
+and layouts exceeding the compiler model's stack resource. It does not infer
+indirect call targets from names or apply a prototype to a similarly named
+function. A project allows 64 overrides, 256 parameters total and 48 KiB
+of encoded signatures.
+
+Named types stay linked by ID. Editing a field, alias or another dependency
+rechecks affected storage and invalidates callers, graph results and discovery.
+The Data Type Manager rejects deletion of a required type or an incompatible
+layout change, including through type undo. Remove the use in **Signature…**
+first. Local names and types remain saved but require the same verified
+function, storage and analysis identity to reapply.
 
 ## Debug information
 
@@ -702,8 +751,11 @@ session-only UI state are outside the snapshot.
 
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
-source paths are display hints. The desktop reads versions 1–8. Projects
-with assignments save as version 8, including assignments of built-ins.
+source paths are display hints. The desktop reads versions 1–9. Extended
+function signatures use version 9 with a separate `prototypes` record and
+version 4 annotations. An upgraded annotation set keeps its format even
+after removing an override. Otherwise projects with assignments save as
+version 8, including assignments of built-ins.
 After clearing all assignments, saves use version 7 if the project has ever
 issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
@@ -720,8 +772,10 @@ back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
 `set_memory_type` with the base address inside the edit. Pass `Some(ty)`
 to assign a type and `None` to clear it. `undo_types` and `redo_types` use the same
 session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
-Changes clear saved pseudocode, mappings and semantic information while
-preserving graphs and discovery. A project can store up to 4,096 typed
+Changes clear saved pseudocode, mappings and semantic information. Graphs and
+discovery stay available unless a prototype changes. Older x86-32 projects
+with manual signatures also rebuild callers to recover stack cleanup.
+A project can store up to 4,096 typed
 variables (64 per function) and 4,096 typed memory objects. Definitions,
 categories and assignments share an 8 MiB limit. Layout validation uses the binary's architecture
 and container. x86-64 Mach-O lacks a supported type layout and can still be
@@ -735,6 +789,10 @@ Program row when possible. Reopening labels results **Saved analysis**.
 checks file identity while the saved analysis retains its own provenance.
 
 **Export annotations (JSON)…** and **Open annotations…** support sidecars.
+Versions 1–3 remain readable. Version 4 stores project type IDs and a digest
+of their transitive definitions. Import these sidecars into the matching
+project. Missing or changed definitions reject the import. Use the full
+project to transfer definitions and assignments.
 Project saves and annotation exports verify the retained image before atomic
 publication and protect the input binary from being overwritten. There is no
 autosave or Ghidra/IDA project import.

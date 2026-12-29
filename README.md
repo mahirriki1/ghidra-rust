@@ -106,6 +106,13 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
+Use **Signature…** in the Decompiler to edit the return type, ordered
+parameters and calling convention. Choose a project type or copy a saved
+function definition, then inspect register and stack storage before applying.
+The worker reanalyzes known direct callers with the new prototype. **T** on
+a parameter changes only its type inside that function.
+[Editing prototypes](docs/analysis.md#function-prototypes)
+
 A `.grproj` project stores annotations, types and selected analysis results.
 It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**

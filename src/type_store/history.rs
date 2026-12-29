@@ -10,9 +10,10 @@ const HISTORY_BYTES: usize = 2 * MAX_STORE_BYTES;
 #[derive(Clone, Debug, Default)]
 pub struct ProjectTypes {
     current: Arc<TypeStore>,
-    // Only assigned projects need an encoded snapshot for worker replay.
-    // Compute both payload and digest here, never while rendering the UI.
-    payload: Option<Arc<AssignmentPayload>>,
+    // A prototype can be the first use of a definition, long after the
+    // manager closes. Prepare its immutable replay bytes and transitive
+    // record hashes during validation, never while rendering the UI.
+    payload: Option<Arc<Payload>>,
     // Encoded snapshots bound retained history even for large records. Cloning
     // a project for a save shares these allocations. History stays in memory.
     undo: VecDeque<Arc<[u8]>>,
@@ -20,10 +21,25 @@ pub struct ProjectTypes {
 }
 
 #[derive(Debug)]
-struct AssignmentPayload {
+struct Payload {
     abi: Abi,
     bytes: Arc<[u8]>,
     digest: String,
+    hashes: super::hash::Hashes,
+}
+
+impl Payload {
+    fn prepare(store: &TypeStore, abi: Abi, bytes: Vec<u8>) -> Result<Option<Arc<Self>>, String> {
+        if store.is_empty() && !store.has_assignments() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            abi,
+            digest: format!("{:x}", Sha256::digest(&bytes)),
+            bytes: bytes.into(),
+            hashes: store.content_hashes()?,
+        })))
+    }
 }
 
 /// A transaction can change records but cannot replace the ID allocator.
@@ -116,11 +132,27 @@ impl ProjectTypes {
     }
 
     pub fn assignment_bytes(&self) -> Option<Arc<[u8]>> {
-        self.payload.as_ref().map(|p| p.bytes.clone())
+        self.payload
+            .as_ref()
+            .filter(|_| self.current.has_assignments())
+            .map(|p| p.bytes.clone())
     }
 
     pub fn assignment_digest(&self) -> &str {
-        self.payload.as_ref().map_or("", |p| &p.digest)
+        self.payload
+            .as_ref()
+            .filter(|_| self.current.has_assignments())
+            .map_or("", |p| &p.digest)
+    }
+
+    pub(crate) fn replay(&self, definitions: bool) -> Option<(Arc<[u8]>, String)> {
+        let payload = self.payload.as_ref()?;
+        (definitions || self.current.has_assignments())
+            .then(|| (payload.bytes.clone(), payload.digest.clone()))
+    }
+
+    pub(crate) fn type_hash(&self, id: TypeId) -> Option<&[u8; 32]> {
+        self.payload.as_ref()?.hashes.get(&id)
     }
 
     pub(crate) fn encoded(&self, abi: Abi) -> Result<Arc<[u8]>, String> {
@@ -154,25 +186,11 @@ impl ProjectTypes {
         let store = TypeStore::decode(bytes, abi)?;
         // A valid external document need not have canonical ordering or
         // spacing. Never forward unnormalized project bytes to a worker.
-        let encoded = if store.has_assignments() {
-            store.encode(abi)?
-        } else {
-            Vec::new()
-        };
-        let mut types = Self::default();
-        types.publish(store, abi, encoded);
-        Ok(types)
-    }
-
-    fn publish(&mut self, store: TypeStore, abi: Abi, bytes: Vec<u8>) {
-        self.payload = store.has_assignments().then(|| {
-            Arc::new(AssignmentPayload {
-                abi,
-                digest: format!("{:x}", Sha256::digest(&bytes)),
-                bytes: bytes.into(),
-            })
-        });
-        self.current = Arc::new(store);
+        Ok(Self {
+            payload: Payload::prepare(&store, abi, store.encode(abi)?)?,
+            current: Arc::new(store),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn commit<T>(
@@ -187,10 +205,12 @@ impl ProjectTypes {
         if before.as_ref() == after {
             return Ok((result, false));
         }
+        let payload = Payload::prepare(&next, abi, after)?;
         self.redo.clear();
         self.undo.push_back(before);
         self.trim_history();
-        self.publish(next, abi, after);
+        self.payload = payload;
+        self.current = Arc::new(next);
         Ok((result, true))
     }
 
@@ -214,6 +234,7 @@ impl ProjectTypes {
         // The larger counters can push a near-limit store over its byte cap.
         let after = restored.encode(abi)?;
         let before = self.encoded(abi)?;
+        let payload = Payload::prepare(&restored, abi, after)?;
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -222,7 +243,8 @@ impl ProjectTypes {
         from.pop_back();
         to.push_back(before);
         self.trim_history();
-        self.publish(restored, abi, after);
+        self.payload = payload;
+        self.current = Arc::new(restored);
         Ok(true)
     }
 

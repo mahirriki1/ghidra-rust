@@ -11,7 +11,7 @@ mod layout_view;
 mod links;
 mod number;
 mod other;
-mod picker;
+pub(super) mod picker;
 
 use crate::theme;
 use crate::type_store::{Abi, BuiltinId, CategoryId, Kind, TypeId, history::ProjectTypes};
@@ -76,7 +76,7 @@ pub(super) struct Manager {
 
 /// TextEdit retains undo history by widget ID, even across visits to the
 /// same record or assignment. Scope every independent draft separately.
-fn next_draft_id() -> u64 {
+pub(crate) fn next_draft_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
     NEXT_DRAFT.fetch_add(1, Ordering::Relaxed)
