@@ -1,6 +1,7 @@
 - Review embedded DWARF and companion types in Data Type Manager. Import
   selected structures, classes, unions and enums with their dependencies,
-  field offsets and source history. Conflicts default to a new name.
+  field offsets and source history. Fixed callback fields preserve their
+  return and parameter types. Conflicts default to a new name.
 - Check notices for inferred alignments and incomplete declarations.
   Dynamic layouts, virtual bases and unsupported field encodings can leave
   opaque types. Imports preserve existing signatures and assignments.
