@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 pub const MAX_INSTRUCTIONS: usize = 4 * MAX_GRAPH_INSTRUCTIONS;
 pub const MAX_PARTS: usize = 128;
-const MAX_RANGES: usize = 1024;
+pub(crate) const MAX_RANGES: usize = 1024;
 /// A canonical definition document fits one existing 60 KiB worker frame.
 pub(crate) const MAX_DOCUMENT: usize = 48 * 1024;
 const MAX_TEXT: usize = 2 * 1024 * 1024;

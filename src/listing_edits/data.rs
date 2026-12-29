@@ -5,7 +5,7 @@ use crate::model::{BinaryInfo, MAX_BYTE_READ, SectionInfo};
 use crate::type_store::{BuiltinId, Ty, TypeStore};
 use serde::{Deserialize, Serialize};
 
-const MAX_PREVIEW: usize = 512;
+pub(crate) const MAX_PREVIEW: usize = 512;
 pub(crate) const MAX_DIMENSIONS: usize = 8;
 pub(crate) const MAX_SLOTS: usize = MAX_BYTE_READ / 2;
 const MAX_STRING_BYTES: usize = 16 * MAX_BYTE_READ;
@@ -100,11 +100,11 @@ impl Encoding {
             }
             Self::Latin1 => bytes.iter().copied().map(char::from).for_each(push),
             Self::Utf16Le | Self::Utf16Be => {
-                let units = bytes.chunks_exact(2).map(|b| {
+                let units = bytes.as_chunks::<2>().0.iter().map(|&unit| {
                     if self == Self::Utf16Le {
-                        u16::from_le_bytes([b[0], b[1]])
+                        u16::from_le_bytes(unit)
                     } else {
-                        u16::from_be_bytes([b[0], b[1]])
+                        u16::from_be_bytes(unit)
                     }
                 });
                 for ch in char::decode_utf16(units) {

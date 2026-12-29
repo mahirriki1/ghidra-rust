@@ -165,8 +165,15 @@ fn reply_nodes(kind: &str) -> Option<usize> {
                 + 16
         }
         "graph" => GRAPH,
+        "data_preview" => crate::listing_edits::data::MAX_SLOTS,
         "disassembled" => INSTRUCTION * MAX_GRAPH_INSTRUCTIONS,
-        "listing_synced" => INSTRUCTION * crate::listing_edits::MAX_INSTRUCTIONS,
+        "listing_synced" => {
+            // Two fields per text preview, one target and one sort index
+            // per pointer slot. The slot bound is shared by every table.
+            INSTRUCTION * crate::listing_edits::MAX_INSTRUCTIONS
+                + 5 * crate::listing_edits::MAX_RANGES
+                + 2 * crate::listing_edits::data::MAX_SLOTS
+        }
         // The worker starts no view once earlier views reach the reply-size
         // allowance, and each JSON node costs at least two bytes: views
         // before the last stay below half that many nodes.
@@ -278,6 +285,8 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "data_preview" {
+                    crate::listing_edits::data::MAX_PREVIEW
                 } else if kind == "debug_types" {
                     crate::debug_info::recovery::MAX_CONTENTS
                 } else if kind == "types_synced" {
@@ -438,6 +447,41 @@ mod tests {
         let encoded = serde_json::to_vec(&reply).unwrap();
         assert!(encoded.len() < MAX_REPLY_BYTES);
         assert_eq!(check_reply(&encoded).unwrap().kind, "strings");
+    }
+
+    #[test]
+    fn previews_cross_the_worker_boundary_with_a_single_table_budget() {
+        use crate::listing_edits::Span;
+        use crate::listing_edits::data::{ByteOrder, Format, Formatted, MAX_SLOTS, Value};
+        let table = |slots| {
+            serde_json::to_vec(&WorkerResponse {
+                id: 7,
+                response: Response::DataPreview {
+                    binary_sha256: "a".repeat(64),
+                    context: "b".repeat(64),
+                    item: Formatted {
+                        span: Span {
+                            start: 0x1000,
+                            end: 0x1000 + MAX_BYTE_READ as u64,
+                        },
+                        format: Format::Pointer {
+                            width: 2,
+                            order: ByteOrder::Big,
+                        },
+                    },
+                    value: Value::Pointers {
+                        values: vec![u64::from(u16::MAX); slots],
+                    },
+                },
+            })
+            .unwrap()
+        };
+        let full = table(MAX_SLOTS);
+        assert!(full.len() < MAX_REPLY_BYTES);
+        assert_eq!(check_reply(&full).unwrap().kind, "data_preview");
+        let _: WorkerResponse = serde_json::from_slice(&full).unwrap();
+        assert!(serde_json::from_slice::<WorkerResponse>(&table(MAX_SLOTS + 1)).is_err());
+        assert!(check_reply(&table(MAX_SLOTS + OBJECT_SLACK)).is_err());
     }
 
     #[test]

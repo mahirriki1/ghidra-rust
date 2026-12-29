@@ -292,7 +292,9 @@ fn code_only_edits_require_no_type_abi_and_an_undo_can_save_legacy_formats_again
     let directory = tempfile::tempdir().unwrap();
     let (mut data, guard) = sample(directory.path());
     let path = directory.path().join("code.grproj");
-    data.info.format = "Mach-O".into();
+    // Every supported container now has a type ABI, including x64 Mach-O.
+    // A synthetic untyped project still exercises layout-independent edits.
+    data.info.format = "Raw".into();
     assert!(type_abi(&data.info).is_err());
     let edit = data
         .definitions

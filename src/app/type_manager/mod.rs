@@ -355,8 +355,8 @@ impl Manager {
         } else if modal.is_top_modal && !modal.any_popup_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
                 action = Some(Action::Apply);
-            } else if !ctx.egui_wants_keyboard_input() {
-                if let Some(command) = ctx.input_mut(|i| {
+            } else if !ctx.egui_wants_keyboard_input()
+                && let Some(command) = ctx.input_mut(|i| {
                     let (index, command) =
                         i.events.iter().enumerate().find_map(|(index, event)| {
                             match super::shortcut(event)? {
@@ -367,9 +367,9 @@ impl Manager {
                         })?;
                     i.events.remove(index);
                     Some(command)
-                }) {
-                    action = Some(command);
-                }
+                })
+            {
+                action = Some(command);
             }
         }
         if action.is_some() {
