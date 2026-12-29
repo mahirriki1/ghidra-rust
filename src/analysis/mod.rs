@@ -2868,6 +2868,7 @@ impl LoadedProgram {
                 | Request::StringsWithOptions { .. }
                 | Request::Crypto
                 | Request::SymbolNames { .. }
+                | Request::ClassTables
                 | Request::Linkage { .. }
         ) {
             self.result_epoch = self.result_epoch.wrapping_add(1);
@@ -2879,6 +2880,9 @@ impl LoadedProgram {
             self.debug_program_digest = None;
         }
         match request {
+            Request::ClassTables => Ok(Response::ClassTables {
+                report: self.class_tables()?,
+            }),
             request @ Request::SearchMemory { .. } => self.search_memory(request),
             Request::Listing { binding, entries } => Ok(Response::Listing {
                 binding,
@@ -4258,7 +4262,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
         let mut loaded = raw_aarch64(bytes.clone());
         loaded.target = crate::architecture::Target {
             name: "x86-64",

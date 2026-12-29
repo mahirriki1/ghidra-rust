@@ -225,6 +225,10 @@ impl CodePointers {
         Ok(result)
     }
 
+    pub(crate) fn has_relocation(&self, slot: u64) -> bool {
+        self.relocations.contains_key(&slot)
+    }
+
     pub fn pointer(
         &self,
         bytes: &[u8],

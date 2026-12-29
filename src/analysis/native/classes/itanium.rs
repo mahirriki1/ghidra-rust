@@ -1,0 +1,185 @@
+//! Named primary Itanium ABI tables on x86-64 ELF. Require a matching
+//! type_info name, a zero offset-to-top, and actual executable pointers.
+use super::*;
+use object::elf;
+use object::read::elf::{SectionHeader, Sym};
+
+impl LoadedProgram {
+    pub(super) fn itanium_tables(&self) -> ClassReport {
+        let mut report = ClassReport::empty(TableAbi::Itanium);
+        let Some(elf) = crate::code_pointers::elf64(&self.snapshot) else {
+            return report;
+        };
+        let endian = elf.endian();
+        let sections = elf.elf_section_table();
+        let mut candidates = BTreeMap::new();
+        let mut remaining = MAX_SYMBOL_NAME_RECORDS;
+        'symbols: for kind in [elf::SHT_SYMTAB, elf::SHT_DYNSYM] {
+            let Ok(symbols) = sections.symbols(endian, &*self.snapshot, kind) else {
+                continue;
+            };
+            if symbols.is_empty() {
+                continue;
+            }
+            let Ok(strings) = sections
+                .section(symbols.string_section())
+                .and_then(|s| s.data(endian, &*self.snapshot))
+            else {
+                continue;
+            };
+            for symbol in symbols.iter() {
+                if remaining == 0 {
+                    report.truncated = true;
+                    break 'symbols;
+                }
+                remaining -= 1;
+                if symbol.st_type() != elf::STT_OBJECT || symbol.st_shndx(endian) == elf::SHN_UNDEF
+                {
+                    continue;
+                }
+                let Some(name) = strings
+                    .get(symbol.st_name(endian) as usize..)
+                    .and_then(|s| s.strip_prefix(b"_ZTV"))
+                else {
+                    continue;
+                };
+                let name = &name[..name.len().min(MAX_CLASS_NAME + 32)];
+                let Some(end) = name.iter().position(|&b| b == 0) else {
+                    continue;
+                };
+                let Ok(name) = std::str::from_utf8(&name[..end]) else {
+                    continue;
+                };
+                let Ok(section) =
+                    sections.section(object::SectionIndex(symbol.st_shndx(endian) as usize))
+                else {
+                    continue;
+                };
+                let base = symbol.st_value(endian);
+                let size = symbol.st_size(endian);
+                let Some(end) = base.checked_add(size) else {
+                    continue;
+                };
+                if base < section.sh_addr(endian)
+                    || end - section.sh_addr(endian) > section.sh_size(endian)
+                    || size < 24
+                    || !size.is_multiple_of(8)
+                    || !base.is_multiple_of(8)
+                    || !self.native.read_only(base, size)
+                {
+                    continue;
+                }
+                let Some(table) = self.itanium_header(base, name) else {
+                    continue;
+                };
+                // Duplicate .dynsym and .symtab declarations must agree.
+                if candidates.len() == MAX_TABLES && !candidates.contains_key(&base) {
+                    report.truncated = true;
+                    break 'symbols;
+                }
+                let candidate = (table, end);
+                candidates
+                    .entry(base)
+                    .and_modify(|seen: &mut Option<(VirtualTable, u64)>| {
+                        if seen.as_ref() != Some(&candidate) {
+                            *seen = None;
+                        }
+                    })
+                    .or_insert(Some(candidate));
+            }
+        }
+        let mut prior_end = 0;
+        let mut iter = candidates.into_iter().peekable();
+        while let Some((base, candidate)) = iter.next() {
+            let Some((table, end)) = candidate else {
+                continue;
+            };
+            let overlaps = base < prior_end || iter.peek().is_some_and(|(next, _)| *next < end);
+            prior_end = prior_end.max(end);
+            if !overlaps {
+                self.candidate_slots(&mut report, table, ((end - base - 16) / 8) as usize);
+            }
+        }
+        report
+    }
+
+    fn itanium_header(&self, base: u64, encoded: &str) -> Option<VirtualTable> {
+        if self.pointers.as_ref()?.pointers.has_relocation(base)
+            || self.read_only_data(base, 8)? != [0; 8]
+        {
+            return None;
+        }
+        let rtti = self.read_only_pointer(base.checked_add(8)?)?;
+        if !rtti.is_multiple_of(8) || !self.native.read_only(rtti, 16) {
+            return None;
+        }
+        let string = self.read_only_pointer(rtti.checked_add(8)?)?;
+        if !self.native.read_only(string, encoded.len() as u64 + 1)
+            || self.name_at(string)? != encoded
+        {
+            return None;
+        }
+        Some(VirtualTable {
+            address: base.checked_add(16)?,
+            rtti,
+            name: demangle(encoded)?,
+            subobject_offset: 0,
+            end: 0,
+        })
+    }
+}
+
+/// Accept simple length-prefixed names only. Do not display a partial name
+/// for a template, substitution, anonymous namespace encoding or trailing junk.
+fn demangle(encoded: &str) -> Option<String> {
+    let nested = encoded.starts_with('N');
+    let mut raw = if nested {
+        encoded.strip_prefix('N')?.strip_suffix('E')?
+    } else {
+        encoded
+    };
+    let mut out = String::new();
+    while !raw.is_empty() {
+        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || raw.starts_with('0') || !nested && !out.is_empty() {
+            return None;
+        }
+        let len = raw.get(..digits)?.parse::<usize>().ok()?;
+        let end = digits.checked_add(len)?;
+        let part = raw.get(digits..end)?;
+        if !identifier(part) {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push_str("::");
+        }
+        out.push_str(part);
+        raw = raw.get(end..)?;
+    }
+    valid_class_name(&out).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn simple_names_preserve_scope_and_require_complete_encodings() {
+        assert_eq!(demangle("5Meter").as_deref(), Some("Meter"));
+        assert_eq!(
+            demangle("N6sample5MeterE").as_deref(),
+            Some("sample::Meter")
+        );
+        for invalid in [
+            "",
+            "6Meter",
+            "N5Meter",
+            "N5MeterEE",
+            "1X1Y",
+            "5MeterIiE",
+            "2å",
+            "12345678901234567890123456789X",
+        ] {
+            assert_eq!(demangle(invalid), None, "{invalid:?}");
+        }
+    }
+}

@@ -107,6 +107,7 @@ mod context_menu;
 mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_trace;
+mod decompiler_evidence;
 mod decompiler_tabs;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
@@ -551,6 +552,7 @@ fn queues_behind(pending: &Pending) -> bool {
         Request::DiscoverBatch { .. }
             | Request::SyncFunctions { .. }
             | Request::SymbolNames { .. }
+            | Request::ClassTables
             | Request::Linkage { .. }
             | Request::SearchMemory { .. }
             | Request::Listing { .. }
@@ -838,6 +840,7 @@ fn request_task(request: &Request) -> &'static str {
         Request::Crypto => "Scanning constants",
         Request::SymbolNames { .. } => "Reading symbol names",
         Request::Linkage { .. } => "Reading imports and exports",
+        Request::ClassTables => "Checking C++ class and virtual-table evidence",
         Request::SearchMemory { .. } => "Searching memory",
         Request::Listing { .. } => "Loading listing",
     }
@@ -1047,6 +1050,7 @@ pub struct DesktopApp {
     cached_crypto: bool,
     semantic: SemanticSelection,
     decompiler_tabs: decompiler_tabs::Tabs,
+    decompiler_evidence: decompiler_evidence::Panel,
     variable_uses: variable_uses::Uses,
     pseudocode_folds: pseudocode_folds::Folds,
     integer_formats: constant_display::Formats,
@@ -1265,6 +1269,7 @@ impl DesktopApp {
             cached_crypto: false,
             semantic: SemanticSelection::default(),
             decompiler_tabs: Default::default(),
+            decompiler_evidence: Default::default(),
             variable_uses: Default::default(),
             pseudocode_folds: Default::default(),
             integer_formats: Default::default(),
@@ -1475,6 +1480,7 @@ impl DesktopApp {
 
     fn clear_views(&mut self) {
         self.decompiler_tabs = Default::default();
+        self.decompiler_evidence = Default::default();
         self.pseudocode_folds = Default::default();
         self.integer_formats = Default::default();
         self.variable_uses = Default::default();
@@ -3679,6 +3685,11 @@ impl DesktopApp {
                 self.dispatch_queued(context);
                 return;
             }
+            if matches!(pending.request, Request::ClassTables) {
+                self.status = crop(&message, 4096);
+                self.dispatch_queued(context);
+                return;
+            }
             if matches!(pending.request, Request::Linkage { .. }) {
                 // The worker answered in protocol; only this table is lost.
                 self.fail_linkage();
@@ -4495,6 +4506,9 @@ impl DesktopApp {
             (Request::Linkage { cursor, digest }, Response::Linkage { summary, page }) => {
                 self.receive_linkage(cursor, digest, summary, page, context);
             }
+            (Request::ClassTables, Response::ClassTables { report }) => {
+                self.decompiler_evidence.receive(self.generation, report);
+            }
             (Request::SearchMemory { binding, .. }, Response::MemorySearch(page)) => {
                 self.receive_memory_page(binding, page);
             }
@@ -4599,6 +4613,9 @@ impl DesktopApp {
                 validate_strings(strings, MAX_STRING_RESULTS, &ranges()?)
             }
             Response::Crypto { matches, .. } => validate_crypto(matches, &ranges()?),
+            Response::ClassTables { report } => {
+                report.validate(self.info.as_ref().ok_or("No binary is open")?)
+            }
             Response::Listing { outcomes, .. } => {
                 let info = self.info.as_ref().ok_or("No binary is open")?;
                 let mapped = ranges()?;
@@ -8246,6 +8263,7 @@ impl DesktopApp {
             Auto,
             Signature,
             Pin,
+            Evidence,
             ExpandAll,
             Warnings,
         }
@@ -8295,6 +8313,14 @@ impl DesktopApp {
                 priority: 3,
                 kind: theme::DockActionKind::Toggle(self.auto_decompile),
             },
+            theme::DockAction {
+                id: Action::Evidence,
+                label: "Evidence",
+                tooltip: "Inspect inferred calls, variable storage and C++ virtual tables",
+                enabled: self.info.is_some(),
+                priority: 7,
+                kind: theme::DockActionKind::Toggle(self.decompiler_evidence.open),
+            },
         ];
         if self
             .code
@@ -8337,6 +8363,9 @@ impl DesktopApp {
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
             Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
             Some(Action::Pin) => self.pin_decompiler(),
+            Some(Action::Evidence) => {
+                self.decompiler_evidence.open = !self.decompiler_evidence.open
+            }
             Some(Action::ExpandAll) => {
                 if let Some(code) = &self.code {
                     self.pseudocode_folds.expand_all(code);
@@ -8347,6 +8376,7 @@ impl DesktopApp {
             Some(Action::Warnings) | None => {}
         }
         self.show_decompiler_tabs(ui);
+        self.show_decompiler_evidence(ui);
         self.update_comment_rows();
         if let Some(error) = &self.signature_error {
             ui.colored_label(theme::WARNING, error);

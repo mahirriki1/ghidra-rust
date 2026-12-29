@@ -1233,6 +1233,8 @@ pub enum Request {
         cursor: crate::search::SearchCursor,
         remaining_results: usize,
     },
+    /// Read-only C++ class and virtual-table evidence from the current image.
+    ClassTables,
     /// One page of the import/export table derived from the immutable snapshot.
     Linkage {
         cursor: usize,
@@ -1382,6 +1384,9 @@ pub enum Response {
     },
     SymbolNames {
         page: SymbolNamePage,
+    },
+    ClassTables {
+        report: crate::class_tables::ClassReport,
     },
     Linkage {
         summary: crate::linkage::LinkageSummary,

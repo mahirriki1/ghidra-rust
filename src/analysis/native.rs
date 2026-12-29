@@ -3,6 +3,7 @@
 use super::*;
 use crate::pe_symbols::mapped_bytes;
 
+mod classes;
 mod indirect;
 pub(super) use indirect::Trace;
 
