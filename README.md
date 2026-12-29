@@ -26,9 +26,10 @@ Open a function from the Functions list. Click an instruction or mapped
 pseudocode to highlight its counterpart. Double-click a resolved call to
 follow it, and use Back to return.
 
-If the binary has supported DWARF debug info, the Decompiler shows inferred
-code first and then updates it in place with the source prototype once it
-is checked. Turn this off with **Analysis → Use debug info**.
+The Decompiler shows inferred code first and can update it in place with
+a checked DWARF or PDB prototype. For PE files, choose a local symbol file
+with **Analysis → Load PDB…**. The worker checks its CodeView GUID and age.
+Turn optional prototype recovery off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
 
 Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
@@ -106,10 +107,11 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
-In the manager, choose **Import…** to review local C declarations, a
-versioned `.grtypes` library or built-in collections for C, Linux, ELF,
-Mach-O and Windows. Check the layouts and conflicts before applying the
-batch. **Export…** saves reusable definitions with their dependencies.
+In the manager, choose **Import…** to review DWARF or PDB records, local C
+declarations, a versioned `.grtypes` library or built-in collections for C,
+Linux, ELF, Mach-O and Windows. Optional C preprocessing can resolve includes
+among the files you select. Check the layouts and conflicts before applying
+the batch. **Export…** saves reusable definitions with their dependencies.
 Imported types remain editable even after you move the source files.
 
 Use **Signature…** in the Decompiler to edit the return type, ordered

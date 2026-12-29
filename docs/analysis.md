@@ -312,12 +312,13 @@ when the worker repeats analysis for a custom local type.
 4. **Apply** starts a fresh worker. It verifies the binary, entry, types and
    installed storage before committing the edit. Known direct callers use
    these inputs and results on reanalysis, even if opened before the callee.
-   Explicit prototypes take precedence over DWARF. **Remove override** restores
+   Explicit prototypes take precedence over debug information. **Remove override** restores
    inference or eligible debug types. **Ctrl+Z** undoes a committed change.
 
 | Image | Supported choices and storage |
 | --- | --- |
 | x86-64 ELF | System V integer and SSE registers, mixed two-piece records, whole-argument stack spills, or Microsoft x64 |
+| x86-64 Mach-O | System V storage with Darwin LP64 layouts, including 8-byte `long` and pointers |
 | x86-64 PE | Microsoft x64 positional integer and FP registers, shadow space, indirect records and explicit-object `__thiscall` |
 | x86 ELF | `__cdecl` and GCC `regparm(1)` through `regparm(3)` |
 | x86 PE | `__stdcall`, `__cdecl`, `__fastcall` and explicit-object `__thiscall` |
@@ -345,22 +346,27 @@ function, storage and analysis identity to reapply.
 
 ## Debug information
 
-The worker can read DWARF function prototypes: parameter names, parameter
-types, and return types. Functions without a usable prototype keep the
-decompiler's inferred signature.
+The worker can use DWARF and PDB function prototypes to recover parameter
+names, parameter types and return types. Functions without a usable prototype
+keep the decompiler's inferred signature. You can also
+[review and import declarations](type-imports.md#recover-debug-types)
+without changing any prototype.
 
 ### What is read
 
-- **Sources:** DWARF inside an ELF, PE, or Mach-O binary on any supported
-  architecture. For arm64 Mach-O, also a dSYM companion (see
-  [Mach-O companions](#mach-o-companions)).
-- **Types:** integers, characters, booleans, floats, pointers, and typedefs.
+- **Sources** include uncompressed DWARF in an ELF, PE or Mach-O image,
+  a matching [local PDB](#local-pdb-files) for PE and a matching
+  [dSYM](#mach-o-companions) for baseline arm64 or x86-64 Mach-O.
+- **Automatic prototypes** can use integers, characters, booleans, floats,
+  pointers and aliases.
   A pointer to a named structure, union, or class shows the name with an
   opaque one-byte pointee, so pointer arithmetic works as for `void *`.
-  Fields are not modeled.
-- **Not read:** aggregate values, variadic functions, compressed DWARF
-  sections, PDB, split DWARF, separate ELF debug files, and local variable
-  names and types.
+  To use recovered fields, import the layout and apply that project type
+  with **T** or **Signature…**. The automatic pass never creates assignments.
+- **Limits** exclude automatic prototypes with aggregates passed by value,
+  variadic functions,
+  compressed or split DWARF, separate ELF debug files and local variable
+  recovery. Partial data may still yield names or reviewable records.
 - Assembler, GCC/G++ `-g1`, and Rust `debuginfo=1` usually give names and
   locations without types, so those functions keep inferred signatures. This
   includes Rust's precompiled standard library when it ships limited debug
@@ -370,9 +376,10 @@ decompiler's inferred signature.
 
 ### When a prototype applies
 
-A prototype needs an exact known function entry and a matching original
-function symbol of up to 256 bytes. DWARF supplies no storage. The engine
-assigns it from the binary's default ABI, so every register input the
+A prototype needs an exact known function entry in executable file-backed
+code. DWARF also needs a matching original function symbol of up to 256
+bytes. PDB procedures use validated PE section and offset pairs. The engine
+assigns storage from the binary's default ABI, so every register input the
 decompiler sees must lie inside a declared parameter's default storage. Stack,
 segment, and return-address registers are exempt. On x86-32, the decoded
 return stack adjustment must also match, including the Windows stdcall pop.
@@ -385,12 +392,12 @@ Inference stays in place for:
 - other calling conventions, including GCC conventions with no DWARF marker
 - malformed or unsupported records, and any exhausted budget
 
-Applied user signatures take precedence over DWARF. Verified local renames
-apply afterwards.
+Applied user signatures take precedence. Embedded DWARF takes priority
+over a companion at a shared entry. Verified local renames apply afterwards.
 
 ### In the desktop
 
-The Decompiler shows the ordinary inferred render first. If DWARF could improve
+The Decompiler shows the ordinary inferred render first. If debug data could improve
 it, one optional render may then replace the text and mappings in place. The
 function, selected address, scroll position, and history stay put. If only
 callees improve, the function keeps its own inferred signature. The label
@@ -402,17 +409,50 @@ that can be reused opens directly, as does a reopened project view.
 **Refresh function** renders anew with the current prototype decisions.
 Saving while optional work runs saves the inferred view shown at that moment.
 
-Projects bind pseudocode to the debug state, recorded as `debug-dwarf-v8`. A
-changed state, or pseudocode saved by earlier rules, is recomputed while
-graphs, discovery, and annotations are kept.
+Projects bind pseudocode to the active debug rules and source. Embedded
+DWARF uses `debug-dwarf-v8`. The `debug-pdb-v1` key also covers the PDB GUID,
+age and file SHA-256. A changed debug state invalidates saved pseudocode.
+Graphs, discovery, annotations and imported definitions stay available.
+
+### Local PDB files
+
+1. Open a PE image and choose **Analysis → Load PDB…**. Select a local
+   `.pdb` file of at most 128 MiB. The headless equivalent is the host
+   option `--debug-info PATH`. No PDB is chosen automatically. The loader
+   ignores the filename in the image, including network paths, and never
+   queries a symbol server or opens a referenced type server.
+2. Check **Analysis** for the matching companion, a partial index or a
+   rejection reason. Hover for source details. Inspect the Functions pane
+   for PDB names at known entries. These names are searchable aliases
+   and preserve analyst labels. **Unload PDB** drops the selection.
+3. Choose **Data Type Manager → Import… → Debug info → Review loaded
+   companion** for type definitions. Save a project to keep the copies.
+   Select the file again after reopening to use its debug prototypes.
+
+The worker requires a single bounded RSDS CodeView record, a matching
+GUID and age in a PDB 7 (MSF 7) information stream, and matching age and
+machine in the debug information stream (DBI) when present. The desktop
+or headless controller independently verifies the selected file's digest.
+These checks establish correspondence. They cannot authenticate a publisher.
+
+The reader handles a subset of modern TPI type records and module procedure
+symbols. Parameter names require matching type records and unambiguous
+parameter evidence, including fixed x64 stack homes where available. A
+missing type stream can leave just names. Missing symbol data can leave
+usable declarations. An incomplete module scan disables PDB prototypes
+because duplicate entries could be hidden. Legacy NB10, OMAP address
+remapping, member function
+prototypes and external type resolution are unsupported. A mismatched PDB
+leaves embedded debug data or inference available.
 
 ### Mach-O companions
 
 For Mach-O the worker checks the adjacent
 `<binary>.dSYM/Contents/Resources/DWARF/<name>` file. Use **Analysis → Load
 debug info…** to choose another dSYM bundle or companion file. A companion
-must match the binary's LC_UUID and baseline arm64 slice and be at most
-128 MiB.
+must match the binary's nonzero LC_UUID, architecture and baseline CPU
+subtype (arm64 or x86-64) and be at most 128 MiB. A universal companion
+requires exactly one matching slice.
 
 - The desktop resolves candidates off the GUI thread and rejects links,
   directories, and special files. On Linux the worker gets a read-only bind

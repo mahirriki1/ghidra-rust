@@ -181,6 +181,14 @@ declarations in both. Release tests also run the desktop executable in worker
 mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
 
+The [debug record fixtures](../tests/fixtures/README.md#debug-records)
+exercise a local MSVC PDB, a PE DLL with DWARF and cross-linked ELF and
+Mach-O images. Clang compiles freestanding C++ declarations. The Rust
+toolchain's `rust-lld.exe` links the non-Windows images. These checks run
+the Windows analysis worker and never execute the fixture images.
+Use **Analysis → Load PDB…** with the matching DLL and PDB to
+[review the types](analysis.md#local-pdb-files) in the desktop.
+
 To check the packaging gate natively, pass release pairs built with and
 without the feature:
 

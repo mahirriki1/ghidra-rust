@@ -52,11 +52,20 @@ double), it follows the compilers and documents each deviation in the source.
 
 Type exchange and platform definitions
 
-The Rust declaration reader, import review, and .grtypes format are original
-implementations. Behavioral references from the same Ghidra 12.2 distribution
-include ParseDialog.java, CParserUtils.java and DataTypeManagerPlugin.java in
+The Rust declaration reader, selected-header preprocessor, import review and
+.grtypes format are original implementations. Behavioral references from
+the same Ghidra 12.2 distribution include ParseDialog.java, CParserUtils.java,
+PreProcessor.java, DefineTable.java and DataTypeManagerPlugin.java in
 Features/Base/lib/Base-src.zip, plus FileDataTypeManager.java and
 DataTypeManagerDB.java in Framework/SoftwareModeling/lib/SoftwareModeling-src.zip.
+
+The bounded debug declaration reader and MSF/CodeView reader are original
+Rust implementations. Ghidra 12.2 behavioral references include
+DWARFDataTypeImporter.java from Features/Base/lib/Base-src.zip, plus
+Msf700.java, Pdb700.java, PdbIdentifiers.java, TypeProgramInterface800.java,
+CompositeTypeApplier.java and RegisterRelativeSymbolApplier.java from
+Features/PDB/lib/PDB-src.zip. The readers require no Java runtime, DIA
+library or symbol service.
 
 The selected ABI models in data/types/ and the examples in
 tests/fixtures/type_import/ are original Ghidra Rust declarations distributed

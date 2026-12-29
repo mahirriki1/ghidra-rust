@@ -46,6 +46,42 @@ check for duplicate definitions.
 Adding [`unsupported.h`](type_import/unsupported.h) should diagnose its
 conditional directive without installing `NeverPublish`. Adding `frame.h`
 alone to an empty project should report the missing `Ticket` declaration.
+
+With **Preprocess selected headers** on, add
+[selected.h](type_import/selected.h) and [slot.h](type_import/slot.h) in
+that order. Leave the paste box empty. Compare the field offsets to the
+[target-specific example](../../docs/type-imports.md#preprocess-selected-headers).
+Removing the second file should produce a missing include diagnostic.
+
+## Debug records
+
+[debug_records.cpp](debug_records.cpp) is an original freestanding
+declaration fixture. Inspect it with the worker. It has no application
+startup routine and must never be launched as a program. The Windows build
+script supplies the following paths to [debug_records.rs](../debug_records.rs).
+
+| Variable | Fixture |
+| --- | --- |
+| `GHIDRA_RUST_TEST_RECORDS` | MSVC x64 DLL built with `/Z7` and linked with `/debug:full` |
+| `GHIDRA_RUST_TEST_RECORDS_PDB` | Matching MSF 7 PDB |
+| `GHIDRA_RUST_TEST_RECORDS_DWARF` | Clang DWARF 4 x64 PE DLL |
+| `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
+| `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
+
+The Mach-O test constructs a type-only dSYM from that object and the
+image UUID. Its debug addresses are unlinked. The test checks layouts,
+identity rejection and project replay without asserting a function mapping.
+Linux x86-64 also builds the source with G++ and DWARF 4 and 5.
+
+On Windows try the DLL with and without the PDB. A matching selection
+should make `plus_weight` available under **Analysis** debug information.
+Open **Data Type Manager → Import… → Debug info**. Review `Packet`
+(40 bytes, `head` at 16, `bytes` at 24), `Packed` (5 bytes), bit ranges
+in `Flags` and the recursive `Queue` and `Link` pointers. Import and
+undo the selection. Reapply it, save and reopen without the PDB. The
+copied types and their source hashes should remain. Run `cargo test
+--locked --test debug_records` with the corresponding variables to
+exercise damaged companions and stale requests.
 [Import workflow and limits](../../docs/type-imports.md)
 
 ## Worker integration
