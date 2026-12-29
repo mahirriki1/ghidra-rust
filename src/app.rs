@@ -103,6 +103,7 @@ const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
 mod commands;
 mod context_menu;
+mod docks;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -773,7 +774,10 @@ enum Intent {
 }
 
 enum FileEvent {
-    PreferencesSaved(Result<Box<preferences::Snapshot>, String>),
+    PreferencesSaved(
+        Result<Box<preferences::Snapshot>, String>,
+        preferences::Change,
+    ),
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -1007,7 +1011,7 @@ pub struct DesktopApp {
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
-    sidebar_hidden: bool,
+    docks: docks::Docks,
     recent_only: bool,
     recent_functions: Vec<u64>,
     function_filter: String,
@@ -1213,7 +1217,7 @@ impl DesktopApp {
             data_location: None,
             code_selection: None,
             history_index: 0,
-            sidebar_hidden: false,
+            docks: Default::default(),
             recent_only: false,
             recent_functions: Vec::new(),
             function_filter: String::new(),
@@ -5421,7 +5425,7 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
-            FileEvent::PreferencesSaved(result) => self.finish_preferences(result, false),
+            FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {
@@ -6796,13 +6800,13 @@ impl DesktopApp {
             if Icon::Sidebar
                 .button(
                     ui,
-                    if self.sidebar_hidden {
+                    if self.docks.sidebar_hidden() {
                         "Show sidebar"
                     } else {
                         "Hide sidebar"
                     },
                     true,
-                    !self.sidebar_hidden,
+                    !self.docks.sidebar_hidden(),
                 )
                 .clicked()
             {
@@ -6952,27 +6956,7 @@ impl DesktopApp {
         {
             return;
         }
-        let tree_height = (ui.available_height() * 0.36).clamp(160.0, 450.0);
-        egui::Panel::top("symbol-tree-dock")
-            .default_size(tree_height)
-            .min_size(100.0)
-            .resizable(true)
-            .frame(theme::inner_frame())
-            .show(ui, |ui| {
-                ui.set_min_height(ui.available_height());
-                let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
-                theme::dock_tabs(
-                    ui,
-                    &mut self.program_tree,
-                    &[(false, "Symbol Tree"), (true, "Program Trees")],
-                    cached.then_some((
-                        "Saved",
-                        "Saved tree results; recompute each analysis to verify.",
-                    )),
-                    |_| {},
-                );
-                self.symbol_tree(ui);
-            });
+        self.tree_dock(ui);
         self.function_panel(ui);
     }
 
@@ -10453,50 +10437,7 @@ impl DesktopApp {
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
-        // Side docks shrink with the window so the central views keep room.
-        let (left, right) = dock_ranges(ui.available_width());
-        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-        let debugging = self.live_debugger.expanded();
-        #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
-        let debugging = false;
-        if debugging {
-            // Reserve the full-height decompiler first so the debugger can
-            // span navigation and listing without covering either pane.
-            let remaining = ui.available_width() - if self.sidebar_hidden { 0. } else { left.max };
-            egui::Panel::right("decompiler-dock-v2")
-                .default_size((ui.available_width() - 260.) * 0.48)
-                .size_range(right(remaining))
-                .resizable(true)
-                .frame(theme::view_frame())
-                .show(ui, |ui| self.side_panel(ui));
-            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
-            {
-                self.live_debugger
-                    .dock(ui, !self.navigation_commands_blocked());
-                if let Some((address, revision)) = self.live_debugger.static_request.take() {
-                    self.browse_live_address(address, revision);
-                }
-            }
-        }
-        if !self.sidebar_hidden {
-            egui::Panel::left("navigation-dock-v2")
-                .default_size(260.0)
-                .size_range(left)
-                .resizable(true)
-                .frame(theme::view_frame())
-                .show(ui, |ui| self.navigation_panel(ui));
-        }
-        if !debugging {
-            egui::Panel::right("decompiler-dock-v2")
-                .default_size(ui.available_width() * 0.48)
-                .size_range(right(ui.available_width()))
-                .resizable(true)
-                .frame(theme::view_frame())
-                .show(ui, |ui| self.side_panel(ui));
-        }
-        egui::CentralPanel::default()
-            .frame(theme::view_frame())
-            .show(ui, |ui| self.main_panel(ui));
+        self.desktop_panes(ui);
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
             .open(&mut annotations_open)
@@ -10517,6 +10458,7 @@ impl DesktopApp {
         {
             self.help_dialog = None;
         }
+        self.layout_dialog(&context);
         self.unsaved_window(&context);
         self.analyze_window(&context);
         self.file_dialogs.show(&context);

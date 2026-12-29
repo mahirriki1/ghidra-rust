@@ -16,6 +16,8 @@ const VERSION: u16 = 1;
 struct Settings {
     version: u16,
     shortcuts: Vec<Override>,
+    #[serde(default)]
+    layouts: docks::Layouts,
 }
 
 #[derive(Clone, Default)]
@@ -23,9 +25,16 @@ pub(super) struct Snapshot {
     path: Option<PathBuf>,
     previous: Option<Vec<u8>>,
     bindings: Bindings,
+    layouts: docks::Layouts,
 }
 
 type Job = Result<Box<Snapshot>, String>;
+
+pub(super) enum Change {
+    Loaded,
+    Layouts,
+    Shortcuts,
+}
 
 pub(super) struct Preferences {
     current: Option<Box<Snapshot>>,
@@ -101,6 +110,8 @@ impl Snapshot {
                 ));
             }
             settings.bindings = Bindings::from_overrides(&data.shortcuts)?;
+            data.layouts.validate()?;
+            settings.layouts = data.layouts;
         }
         Ok(Box::new(settings))
     }
@@ -112,6 +123,7 @@ impl Snapshot {
         let contents = serde_json::to_vec_pretty(&Settings {
             version: VERSION,
             shortcuts: self.bindings.overrides(),
+            layouts: self.layouts.clone(),
         })
         .map_err(|e| e.to_string())?;
         if contents.len() as u64 > MAX_BYTES {
@@ -177,15 +189,18 @@ impl DesktopApp {
             Err(TryRecvError::Disconnected) => Err("The settings reader stopped".into()),
         };
         self.preferences.loading = None;
-        self.finish_preferences(result, true);
+        self.finish_preferences(result, Change::Loaded);
     }
 
-    pub(super) fn finish_preferences(&mut self, result: Job, loading: bool) {
+    pub(super) fn finish_preferences(&mut self, result: Job, change: Change) {
         match result {
             Ok(settings) => {
+                if !matches!(change, Change::Shortcuts) {
+                    self.docks.restore(&settings.layouts);
+                }
                 self.commands.bindings = settings.bindings.clone();
                 self.preferences.current = Some(settings);
-                if !loading {
+                if !matches!(change, Change::Loaded) {
                     self.status = "Desktop preferences saved".into();
                 }
             }
@@ -198,17 +213,48 @@ impl DesktopApp {
             return;
         };
         next.bindings = bindings;
-        self.save_preferences(next, context);
+        self.save_preferences(next, Change::Shortcuts, context);
     }
 
-    fn save_preferences(&mut self, settings: Box<Snapshot>, context: &egui::Context) {
+    pub(super) fn edit_layouts(&mut self) {
+        if let Some(settings) = &self.preferences.current {
+            self.docks.edit(settings.layouts.clone());
+        }
+    }
+
+    pub(super) fn restore_classic_layout(&mut self, context: &egui::Context) {
+        if let Some(current) = &self.preferences.current {
+            let mut layouts = current.layouts.clone();
+            layouts.classic();
+            self.save_layouts(layouts, context);
+        }
+    }
+
+    pub(super) fn save_layouts(&mut self, layouts: docks::Layouts, context: &egui::Context) {
+        let Some(mut settings) = self.preferences.current.clone() else {
+            return;
+        };
+        if let Err(error) = layouts.validate() {
+            self.status = error;
+            return;
+        }
+        settings.layouts = layouts;
+        self.save_preferences(settings, Change::Layouts, context);
+    }
+
+    fn save_preferences(
+        &mut self,
+        settings: Box<Snapshot>,
+        change: Change,
+        context: &egui::Context,
+    ) {
         if settings.path.is_none() {
-            self.finish_preferences(Ok(settings), false);
+            self.finish_preferences(Ok(settings), change);
             return;
         }
         let guards: Vec<_> = self.binary_protection.iter().cloned().collect();
         self.file_task(context, move || {
-            FileEvent::PreferencesSaved(settings.save(&guards))
+            FileEvent::PreferencesSaved(settings.save(&guards), change)
         });
     }
 }

@@ -34,6 +34,8 @@ macro_rules! actions {
 actions! {
     Palette, "View", "Command palette…", Chord::ctrl(Key::P).shifted();
     ConfigureKeys, "View", "Configure shortcuts…";
+    Layouts, "View", "Desktop layouts…";
+    ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…";
     OpenProject, "File", "Open project…";
     Save, "File", "Save project…", Chord::ctrl(Key::S);
@@ -144,6 +146,8 @@ impl DesktopApp {
                 action,
                 Palette
                     | ConfigureKeys
+                    | Layouts
+                    | ClassicLayout
                     | Open
                     | OpenProject
                     | Help
@@ -184,7 +188,7 @@ impl DesktopApp {
             Refresh => self.graph.is_some(),
             Rediscover => self.discovery.is_some() || self.call_index.is_some(),
             Cancel => self.analysis_cancellable(),
-            ConfigureKeys => self.preferences.ready(),
+            ConfigureKeys | Layouts | ClassicLayout => self.preferences.ready(),
             _ => true,
         };
         enabled
@@ -241,7 +245,9 @@ impl DesktopApp {
             }
             Types => self.begin_type_manager(),
             Annotations => self.annotations_open = !self.annotations_open,
-            Sidebar => self.sidebar_hidden = !self.sidebar_hidden,
+            Sidebar => self.docks.toggle_sidebar(),
+            Layouts => self.edit_layouts(),
+            ClassicLayout => self.restore_classic_layout(context),
             PinDecompiler => self.pin_decompiler(),
             UnpinDecompiler => self.unpin_decompiler(),
             AutoDecompile => self.auto_decompile = !self.auto_decompile,
@@ -353,7 +359,10 @@ impl DesktopApp {
         });
         ui.menu_button("Search", |ui| self.items(ui, &[SearchMemory, SearchText]));
         ui.menu_button("View", |ui| {
-            self.items(ui, &[Palette, ConfigureKeys, Sidebar]);
+            self.items(
+                ui,
+                &[Palette, ConfigureKeys, Layouts, ClassicLayout, Sidebar],
+            );
             ui.separator();
             self.items(
                 ui,

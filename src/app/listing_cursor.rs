@@ -311,6 +311,7 @@ impl super::DesktopApp {
     /// commands, which run from a popup and so omit input ownership.
     pub(super) fn navigation_commands_blocked(&self) -> bool {
         self.commands.open()
+            || self.docks.dialog_open()
             || self.opening.is_some()
             || self.file_job.is_some()
             || self.intent.is_some()
