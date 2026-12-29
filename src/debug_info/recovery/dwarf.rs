@@ -158,7 +158,13 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                             )) => Some(false),
                             _ => None,
                         };
-                        enums.insert(key, (target(), signed));
+                        let underlying = target();
+                        if (die.attr_value(g::DW_AT_type).is_some() && underlying.is_none())
+                            || (die.attr_value(g::DW_AT_encoding).is_some() && signed.is_none())
+                        {
+                            r.problem = Some("invalid enum base reference or encoding");
+                        }
+                        enums.insert(key, (underlying, signed));
                         r.enumeration = Some((false, Vec::new()));
                     }
                     graph.records.insert(key, r);
@@ -303,7 +309,8 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
             }
             None
         });
-        if let Some(signed) = declared.or(underlying)
+        if (target.is_none() || underlying.is_some())
+            && let Some(signed) = declared.or(underlying)
             && underlying.is_none_or(|n| n == signed)
             && let Some((sign, _)) = &mut record.enumeration
         {
@@ -408,6 +415,10 @@ fn member(die: &Die<'_>, name: Option<String>, ty: Option<Id>, union: bool) -> O
         name: name.unwrap_or_default(),
         ty: ty?,
         offset,
+        alignment: match die.attr_value(g::DW_AT_alignment) {
+            None => None,
+            Some(value) => Some(value.udata_value()?.try_into().ok()?),
+        },
         bits,
         base,
     })

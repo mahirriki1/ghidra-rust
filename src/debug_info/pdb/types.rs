@@ -397,6 +397,7 @@ impl Types {
                             name,
                             ty,
                             offset,
+                            alignment: None,
                             bits: None,
                             base,
                         });

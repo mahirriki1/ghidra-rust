@@ -22,6 +22,7 @@ fn field(name: &str, ty: Id, offset: u32) -> Member {
         name: name.into(),
         ty,
         offset,
+        alignment: None,
         bits: None,
         base: false,
     }

@@ -64,6 +64,7 @@ pub(in crate::debug_info) struct Member {
     pub name: String,
     pub ty: Id,
     pub offset: u32,
+    pub alignment: Option<u32>,
     pub bits: Option<Bits>,
     pub base: bool,
 }
@@ -503,6 +504,7 @@ impl Types<'_> {
         let mut spans = Vec::with_capacity(r.members.len());
         let mut names = BTreeSet::new();
         let mut align = 1;
+        let mut requested = 1;
         let mut multiple = size;
         let mut depth = 1;
         for (i, mut member) in r.members.into_iter().enumerate() {
@@ -531,6 +533,17 @@ impl Types<'_> {
                 field.comment = format!("Original member {}", spelling(&member.name));
             }
             field.offset = member.offset;
+            if let Some(n) = member.alignment {
+                if !n.is_power_of_two()
+                    || n > MAX_ALIGNMENT
+                    || member.bits.is_some()
+                    || !member.offset.is_multiple_of(n)
+                {
+                    return Err("invalid or unsupported member alignment");
+                }
+                field.align = Some(n);
+                requested = requested.max(n);
+            }
             let (start, width) = if let Some(bits) = member.bits {
                 let (start, width) = bit_position(member.offset, bits, shape)?;
                 field.offset = start / 8;
@@ -575,8 +588,12 @@ impl Types<'_> {
         fields.sort_by_key(|f| (f.offset, f.bits.map_or(0, |b| b.first)));
         let align = r
             .alignment
-            .unwrap_or_else(|| align.min(1 << multiple.trailing_zeros()));
-        if !align.is_power_of_two() || align > MAX_ALIGNMENT || !size.is_multiple_of(align) {
+            .unwrap_or_else(|| requested.max(align.min(1 << multiple.trailing_zeros())));
+        if !align.is_power_of_two()
+            || align < requested
+            || align > MAX_ALIGNMENT
+            || !size.is_multiple_of(align)
+        {
             return Err("inconsistent declared alignment");
         }
         let composite = Composite {

@@ -1,6 +1,8 @@
 //! API v1 queries and host-authorized API v2 imports driven through the real
 //! console and worker. Check the corresponding published schemas in docs/.
 #![cfg(any(target_os = "linux", windows))]
+#[path = "support/debug_image.rs"]
+mod debug_image;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -785,6 +787,69 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
             .is_some()
     );
     assert!(loaded.data.session.signatures.is_empty());
+}
+
+#[test]
+fn local_debug_review_of_partial_embedded_types_is_session_bound_and_reopens_externally() {
+    use ghidra_rust::{
+        project::ProjectData,
+        type_store::{CategoryId, sources::SourceKind},
+    };
+    use std::ffi::OsStr;
+    let folder = tempfile::tempdir().unwrap();
+    let binary = folder.path().join("embedded.elf");
+    let project = folder.path().join("external.grproj");
+    std::fs::write(&binary, debug_image::elf()).unwrap();
+    let args = [
+        OsStr::new("--allow-debug-type-imports"),
+        OsStr::new("--output-project"),
+        project.as_os_str(),
+    ];
+    let mut review = Console::path(&binary, &args);
+    let source = review.ok(json!({"kind":"debug_info"}));
+    assert_eq!(source["status"], "partial");
+    assert!(source["companion"].is_null());
+    let query = json!({"kind":"debug_types","source":"embedded"});
+    let preview = review.ok(query.clone());
+    assert!(preview["token"].is_null());
+    let id = &preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Shelf")
+        .unwrap()["incoming"];
+    let selection = json!({"kind":"debug_types","source":"embedded","selected":[id]});
+    review.schema = Schema::v2();
+    let token = review.ok(selection.clone())["token"].clone();
+    assert!(token.is_string());
+    review.finish();
+
+    let mut writer = Console::path(&binary, &args);
+    writer.schema = Schema::v2();
+    let second = writer.ok(selection.clone());
+    assert_eq!(second["total"], 1);
+    assert_eq!(
+        second["rows"][0]["definition"]["struct"]["fields"][0]["offset"],
+        16
+    );
+    assert_eq!(
+        writer.error(json!({"kind":"import_debug_types","token":token})),
+        "invalid_request"
+    );
+    let result = writer.ok(json!({"kind":"import_debug_types","token":second["token"]}));
+    assert_eq!(result["changes"], 1);
+    writer.ok(json!({"kind":"save_project","embed_binary":false}));
+    writer.finish();
+    let loaded = ProjectData::load(&project).unwrap();
+    assert!(loaded.binary.is_none());
+    let types = &loaded.data.types;
+    let copied = types.store().find(CategoryId::ROOT, "Shelf").unwrap();
+    let provenance = &types.provenance(copied.id).unwrap().sources[0];
+    assert_eq!(provenance.kind, SourceKind::Dwarf);
+    assert_eq!(provenance.sha256, loaded.data.info.sha256);
+    let mut reopened = Console::path(&binary, &[OsStr::new("--project"), project.as_os_str()]);
+    assert_eq!(reopened.ok(selection)["changes"], 0);
+    reopened.finish();
 }
 
 #[test]

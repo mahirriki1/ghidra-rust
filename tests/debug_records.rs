@@ -3,6 +3,9 @@
 //! the same declarations with GCC to cover another DWARF producer.
 #![cfg(any(windows, target_os = "linux"))]
 
+#[path = "support/debug_image.rs"]
+mod debug_image;
+
 use ghidra_rust::{
     client::{WorkerClient, WorkerEvent},
     debug_info::{
@@ -348,6 +351,51 @@ fn real_dwarf5_elf_records_retain_lp64() {
         return;
     };
     check_elf(&path);
+}
+
+#[test]
+fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.elf");
+    let image = debug_image::elf();
+    std::fs::write(&path, &image).unwrap();
+    let (mut client, info, debug) = open(&path, None);
+    let summary = debug.unwrap();
+    assert_eq!(summary.status, DebugStatus::Partial);
+    assert_eq!(summary.functions, 0);
+    let catalog = recover(
+        &mut client,
+        &info,
+        &summary,
+        Source::Embedded,
+        Abi::Aarch64Default,
+    );
+    let shelf = structure(&catalog, "Shelf");
+    assert_eq!(shelf.size, 32);
+    assert_eq!(shelf.fields[0].offset, 16);
+    assert_eq!(shelf.fields[0].align, Some(16));
+    let layout = catalog
+        .store()
+        .layouts(catalog.abi())
+        .record(TypeRef::User(row(&catalog, "Shelf").id))
+        .unwrap();
+    assert_eq!(layout.layout.align, 16);
+    assert_eq!(structure(&catalog, "Counter").fields[0].offset, 8);
+    for name in [
+        "InvalidAlignment",
+        "InsideAttribute",
+        "WrongBase",
+        "Indirect",
+        "ExtraOp",
+    ] {
+        assert!(
+            matches!(row(&catalog, name).kind, Kind::Opaque(_)),
+            "{name}"
+        );
+    }
+    assert!(catalog.store().find(ROOT, "Unfinished").is_none());
+    assert!(catalog.diagnostics().iter().any(|s| s.contains("partial")));
+    assert_eq!(std::fs::read(&path).unwrap(), image);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
