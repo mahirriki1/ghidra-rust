@@ -9,7 +9,7 @@ use ghidra_rust::{
     selection::validate_mappings,
     semantic::{AccessKind, LocalRename, LocalStorage, SemanticInfo, TokenKind},
 };
-use object::{Object, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -344,6 +344,14 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
             .iter()
             .all(|t| t.address != sample.symbols["callback_array"])
     );
+    inspect_callbacks(sample, pointer_bytes);
+    let dispatch = sample.graph("dispatch_sample");
+    assert!(dispatch.calls.iter().any(|c| c.target.is_none()));
+    assert!(dispatch.calls.iter().all(|c| c.inferred.is_none()));
+    sample.check_virtual_calls(pointer_bytes);
+}
+
+fn inspect_callbacks(sample: &mut Sample, pointer_bytes: u32) {
     let leaf = sample.entry("apply_bias");
     let slot = sample.graph("through_constant_slot");
     assert!(
@@ -366,7 +374,6 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
         "runtime_callback",
         "choose_callback",
         "through_dynamic_slot",
-        "dispatch_sample",
     ] {
         let view = sample.graph(symbol);
         assert!(
@@ -381,7 +388,6 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
             );
         }
     }
-    sample.check_virtual_calls(pointer_bytes);
 }
 
 fn inspect(path: &Path, abi: TableAbi) {
@@ -406,6 +412,64 @@ fn inspect(path: &Path, abi: TableAbi) {
     sample.check_recursive_stack();
     sample.worker.stop_and_wait().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+    if abi == TableAbi::Itanium {
+        inspect_disagreeing_names(&bytes);
+    }
+}
+
+fn inspect_disagreeing_names(bytes: &[u8]) {
+    // Build independent negative copies of the original fixture. Keep the
+    // dynamic symbol and the method pointers intact. Neither a conflicting
+    // static declaration nor a mismatched RTTI string may identify a class.
+    let image = object::File::parse(bytes).unwrap();
+    let strings = image.section_by_name(".strtab").unwrap();
+    let declared = b"_ZTVN6sample5MeterE\0";
+    let symbol = strings.file_range().unwrap().0 as usize
+        + strings
+            .data()
+            .unwrap()
+            .windows(declared.len())
+            .position(|s| s == declared)
+            .unwrap();
+    let entry = image.symbol_by_name("_ZTSN6sample5MeterE").unwrap();
+    let section = image
+        .section_by_index(entry.section_index().unwrap())
+        .unwrap();
+    let name = (section.file_range().unwrap().0 + (entry.address() - section.address())) as usize;
+    let directory = tempfile::tempdir().unwrap();
+    for (label, at) in [
+        ("declaration", symbol + b"_ZTVN6sample5".len()),
+        ("type_info", name + b"N6sample5".len()),
+    ] {
+        let mut copy = bytes.to_vec();
+        assert_eq!(&copy[at..at + 5], b"Meter");
+        copy[at..at + 5].copy_from_slice(b"Other");
+        let path = directory.path().join(format!("{label}.so"));
+        std::fs::write(&path, &copy).unwrap();
+        let mut sample = Sample::open(&path);
+        let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables)
+        else {
+            panic!("expected class evidence")
+        };
+        assert_eq!(report.abi, TableAbi::Itanium);
+        assert!(
+            report
+                .tables
+                .iter()
+                .all(|t| !matches!(t.name.as_str(), "sample::Meter" | "sample::Other")),
+            "{label}: {report:x?}"
+        );
+        assert!(
+            report
+                .tables
+                .iter()
+                .any(|t| t.name == "sample::Batch" && t.base_table.is_none()),
+            "{label}: {report:x?}"
+        );
+        sample.check_virtual_calls(8);
+        sample.worker.stop_and_wait().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), copy);
+    }
 }
 
 #[cfg(windows)]
@@ -451,6 +515,37 @@ fn optional_x86_msvc_absolute_rtti_and_four_byte_slots() {
     inspect_dispatch(&mut sample, TableAbi::Msvc, 4);
     sample.worker.stop_and_wait().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[cfg(windows)]
+#[test]
+fn optional_arm64_pe_layouts_and_callbacks() {
+    let Some(directory) = std::env::var_os("GHIDRA_RUST_TEST_DECOMPILER_PE") else {
+        return;
+    };
+    let images = ["decompiler-arm64-O0.dll", "decompiler-arm64-O2.dll"]
+        .map(|name| Path::new(&directory).join(name));
+    if images.iter().all(|image| !image.try_exists().unwrap()) {
+        eprintln!("Use -Arm64Clang and -Arm64Linker with scripts/build-decompiler-fixtures.ps1");
+        return;
+    }
+    for path in images {
+        eprintln!("Inspecting {}", path.display());
+        let bytes = std::fs::read(&path).unwrap();
+        let mut sample = Sample::open(&path);
+        assert_eq!(sample.info.architecture, "AArch64");
+        let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables)
+        else {
+            panic!("expected class evidence")
+        };
+        assert_eq!(report.abi, TableAbi::Msvc);
+        assert!(report.tables.is_empty(), "C callbacks are not class tables");
+        inspect_callbacks(&mut sample, 8);
+        sample.check_layout();
+        sample.check_recursive_stack();
+        sample.worker.stop_and_wait().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
 }
 
 #[cfg(windows)]

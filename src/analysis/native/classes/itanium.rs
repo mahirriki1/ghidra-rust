@@ -60,7 +60,8 @@ impl LoadedProgram {
                 let Some(end) = base.checked_add(size) else {
                     continue;
                 };
-                if base < section.sh_addr(endian)
+                if section.sh_flags(endian) & u64::from(elf::SHF_ALLOC) == 0
+                    || base < section.sh_addr(endian)
                     || end - section.sh_addr(endian) > section.sh_size(endian)
                     || size < 24
                     || !size.is_multiple_of(8)
@@ -69,34 +70,33 @@ impl LoadedProgram {
                 {
                     continue;
                 }
-                let Some(table) = self.itanium_header(base, name) else {
-                    continue;
-                };
                 // Duplicate .dynsym and .symtab declarations must agree.
+                // A mismatched name is contradictory evidence, even if the
+                // other symbol independently matches the type_info object.
                 if candidates.len() == MAX_TABLES && !candidates.contains_key(&base) {
                     report.truncated = true;
                     break 'symbols;
                 }
-                let candidate = (table, end);
+                let table = self.itanium_header(base, name);
                 candidates
                     .entry(base)
-                    .and_modify(|seen: &mut Option<(VirtualTable, u64)>| {
-                        if seen.as_ref() != Some(&candidate) {
+                    .and_modify(|(extent, seen): &mut (u64, Option<VirtualTable>)| {
+                        if *extent != end || *seen != table {
                             *seen = None;
                         }
+                        *extent = (*extent).max(end);
                     })
-                    .or_insert(Some(candidate));
+                    .or_insert((end, table));
             }
         }
         let mut prior_end = 0;
         let mut iter = candidates.into_iter().peekable();
-        while let Some((base, candidate)) = iter.next() {
-            let Some((table, end)) = candidate else {
-                continue;
-            };
+        while let Some((base, (end, table))) = iter.next() {
             let overlaps = base < prior_end || iter.peek().is_some_and(|(next, _)| *next < end);
             prior_end = prior_end.max(end);
-            if !overlaps {
+            if let Some(table) = table
+                && !overlaps
+            {
                 self.candidate_slots(&mut report, table, ((end - base - 16) / 8) as usize);
             }
         }
