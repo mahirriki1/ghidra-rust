@@ -67,7 +67,7 @@ Startup and transport failures return a failing process exit status.
 | `hello` | — | Supported API versions, command kinds, limits, and whether checkpoints are configured |
 | `functions` | optional `start` (0), `limit` | Inventory functions at or after `start`, with origin |
 | `symbols` | optional `cursor`, `limit` | Functions, labels, exports and import locations by address |
-| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `limit` | Call, read, write and address-taking references from committed discovery |
+| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `limit` | Calls, reads, writes, address-taking references and defined pointer slots |
 | `search_memory` | `pattern`, optional `match_case` (false), `cursor`, `limit` | Mapped-byte matches and whether the bounded scan completed |
 | `search_text` | `query`, optional `match_case` (false), `sources` (all), `cursor`, `limit` | Matches in names, imports, exports, labels, comments and scanned strings |
 | `listing` | `address`, `length`, optional `rank` (`section`), `limit` | Program-listing rows that start in the range |
@@ -155,16 +155,18 @@ the value shown only illustrates the form.
   display only. Only function rows carry `origin`. `truncated` means a
   source table hit its bounds. An inventory change invalidates a
   continuation.
-- **Xrefs** read committed discovery evidence. `to` returns calls whose
-  target is `address` and data evidence that starts exactly there. `from`
-  returns calls and data evidence decoded inside the function entered at
-  `address`. `evidence` is `none` before discovery, `saved` for a reopened
-  project's evidence, and `computed` after `discover`. `partial` means some
-  reference analysis was bounded. A continuation is bound to `address`,
-  `direction` and the committed evidence: each `discover` call that publishes
-  a discovery snapshot invalidates earlier continuations. That includes calls
-  after completion and a failed step that republishes committed evidence; a
-  `discover` refused as `cancelled` publishes nothing and leaves them valid.
+- **Xrefs** combine discovery evidence and defined pointer slots. `to`
+  returns calls and pointers targeting `address` and data evidence that
+  starts exactly there. `from` returns calls and data evidence decoded in
+  the function entered at `address`, or a pointer stored at that exact slot.
+  `evidence` describes discovery only. It is `none` before discovery,
+  `saved` while the index retains project-supplied evidence and `computed`
+  for live results. `partial` means some analysis was bounded or incomplete.
+  A continuation belongs to its `address`, `direction` and committed evidence.
+  A listing edit or publication of a discovery snapshot invalidates earlier
+  continuations. That includes calls after completion and failed steps that
+  republish evidence. A `discover` refused as `cancelled` publishes nothing
+  and leaves them valid.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
   per byte; at least one byte must be fixed), an `ascii` text, or a
   `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters
@@ -321,8 +323,11 @@ and carry `source` and `target`. Use `from` at the exact slot address or
 
 The headless listing keeps structures and arrays collapsed. A label, comment,
 reference or boundary between file bytes and zero fill can split an object
-into multiple `typed` rows. Each row repeats the same `definition`. When
-paging, follow `next` even if its address is inside that object. Starting
+into multiple `typed` rows. Each row keeps the same object base, size and
+name. For arrays, `definition.element` gives the element containing the
+row's first byte, its stride in bytes and its zero-based indices. The
+`data` command uses the requested byte instead. When paging, follow
+`next` even if its address is inside that object. Starting
 a listing inside an existing row skips that row. Use `data` to look up any
 interior byte, including padding, and `bytes` to read the object's contents.
 
@@ -340,9 +345,9 @@ These replies assume the samples are in `.data`, discovery has supplied
 no reference evidence, and no candidate overlaps the last byte.
 
 ```json
-{"api_version":1,"id":12,"result":{"kind":"listing","address":4210688,"end":4210696,"rows":[{"kind":"typed","address":4210688,"end":4210690,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":{"address":4210690,"rank":"body","length":6},"evidence":"none"}}
-{"api_version":1,"id":13,"result":{"kind":"listing","address":4210690,"end":4210696,"rows":[{"kind":"typed","address":4210690,"end":4210696,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":null,"evidence":"none"}}
-{"api_version":1,"id":14,"result":{"kind":"data","address":4210695,"section":{"index":3,"name":".data","executable":false,"file_backed":true},"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"},"item":null,"function":null,"references":{"calls":0,"accesses":0,"addresses":0},"evidence":"none"}}
+{"api_version":1,"id":12,"result":{"kind":"listing","address":4210688,"end":4210696,"rows":[{"kind":"typed","address":4210688,"end":4210690,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210688,"size":2,"indices":[0]}}}],"next":{"address":4210690,"rank":"body","length":6},"evidence":"none"}}
+{"api_version":1,"id":13,"result":{"kind":"listing","address":4210690,"end":4210696,"rows":[{"kind":"typed","address":4210690,"end":4210696,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210690,"size":2,"indices":[1]}}}],"next":null,"evidence":"none"}}
+{"api_version":1,"id":14,"result":{"kind":"data","address":4210695,"section":{"index":3,"name":".data","executable":false,"file_backed":true},"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210694,"size":2,"indices":[3]}},"item":null,"function":null,"references":{"calls":0,"accesses":0,"addresses":0},"evidence":"none"}}
 ```
 
 ### Following a global in pseudocode
@@ -470,10 +475,10 @@ bounds it at 128 characters). A `search_text` query is at most 256 UTF-8 bytes
 plain-digit spelling described under
 [Framing and commands](#framing-and-commands).
 
-The [v2 schema](headless-v2.schema.json) extends the same commands and
-results with `import_debug_types` and `debug_types_imported`. Resolve
+The [v2 schema](headless-v2.schema.json) adds `preview_data`, `edit_listing`
+and `import_debug_types` with their corresponding replies. Resolve
 references to the [v1 schema](headless-v1.schema.json) from the same
-directory. The authorization flag, review ownership and token freshness
+directory. The host permissions, review ownership and token freshness
 are checked by the server.
 
 ## Limits and lifecycle

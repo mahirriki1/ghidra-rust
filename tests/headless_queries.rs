@@ -690,7 +690,6 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
         .collect()
 }
 
-#[cfg(windows)]
 #[test]
 fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_session() {
     let Some(f) = fixture() else { return };
@@ -753,6 +752,7 @@ fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_sessio
     assert_eq!(std::fs::read(&f.path).unwrap(), original);
 }
 
+#[cfg(windows)]
 #[test]
 fn debug_import_and_typed_listing_share_history_only_in_a_dually_authorized_session() {
     use std::ffi::OsStr;
@@ -859,6 +859,7 @@ fn debug_import_and_typed_listing_share_history_only_in_a_dually_authorized_sess
     assert_eq!(std::fs::read(source).unwrap(), original);
 }
 
+#[cfg(windows)]
 #[test]
 fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
     use std::ffi::OsStr;
