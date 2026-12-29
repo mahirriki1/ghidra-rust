@@ -51,8 +51,9 @@ For the native event loop, build with `--features capture`, set
 `GHIDRA_RUST_CAPTURE_TO` to a disposable PPM file and
 `GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new absolute `.grproj` path,
 then open the fixture. The check exercises Hex, the listing editor, function
-boundaries, remove, clear, undo, embedded reopen and Refresh before capturing
-the body editor. Both output files are disposable.
+boundaries, byte and instruction navigation, removal, clearing, typed data,
+undo, embedded reopen and Refresh before capturing the body editor. Both
+output files are disposable.
 
 The project tests exercise record-set validation for all seven combinations
 of version 9 extensions. The save, reopen, resave and corruption checks in

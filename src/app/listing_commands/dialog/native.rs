@@ -1,6 +1,6 @@
 //! Developer-only native check on the original listing_edits.S fixture.
 
-use super::{Action, DesktopApp, Target, egui};
+use super::{Action, BuiltinId, DesktopApp, Tab, Target, egui};
 use crate::capture::ListingCheck;
 
 impl DesktopApp {
@@ -24,12 +24,14 @@ impl DesktopApp {
                 assert_eq!(self.hex.focused_span(), Some((first, 6)));
                 self.edit_hex_listing(first, 6);
             }
-            2 | 4 | 6 | 8 | 10 => {
+            2 | 4 | 6 | 10 | 12 | 14 => {
                 let draft = self.listing_edit.draft.as_mut().expect("editor open");
                 if check.step == 6 {
                     draft
                         .parts
                         .push_str(&format!("\n{second:#x}..{:#x}", second + 6));
+                } else if check.step == 14 {
+                    draft.select_element(BuiltinId::UInt32);
                 }
                 let change = draft.change().unwrap();
                 self.submit_listing_change(change, ctx);
@@ -50,22 +52,41 @@ impl DesktopApp {
             7 => {
                 assert_eq!(self.listing().len(), 4);
                 assert_eq!(self.observed_owner(second), Some(first));
-                self.open_listing_dialog(Target::function(first), Action::Remove);
+                self.go_to(&format!("{:x}", second + 1), ctx).unwrap();
+            }
+            8 => {
+                assert_eq!(self.tab, Tab::Hex);
+                assert_eq!(self.hex.focused_span(), Some((second + 1, 1)));
+                self.go_to(&format!("{second:x}"), ctx).unwrap();
             }
             9 => {
+                assert_eq!(self.tab, Tab::Listing);
+                assert_eq!(self.selected, Some(second));
+                self.open_listing_dialog(Target::function(first), Action::Remove);
+            }
+            11 => {
                 assert!(self.view().is_none());
                 assert!(self.manual_instruction(second).is_some());
                 self.open_listing_dialog(self.listing_target(second, Some(6)), Action::Clear);
             }
-            11 => {
+            13 => {
+                assert!(self.definitions.cleared(second).is_some());
+                self.open_listing_dialog(self.listing_target(second, Some(4)), Action::Data);
+            }
+            15 => {
+                assert_eq!(self.types.store().memory_at(second).unwrap().2, 4);
+                self.undo(ctx);
+            }
+            16 => {
+                assert!(self.types.store().memory_at(second).is_none());
                 assert!(self.definitions.cleared(second).is_some());
                 self.undo(ctx);
             }
-            12 => {
+            17 => {
                 assert!(self.manual_instruction(second).is_some());
                 self.undo(ctx);
             }
-            13 => {
+            18 => {
                 assert_eq!(self.view().unwrap().address, first);
                 assert_eq!(self.listing().len(), 4);
                 assert!(!check.project.try_exists().unwrap());
@@ -73,16 +94,16 @@ impl DesktopApp {
                 self.embed_binary = true;
                 self.save_project(false, ctx);
             }
-            14 => {
+            19 => {
                 assert!(!self.dirty());
                 self.open_project(check.project.clone(), ctx);
             }
-            15 => {
+            20 => {
                 assert!(self.saved_analysis && self.cached_graph);
                 assert_eq!(self.observed_owner(second), Some(first));
                 self.refresh_function(ctx);
             }
-            16 => {
+            21 => {
                 assert!(!self.saved_analysis && !self.decompiled().is_empty());
                 assert_eq!(self.listing().len(), 4);
                 self.open_listing_dialog(Target::function(first), Action::Body);
