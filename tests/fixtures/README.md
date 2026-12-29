@@ -121,9 +121,11 @@ alignment. The symbol-bearing and stripped variants are never executed.
 cargo test --locked --test riscv64
 ```
 
-The optional compiler check uses [rv64_calls.c](rv64_calls.c). It verifies
-the entry and call sites of a linked ELF, the instruction bytes in executable
-sections, and the engine's pseudocode addresses. The test accepts a path to
+The optional compiler check uses [rv64_calls.c](rv64_calls.c). A single
+explicit compressed no-op ensures mixed-width code even when the compiler
+chooses only 32-bit encodings. The check verifies linked entry and call sites,
+instruction bytes in executable sections, and the engine's pseudocode
+addresses. The test accepts a path to
 this fixture via `GHIDRA_RUST_TEST_RV64_ELF`. Keep the symbols and build
 without a C runtime. For example, in Windows PowerShell with Clang and the
 pinned Rust MSVC toolchain, use Clang's bitcode output and Rust's linker.
