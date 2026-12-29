@@ -81,7 +81,10 @@ Preserve failures with the corresponding report.
 4. The [post-script](../scripts/ghidra/MatchedFunctions.java) checks the
    imported digest, translates ELF image-base changes, follows flow from
    the requested executable entries with code analysis disabled, creates
-   missing functions and enumerates each function body. It uses one
+   missing functions and enumerates each function body. For entries already
+   created by the loader, it recomputes the body from flow without following
+   calls into other functions. PE exports can otherwise retain a single
+   placeholder byte with automatic analysis disabled. It uses one
    `DecompInterface` with a 30-second limit per function and disposes it
    at the end. The outer process timeout is 360 seconds.
 5. The runner requires a matching input hash, architecture, ordered entries
@@ -92,7 +95,8 @@ Preserve failures with the corresponding report.
    equivalent decompilation semantics.
 
 The Ghidra 12.2 source references are `HeadlessAnalyzer.analyzeProgram`,
-`AnalyzeHeadless`, `DisassembleCommand`, `FlatProgramAPI.createFunction`
+`AnalyzeHeadless`, `DisassembleCommand`, `FlatProgramAPI.createFunction`,
+`CreateFunctionCmd.getFunctionBody`
 and `ElfLoader.getElfOriginalImageBase` in `Base-src.zip`, plus
 `DecompInterface` in `Decompiler-src.zip`. With automatic analysis disabled
 the headless path still calls the post-script. No Ghidra files are copied
