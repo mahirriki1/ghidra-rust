@@ -153,10 +153,11 @@ desktop. **Use trusted binaries and projects.**
 
 ### Debug info on Windows
 
-Windows always runs optional DWARF work in a separate, single-use sibling
-worker with its own Job Object. The sibling opens its own copy of the binary,
-so it can briefly add a second snapshot to memory use. Starting it, opening
-the image, and replaying names count against a setup budget. The budget is
+Windows runs optional DWARF and PDB prototype renders in a separate,
+single-use sibling worker with its own Job Object. The sibling opens its
+own copy of the binary and any companion, so it can briefly add a second
+snapshot of each to memory use. Starting it, opening the image and replaying
+names, types and signatures count against a setup budget. The budget is
 two seconds for the first sibling of an image, then adapts between one and
 five seconds. The render gets its own budget once the sibling is ready. On a
 cold or busy system, the function can keep its inferred prototype with
