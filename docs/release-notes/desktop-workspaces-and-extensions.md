@@ -9,7 +9,8 @@
 - Keep up to four binaries or projects open. Ctrl+PageUp and Ctrl+PageDown
   switch programs with separate history, annotations, undo and cached results.
   Ctrl+W closes the current program. Quitting reviews each dirty program.
-  Switching interrupts unfinished analysis and searches.
+  Switching interrupts unfinished analysis and searches. Drop up to four
+  files together to open the first and choose when to open the others.
 - Pin up to eight functions per program in the decompiler. Revisiting a pin
   follows its entry through normal navigation and can recompute evicted data.
 - Check open inputs and their aliases across tabs before publishing projects,

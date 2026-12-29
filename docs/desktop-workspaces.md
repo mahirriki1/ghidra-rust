@@ -55,6 +55,12 @@ A star marks a tab with unsaved changes. When multiple programs are open,
 the save prompt includes the tab number and file path. Tabs and save
 prompts show escaped control characters in file names.
 
+Drop up to four files together to open the first and list the remaining
+choices above the tabs. Choose another file when ready. The desktop skips
+duplicate paths in the group. **Clear pending** forgets unopened choices
+without changing the files themselves. Save operations also protect the
+pending files. Clear the list if one has moved or cannot be read.
+
 Program selection, filters, navigation history, annotations, undo, analysis
 results, search state and decompiler pins belong to their tab. A failed or
 canceled new open returns you to your previous work. To pin the current

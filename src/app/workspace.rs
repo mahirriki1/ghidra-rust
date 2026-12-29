@@ -6,13 +6,25 @@ use crate::save_guards::Capture;
 use std::mem::swap;
 
 mod compare;
+mod dropped;
 
 const MAX_PROGRAMS: usize = 4;
 const LIMIT: &str = "Four programs are already open. Close a program first.";
 
+pub(super) fn file_label(path: &Path, width: usize) -> Option<String> {
+    let name = crop(&path.file_name()?.to_string_lossy(), width);
+    if name.chars().any(theme::label_control) {
+        Some(crop(&theme::display_label(&name), width))
+    } else {
+        Some(name)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
     comparison: compare::Comparison,
+    /// Paths explicitly dropped by the user. No image data or open file jobs.
+    dropped: Vec<PathBuf>,
     active: u64,
     serial: u64,
     parked: Vec<Parked>,
@@ -56,6 +68,9 @@ impl DesktopApp {
                 guards.binary(Some(source), None);
             }
         }
+        for path in &self.workspace.dropped {
+            guards.path(Some(path));
+        }
         for slot in &self.workspace.parked {
             let program = &slot.program;
             guards.binary(program.binary_protection.as_ref(), program.info.as_ref());
@@ -74,15 +89,7 @@ impl DesktopApp {
             .as_deref()
             .or_else(|| self.info.as_ref().map(|i| Path::new(&i.path)))
             .or(self.binary_path.as_deref())
-            .and_then(Path::file_name)
-            .map(|p| {
-                let name = crop(&p.to_string_lossy(), 48);
-                if name.chars().any(theme::label_control) {
-                    crop(&theme::display_label(&name), 48)
-                } else {
-                    name
-                }
-            })
+            .and_then(|path| file_label(path, 48))
             .unwrap_or_else(|| "Opening…".to_owned())
     }
 
@@ -167,6 +174,7 @@ impl DesktopApp {
     }
 
     pub(super) fn program_tabs(&mut self, ui: &mut egui::Ui) {
+        self.dropped_choices(ui);
         if !self.multiple_programs() {
             return;
         }
@@ -298,6 +306,24 @@ impl DesktopApp {
         }
     }
 
+    fn open_program_id(&self, path: &Path, project: bool) -> Option<u64> {
+        let already_open = |app: &Self| {
+            if project {
+                app.project_path.as_deref() == Some(path)
+            } else {
+                app.project_path.is_none() && app.binary_path.as_deref() == Some(path)
+            }
+        };
+        if already_open(self) {
+            return Some(self.workspace.active);
+        }
+        self.workspace
+            .parked
+            .iter()
+            .find(|p| already_open(&p.program))
+            .map(|p| p.id)
+    }
+
     /// All user-selected files open alongside an existing program. The
     /// single-program replacement intent remains guarded for internal callers.
     pub(super) fn open_program(&mut self, path: PathBuf, project: bool, ctx: &egui::Context) {
@@ -306,29 +332,16 @@ impl DesktopApp {
             return;
         }
         let project = project || is_project_path(&path);
-        let already_open = |app: &Self| {
-            if project {
-                app.project_path.as_ref() == Some(&path)
-            } else {
-                app.project_path.is_none() && app.binary_path.as_ref() == Some(&path)
-            }
-        };
-        if already_open(self) {
-            return;
-        }
-        if let Some(slot) = self
-            .workspace
-            .parked
-            .iter()
-            .find(|p| already_open(&p.program))
-        {
-            self.activate_program(slot.id, ctx);
+        if let Some(id) = self.open_program_id(&path, project) {
+            self.workspace.dropped.retain(|p| p != &path);
+            self.activate_program(id, ctx);
             return;
         }
         if let Err(error) = self.can_open_program() {
             self.status = error;
             return;
         }
+        self.workspace.dropped.retain(|p| p != &path);
         if self.info.is_some() {
             self.workspace.serial += 1;
             self.workspace.fallback = Some(self.workspace.active);

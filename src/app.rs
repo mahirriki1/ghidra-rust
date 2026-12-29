@@ -6793,10 +6793,10 @@ impl DesktopApp {
                 let file = self
                     .info
                     .as_ref()
-                    .and_then(|info| std::path::Path::new(&info.path).file_name());
+                    .and_then(|info| workspace::file_label(Path::new(&info.path), 45));
                 let label = file.map_or_else(
                     || "Ghidra Rust".into(),
-                    |name| format!("{} — Ghidra Rust", crop(&name.to_string_lossy(), 45)),
+                    |name| format!("{name} — Ghidra Rust"),
                 );
                 ui.painter()
                     .with_clip_rect(title.intersect(ui.clip_rect()))
@@ -10400,18 +10400,7 @@ impl DesktopApp {
         if let Some(path) = self.initial_path.take() {
             self.request_intent(Intent::OpenPath(path), &context);
         }
-        if let Some(path) = context
-            .input(|input| {
-                input
-                    .raw
-                    .dropped_files
-                    .first()
-                    .map(|file| file.path().to_owned())
-            })
-            .filter(|_| !self.navigation_commands_blocked() && !self.updater.installing())
-        {
-            self.open_program(path, false, &context);
-        }
+        self.receive_dropped_programs(&context);
         self.poll_files(&context);
         if !self.updater.installing() {
             self.poll_graph_preparation(&context);

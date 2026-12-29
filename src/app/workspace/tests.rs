@@ -40,6 +40,97 @@ fn key(key: Key) -> Vec<Event> {
     vec![down, up]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs() {
+    use crate::app::tests::{pointer_events, rendered_text};
+
+    #[derive(Debug)]
+    struct DropPath(PathBuf);
+
+    impl egui::DroppedFile for DropPath {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("the UI must not read dropped binaries");
+        }
+    }
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let pending = dir.path().join("pending.exe");
+    let alias = dir.path().join("alias.grproj");
+    std::fs::write(&pending, b"fixture").unwrap();
+    std::fs::hard_link(&pending, &alias).unwrap();
+    let mut app = program("one.exe", "one");
+    app.exchange(Parked::new(1, program("two.exe", "two")), false, &ctx);
+    let draw = |app: &mut DesktopApp, paths: &[&Path], events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1350., 800.),
+                )),
+                dropped_files: paths
+                    .iter()
+                    .map(|path| {
+                        std::sync::Arc::new(DropPath(path.to_path_buf())) as egui::DroppedFileHandle
+                    })
+                    .collect(),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        )
+    };
+    let one = Path::new("one.exe");
+    let two = Path::new("two.exe");
+    let _ = draw(&mut app, &[one; MAX_PROGRAMS + 1], vec![]);
+    assert_eq!(app.program_label(), "two.exe");
+    assert!(app.workspace.dropped.is_empty());
+    let _ = draw(&mut app, &[one, two, &pending, two], vec![]);
+    assert_eq!(app.program_label(), "one.exe");
+    assert!(app.file_job.is_none());
+    assert_eq!(app.workspace.dropped, [two.to_owned(), pending.clone()]);
+    let guards = app.other_tab_guards().resolve().unwrap();
+    assert!(guards.check(&alias.canonicalize().unwrap()).is_err());
+    let _ = draw(&mut app, &[two, one], vec![]);
+    assert_eq!(
+        app.program_label(),
+        "one.exe",
+        "a second group must not replace the first"
+    );
+
+    let click = |app: &mut DesktopApp, name: &str| {
+        let out = draw(app, &[], vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.pos + 0.5 * t.galley.size())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {name}: {:?}", rendered_text(&out)));
+        let _ = draw(app, &[], pointer_events(pos));
+    };
+    click(&mut app, "1  two.exe");
+    assert_eq!(app.program_label(), "two.exe");
+    assert_eq!(app.workspace.dropped, [pending.clone()]);
+    click(&mut app, "Clear pending");
+    assert!(app.workspace.dropped.is_empty());
+    assert!(app.dirty() && app.workspace.parked[0].program.dirty());
+    assert_eq!(std::fs::read(&pending).unwrap(), b"fixture");
+
+    app.intent = Some(Intent::Close);
+    let _ = draw(&mut app, &[one, &pending], vec![]);
+    assert_eq!(app.program_label(), "two.exe");
+    assert!(app.workspace.dropped.is_empty());
+}
+
 #[test]
 fn tab_and_unsaved_prompt_labels_cannot_reorder_the_file_suffix() {
     let app = program("build\u{202e}txt.exe", "keep");
