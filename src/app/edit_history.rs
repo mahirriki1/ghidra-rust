@@ -13,7 +13,7 @@ impl DesktopApp {
         if redo { &mut self.redo } else { &mut self.undo }
     }
 
-    pub(super) fn record_edit(&mut self, edit: Edit) {
+    fn discard_forward_history(&mut self) {
         // A late signature reply will be rejected by its annotation revision.
         // Return a staged undo to its chronological position now. An old redo
         // belongs to the branch that this edit is about to discard.
@@ -27,7 +27,63 @@ impl DesktopApp {
         }
         self.redo.clear();
         self.types.discard_redo();
+    }
+
+    pub(super) fn record_edit(&mut self, edit: Edit) {
+        self.discard_forward_history();
         self.undo.push_back(edit);
+        self.trim_history(false);
+    }
+
+    /// A sidecar replaces annotations, never the listing or project types.
+    /// Keep edits to independent records. A removed function is special:
+    /// its inverse also owns the old inventory name. Do not let a snapshot
+    /// restore that name across a sidecar label change at the same entry.
+    pub(super) fn reconcile_sidecar_history(
+        &mut self,
+        next: &crate::session::Session,
+        signatures_changed: bool,
+        locals_changed: bool,
+    ) {
+        if !signatures_changed
+            && !locals_changed
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|old| old.annotations == next.annotations)
+        {
+            return;
+        }
+        self.discard_forward_history();
+        let Some(old) = &self.session else {
+            self.undo.clear();
+            return;
+        };
+        let last_conflict = self.undo.iter().rposition(|edit| {
+            edit.listing.as_ref().is_some_and(|e| e.restores_function())
+                && old
+                    .annotations
+                    .get(&edit.address)
+                    .map_or("", |a| a.label.as_str())
+                    != next
+                        .annotations
+                        .get(&edit.address)
+                        .map_or("", |a| a.label.as_str())
+        });
+        let mut index = 0;
+        self.undo.retain(|edit| {
+            let after_conflict = last_conflict.is_none_or(|last| index > last);
+            index += 1;
+            if edit.listing.is_some() || edit.types.is_some() {
+                after_conflict
+            } else if edit.signature.is_some() {
+                !signatures_changed
+            } else if edit.local.is_some() {
+                !locals_changed
+            } else {
+                old.annotations.get(&edit.address) == next.annotations.get(&edit.address)
+            }
+        });
         self.trim_history(false);
     }
 

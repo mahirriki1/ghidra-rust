@@ -1,6 +1,5 @@
-//! Read-only API v1 queries driven through the real console and worker.
-//! Every request sent and every reply received is checked against the
-//! published schema in `docs/headless-v1.schema.json`.
+//! API v1 queries and opted-in v2 editing through the real console and
+//! worker. Check valid requests and every reply against their schema.
 #![cfg(any(target_os = "linux", windows))]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -1125,21 +1124,26 @@ fn typed_listing_and_interior_data_keep_the_saved_definition_and_scanned_evidenc
     write_project(&f.path, &project, &data);
     let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
     console.ok(json!({"kind":"strings","minimum_length":4}));
-    let expected = json!({"base":f.message,"size":8,"name":"/demo/Sample[4]"});
+    let expected = |slot: u64| {
+        json!({
+            "base":f.message,"size":8,"name":"/demo/Sample[4]",
+            "element":{"address":f.message + 2 * slot, "size":2, "indices":[slot]}
+        })
+    };
     // Listing ranges constrain starts. A row can extend past the page,
     // and a page beginning inside it does not repeat it.
     let page = console.ok(json!({"kind":"listing","address":f.message,"rank":"body","length":1}));
     assert_eq!(
         page["rows"],
         json!([{
-            "kind":"typed","address":f.message,"end":f.message + 8,"definition":expected,
+            "kind":"typed","address":f.message,"end":f.message + 8,"definition":expected(0),
         }])
     );
     assert!(page["next"].is_null());
     let interior = console.ok(json!({"kind":"listing","address":f.message + 1,"length":1}));
     assert_eq!(interior["rows"], json!([]));
     let mut inside = console.ok(json!({"kind":"data","address":f.message + 7}));
-    assert_eq!(inside["definition"], expected);
+    assert_eq!(inside["definition"], expected(3));
     assert_eq!(inside["item"]["evidence"]["kind"], "string");
     assert_eq!(inside["item"]["start"], f.message);
     let outside = console.ok(json!({"kind":"data","address":f.message + 8}));

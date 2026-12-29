@@ -12,6 +12,85 @@ fn select(start: u64, end: u64) -> Selection {
     }
 }
 
+fn apply_known_change(app: &mut DesktopApp, change: Change) {
+    let prepared = app
+        .definitions
+        .prepare(
+            app.info.clone().unwrap(),
+            app.types.clone(),
+            change,
+            &[],
+            std::iter::empty(),
+            None,
+        )
+        .unwrap();
+    app.listing_edit.installing = Some(Box::new(Installation {
+        binding: Binding::for_edit(app),
+        prepared,
+    }));
+    app.adopt_listing_change().unwrap();
+}
+
+#[test]
+fn sidecars_preserve_independent_listing_steps_and_retire_conflicting_names() {
+    use crate::session::{Annotation, Session};
+    let context = egui::Context::default();
+    let import = |app: &mut DesktopApp, session: Session| {
+        app.apply_file_event(
+            crate::app::FileEvent::Loaded {
+                generation: app.generation,
+                revision: app.revision,
+                hash: session.binary_sha256.clone(),
+                result: Ok(Some((session, "notes.json".into()))),
+            },
+            &context,
+        );
+    };
+    let mut app = keyboard_app();
+    let note = |text: &str| Annotation {
+        comment: text.into(),
+        ..Default::default()
+    };
+    app.edit_annotation(0x1000, note("other"));
+    apply_known_change(&mut app, Change::Remove(0x1040));
+    apply_known_change(
+        &mut app,
+        Change::Data {
+            span: Span::new(0x1080, 4).unwrap(),
+            element: BuiltinId::UInt32,
+        },
+    );
+    app.edit_annotation(0x1004, note("old"));
+    app.edit_annotation(0x1008, note("later"));
+    app.undo(&context);
+    let mut session = app.session.clone().unwrap();
+    import(&mut app, session.clone());
+    assert!(app.can_redo_edit());
+    session.annotations.insert(0x1004, note("imported"));
+    import(&mut app, session.clone());
+    assert!(!app.can_redo_edit());
+    assert_eq!(app.undo.len(), 3);
+    assert_eq!(app.undo[1].address, 0x1040);
+    session.annotations.entry(0x1040).or_default().label = "new_label".into();
+    import(&mut app, session);
+    assert_eq!(app.undo.len(), 2);
+    assert_eq!(app.undo[0].address, 0x1000);
+    assert_eq!(app.undo[1].address, 0x1080);
+    assert!(app.can_undo_edit());
+    let restored = app.undo[1]
+        .listing
+        .as_ref()
+        .unwrap()
+        .restore(app.info.clone().unwrap(), app.types.clone(), false)
+        .unwrap();
+    assert!(restored.types.store().memory_at(0x1080).is_none());
+    assert!(!restored.functions.iter().any(|f| f.address == 0x1040));
+    assert_eq!(
+        app.session.unwrap().annotations[&0x1004].comment,
+        "imported"
+    );
+}
+
 #[test]
 fn retired_type_snapshots_do_not_block_annotation_undo_or_revive_old_code() {
     let mut app = keyboard_app();
@@ -42,22 +121,7 @@ fn retired_type_snapshots_do_not_block_annotation_undo_or_revive_old_code() {
             element: BuiltinId::UInt32,
         },
     ] {
-        let prepared = app
-            .definitions
-            .prepare(
-                app.info.clone().unwrap(),
-                app.types.clone(),
-                change,
-                &[],
-                std::iter::empty(),
-                None,
-            )
-            .unwrap();
-        app.listing_edit.installing = Some(Box::new(Installation {
-            binding: Binding::for_edit(&app),
-            prepared,
-        }));
-        app.adopt_listing_change().unwrap();
+        apply_known_change(&mut app, change);
     }
     assert_eq!(app.undo.len(), 4);
     app.trim_type_history(false, 1);

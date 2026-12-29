@@ -180,7 +180,12 @@ fn project_data_definitions_survive_listing_pagination_and_interior_queries() {
     .unwrap();
     let query =
         |api: &mut Analyzer, command| serde_json::to_value(api.execute(command).unwrap()).unwrap();
-    let definition = serde_json::json!({"base": base, "size": 8, "name": "/demo/Sample[4]"});
+    let definition = |slot: u64| {
+        serde_json::json!({
+            "base": base, "size": 8, "name": "/demo/Sample[4]",
+            "element":{"address":base + 2 * slot, "size":2, "indices":[slot]}
+        })
+    };
     let first = query(
         &mut api,
         Command::Listing {
@@ -193,7 +198,7 @@ fn project_data_definitions_survive_listing_pagination_and_interior_queries() {
     assert_eq!(
         first["rows"][0],
         serde_json::json!({
-            "kind": "typed", "address": base, "end": base + 2, "definition": definition,
+            "kind": "typed", "address": base, "end": base + 2, "definition": definition(0),
         })
     );
     assert_eq!(first["next"]["address"], base + 2);
@@ -206,10 +211,10 @@ fn project_data_definitions_survive_listing_pagination_and_interior_queries() {
             limit: Some(1),
         },
     );
-    assert_eq!(second["rows"][0]["definition"], definition);
+    assert_eq!(second["rows"][0]["definition"], definition(1));
     assert_eq!(
         query(&mut api, Command::Data { address: base + 7 })["definition"],
-        definition
+        definition(3)
     );
     assert!(
         query(&mut api, Command::Data { address: base + 8 })

@@ -124,6 +124,10 @@ impl Edit {
         self.types.is_some()
     }
 
+    pub(crate) fn restores_function(&self) -> bool {
+        matches!(self.function, Some(Some(_)))
+    }
+
     pub(crate) fn applies_to(&self, defs: &Definitions, types: &ProjectTypes, redo: bool) -> bool {
         defs.digest() == self.expected
             && self

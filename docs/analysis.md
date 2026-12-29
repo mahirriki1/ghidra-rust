@@ -115,6 +115,10 @@ committed edit drops redo. A rejected proposal leaves it available.
 The session holds up to 32 steps and 4 MiB of edit records, subject to
 the separate type-snapshot budget. Save with **Ctrl+S** to persist the
 definitions. Undo and redo stacks end when the project closes.
+Loading changed JSON notes drops redo and retires undo for replaced notes,
+local names or signatures. Independent listing and type edits stay available.
+If a new label conflicts with a removed function's saved name, the desktop
+retires that removal and earlier listing and type steps together.
 
 A disassembly or function edit accepts up to 64 KiB and 2,048 instructions,
 with at most 128 ranges per body. A project can retain 8,192 manually defined

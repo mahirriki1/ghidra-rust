@@ -5757,11 +5757,10 @@ impl DesktopApp {
                             .session
                             .as_ref()
                             .is_none_or(|old| old.local_renames != session.local_renames);
+                        self.reconcile_sidecar_history(&session, signature_changed, locals_changed);
                         self.session = Some(session);
                         self.program.evidence.replace_annotations();
                         self.session_path = Some(path);
-                        self.undo.clear();
-                        self.redo.clear();
                         if signature_changed || names_changed {
                             // A different worker inventory or prototype set
                             // requires a fresh replay below.

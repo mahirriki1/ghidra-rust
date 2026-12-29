@@ -323,6 +323,7 @@ fn json_sidecars_cannot_acknowledge_unsaved_type_edits() {
         app.poll_files(&ctx);
         assert!(app.dirty());
         assert_eq!(app.types.store().categories().count(), 1);
+        assert!(app.manager_history_allowed(false));
     }
 }
 
