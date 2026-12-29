@@ -29,8 +29,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-mod records;
-
 fn default_use_debug_info() -> bool {
     true
 }

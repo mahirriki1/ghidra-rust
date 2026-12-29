@@ -1,7 +1,7 @@
 //! Explicit requests never register a function. Only replay of a complete
 //! checked definition snapshot can change the worker's active inventory.
 
-use super::{LoadedProgram, MAX_INSTRUCTIONS, SwitchBudget, engine_error};
+use super::{LoadedProgram, MAX_INSTRUCTIONS, SignatureState, SwitchBudget, engine_error};
 use crate::listing_edits::{Definitions, Record, Selection, Span};
 use crate::model::{Instruction, Response, function_at};
 
@@ -130,7 +130,7 @@ impl LoadedProgram {
         listing: Record,
     ) -> Result<Response, String> {
         if self.analysis_started
-            || self.signature_state.is_some()
+            || self.signature_state != SignatureState::Fresh
             || self.types.applied().is_some()
             || !self.definitions.is_empty()
             || binary_sha256 != self.info.sha256

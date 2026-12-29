@@ -487,7 +487,7 @@ impl DesktopApp {
             }
             let decoded = replay.definitions.accept(info, response).and_then(|units| {
                 if let Some(opening) = &self.opening_project {
-                    opening.cached_listing.verify(&units)?;
+                    opening.cached_listing.verify(&units.instructions)?;
                 }
                 Ok(units)
             });
