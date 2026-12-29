@@ -328,19 +328,27 @@ mod tests {
         let mut next = Snapshot::load(path.clone()).unwrap();
         next.bindings.set(Action::Save, None).unwrap();
         let first = next.save(&Default::default()).unwrap();
-        let reloaded = Snapshot::load(path.clone()).unwrap();
+        let mut reloaded = Snapshot::load(path.clone()).unwrap();
         assert_eq!(reloaded.bindings.get(Action::Save), None);
+        // A second instance commits a different draft first. Verify the
+        // conflict before giving the file an alias with a read-only lease.
+        reloaded.bindings.set(Action::GoTo, None).unwrap();
+        let current = reloaded.save(&Default::default()).unwrap();
+        let valid = fs::read(&path).unwrap();
+        assert_ne!(first.previous.as_ref(), Some(&valid));
+        assert!(matches!(
+            first.save(&Default::default()),
+            Err(reason) if reason.contains("changed on disk")
+        ));
+        assert_eq!(fs::read(&path).unwrap(), valid);
         let alias = dir.path().join("protected");
         fs::hard_link(&path, &alias).unwrap();
         let guard = BinaryProtection::open(&alias).unwrap();
         let mut capture = crate::save_guards::Capture::default();
         capture.binary(Some(&guard), None);
-        assert!(reloaded.save(&capture.resolve().unwrap()).is_err());
-        let valid = fs::read(&path).unwrap();
-        assert_eq!(Some(&valid), first.previous.as_ref());
-        fs::write(&path, b"separate edit").unwrap();
-        assert!(first.save(&Default::default()).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"separate edit");
+        assert!(current.save(&capture.resolve().unwrap()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), valid);
+        assert_eq!(fs::read(&alias).unwrap(), valid);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
