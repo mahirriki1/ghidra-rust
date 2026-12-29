@@ -1,7 +1,7 @@
 //! Capture machine locations from the engine's semantic print marks.
 //!
-//! An action decorator refines proven call effects before SSA construction
-//! and reads analyzed p-code immediately before printing. The
+//! An action decorator checks callee register effects at the engine's SSA
+//! and argument recovery stages, then reads analyzed p-code before printing. The
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 

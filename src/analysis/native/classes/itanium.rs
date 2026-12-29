@@ -44,12 +44,12 @@ impl LoadedProgram {
                     continue;
                 };
                 let name = &name[..name.len().min(MAX_CLASS_NAME + 32)];
-                let Some(end) = name.iter().position(|&b| b == 0) else {
-                    continue;
-                };
-                let Ok(name) = std::str::from_utf8(&name[..end]) else {
-                    continue;
-                };
+                // Preserve a malformed _ZTV declaration as contradictory
+                // evidence if it describes an otherwise valid table span.
+                let name = name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .and_then(|end| std::str::from_utf8(&name[..end]).ok());
                 let Ok(section) =
                     sections.section(object::SectionIndex(symbol.st_shndx(endian) as usize))
                 else {
@@ -77,7 +77,7 @@ impl LoadedProgram {
                     report.truncated = true;
                     break 'symbols;
                 }
-                let table = self.itanium_header(base, name);
+                let table = name.and_then(|name| self.itanium_header(base, name));
                 candidates
                     .entry(base)
                     .and_modify(|(extent, seen): &mut (u64, Option<VirtualTable>)| {
@@ -241,7 +241,7 @@ fn demangle(encoded: &str) -> Option<String> {
         let len = raw.get(..digits)?.parse::<usize>().ok()?;
         let end = digits.checked_add(len)?;
         let part = raw.get(digits..end)?;
-        if !identifier(part) {
+        if !identifier(part) || part.starts_with("_GLOBAL__N_") {
             return None;
         }
         if !out.is_empty() {
@@ -270,6 +270,7 @@ mod tests {
             "N5MeterEE",
             "1X1Y",
             "5MeterIiE",
+            "N12_GLOBAL__N_15MeterE",
             "2å",
             "12345678901234567890123456789X",
         ] {
