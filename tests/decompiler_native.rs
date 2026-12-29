@@ -272,6 +272,13 @@ fn inspect(path: &Path, abi: TableAbi) {
             .position(|t| t.name == name)
             .unwrap_or_else(|| panic!("{}: no {name} in {report:x?}", path.display()));
         let slots = report.slots(index).unwrap();
+        if name == "sample::Batch" {
+            let root = report.tables[index]
+                .base_table
+                .expect("missing single-base connection");
+            assert_eq!(report.tables[root].name, "sample::Meter");
+            assert!(report.tables[root].base_table.is_none());
+        }
         assert!(slots.len() >= 2, "{name} lost methods: {slots:x?}");
         assert_ne!(slots[0], slots[1]);
         assert!(
@@ -339,6 +346,19 @@ fn msvc_debug_and_optimized_dlls() {
     for name in ["decompiler-Od.dll", "decompiler-O2.dll"] {
         inspect(&Path::new(&path).join(name), TableAbi::Msvc);
     }
+    let without_rtti = Path::new(&path).join("decompiler-no-rtti.dll");
+    let mut sample = Sample::open(&without_rtti);
+    let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables) else {
+        panic!("expected a class report for the RTTI-free fixture")
+    };
+    assert_eq!(report.abi, TableAbi::Msvc);
+    assert!(!report.tables.iter().any(|table| {
+        table.name.starts_with("sample::") || table.address == sample.symbols["callback_array"]
+    }));
+    // Dispatch still exists without RTTI. Neither the C++ method names
+    // nor the executable pointers may establish a dynamic target.
+    sample.check_virtual_calls();
+    sample.worker.stop_and_wait().unwrap();
 }
 
 #[cfg(windows)]

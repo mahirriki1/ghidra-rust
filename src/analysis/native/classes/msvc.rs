@@ -12,6 +12,7 @@ impl LoadedProgram {
         let width = self.target.pointer_bytes as u64;
         let mut words = MAX_PREFIX_WORDS;
         let mut locators = MAX_LOCATORS;
+        let mut classes = BTreeMap::new();
         for &(start, end) in &self.native.read_only {
             let Some(start) = start.checked_next_multiple_of(width).filter(|&a| a < end) else {
                 continue;
@@ -49,26 +50,35 @@ impl LoadedProgram {
                     return report;
                 }
                 locators -= 1;
-                let Some((name, subobject_offset)) = self.complete_object_locator(locator) else {
+                let Some((name, subobject_offset, link)) = self.complete_object_locator(locator)
+                else {
                     continue;
                 };
                 let table = VirtualTable {
                     address,
                     rtti: locator,
                     name,
+                    base_table: None,
                     subobject_offset,
                     end: 0,
                 };
+                let previous = report.tables.len();
                 self.candidate_slots(&mut report, table, MAX_PER_TABLE + 1);
+                if previous < report.tables.len()
+                    && let Some(link) = link
+                {
+                    classes.insert(previous, link);
+                }
             }
         }
+        link_roots(&mut report, classes);
         report
     }
 
     /// Corroborate a complete-object locator through the class hierarchy,
     /// base-class array and the self entry's type descriptor. x86 uses VAs,
     /// x64 uses image-relative dwords, including a locator self-reference.
-    fn complete_object_locator(&self, locator: u64) -> Option<(String, u32)> {
+    fn complete_object_locator(&self, locator: u64) -> Option<(String, u32, Option<ClassLink>)> {
         let width = self.target.pointer_bytes as u64;
         let relative = width == 8;
         let reference = |data: &[u8], offset| {
@@ -111,14 +121,39 @@ impl LoadedProgram {
         {
             return None;
         }
-        // Check all the remaining base records, but do not infer inheritance,
-        // virtual adjustments, or the names of their methods.
+        // Count the base's descendants against the remaining array, not
+        // against the entire hierarchy. Never follow a virtual adjustment.
+        let mut link = None;
+        let simple = displacement == 0 && word(chd, 4)? == 0;
+        let key = (descriptor, hierarchy);
+        if simple && bases == 1 {
+            link = Some(ClassLink { key, base: None });
+        }
         for offset in (4..array.len()).step_by(4) {
-            let base = self.read_only_data(reference(array, offset)?, 24)?;
-            if word(base, 4)? >= bases {
+            let record = reference(array, offset)?;
+            let base = self.read_only_data(record, 24)?;
+            if word(base, 4)? >= ((array.len() - offset) / 4) as u32 {
                 return None;
             }
-            self.data_bytes(reference(base, 0)?, 2 * width + 1)?;
+            let owner = reference(base, 0)?;
+            self.data_bytes(owner, 2 * width + 1)?;
+            if simple
+                && bases == 2
+                && owner != descriptor
+                && word(base, 8)? == 0
+                && word(base, 12)? == u32::MAX
+                && word(base, 16)? == 0
+                && word(base, 20)? == 0x40
+                && let Some(parent) = self
+                    .read_only_data(record, 28)
+                    .and_then(|b| reference(b, 24))
+                && parent != hierarchy
+            {
+                link = Some(ClassLink {
+                    key,
+                    base: Some((owner, parent)),
+                });
+            }
         }
         let header = self.data_bytes(descriptor, 2 * width)?;
         if !descriptor.is_multiple_of(width)
@@ -128,7 +163,7 @@ impl LoadedProgram {
             return None;
         }
         let raw = self.name_at(descriptor.checked_add(2 * width)?)?;
-        Some((demangle(raw)?, displacement))
+        Some((demangle(raw)?, displacement, link))
     }
 }
 
@@ -239,6 +274,65 @@ mod tests {
     }
 
     #[test]
+    fn a_single_base_link_requires_a_unique_matching_primary_table() {
+        let linked = |mutate: fn(&mut [u8])| {
+            let mut p = image(|bytes| {
+                for (at, value) in [
+                    (0x100, 0x1120u64),
+                    (0x108, 0x2001),
+                    (0x110, 0x2000),
+                    (0x1c0, 0x1100),
+                ] {
+                    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                for (at, value) in [
+                    (0x120, 1u32),
+                    (0x12c, 0x1c0),
+                    (0x130, 0x140),
+                    (0x134, 0x120),
+                    (0x148, 2),
+                    (0x14c, 0x150),
+                    (0x150, 0x160),
+                    (0x154, 0x80), // Meter's exact descriptor
+                    (0x160, 0x1c0),
+                    (0x164, 1),
+                    (0x16c, u32::MAX),
+                    (0x174, 0x40),
+                    (0x178, 0x140),
+                ] {
+                    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                let name = b".?AVBatch@sample@@\0";
+                bytes[0x1d0..0x1d0 + name.len()].copy_from_slice(name);
+                mutate(bytes);
+            });
+            p.class_tables().unwrap()
+        };
+        let report = linked(|_| {});
+        assert_eq!(report.tables.len(), 2);
+        assert_eq!(report.tables[1].name, "sample::Batch");
+        assert_eq!(report.tables[1].base_table, Some(0));
+        let mut limited = report.clone();
+        limited.truncated = true;
+        let info = image(|_| {}).info;
+        assert!(limited.validate(&info).is_err());
+        limited.tables[1].base_table = None;
+        limited.validate(&info).unwrap();
+        for uncertain in [
+            linked(|bytes| bytes[0x144] = 1), // multiple inheritance
+            linked(|bytes| bytes[0x124] = 8), // secondary table
+            linked(|bytes| bytes[0] = 0),     // no independent table
+            linked(|bytes| {
+                bytes[0x30..0x38].copy_from_slice(&0x1040u64.to_le_bytes());
+                bytes[0x38..0x40].copy_from_slice(&0x2001u64.to_le_bytes());
+            }),
+        ] {
+            assert!(uncertain.tables.iter().any(|t| t.name == "sample::Batch"));
+            assert!(uncertain.tables.iter().all(|t| t.base_table.is_none()));
+        }
+    }
+
+    #[test]
     fn reject_malformed_or_misbound_worker_class_evidence() {
         let mut p = image(|_| {});
         let report = p.class_tables().unwrap();
@@ -250,6 +344,8 @@ mod tests {
         invalid(|r| r.abi = TableAbi::Itanium);
         invalid(|r| r.tables[0].end = usize::MAX);
         invalid(|r| r.tables[0].name = "Meter\n".into());
+        invalid(|r| r.tables[0].base_table = Some(0));
+        invalid(|r| r.tables[0].base_table = Some(1));
         invalid(|r| r.tables[0].address += 1);
         invalid(|r| r.tables[0].rtti = 0x11fc);
         invalid(|r| r.methods.push(0x2000));

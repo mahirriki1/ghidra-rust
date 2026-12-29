@@ -286,6 +286,14 @@ impl DesktopApp {
                     action = Some(Action::Tables);
                 }
                 ui.strong(&table.name);
+                if let Some(base) = table.base_table
+                    && let Some(root) = report.tables.get(base)
+                    && ui.link(format!("Base candidate · {}", root.name))
+                        .on_hover_text("RTTI connects this class to a separate primary table for one non-virtual base")
+                        .clicked()
+                {
+                    action = Some(Action::Select(base));
+                }
                 if ui
                     .link(format!("RTTI {:#x}", table.rtti))
                     .on_hover_text(abi)

@@ -9,12 +9,13 @@ $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests\fixtures'
 New-Item -ItemType Directory -Path $FixtureDirectory -Force | Out-Null
 Push-Location $FixtureDirectory
 try {
-    foreach ($optimization in @('Od', 'O2')) {
-        $name = "decompiler-$optimization"
+    foreach ($variant in @('Od', 'O2', 'no-rtti')) {
+        $name = "decompiler-$variant"
+        $options = if ($variant -eq 'no-rtti') { '/O2 /GR-' } else { "/$variant /GR" }
         # Do not merge identical functions or insert incremental link thunks.
-        & cmd.exe /d /c "`"$Vcvars`" && cl /nologo /MD /LD /GR /EHsc /$optimization /Ob0 /Fe$name.dll `"$source\decompiler_layout.c`" `"$source\decompiler_classes.cpp`" /link /INCREMENTAL:NO /OPT:NOICF"
+        & cmd.exe /d /c "`"$Vcvars`" && cl /nologo /MD /LD $options /EHsc /Ob0 /Fe$name.dll `"$source\decompiler_layout.c`" `"$source\decompiler_classes.cpp`" /link /INCREMENTAL:NO /OPT:NOICF"
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$name.dll")) {
-            throw "Building the /$optimization decompiler test DLL failed."
+            throw "Building the $variant decompiler test DLL failed."
         }
     }
 } finally {

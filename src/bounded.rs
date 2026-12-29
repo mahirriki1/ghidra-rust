@@ -188,7 +188,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         "strings" => 9 * MAX_STRING_RESULTS,
         "crypto" => 9 * MAX_CRYPTO_MATCHES,
         "symbol_names" => 7 * MAX_SYMBOL_NAME_PAGE_RECORDS + 10,
-        "class_tables" => 11 * crate::class_tables::MAX_TABLES + crate::class_tables::MAX_METHODS,
+        "class_tables" => 13 * crate::class_tables::MAX_TABLES + crate::class_tables::MAX_METHODS,
         // The widest record: a tag, eleven scalar fields and nothing nested.
         "linkage" => {
             25 * crate::linkage::MAX_LINKAGE_PAGE_RECORDS + crate::linkage::MAX_LINKAGE_GAPS + 32

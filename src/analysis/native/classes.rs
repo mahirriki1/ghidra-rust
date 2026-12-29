@@ -6,6 +6,43 @@ use crate::class_tables::*;
 mod itanium;
 mod msvc;
 
+/// Use storage identities, never names, to join a simple derived class
+/// to an independently recognized primary table. A PE key contains both
+/// the type descriptor and the hierarchy address. An ELF key is type_info.
+type ClassKey = (u64, u64);
+
+#[derive(Clone, Copy)]
+struct ClassLink {
+    key: ClassKey,
+    base: Option<ClassKey>,
+}
+
+fn link_roots(report: &mut ClassReport, classes: BTreeMap<usize, ClassLink>) {
+    if report.truncated {
+        return;
+    }
+    let mut unique = BTreeMap::new();
+    for (&index, link) in &classes {
+        unique
+            .entry(link.key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
+    }
+    for (&index, link) in &classes {
+        if unique[&link.key] != Some(index) {
+            continue;
+        }
+        if let Some(key) = link.base
+            && let Some(&Some(root)) = unique.get(&key)
+            && classes[&root].base.is_none()
+            && report.tables[index].name != report.tables[root].name
+            && report.tables[index].rtti != report.tables[root].rtti
+        {
+            report.tables[index].base_table = Some(root);
+        }
+    }
+}
+
 impl LoadedProgram {
     pub(in crate::analysis) fn class_tables(&mut self) -> Result<ClassReport, String> {
         let report = if self.upx_packed {

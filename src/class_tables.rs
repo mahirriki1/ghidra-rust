@@ -28,6 +28,10 @@ pub struct VirtualTable {
     pub subobject_offset: u32,
     #[serde(deserialize_with = "crate::bounded::string::<_, MAX_CLASS_NAME>")]
     pub name: String,
+    /// Index of a separately verified primary table for a single root
+    /// base. Absent for ambiguous, virtual, multiple and deeper bases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_table: Option<usize>,
     /// Exclusive end of this table's range in the shared method list.
     pub end: usize,
 }
@@ -102,6 +106,20 @@ impl ClassReport {
         let mut previous_end = 0;
         for (i, table) in self.tables.iter().enumerate() {
             let slots = self.slots(i).ok_or("Invalid virtual table slot range")?;
+            if let Some(index) = table.base_table {
+                let root = self.tables.get(index).ok_or("Missing base table")?;
+                if self.truncated
+                    || index == i
+                    || root.base_table.is_some()
+                    || root.subobject_offset != 0
+                    || table.subobject_offset != 0
+                    || root.name == table.name
+                    || root.rtti == table.rtti
+                    || self.abi == Itanium && !backed(table.rtti, 24)
+                {
+                    return Err("Inconsistent single-base relationship".into());
+                }
+            }
             let base = table
                 .address
                 .checked_sub(prefix)
@@ -122,7 +140,7 @@ impl ClassReport {
                 || !backed(table.rtti, rtti_bytes)
                 || slots
                     .iter()
-                    .any(|&target| !crate::call_analysis::code_address(info, target))
+                    .any(|&target| target == 0 || !crate::call_analysis::code_address(info, target))
             {
                 return Err("Invalid virtual table evidence".into());
             }

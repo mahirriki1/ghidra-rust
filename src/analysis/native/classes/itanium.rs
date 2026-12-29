@@ -2,7 +2,7 @@
 //! type_info name, a zero offset-to-top, and actual executable pointers.
 use super::*;
 use object::elf;
-use object::read::elf::{SectionHeader, Sym};
+use object::read::elf::{Rela, SectionHeader, Sym};
 
 impl LoadedProgram {
     pub(super) fn itanium_tables(&self) -> ClassReport {
@@ -100,7 +100,100 @@ impl LoadedProgram {
                 self.candidate_slots(&mut report, table, ((end - base - 16) / 8) as usize);
             }
         }
+        if report.tables.len() >= 2
+            && !report.truncated
+            && let Some(classes) = self.single_bases(&report)
+        {
+            link_roots(&mut report, classes);
+        }
         report
+    }
+
+    /// Only a relocation naming the ABI's specific type_info vtable proves
+    /// the layout of the record. A pointer *after* an ordinary type_info
+    /// could just as easily be a word of the next object.
+    fn single_bases(&self, report: &ClassReport) -> Option<BTreeMap<usize, ClassLink>> {
+        let elf = crate::code_pointers::elf64(&self.snapshot)?;
+        let endian = elf.endian();
+        let sections = elf.elf_section_table();
+        let mut remaining = MAX_METADATA_RECORDS;
+        let wanted: BTreeSet<_> = report.tables.iter().map(|t| t.rtti).collect();
+        let mut kinds = BTreeMap::new();
+        for section in sections
+            .iter()
+            .filter(|s| s.sh_type(endian) == elf::SHT_RELA)
+        {
+            let (records, link) = section.rela(endian, &*self.snapshot).ok()??;
+            remaining = remaining.checked_sub(records.len())?;
+            let symbols = sections
+                .symbol_table_by_index(endian, &*self.snapshot, link)
+                .ok()?;
+            let strings = sections
+                .section(symbols.string_section())
+                .ok()?
+                .data(endian, &*self.snapshot)
+                .ok()?;
+            for record in records {
+                let slot = record.r_offset(endian);
+                let aligned = slot & !7;
+                if slot != aligned {
+                    // A write overlapping either slot invalidates its evidence.
+                    for address in [aligned, aligned.checked_add(8)?] {
+                        if wanted.contains(&address) {
+                            kinds.insert(address, None);
+                        }
+                    }
+                    continue;
+                }
+                if !wanted.contains(&slot) {
+                    continue;
+                }
+                let classify = || {
+                    if record.r_type(endian, false) != elf::R_X86_64_64
+                        || record.r_addend(endian) != 16
+                        || section.sh_flags(endian) & u64::from(elf::SHF_ALLOC) == 0
+                    {
+                        return None;
+                    }
+                    let index = object::SymbolIndex(record.r_sym(endian, false) as usize);
+                    let symbol = symbols.symbol(index).ok()?;
+                    if symbol.st_shndx(endian) != elf::SHN_UNDEF
+                        || symbol.st_bind() != elf::STB_GLOBAL
+                        || !matches!(symbol.st_type(), elf::STT_NOTYPE | elf::STT_OBJECT)
+                    {
+                        return None;
+                    }
+                    let name = strings.get(symbol.st_name(endian) as usize..)?;
+                    if name.starts_with(b"_ZTVN10__cxxabiv117__class_type_infoE\0") {
+                        Some(None)
+                    } else if name.starts_with(b"_ZTVN10__cxxabiv120__si_class_type_infoE\0")
+                        && self.native.read_only(slot, 24)
+                    {
+                        let base = self.read_only_pointer(slot.checked_add(16)?)?;
+                        (base != slot && wanted.contains(&base)).then_some(Some((base, 0)))
+                    } else {
+                        None
+                    }
+                };
+                kinds
+                    .entry(slot)
+                    .and_modify(|v| *v = None)
+                    .or_insert_with(classify);
+            }
+        }
+        let mut classes = BTreeMap::new();
+        for (index, table) in report.tables.iter().enumerate() {
+            if let Some(&Some(base)) = kinds.get(&table.rtti) {
+                classes.insert(
+                    index,
+                    ClassLink {
+                        key: (table.rtti, 0),
+                        base,
+                    },
+                );
+            }
+        }
+        Some(classes)
     }
 
     fn itanium_header(&self, base: u64, encoded: &str) -> Option<VirtualTable> {
@@ -123,6 +216,7 @@ impl LoadedProgram {
             address: base.checked_add(16)?,
             rtti,
             name: demangle(encoded)?,
+            base_table: None,
             subobject_offset: 0,
             end: 0,
         })
