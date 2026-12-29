@@ -204,7 +204,13 @@ hover. The Windows collection is version `1.1.0`. The others are `1.0.0`.
 | Linux (glibc) | Linux ELF | Buffers, time and sockets. i386 uses default 32-bit time and file offsets. |
 | ELF | Linux ELF | 32- and 64-bit file, program and section headers, symbols and relocations |
 | Mach-O | Supported Darwin layouts | Mach headers, segments, sections and symbols |
-| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers and callbacks |
+| Windows SDK subset | x86, x64 and ARM64 Windows | Handles, strings, process and module entries, file and memory information, debug events, PE32 and PE32+ headers, directories and callbacks |
+
+The PE collection includes import thunks, bound and delayed imports,
+resources, TLS and the CLR header. Unqualified names such as
+`IMAGE_THUNK_DATA` and `IMAGE_TLS_DIRECTORY` follow the program's bitness.
+Encoded addresses and RVAs remain integers. The models do not follow
+offsets or variable-length tails, and bit flags may share a raw word.
 
 These are selected analysis models. Opaque handles share pointer storage.
 They omit SDK macros, implementations and proprietary headers. Verify any

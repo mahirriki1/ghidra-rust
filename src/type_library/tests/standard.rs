@@ -16,7 +16,7 @@ fn windows_models_match_native_bindings() {
             Diagnostics::{
                 Debug::{
                     CREATE_PROCESS_DEBUG_INFO, CREATE_THREAD_DEBUG_INFO, DEBUG_EVENT,
-                    EXCEPTION_POINTERS, EXCEPTION_RECORD, IMAGE_DATA_DIRECTORY,
+                    EXCEPTION_POINTERS, EXCEPTION_RECORD, IMAGE_COR20_HEADER, IMAGE_DATA_DIRECTORY,
                     IMAGE_DEBUG_DIRECTORY, IMAGE_FILE_HEADER, IMAGE_NT_HEADERS32,
                     IMAGE_NT_HEADERS64, IMAGE_OPTIONAL_HEADER32, IMAGE_OPTIONAL_HEADER64,
                     IMAGE_SECTION_HEADER, LOAD_DLL_DEBUG_INFO, OUTPUT_DEBUG_STRING_INFO,
@@ -27,6 +27,9 @@ fn windows_models_match_native_bindings() {
             Memory::MEMORY_BASIC_INFORMATION,
             SystemInformation::{MEMORYSTATUSEX, OSVERSIONINFOEXW, OSVERSIONINFOW, SYSTEM_INFO},
             Threading::{PROCESS_INFORMATION, STARTUPINFOA, STARTUPINFOW},
+            WindowsProgramming::{
+                IMAGE_DELAYLOAD_DESCRIPTOR, IMAGE_THUNK_DATA32, IMAGE_THUNK_DATA64,
+            },
         },
         UI::WindowsAndMessaging::MSG,
     };
@@ -128,6 +131,106 @@ fn windows_models_match_native_bindings() {
     check!(IMAGE_NT_HEADERS32, OptionalHeader);
     check!(IMAGE_NT_HEADERS64, OptionalHeader);
     check!(IMAGE_SECTION_HEADER, PointerToRawData, Characteristics);
+    check!(IMAGE_THUNK_DATA32, u1);
+    check!(IMAGE_THUNK_DATA64, u1);
+    check!(
+        IMAGE_DELAYLOAD_DESCRIPTOR,
+        Attributes,
+        ImportAddressTableRVA,
+        TimeDateStamp
+    );
+    check!(
+        IMAGE_COR20_HEADER,
+        MajorRuntimeVersion,
+        MetaData,
+        Resources,
+        ManagedNativeHeader
+    );
+}
+
+#[test]
+fn pe_directories_use_disk_widths_and_the_selected_programs_callback_abi() {
+    use object::pe;
+    use std::mem::offset_of;
+    for abi in [Abi::X86Windows, Abi::X64Windows, Abi::Aarch64Windows] {
+        let catalog = Standard::Windows.catalog(abi).unwrap();
+        let store = catalog.store();
+        let mut layouts = store.layouts(abi);
+        // The object reader stores unaligned words. Compare the file offsets
+        // and lengths only. The C layouts also carry ABI-specific alignment.
+        macro_rules! position {
+            ($name:literal, $index:literal, $disk:ident, $field:ident) => {{
+                let layout = layouts.record(TypeRef::User(id(store, $name))).unwrap();
+                assert_eq!(layout.layout.size as usize, size_of::<pe::$disk>(), $name);
+                assert_eq!(
+                    layout.members[$index].unwrap().offset as usize,
+                    offset_of!(pe::$disk, $field),
+                    $name
+                );
+            }};
+        }
+        position!(
+            "IMAGE_TLS_DIRECTORY32",
+            3,
+            ImageTlsDirectory32,
+            address_of_call_backs
+        );
+        position!(
+            "IMAGE_TLS_DIRECTORY64",
+            3,
+            ImageTlsDirectory64,
+            address_of_call_backs
+        );
+        position!(
+            "IMAGE_BOUND_IMPORT_DESCRIPTOR",
+            2,
+            ImageBoundImportDescriptor,
+            number_of_module_forwarder_refs
+        );
+        position!(
+            "IMAGE_BOUND_FORWARDER_REF",
+            1,
+            ImageBoundForwarderRef,
+            offset_module_name
+        );
+        position!(
+            "IMAGE_RESOURCE_DIRECTORY",
+            5,
+            ImageResourceDirectory,
+            number_of_id_entries
+        );
+        position!(
+            "IMAGE_RESOURCE_DIRECTORY_ENTRY",
+            1,
+            ImageResourceDirectoryEntry,
+            offset_to_data_or_directory
+        );
+        position!(
+            "IMAGE_RESOURCE_DATA_ENTRY",
+            2,
+            ImageResourceDataEntry,
+            code_page
+        );
+        let import = layouts
+            .record(TypeRef::User(id(store, "IMAGE_IMPORT_BY_NAME")))
+            .unwrap();
+        assert_eq!(
+            import.members[1].unwrap().offset as usize,
+            size_of::<pe::ImageImportByName>()
+        );
+        assert_eq!(layout(store, "IMAGE_TLS_DIRECTORY64", abi).align, 4);
+        assert_eq!(layout(store, "IMAGE_THUNK_DATA64", abi).align, 8);
+        let tls = callback(store, "PIMAGE_TLS_CALLBACK");
+        assert_eq!(tls.params.len(), 3);
+        assert_eq!(
+            tls.convention,
+            if abi == Abi::X86Windows {
+                Convention::Stdcall
+            } else {
+                Convention::Default
+            }
+        );
+    }
 }
 
 #[test]
@@ -246,6 +349,11 @@ fn collections_roundtrip_for_supported_abis_and_report_platform_mismatches() {
                         ("IMAGE_EXPORT_DIRECTORY", 40, 40),
                         ("IMAGE_IMPORT_DESCRIPTOR", 20, 20),
                         ("IMAGE_BASE_RELOCATION", 8, 8),
+                        ("IMAGE_IMPORT_BY_NAME", 4, 4),
+                        ("IMAGE_THUNK_DATA", 4, 8),
+                        ("IMAGE_TLS_DIRECTORY", 24, 40),
+                        ("IMAGE_DELAYLOAD_DESCRIPTOR", 32, 32),
+                        ("IMAGE_COR20_HEADER", 72, 72),
                     ] {
                         assert_eq!(
                             size(name),

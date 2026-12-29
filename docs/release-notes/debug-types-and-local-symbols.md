@@ -21,5 +21,6 @@
 - Optionally preprocess selected C headers using explicit includes,
   target-specific conditions and bounded macros. Only the selected files
   and pasted text are used. Unsupported directives block the batch.
-- Import additional Windows SDK subset layouts for file, process, memory,
-  debug event and PE records from the independent 1.1.0 collection.
+- Import additional Windows SDK subset layouts for files, processes,
+  memory, debug events, PE headers, import tables, resources, TLS and
+  CLR headers from the independent 1.1.0 collection.

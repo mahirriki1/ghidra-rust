@@ -355,15 +355,87 @@ typedef struct {
     DWORD TimeDateStamp, ForwarderChain, Name, FirstThunk;
 } IMAGE_IMPORT_DESCRIPTOR;
 typedef struct { DWORD VirtualAddress, SizeOfBlock; } IMAGE_BASE_RELOCATION;
+typedef struct { WORD Hint; CHAR Name[1]; } IMAGE_IMPORT_BY_NAME;
+typedef struct {
+    DWORD TimeDateStamp;
+    WORD OffsetModuleName, NumberOfModuleForwarderRefs;
+} IMAGE_BOUND_IMPORT_DESCRIPTOR;
+typedef struct {
+    DWORD TimeDateStamp;
+    WORD OffsetModuleName, Reserved;
+} IMAGE_BOUND_FORWARDER_REF;
+typedef struct {
+    union { DWORD AllAttributes; } Attributes;
+    DWORD DllNameRVA, ModuleHandleRVA;
+    DWORD ImportAddressTableRVA, ImportNameTableRVA;
+    DWORD BoundImportAddressTableRVA, UnloadInformationTableRVA;
+    DWORD TimeDateStamp;
+} IMAGE_DELAYLOAD_DESCRIPTOR;
+typedef struct {
+    DWORD Characteristics, TimeDateStamp;
+    WORD MajorVersion, MinorVersion, NumberOfNamedEntries, NumberOfIdEntries;
+} IMAGE_RESOURCE_DIRECTORY;
+typedef struct {
+    union {
+        DWORD Name;
+        WORD Id;
+        struct { DWORD NameOffset : 31, NameIsString : 1; };
+    };
+    union {
+        DWORD OffsetToData;
+        struct { DWORD OffsetToDirectory : 31, DataIsDirectory : 1; };
+    };
+} IMAGE_RESOURCE_DIRECTORY_ENTRY;
+typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } IMAGE_RESOURCE_DATA_ENTRY;
+typedef struct {
+    DWORD StartAddressOfRawData, EndAddressOfRawData;
+    DWORD AddressOfIndex, AddressOfCallBacks;
+    DWORD SizeOfZeroFill, Characteristics;
+} IMAGE_TLS_DIRECTORY32;
+typedef struct {
+    DWORD64 StartAddressOfRawData, EndAddressOfRawData;
+    DWORD64 AddressOfIndex, AddressOfCallBacks;
+    DWORD SizeOfZeroFill, Characteristics;
+} IMAGE_TLS_DIRECTORY64;
+typedef struct {
+    DWORD cb;
+    WORD MajorRuntimeVersion, MinorRuntimeVersion;
+    IMAGE_DATA_DIRECTORY MetaData;
+    DWORD Flags;
+    union { DWORD EntryPointToken, EntryPointRVA; };
+    IMAGE_DATA_DIRECTORY Resources, StrongNameSignature;
+    IMAGE_DATA_DIRECTORY CodeManagerTable, VTableFixups;
+    IMAGE_DATA_DIRECTORY ExportAddressTableJumps, ManagedNativeHeader;
+} IMAGE_COR20_HEADER;
 #pragma pack(pop)
+/* Thunks use their natural alignment. Encoded addresses remain integers. */
+typedef struct {
+    union { DWORD ForwarderString, Function, Ordinal, AddressOfData; } u1;
+} IMAGE_THUNK_DATA32;
+typedef struct {
+    union { DWORD64 ForwarderString, Function, Ordinal, AddressOfData; } u1;
+} IMAGE_THUNK_DATA64;
+typedef void (NTAPI *PIMAGE_TLS_CALLBACK)(PVOID image, DWORD reason, PVOID reserved);
 #ifdef _WIN64
 typedef IMAGE_NT_HEADERS64 IMAGE_NT_HEADERS;
 typedef IMAGE_OPTIONAL_HEADER64 IMAGE_OPTIONAL_HEADER;
+typedef IMAGE_THUNK_DATA64 IMAGE_THUNK_DATA;
+typedef IMAGE_TLS_DIRECTORY64 IMAGE_TLS_DIRECTORY;
 #else
 typedef IMAGE_NT_HEADERS32 IMAGE_NT_HEADERS;
 typedef IMAGE_OPTIONAL_HEADER32 IMAGE_OPTIONAL_HEADER;
+typedef IMAGE_THUNK_DATA32 IMAGE_THUNK_DATA;
+typedef IMAGE_TLS_DIRECTORY32 IMAGE_TLS_DIRECTORY;
 #endif
 typedef IMAGE_FILE_HEADER *PIMAGE_FILE_HEADER;
 typedef IMAGE_NT_HEADERS *PIMAGE_NT_HEADERS;
 typedef IMAGE_DOS_HEADER *PIMAGE_DOS_HEADER;
 typedef IMAGE_SECTION_HEADER *PIMAGE_SECTION_HEADER;
+typedef IMAGE_IMPORT_DESCRIPTOR *PIMAGE_IMPORT_DESCRIPTOR;
+typedef IMAGE_EXPORT_DIRECTORY *PIMAGE_EXPORT_DIRECTORY;
+typedef IMAGE_IMPORT_BY_NAME *PIMAGE_IMPORT_BY_NAME;
+typedef IMAGE_THUNK_DATA *PIMAGE_THUNK_DATA;
+typedef IMAGE_TLS_DIRECTORY *PIMAGE_TLS_DIRECTORY;
+typedef IMAGE_RESOURCE_DIRECTORY *PIMAGE_RESOURCE_DIRECTORY;
+typedef IMAGE_RESOURCE_DIRECTORY_ENTRY *PIMAGE_RESOURCE_DIRECTORY_ENTRY;
+typedef IMAGE_RESOURCE_DATA_ENTRY *PIMAGE_RESOURCE_DATA_ENTRY;
