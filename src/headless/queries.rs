@@ -5,7 +5,8 @@
 //! Every query reads the controller's verified state or bounded worker
 //! replies validated exactly as the desktop validates them, and returns at
 //! most [`MAX_PAGE_RECORDS`] records per reply. Nothing here writes the
-//! session, the project or the image; mutations belong to a later API version.
+//! session, the project or the image. Host-authorized debug imports are
+//! implemented by the controller in `debug`.
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ pub const MAX_PAGE_RECORDS: usize = MAX_SYMBOL_NAME_PAGE_RECORDS;
 /// Bytes in one continuation token.
 pub const MAX_CONTINUATION_BYTES: usize = 64;
 
-/// Every version 1 command kind, in documentation order.
+/// Commands available on all API versions, in documentation order.
 pub const COMMANDS: &[&str] = &[
     "hello",
     "info",
@@ -52,6 +53,8 @@ pub const COMMANDS: &[&str] = &[
     "search_text",
     "listing",
     "data",
+    "debug_info",
+    "debug_types",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,7 +70,7 @@ pub enum XrefDirection {
 /// while deserializing and parsed only against the query it continues.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Continuation(String);
+pub struct Continuation(pub(super) String);
 
 impl<'de> Deserialize<'de> for Continuation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -80,6 +83,10 @@ impl<'de> Deserialize<'de> for Continuation {
 /// unbound so a client may change `limit` between pages.
 #[derive(Clone, Copy, Debug, Hash)]
 enum Scope {
+    DebugTypes {
+        review: u64,
+        import: bool,
+    },
     Symbols {
         revision: u64,
     },
@@ -763,6 +770,10 @@ impl Queries {
         format!("{offset:x}-{:016x}", self.mac(scope, offset))
     }
 
+    pub(super) fn debug_ticket(&self, review: u64, offset: usize, import: bool) -> String {
+        self.seal(Scope::DebugTypes { review, import }, offset)
+    }
+
     fn mac(&self, scope: Scope, offset: usize) -> u64 {
         let mut hasher = self.keys.build_hasher();
         scope.hash(&mut hasher);
@@ -852,7 +863,7 @@ fn over_budget(what: &str) -> Error {
     )
 }
 
-fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
+pub(super) fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
     match limit {
         None => Ok(MAX_PAGE_RECORDS),
         Some(limit) if (1..=MAX_PAGE_RECORDS).contains(&limit) => Ok(limit),
@@ -914,10 +925,13 @@ fn variants(bits: u8) -> Vec<&'static str> {
 }
 
 impl Analyzer {
-    pub(super) fn hello(&self, allow_listing: bool) -> Output {
+    pub(super) fn hello(&self, allow_listing: bool, allow_import: bool) -> Output {
         let mut commands = COMMANDS.to_vec();
         if allow_listing {
             commands.extend(["preview_data", "edit_listing"]);
+        }
+        if allow_import {
+            commands.push("import_debug_types");
         }
         Output::Hello(Box::new(Hello {
             server: "ghidra-rust",

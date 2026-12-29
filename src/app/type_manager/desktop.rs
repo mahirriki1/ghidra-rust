@@ -74,6 +74,9 @@ impl DesktopApp {
                 manager
                     .checks
                     .bind(self.info.as_ref().expect("checked open image"));
+                if let Some(session) = &self.session {
+                    manager.checks.signatures = session.signatures.clone().into();
+                }
                 manager.checks.definitions = self.definitions.clone();
                 manager.warnings.clone_from(&self.type_warnings);
                 if let Some(editor) = assignment {
@@ -270,11 +273,13 @@ impl DesktopApp {
         }
         let location = manager.editor.as_ref().and_then(|editor| editor.location);
         let from_decompiler = manager.editing_displayed_code();
+        self.check_type_transfer(&mut manager);
         manager.history_allowed = [
             self.manager_history_allowed(false),
             self.manager_history_allowed(true),
         ];
         let close = manager.show(ctx, self.type_edit_available());
+        self.start_type_transfer(&mut manager, ctx);
         if close && manager.history_only && self.types.same_snapshot(&manager.types) {
             self.status = manager
                 .checks
@@ -283,20 +288,53 @@ impl DesktopApp {
                 .unwrap_or_else(|| "Type history cancelled".into());
         }
         if !self.types.same_snapshot(&manager.types) {
-            let restart = self.types.assignment_digest() != manager.types.assignment_digest();
-            let had_code = self.code.is_some();
-            let selected_data = self.program_memory_address();
             // A successful undo or redo transfers exactly one transaction
             // identity. A new edit always allocates a fresh identity.
             let movement = [false, true].into_iter().find(|&redo| {
                 self.types.step(redo).is_some()
                     && self.types.step(redo) == manager.types.step(!redo)
             });
-            if let Some(redo) = movement {
-                if !self.manager_history_allowed(redo) {
-                    self.status = "Project history changed. The type edit was cancelled.".into();
+            if movement.is_some_and(|redo| !self.manager_history_allowed(redo))
+                || manager.checks.definitions.digest() != self.definitions.digest()
+            {
+                self.status = "Project history changed. The type edit was cancelled.".into();
+                return;
+            }
+            let Some(session) = &mut self.session else {
+                return;
+            };
+            if session.signatures.as_slice() != manager.checks.signatures.as_ref() {
+                self.status = "Type edit canceled because the function signatures changed".into();
+                return;
+            }
+            // Layouts were checked on the preview worker. Rebind the small
+            // signature batch from cached, transitive type hashes only.
+            let signatures = match crate::signatures::rebound(&session.signatures, &manager.types) {
+                Ok(signatures) => signatures,
+                Err(error) => {
+                    self.status = error;
                     return;
                 }
+            };
+            let changed_prototype = signatures != session.signatures;
+            if changed_prototype {
+                session.signatures = signatures;
+                manager.checks.signatures = session.signatures.clone().into();
+                self.results.signatures_committed(&session.signatures);
+            }
+            let definitions = session
+                .signatures
+                .iter()
+                .any(crate::signatures::FunctionSignature::uses_project_types);
+            let replay_digest = |types: &crate::type_store::history::ProjectTypes| {
+                types.replay(definitions).map(|(_, digest)| digest)
+            };
+            let restart =
+                changed_prototype || replay_digest(&self.types) != replay_digest(&manager.types);
+            let had_code = self.code.is_some();
+            let selected_data = self.program_memory_address();
+            let view = self.view().map(|view| view.address);
+            if let Some(redo) = movement {
                 let source = self
                     .edit_stack_mut(redo)
                     .pop_back()
@@ -312,7 +350,13 @@ impl DesktopApp {
             }
             self.revision = self.revision.wrapping_add(1);
             self.results.types_changed();
-            self.clear_decompilation();
+            if changed_prototype {
+                self.invalidate_signature_analysis();
+                self.result_revision = self.result_revision.wrapping_add(1);
+                self.signature_restore_pc = view.zip(self.selected);
+            } else {
+                self.clear_decompilation();
+            }
             self.decision_book = Default::default();
             self.type_warnings.clear();
             manager.warnings.clear();
@@ -320,7 +364,6 @@ impl DesktopApp {
             self.program
                 .members
                 .retain(|base| self.types.store().memory_types().contains_key(base));
-            let view = self.view().map(|view| view.address);
             let follow = view.filter(|_| {
                 from_decompiler
                     || (self.data_location.is_none()
@@ -334,15 +377,16 @@ impl DesktopApp {
                 self.pending_type_refresh = follow.filter(|_| !self.auto_decompile);
                 self.requeue_preempted_scan();
             }
+            let request = if changed_prototype {
+                view.filter(|_| self.data_location.is_none() && self.tab != Tab::Hex)
+                    .map(|address| Request::Graph { address })
+            } else {
+                follow.map(|address| Request::Decompile { address })
+            };
             if restart && self.client.is_some() {
                 if let Some(path) = self.binary_path.clone() {
                     let resume_discovery = self.discovery_running;
-                    self.start_open(
-                        path,
-                        true,
-                        follow.map(|address| Request::Decompile { address }),
-                        ctx,
-                    );
+                    self.start_open(path, true, request, ctx);
                     self.discovery_running = resume_discovery && self.opening.is_some();
                 } else {
                     self.stop_worker();
@@ -351,11 +395,14 @@ impl DesktopApp {
                 self.queue.retain(
                     |q| !matches!(q.request, Request::Decompile{address:a} if a == address),
                 );
-                if follow.is_some() && restart && self.queue.len() < crate::app::HISTORY_LIMIT {
+                if restart
+                    && let Some(request) = request
+                    && self.queue.len() < crate::app::HISTORY_LIMIT
+                {
                     // A stopped worker can leave its last render visible.
                     // Reopen through normal dispatch even in manual mode.
-                    self.queue.push_front(Request::Decompile { address }.into());
-                } else if follow.is_some() {
+                    self.queue.push_front(request.into());
+                } else if !restart && follow.is_some() {
                     self.load_decompilation(address, true);
                 }
             }

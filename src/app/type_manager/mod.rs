@@ -11,8 +11,11 @@ mod layout_view;
 mod links;
 mod number;
 mod other;
-mod picker;
+pub(super) mod picker;
+mod transfer;
+
 pub(super) use picker::choose_base;
+pub(super) use transfer::TransferReply;
 
 use crate::theme;
 use crate::type_store::{Abi, BuiltinId, CategoryId, Kind, TypeId, history::ProjectTypes};
@@ -54,6 +57,8 @@ enum Action {
     Delete,
     Undo,
     Redo,
+    Import,
+    Export,
     Close,
 }
 
@@ -73,13 +78,14 @@ pub(super) struct Manager {
     confirm: Option<Action>,
     checks: Checks,
     editor: Option<Box<assignment::Editor>>,
+    transfer: Option<Box<transfer::Transfer>>,
     applied: Option<Vec<assignment::Target>>,
     pub(super) warnings: Vec<String>,
 }
 
 /// TextEdit retains undo history by widget ID, even across visits to the
 /// same record or assignment. Scope every independent draft separately.
-fn next_draft_id() -> u64 {
+pub(crate) fn next_draft_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
     NEXT_DRAFT.fetch_add(1, Ordering::Relaxed)
@@ -113,6 +119,7 @@ impl Manager {
             confirm: None,
             checks: Checks::default(),
             editor: None,
+            transfer: None,
             applied: None,
             warnings: Vec::new(),
         }
@@ -236,6 +243,13 @@ impl Manager {
             Action::Redo if !self.dirty && self.history_allowed[1] => self
                 .checks
                 .schedule(Operation::Redo(selected), Duration::ZERO),
+            Action::Import | Action::Export if !self.dirty => {
+                self.transfer = Some(Box::new(transfer::Transfer::new(
+                    self.draft.category(),
+                    selected,
+                    matches!(action, Action::Export),
+                )));
+            }
             Action::Close => return true,
             _ => {}
         }
@@ -267,6 +281,10 @@ impl Manager {
         }
         if self.editor.is_some() {
             return self.edit_assignment(ctx, can_publish);
+        }
+        if self.transfer.is_some() {
+            self.show_transfer(ctx, can_publish);
+            return false;
         }
         if self.checks.applying
             && !self.checks.pending()
@@ -388,6 +406,28 @@ impl Manager {
                     {
                         *action = Some(command);
                     }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.dirty && !self.types.store().is_empty(),
+                        Button::new("Export…"),
+                    )
+                    .on_hover_text("Export project definitions to a reusable type library")
+                    .on_disabled_hover_text(
+                        "Apply or revert drafts and select a project with definitions.",
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Export);
+                }
+                if ui
+                    .add_enabled(!self.dirty, Button::new("Import…"))
+                    .on_hover_text("Preview C headers, type libraries or standard types")
+                    .on_disabled_hover_text("Apply or revert the current draft first.")
+                    .clicked()
+                {
+                    *action = Some(Action::Import);
                 }
             });
         });

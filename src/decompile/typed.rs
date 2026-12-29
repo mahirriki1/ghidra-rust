@@ -1,7 +1,7 @@
 //! Install a validated project snapshot on one fresh worker engine. Global
 //! objects live as long as the engine. Local type locks last for one rendering
 //! and are bound to a verified, unmodified analysis of that function.
-mod registry;
+pub(super) mod registry;
 
 use crate::{
     local_symbols::Locals,
@@ -37,11 +37,16 @@ struct LocalType {
 /// Called once, before analysis, on an engine discarded on any assignment
 /// change. In particular no retained cache or inferred local can refer to
 /// another snapshot. The caller has already checked sections and ABI.
-pub(crate) fn install_types(
+#[cfg(test)]
+fn install_types(program: &mut Program, store: &TypeStore, abi: Abi) -> Result<AppliedTypes> {
+    install_for_replay(program, store, abi).map(|(types, _)| types)
+}
+
+pub(crate) fn install_for_replay(
     program: &mut Program,
     store: &TypeStore,
     abi: Abi,
-) -> Result<AppliedTypes> {
+) -> Result<(AppliedTypes, registry::Cache)> {
     if program.language_id() != abi.language() {
         return Err(Error::Lowlevel(
             "Project types have an incompatible ABI".into(),
@@ -85,7 +90,7 @@ pub(crate) fn install_types(
                 ty: registry.assignment(arch, ty),
             });
     }
-    Ok(types)
+    Ok((types, registry.finish()))
 }
 
 /// A loader data symbol may be retyped only at exactly the same span.

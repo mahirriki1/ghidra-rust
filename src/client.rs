@@ -418,8 +418,17 @@ impl WorkerClient {
             Some(Err(error)) if required => return Err(error),
             _ => None,
         };
+        if required && let Some(input) = &companion {
+            protection.protect_debug_input(&input.path, &input.file)?;
+        }
         let mut launch_args = worker_args.clone();
-        launch_args.push(crate::worker::BOUND_ARGUMENT.into());
+        // Linux deliberately hides filenames. Pass selection intent outside
+        // the JSON request, so a PDB under a guessed dSYM name is never used.
+        launch_args.push(if required && companion.is_some() {
+            crate::worker::EXPLICIT_ARGUMENT.into()
+        } else {
+            crate::worker::BOUND_ARGUMENT.into()
+        });
         let command = worker_command(exe, &binary_path, companion.as_ref(), &launch_args)?;
         let spawning = crate::performance::span("worker_spawn");
         let mut child =
@@ -538,7 +547,11 @@ impl WorkerClient {
                                         &mut reply.response
                                     {
                                         if let Some(debug) = debug
-                                            && let Err(error) = debug.validate()
+                                            && let Err(error) = debug.validate_for(info).and_then(|()| {
+                                                if !required && debug.format == crate::debug_info::DebugFormat::Pdb {
+                                                    Err("PDB requires an explicitly selected companion".to_owned())
+                                                } else { Ok(()) }
+                                            })
                                         {
                                             let _ = sender.send(WorkerEvent::Failed(error));
                                             ctx.request_repaint();

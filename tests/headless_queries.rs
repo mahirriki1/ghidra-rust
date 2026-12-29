@@ -1,12 +1,15 @@
 //! API v1 queries and opted-in v2 editing through the real console and
 //! worker. Check valid requests and every reply against their schema.
 #![cfg(any(target_os = "linux", windows))]
+#[path = "support/debug_image.rs"]
+mod debug_image;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const SCHEMA: &str = include_str!("../docs/headless-v1.schema.json");
+const SCHEMA_V2: &str = include_str!("../docs/headless-v2.schema.json");
 const GUIDE: &str = include_str!("../docs/headless.md");
 
 /// The subset of JSON Schema 2020-12 the published schema uses. Any other
@@ -16,6 +19,10 @@ struct Schema(Value);
 impl Schema {
     fn load() -> Self {
         Self(serde_json::from_str(SCHEMA).expect("schema is JSON"))
+    }
+
+    fn v2() -> Self {
+        Self(serde_json::from_str(SCHEMA_V2).expect("v2 schema is JSON"))
     }
 
     fn check(&self, definition: &str, value: &Value) -> Result<(), String> {
@@ -75,12 +82,12 @@ impl Schema {
         for (keyword, rule) in rules {
             match keyword.as_str() {
                 "$ref" => {
-                    if let Some(name) = rule
+                    if let Some(reference) = rule
                         .as_str()
                         .unwrap()
-                        .strip_prefix("headless-v1.schema.json#/$defs/")
+                        .strip_prefix("headless-v1.schema.json")
                     {
-                        Self::load().check(name, value)?;
+                        Self::load().validate(&json!({"$ref": reference}), value, path)?;
                         continue;
                     }
                     let pointer = rule.as_str().unwrap().trim_start_matches('#');
@@ -253,12 +260,26 @@ fn examples() -> Vec<Value> {
         json!({"kind":"search_text","query":"main","sources":["names","labels"]}),
         json!({"kind":"listing","address":4198400,"length":256}),
         json!({"kind":"data","address":4198400}),
+        json!({"kind":"debug_info","start":4198400,"limit":20}),
+        json!({"kind":"debug_types","source":"companion","selected":[1,7]}),
     ]
 }
 
 #[test]
 fn schema_commands_serde_and_documented_examples_agree() {
     let schema = Schema::load();
+    let v2 = Schema::v2();
+    let import = json!({"kind":"import_debug_types","token":"3-0123456789abcdef"});
+    assert!(schema.check("command", &import).is_err());
+    v2.assert("command", &import);
+    serde_json::from_value::<ghidra_rust::headless::Command>(import).unwrap();
+    for invalid in [
+        json!({"kind":"import_debug_types","token":"x","path":"a.pdb"}),
+        json!({"kind":"import_debug_types","token":""}),
+        json!({"kind":"import_debug_types","token":"A".repeat(65)}),
+    ] {
+        assert!(v2.check("command", &invalid).is_err());
+    }
     let listed: Vec<String> = schema.0["$defs"]["command"]["oneOf"]
         .as_array()
         .unwrap()
@@ -277,6 +298,7 @@ fn schema_commands_serde_and_documented_examples_agree() {
     for (command, kind) in examples.iter().zip(&listed) {
         assert_eq!(command["kind"], kind.as_str());
         schema.assert("command", command);
+        v2.assert("command", command);
         serde_json::from_value::<ghidra_rust::headless::Command>(command.clone())
             .unwrap_or_else(|e| panic!("{command}: {e}"));
     }
@@ -289,11 +311,18 @@ fn schema_commands_serde_and_documented_examples_agree() {
         json!({"kind":"search_text","query":"","sources":["names"]}),
         json!({"kind":"search_text","query":"x","sources":["files"]}),
         json!({"kind":"listing","address":1,"length":65537}),
+        json!({"kind":"debug_info","path":"a.pdb"}),
+        json!({"kind":"debug_types","source":"auto"}),
+        json!({"kind":"debug_types","source":"embedded","selected":[0]}),
+        json!({"kind":"import_debug_types","token":"","file":"a.pdb"}),
         json!({"kind":"open","path":"/etc/passwd"}),
     ] {
         assert!(schema.check("command", &command).is_err(), "{command}");
     }
     for command in [
+        json!({"kind":"debug_info","path":"a.pdb"}),
+        json!({"kind":"debug_types","source":"auto"}),
+        json!({"kind":"import_debug_types","token":"test","file":"a.pdb"}),
         json!({"kind":"functions","path":"/etc/passwd"}),
         json!({"kind":"xrefs","address":1,"direction":"sideways"}),
         json!({"kind":"search_memory","pattern":{"kind":"regex","text":"a+"}}),
@@ -302,7 +331,7 @@ fn schema_commands_serde_and_documented_examples_agree() {
     ] {
         assert!(serde_json::from_value::<ghidra_rust::headless::Command>(command).is_err());
     }
-    // Every request line documented in the guide is a valid v1 frame.
+    // Every documented example must match the version it uses.
     let documented: Vec<&str> = GUIDE
         .lines()
         .map(str::trim)
@@ -311,6 +340,11 @@ fn schema_commands_serde_and_documented_examples_agree() {
     assert!(documented.len() >= 8);
     for line in documented {
         let value: Value = serde_json::from_str(line).unwrap();
+        let schema = if value["api_version"] == 2 {
+            &v2
+        } else {
+            &schema
+        };
         if value.get("command").is_some() {
             schema.assert("request", &value);
         } else {
@@ -332,8 +366,7 @@ fn schema_commands_serde_and_documented_examples_agree() {
 #[test]
 fn listing_schema_keeps_edits_out_of_v1_and_checks_the_published_examples() {
     let read = Schema::load();
-    let edits =
-        Schema(serde_json::from_str(include_str!("../docs/headless-v2.schema.json")).unwrap());
+    let edits = Schema::v2();
     let mut documented = 0;
     for line in include_str!("../docs/headless-listing.md")
         .lines()
@@ -455,7 +488,6 @@ struct Console {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     id: u64,
-    api_version: u16,
     schema: Schema,
 }
 
@@ -475,7 +507,6 @@ impl Console {
             stdout: BufReader::new(child.stdout.take().unwrap()),
             child,
             id: 0,
-            api_version: 1,
             schema: Schema::load(),
         }
     }
@@ -514,7 +545,8 @@ impl Console {
     /// Requests meant to be rejected may fall outside the schema.
     fn frame(&mut self, command: Value, ending: &str, valid: bool) -> Value {
         self.id += 1;
-        let request = json!({"api_version": self.api_version, "id": self.id, "command": command});
+        let version = &self.schema.0["$defs"]["request"]["properties"]["api_version"]["const"];
+        let request = json!({"api_version": version, "id": self.id, "command": command});
         if valid {
             self.schema.assert("request", &request);
         }
@@ -658,6 +690,7 @@ fn addresses(rows: &[Value], field: &str) -> Vec<u64> {
         .collect()
 }
 
+#[cfg(windows)]
 #[test]
 fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_session() {
     let Some(f) = fixture() else { return };
@@ -684,11 +717,23 @@ fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_sessio
         ],
     );
     assert_eq!(console.error(create.clone()), "invalid_request");
-    console.api_version = 2;
-    console.schema =
-        Schema(serde_json::from_str(include_str!("../docs/headless-v2.schema.json")).unwrap());
+    console.schema = Schema::v2();
     let hello = console.ok(json!({"kind":"hello"}));
     assert_eq!(hello["api_versions"], json!({"minimum":1,"maximum":2}));
+    assert!(
+        !hello["commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("import_debug_types"))
+    );
+    assert_eq!(
+        console.error(json!({"kind":"import_debug_types", "token":"x"})),
+        "invalid_request"
+    );
+    assert_eq!(
+        console.ok(json!({"kind":"debug_info"}))["allow_import"],
+        false
+    );
     let preview = console.ok(json!({"kind":"preview_data","item":item}));
     assert_eq!(preview["value"]["text"], message);
     let read = json!({"kind":"data","address":f.message+1});
@@ -706,6 +751,385 @@ fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_sessio
     assert_eq!(reopened.ok(read)["definition"]["preview"], message);
     reopened.finish();
     assert_eq!(std::fs::read(&f.path).unwrap(), original);
+}
+
+#[test]
+fn debug_import_and_typed_listing_share_history_only_in_a_dually_authorized_session() {
+    use std::ffi::OsStr;
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS") else {
+        return;
+    };
+    let pdb = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap();
+    let source = std::path::Path::new(&binary);
+    let original = std::fs::read(source).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("packet-table.grproj");
+    let mut api = Console::path(
+        source,
+        &[
+            OsStr::new("--debug-info"),
+            &pdb,
+            OsStr::new("--listing-edits"),
+            OsStr::new("--allow-debug-type-imports"),
+            OsStr::new("--output-project"),
+            output.as_os_str(),
+        ],
+    );
+    api.schema = Schema::v2();
+    let hello = api.ok(json!({"kind":"hello"}));
+    for expected in ["preview_data", "edit_listing", "import_debug_types"] {
+        assert!(
+            hello["commands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(expected))
+        );
+    }
+    let info = api.ok(json!({"kind":"info"}));
+    let base = info["info"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["executable"] == false
+                && s["file_size"].as_u64().unwrap() >= 88
+                && s["size"].as_u64().unwrap() >= 88
+        })
+        .unwrap()["address"]
+        .as_u64()
+        .unwrap();
+    let query = json!({"kind":"debug_types","source":"companion","limit":1024});
+    let approve = |page: &Value| {
+        assert!(page["token"].is_string());
+        json!({"kind":"import_debug_types","token":page["token"]})
+    };
+    let probe = api.ok(query.clone());
+    let edit = |change| json!({"kind":"edit_listing","edit":change});
+    let step = |operation| edit(json!({"operation":operation}));
+    let manual = json!({"start":base+80,"end":base+88});
+    api.ok(edit(json!({"operation":"clear","span":manual})));
+    // A completed review is bound to the exact snapshot and worker.
+    assert_eq!(api.error(approve(&probe)), "invalid_request");
+    let preview = api.ok(query.clone());
+    let id = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Packet")
+        .unwrap()["local"]
+        .as_u64()
+        .unwrap();
+    api.ok(approve(&preview));
+    let request = edit(
+        json!({"operation":"array","span":{"start":base,"end":base+80},
+        "dimensions":[2],"element":{"user":id}}),
+    );
+    let data = json!({"kind":"data","address":base+79});
+    let slot = json!({"address":base+40,"size":40,"indices":[1]});
+    api.ok(request.clone());
+    assert_eq!(api.ok(data.clone())["definition"]["element"], slot);
+    let removed = api.ok(step("undo"));
+    assert_eq!(removed["address"], base);
+    assert!(api.ok(data.clone())["definition"].is_null());
+    let removed = api.ok(step("undo"));
+    assert!(removed["address"].is_null());
+    assert_eq!(removed["can_redo"], true);
+    assert_eq!(api.error(request.clone()), "invalid_request");
+    assert_eq!(api.ok(query.clone())["changes"], preview["changes"]);
+    assert!(api.ok(step("redo"))["address"].is_null());
+    assert_eq!(api.ok(query.clone())["changes"], 0);
+    assert_eq!(api.ok(step("redo"))["address"], base);
+    assert_eq!(api.ok(data.clone())["definition"]["element"], slot);
+    api.ok(json!({"kind":"save_project","embed_binary":false}));
+    api.ok(step("undo"));
+    api.ok(step("undo"));
+    api.ok(edit(json!({"operation":"allow_analysis","span":manual})));
+    assert_eq!(api.error(step("redo")), "invalid_request");
+    assert_eq!(api.error(request), "invalid_request");
+    api.finish();
+
+    let mut reader = Console::start(&[
+        OsStr::new("--project"),
+        output.as_os_str(),
+        OsStr::new("--binary"),
+        binary.as_os_str(),
+    ]);
+    assert_eq!(reader.ok(data)["definition"]["element"], slot);
+    reader.finish();
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
+    use std::ffi::OsStr;
+    let Some(binary) = std::env::var_os("GHIDRA_RUST_TEST_RECORDS") else {
+        return;
+    };
+    let pdb = std::env::var_os("GHIDRA_RUST_TEST_RECORDS_PDB").unwrap();
+    let binary = std::path::Path::new(&binary);
+    let query = json!({"kind":"debug_types", "source":"companion"});
+    let mut read = Console::path(binary, &[OsStr::new("--debug-info"), &pdb]);
+    let page = read.ok(json!({"kind":"debug_info","limit":1}));
+    assert_eq!(page["format"], "pdb");
+    assert_eq!(page["allow_import"], false);
+    assert!(page["next"].is_u64());
+    assert!(page["companion"]["pdb_age"].is_u64());
+    assert!(page["companion"].get("path").is_none());
+    assert!(read.ok(query.clone())["token"].is_null());
+    assert_eq!(
+        read.error(json!({"kind":"import_debug_types","token":"x"})),
+        "invalid_request"
+    );
+    assert_eq!(
+        read.error(json!({"kind":"debug_types","source":"embedded"})),
+        "command_failed"
+    );
+    read.ok(json!({"kind":"debug_info"}));
+    read.finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("records.grproj");
+    let args: &[&OsStr] = &[
+        OsStr::new("--debug-info"),
+        &pdb,
+        OsStr::new("--allow-debug-type-imports"),
+        OsStr::new("--output-project"),
+        output.as_os_str(),
+    ];
+    let mut write = Console::path(binary, args);
+    let hello = write.ok(json!({"kind":"hello"}));
+    assert_eq!(hello["api_versions"], json!({"minimum":1,"maximum":2}));
+    assert_eq!(
+        hello["commands"],
+        json!(ghidra_rust::headless::queries::COMMANDS)
+    );
+    assert_eq!(
+        write.ok(json!({"kind":"debug_info"}))["allow_import"],
+        false
+    );
+    assert!(write.ok(query.clone())["token"].is_null());
+    let first = write.ok(json!({"kind":"debug_types","source":"companion","limit":1}));
+    write.schema = Schema::v2();
+    let hello = write.ok(json!({"kind":"hello"}));
+    assert_eq!(
+        hello["commands"].as_array().unwrap().last().unwrap(),
+        "import_debug_types"
+    );
+    assert_eq!(
+        write.error(json!({"kind":"debug_types","source":"companion","cursor":first["next"]})),
+        "invalid_request"
+    );
+    assert!(
+        !hello["commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("edit_listing"))
+    );
+    assert_eq!(
+        write.error(json!({"kind":"edit_listing", "edit":{"operation":"undo"}})),
+        "invalid_request"
+    );
+    let info = write.ok(json!({"kind":"debug_info"}));
+    assert_eq!(info["allow_import"], true);
+    let entry = info["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "plus_weight")
+        .unwrap()["entry"]
+        .clone();
+    let function = json!({"kind":"function", "address":entry});
+    let before = write.ok(function.clone());
+    let text = before["analysis"]["text"].as_str().unwrap();
+    assert_eq!(
+        before["analysis"]["semantics"]["prototype_source"], "debug_info",
+        "{text}"
+    );
+    assert!(
+        text.contains("quantity") && text.contains("weight"),
+        "{text}"
+    );
+    assert_eq!(write.ok(function.clone())["analysis"]["cache_hit"], true);
+    let full = write.ok(query.clone());
+    let packet = full["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Packet")
+        .unwrap();
+    assert_eq!(packet["definition"]["struct"]["size"], 40);
+    let selected = json!([packet["incoming"]]);
+    let mut subset =
+        json!({"kind":"debug_types", "source":"companion","selected": selected, "limit":1});
+    let start = write.ok(subset.clone());
+    assert!(start["token"].is_null() && start["next"].is_string());
+    let apply = |token: &Value| json!({"kind":"import_debug_types","token":token});
+    assert_eq!(write.error(apply(&full["token"])), "invalid_request");
+    assert_eq!(write.error(apply(&start["next"])), "invalid_request");
+    assert_eq!(
+        write.error(json!({"kind":"debug_types","source":"companion","cursor":start["next"]})),
+        "invalid_request"
+    );
+    subset["cursor"] = start["next"].clone();
+    subset["limit"] = json!(1024);
+    let last = write.ok(subset.clone());
+    assert!(last["next"].is_null() && last["token"].is_string());
+    assert_eq!(write.error(subset), "invalid_request");
+    let token = &last["token"];
+    write.schema = Schema::load();
+    assert_eq!(write.error(apply(token)), "invalid_request");
+    write.schema = Schema::v2();
+    let changes = write.ok(apply(token));
+    assert_eq!(changes["changes"], last["changes"]);
+    assert_eq!(write.error(apply(token)), "invalid_request");
+    assert_eq!(write.ok(function.clone())["analysis"]["cache_hit"], false);
+    assert_eq!(
+        write.ok(json!({"kind":"debug_types","source":"companion","selected":selected}))["changes"],
+        0
+    );
+    write.ok(json!({"kind":"save_project"}));
+    write.finish();
+
+    // A path is not an identity. An identical local copy may reuse the
+    // saved render. A different file with the same GUID and age may not.
+    let copy = dir.path().join("copy.pdb");
+    std::fs::copy(&pdb, &copy).unwrap();
+    let with_pdb = |path: &std::path::Path| {
+        Console::start(&[
+            OsStr::new("--project"),
+            output.as_os_str(),
+            OsStr::new("--debug-info"),
+            path.as_os_str(),
+        ])
+    };
+    let mut same = with_pdb(&copy);
+    assert_eq!(
+        same.ok(json!({"kind":"debug_info"}))["companion"],
+        info["companion"]
+    );
+    let saved = same.ok(function.clone());
+    assert_eq!(saved["analysis"]["cache_hit"], true);
+    assert!(
+        saved["analysis"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("quantity")
+    );
+    same.finish();
+
+    // Change only a local symbol in an independent copy of the original
+    // tiny MSVC fixture. No change to the PE or the PDB identity stream.
+    let mut bytes = std::fs::read(&pdb).unwrap();
+    let names: Vec<_> = bytes
+        .windows(9)
+        .enumerate()
+        .filter_map(|(i, word)| (word == b"quantity\0").then_some(i))
+        .collect();
+    assert!(!names.is_empty());
+    for offset in names {
+        bytes[offset..offset + 8].copy_from_slice(b"duration");
+    }
+    let changed = dir.path().join("changed.pdb");
+    std::fs::write(&changed, bytes).unwrap();
+    let mut replaced = with_pdb(&changed);
+    let fresh = replaced.ok(json!({"kind":"debug_info"}));
+    for key in ["uuid", "pdb_age"] {
+        assert_eq!(fresh["companion"][key], info["companion"][key]);
+    }
+    assert_ne!(fresh["companion"]["sha256"], info["companion"]["sha256"]);
+    let replacement = replaced.ok(function.clone());
+    let text = replacement["analysis"]["text"].as_str().unwrap();
+    assert_eq!(replacement["analysis"]["cache_hit"], false);
+    assert!(
+        text.contains("duration") && !text.contains("quantity"),
+        "{text}"
+    );
+    replaced.finish();
+
+    // Reopening an embedded project never authorizes its saved PDB path.
+    let mut reopened = Console::start(&[OsStr::new("--project"), output.as_os_str()]);
+    let info = reopened.ok(json!({"kind":"debug_info"}));
+    assert!(info["companion"].is_null() && info["format"].is_null());
+    let fallback = reopened.ok(function);
+    assert_eq!(fallback["analysis"]["cache_hit"], false);
+    assert_ne!(
+        fallback["analysis"]["semantics"]["prototype_source"],
+        "debug_info"
+    );
+    reopened.finish();
+    let loaded = ghidra_rust::project::ProjectData::load(&output).unwrap();
+    assert!(
+        loaded
+            .data
+            .types
+            .store()
+            .find(ghidra_rust::type_store::CategoryId::ROOT, "Packet")
+            .is_some()
+    );
+    assert!(loaded.data.session.signatures.is_empty());
+}
+
+#[test]
+fn local_debug_review_of_partial_embedded_types_is_session_bound_and_reopens_externally() {
+    use ghidra_rust::{
+        project::ProjectData,
+        type_store::{CategoryId, sources::SourceKind},
+    };
+    use std::ffi::OsStr;
+    let folder = tempfile::tempdir().unwrap();
+    let binary = folder.path().join("embedded.elf");
+    let project = folder.path().join("external.grproj");
+    std::fs::write(&binary, debug_image::elf()).unwrap();
+    let args = [
+        OsStr::new("--allow-debug-type-imports"),
+        OsStr::new("--output-project"),
+        project.as_os_str(),
+    ];
+    let mut review = Console::path(&binary, &args);
+    let source = review.ok(json!({"kind":"debug_info"}));
+    assert_eq!(source["status"], "partial");
+    assert!(source["companion"].is_null());
+    let query = json!({"kind":"debug_types","source":"embedded"});
+    let preview = review.ok(query.clone());
+    assert!(preview["token"].is_null());
+    let id = &preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Shelf")
+        .unwrap()["incoming"];
+    let selection = json!({"kind":"debug_types","source":"embedded","selected":[id]});
+    review.schema = Schema::v2();
+    let token = review.ok(selection.clone())["token"].clone();
+    assert!(token.is_string());
+    review.finish();
+
+    let mut writer = Console::path(&binary, &args);
+    writer.schema = Schema::v2();
+    let second = writer.ok(selection.clone());
+    assert_eq!(second["total"], 1);
+    assert_eq!(
+        second["rows"][0]["definition"]["struct"]["fields"][0]["offset"],
+        16
+    );
+    assert_eq!(
+        writer.error(json!({"kind":"import_debug_types","token":token})),
+        "invalid_request"
+    );
+    let result = writer.ok(json!({"kind":"import_debug_types","token":second["token"]}));
+    assert_eq!(result["changes"], 1);
+    writer.ok(json!({"kind":"save_project","embed_binary":false}));
+    writer.finish();
+    let loaded = ProjectData::load(&project).unwrap();
+    assert!(loaded.binary.is_none());
+    let types = &loaded.data.types;
+    let copied = types.store().find(CategoryId::ROOT, "Shelf").unwrap();
+    let provenance = &types.provenance(copied.id).unwrap().sources[0];
+    assert_eq!(provenance.kind, SourceKind::Dwarf);
+    assert_eq!(provenance.sha256, loaded.data.info.sha256);
+    let mut reopened = Console::path(&binary, &[OsStr::new("--project"), project.as_os_str()]);
+    assert_eq!(reopened.ok(selection)["changes"], 0);
+    reopened.finish();
 }
 
 #[test]

@@ -70,7 +70,9 @@
         { "$ref": "#/$defs/command_search_memory" },
         { "$ref": "#/$defs/command_search_text" },
         { "$ref": "#/$defs/command_listing" },
-        { "$ref": "#/$defs/command_data" }
+        { "$ref": "#/$defs/command_data" },
+        { "$ref": "#/$defs/command_debug_info" },
+        { "$ref": "#/$defs/command_debug_types" }
       ]
     },
     "command_hello": {
@@ -235,7 +237,27 @@
       "type": "object", "required": ["kind", "address"], "additionalProperties": false,
       "properties": { "kind": { "const": "data" }, "address": { "$ref": "#/$defs/u64" } }
     },
-
+    "command_debug_info": {
+      "type": "object", "required": ["kind"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_info" },
+        "start": { "$ref": "#/$defs/u64" },
+        "limit": { "$ref": "#/$defs/limit" }
+      }
+    },
+    "command_debug_types": {
+      "type": "object", "required": ["kind", "source"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_types" },
+        "source": { "enum": ["embedded", "companion"] },
+        "selected": {
+          "description": "Increasing distinct positive source IDs. Omit or use an empty array for all records. Repeat on every page.",
+          "type": "array", "maxItems": 2048, "items": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+        },
+        "cursor": { "$ref": "#/$defs/continuation" },
+        "limit": { "$ref": "#/$defs/limit" }
+      }
+    },
     "reply": {
       "oneOf": [
         {
@@ -286,7 +308,9 @@
         { "$ref": "#/$defs/result_memory_search" },
         { "$ref": "#/$defs/result_text_search" },
         { "$ref": "#/$defs/result_listing" },
-        { "$ref": "#/$defs/result_data" }
+        { "$ref": "#/$defs/result_data" },
+        { "$ref": "#/$defs/result_debug_info" },
+        { "$ref": "#/$defs/result_debug_types" }
       ]
     },
     "result_info": {
@@ -767,6 +791,88 @@
           ]
         },
         "evidence": { "$ref": "#/$defs/evidence" }
+      }
+    },
+    "result_debug_info": {
+      "type": "object", "required": ["kind", "format", "status", "prototypes", "companion", "names", "next", "allow_import"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_info" },
+        "format": { "enum": ["dwarf", "pdb", null] },
+        "status": { "enum": ["applied", "partial", "unsupported", null] },
+        "prototypes": { "$ref": "#/$defs/u32" },
+        "companion": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object", "required": ["uuid", "pdb_age", "sha256"], "additionalProperties": false,
+              "properties": {
+                "uuid": { "type": "string", "minLength": 32, "maxLength": 32 },
+                "pdb_age": { "anyOf": [{ "$ref": "#/$defs/u32" }, { "type": "null" }] },
+                "sha256": { "type": "string", "minLength": 64, "maxLength": 64 }
+              }
+            }
+          ]
+        },
+        "names": {
+          "type": "array", "maxItems": 1024,
+          "items": {
+            "type": "object", "required": ["entry", "name"], "additionalProperties": false,
+            "properties": { "entry": { "$ref": "#/$defs/u64" }, "name": { "type": "string", "maxLength": 256 } }
+          }
+        },
+        "next": { "$ref": "#/$defs/next_address" },
+        "allow_import": { "description": "Always false in API v1. API v2 reuses this shape.", "type": "boolean" }
+      }
+    },
+    "result_debug_types": {
+      "type": "object", "required": ["kind", "binding", "total", "changes", "diagnostics", "rows", "next", "token"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_types" },
+        "binding": {
+          "type": "object", "required": ["binary_sha256", "debug_state", "source", "source_sha256", "format"], "additionalProperties": false,
+          "properties": {
+            "binary_sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+            "debug_state": { "type": "string", "minLength": 1, "maxLength": 96 },
+            "source": { "enum": ["embedded", "companion"] },
+            "source_sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+            "format": { "enum": ["dwarf", "pdb"] }
+          }
+        },
+        "total": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "changes": { "type": "integer", "minimum": 0, "maximum": 2048 },
+        "diagnostics": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 512 } },
+        "rows": {
+          "type": "array", "maxItems": 1024,
+          "items": {
+            "type": "object", "required": ["incoming", "name", "comment", "definition", "source", "local", "local_name", "existing", "decision", "dependency"],
+            "additionalProperties": false,
+            "properties": {
+              "incoming": { "$ref": "#/$defs/u32" },
+              "name": { "type": "string", "maxLength": 128 },
+              "comment": { "type": "string", "maxLength": 1024 },
+              "definition": { "description": "Project type kind. Nested user references name incoming IDs.", "type": "object" },
+              "source": {
+                "type": "object", "required": ["kind", "name", "sha256", "version", "line"], "additionalProperties": false,
+                "properties": {
+                  "kind": { "enum": ["dwarf", "pdb"] },
+                  "name": { "type": "string", "maxLength": 128 },
+                  "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+                  "version": { "type": "null" },
+                  "line": { "type": "null" }
+                }
+              },
+              "local": { "$ref": "#/$defs/u32" },
+              "local_name": { "type": "string", "maxLength": 128 },
+              "existing": { "anyOf": [{ "$ref": "#/$defs/u32" }, { "type": "null" }] },
+              "decision": { "enum": ["add", "rename", "reuse"] },
+              "dependency": { "type": "boolean" }
+            }
+          }
+        },
+        "next": { "$ref": "#/$defs/next_continuation" },
+        "token": { "description": "Always null in API v1. Only API v2 can issue an import token.", "$ref": "#/$defs/next_continuation" }
       }
     },
     "result_data": {

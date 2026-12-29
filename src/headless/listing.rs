@@ -8,7 +8,10 @@ use crate::listing_edits::{
     data::{Formatted, MAX_DIMENSIONS, Value},
 };
 use crate::model::{Instruction, Request, Response};
-use crate::type_store::{BuiltinId, TypeRef, history::ProjectTypes};
+use crate::type_store::{
+    BuiltinId, TypeRef,
+    history::{ProjectTypes, Step},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -50,19 +53,37 @@ pub enum ListingEdit {
     Redo {},
 }
 
+enum Entry {
+    Listing(Edit),
+    Import(Step),
+}
+
+impl Entry {
+    fn listing(&self) -> Option<&Edit> {
+        match self {
+            Self::Listing(edit) => Some(edit),
+            Self::Import(_) => None,
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.listing()
+            .map_or(std::mem::size_of::<Self>(), Edit::bytes)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
-    undo: VecDeque<Edit>,
-    redo: VecDeque<Edit>,
+    undo: VecDeque<Entry>,
+    redo: VecDeque<Entry>,
     pub(super) pass: Option<Arc<crate::discovery::Pass>>,
 }
 
 impl History {
-    fn stack(&self, redo: bool) -> &VecDeque<Edit> {
+    fn stack(&self, redo: bool) -> &VecDeque<Entry> {
         if redo { &self.redo } else { &self.undo }
     }
 
-    fn publish(&mut self, inverse: Edit, direction: Option<bool>, types: &mut ProjectTypes) {
+    fn publish(&mut self, inverse: Entry, direction: Option<bool>, types: &mut ProjectTypes) {
         match direction {
             Some(false) => {
                 self.undo.pop_back();
@@ -82,7 +103,7 @@ impl History {
             &mut self.undo,
             &mut self.redo,
             direction == Some(false),
-            Edit::bytes,
+            Entry::bytes,
         );
         for (stack, depth) in [
             (&mut self.undo, types.undo_depth()),
@@ -92,7 +113,7 @@ impl History {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, edit)| edit.changes_types())
+                .filter(|(_, entry)| entry.listing().is_none_or(Edit::changes_types))
                 .nth(depth)
             {
                 stack.drain(..=last);
@@ -182,6 +203,7 @@ impl Analyzer {
                     .history
                     .stack(redo)
                     .back()
+                    .and_then(Entry::listing)
                     .filter(|e| e.applies_to(&self.data.definitions, &self.data.types, redo))
                     .ok_or_else(|| invalid("Listing history is not available"))?;
                 return source
@@ -219,6 +241,12 @@ impl Analyzer {
 
     pub(super) fn edit_listing(&mut self, edit: ListingEdit) -> Result<Output, Error> {
         self.wait_context()?;
+        if matches!(edit, ListingEdit::Undo {} | ListingEdit::Redo {}) {
+            let redo = matches!(edit, ListingEdit::Redo {});
+            if let Some(Entry::Import(step)) = self.history.stack(redo).back() {
+                return self.move_import(step.clone(), redo);
+            }
+        }
         let mut proposed = self.listing_proposal(edit)?;
         let impact = proposed.scope.impact(
             &self.data.info,
@@ -249,30 +277,11 @@ impl Analyzer {
             self.history
                 .stack(proposed.redo)
                 .back()
+                .and_then(Entry::listing)
                 .expect("checked history")
                 .inverse(&self.data.definitions, &self.data.info)
         });
-        // A separate worker verifies and replays the proposal before any
-        // published history, analysis, continuation or selection is changed.
-        let (mut worker, opened, enabled) = start_open_worker(
-            &self.binary_path,
-            &self.executable,
-            self.source.as_ref(),
-            &self.options,
-            self.data.use_debug_info,
-            &self.data.debug_skip,
-        )?;
-        if !opened.protection.same_source(&self.protection)
-            || !crate::project::same_image(&self.data.info, &opened.info)
-            || self.data.debug_state != opened.debug_state
-            || enabled != self.data.use_debug_info
-        {
-            return Err(Error::new(
-                ErrorCode::CommandFailed,
-                "Binary or debug source changed. Reopen the project before editing",
-            ));
-        }
-        let replay = replay_with_listing(&mut worker, &self.data, &self.options, Some(&proposed))?;
+        let mut checked = self.check_edit_worker(&self.data, Some(&proposed))?;
         let epoch = self.worker_epoch.wrapping_add(1);
         let mut refreshed_functions = 0;
         let mut retained = true;
@@ -292,7 +301,7 @@ impl Analyzer {
                         *inventory_base = revision;
                     }
                     let Response::DiscoveryBatch { mut batch } =
-                        exchange(&mut worker, request, &self.options).map_err(fatal)?
+                        exchange(&mut checked.worker, request, &self.options).map_err(fatal)?
                     else {
                         return self.unexpected();
                     };
@@ -313,20 +322,7 @@ impl Analyzer {
                 .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             discovery = Some(Arc::new(saved));
         }
-        if self.options.cancellation.is_cancelled() {
-            return Err(Error::new(ErrorCode::Cancelled, "Listing edit cancelled"));
-        }
-        self.protection
-            .inherit_debug_sources(&opened.protection)
-            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
-
-        self.stop();
-        self.worker_epoch = epoch;
-        self.replay_status = replay;
-        self.queries.worker_opened(opened.symbols);
-        self.worker = Some(worker);
-        self.recover_optional_primary = false;
-        self.decision_book = Default::default();
+        self.accept_edit_worker(checked)?;
         if self
             .graph
             .as_ref()
@@ -358,12 +354,159 @@ impl Analyzer {
         self.discovery = None;
         self.queries.listing_edited(retained);
         self.history
-            .publish(inverse, direction, &mut self.data.types);
-        Ok(Output::ListingEdited {
-            address: proposed.address,
+            .publish(Entry::Listing(inverse), direction, &mut self.data.types);
+        Ok(self.listing_edited(Some(proposed.address), refreshed_functions))
+    }
+}
+
+struct CheckedWorker {
+    worker: super::ReapingWorker,
+    opened: super::Opened,
+    replay: super::ReplayStatus,
+}
+
+impl Analyzer {
+    // Verify the source, companion and complete replay on a disposable worker.
+    // Keep the old worker and project available until every check succeeds.
+    fn check_edit_worker(
+        &self,
+        staged: &crate::project::ProjectData,
+        candidate: Option<&Prepared>,
+    ) -> Result<CheckedWorker, Error> {
+        let (mut worker, opened, enabled) = start_open_worker(
+            &self.binary_path,
+            &self.executable,
+            self.source.as_ref(),
+            &self.options,
+            self.data.use_debug_info,
+            &self.data.debug_skip,
+        )?;
+        let debug = opened.debug.as_ref();
+        let state = debug.map_or("", |summary| summary.state.as_str());
+        let companion = debug.and_then(|summary| summary.source.as_ref());
+        let same_companion = match (&self.data.debug_source, companion) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.sha256 == b.sha256 && a.uuid == b.uuid && a.pdb_age == b.pdb_age
+            }
+            _ => false,
+        };
+        if !opened.protection.same_source(&self.protection)
+            || !crate::project::same_image(&self.data.info, &opened.info)
+            || self.data.debug_state != state
+            || !same_companion
+            || enabled != self.data.use_debug_info
+        {
+            return Err(Error::new(
+                ErrorCode::CommandFailed,
+                "Binary or debug source changed. Reopen the project before editing",
+            ));
+        }
+        let replay = replay_with_listing(&mut worker, staged, &self.options, candidate)?;
+        Ok(CheckedWorker {
+            worker,
+            opened,
+            replay,
+        })
+    }
+
+    fn accept_edit_worker(&mut self, checked: CheckedWorker) -> Result<(), Error> {
+        let CheckedWorker {
+            worker,
+            opened,
+            replay,
+        } = checked;
+        if self.options.cancellation.is_cancelled() {
+            return Err(Error::new(ErrorCode::Cancelled, "Project edit cancelled"));
+        }
+        self.protection
+            .inherit_debug_sources(&opened.protection)
+            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        self.stop();
+        self.worker_epoch = self.worker_epoch.wrapping_add(1);
+        self.replay_status = replay;
+        self.queries.worker_opened(opened.symbols);
+        self.debug_summary = opened.debug;
+        self.data.debug_source = self.debug_summary.as_ref().and_then(|s| s.source.clone());
+        self.worker = Some(worker);
+        self.recover_optional_primary = false;
+        self.decision_book = Default::default();
+        Ok(())
+    }
+
+    /// A reviewed debug import is one transaction in the same chronology.
+    /// The type store owns the snapshots and source metadata in both directions.
+    pub(super) fn publish_import(
+        &mut self,
+        mut staged: crate::project::ProjectData,
+        direction: Option<bool>,
+    ) -> Result<(), Error> {
+        let step = staged
+            .types
+            .step(direction == Some(false))
+            .cloned()
+            .ok_or_else(|| invalid("Missing type transaction"))?;
+        let signatures_changed = self.data.session.signatures != staged.session.signatures;
+        let digest = |project: &crate::project::ProjectData| {
+            let uses = project
+                .session
+                .signatures
+                .iter()
+                .any(crate::signatures::FunctionSignature::uses_project_types);
+            project.types.replay(uses).map(|(_, digest)| digest)
+        };
+        if signatures_changed || digest(&staged) != digest(&self.data) {
+            let checked = self.check_edit_worker(&staged, None)?;
+            self.accept_edit_worker(checked)?;
+            staged.debug_source = self.data.debug_source.clone();
+        } else if self.options.cancellation.is_cancelled() {
+            return Err(Error::new(ErrorCode::Cancelled, "Type import cancelled"));
+        }
+        self.debug_review = None;
+        self.data = staged;
+        self.code = None;
+        self.results.types_changed();
+        self.peer_context = None;
+        self.decision_book = Default::default();
+        if signatures_changed {
+            self.results
+                .signatures_committed(&self.data.session.signatures);
+            self.graph = None;
+            self.discovery = None;
+            self.history.pass = None;
+            self.queries.listing_edited(false);
+        }
+        self.history
+            .publish(Entry::Import(step), direction, &mut self.data.types);
+        Ok(())
+    }
+
+    fn move_import(&mut self, step: Step, redo: bool) -> Result<Output, Error> {
+        if !self.options.allow_debug_type_imports || self.data.types.step(redo) != Some(&step) {
+            return Err(invalid(
+                "This type transaction no longer matches the project",
+            ));
+        }
+        let mut staged = self.data.clone();
+        let moved = if redo {
+            staged.redo_types()
+        } else {
+            staged.undo_types()
+        }
+        .map_err(invalid)?;
+        if !moved || staged.types.step(!redo) != Some(&step) {
+            return Err(invalid("Type history is not available"));
+        }
+        self.publish_import(staged, Some(redo))?;
+        Ok(self.listing_edited(None, 0))
+    }
+
+    fn listing_edited(&self, address: Option<u64>, refreshed_functions: usize) -> Output {
+        Output::ListingEdited {
+            address,
             can_undo: !self.history.undo.is_empty(),
             can_redo: !self.history.redo.is_empty(),
             refreshed_functions,
-        })
+        }
     }
 }

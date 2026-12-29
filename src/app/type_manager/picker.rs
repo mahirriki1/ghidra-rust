@@ -3,7 +3,7 @@
 use super::number::NumberInput;
 use crate::theme;
 use crate::type_store::{
-    BuiltinId, MAX_TY_DEPTH, MAX_TYPE_NAME, MAX_TYPE_SIZE, Ty, TypeRef, TypeStore,
+    BuiltinId, Kind, MAX_TY_DEPTH, MAX_TYPE_NAME, MAX_TYPE_SIZE, Ty, TypeRef, TypeStore,
 };
 use eframe::egui::{self, ComboBox, RichText, Ui};
 
@@ -14,6 +14,7 @@ pub(super) use crate::type_store::display::{describe, path};
 struct Search {
     query: String,
     results: Vec<TypeRef>,
+    definitions_only: bool,
 }
 
 impl Search {
@@ -29,11 +30,13 @@ impl Search {
         self.results.extend(
             BuiltinId::ALL
                 .into_iter()
+                .filter(|_| !self.definitions_only)
                 .filter(|id| matches(id.name()) || matches(id.c_spelling()))
                 .map(TypeRef::Builtin),
         );
         let mut project: Vec<_> = store
             .records()
+            .filter(|r| !self.definitions_only || matches!(r.kind, Kind::FunctionDef(_)))
             .filter(|r| current.is_none_or(|(id, _)| id != r.id) && matches(&r.name))
             .collect();
         project.sort_unstable_by_key(|r| (&r.name, r.category));
@@ -67,7 +70,7 @@ impl Search {
         &mut self,
         ui: &mut Ui,
         opened: bool,
-        base: &Ty,
+        base: Option<&Ty>,
         store: &TypeStore,
         current: Current<'_>,
     ) -> Option<TypeRef> {
@@ -103,7 +106,7 @@ impl Search {
             Some(
                 self.results
                     .iter()
-                    .position(|r| Ty::Ref(*r) == *base)
+                    .position(|r| Some(&Ty::Ref(*r)) == base)
                     .unwrap_or(0),
             )
         } else {
@@ -124,7 +127,7 @@ impl Search {
                         let (name, folder) = label(r, store, current);
                         let id = ui.scope_id().with(r);
                         let response =
-                            theme::row_response(ui, id, rect, Ty::Ref(r) == *base, false);
+                            theme::row_response(ui, id, rect, Some(&Ty::Ref(r)) == base, false);
                         theme::cell_text(
                             ui,
                             rect.with_max_x(rect.center().x),
@@ -157,42 +160,71 @@ pub(in crate::app) fn choose_base(
     store: &TypeStore,
     current: Current<'_>,
 ) -> Option<TypeRef> {
-    let text = describe(ty, store, current);
-    let button = ui
+    TypePicker {
+        text: describe(ty, store, current),
+        width: (ui.available_width() - 155.0).max(90.0),
+        base: Some(base),
+        definitions_only: false,
+    }
+    .show(ui, store, current)
+}
+
+/// Shared virtualized picker for the type manager and prototype editor.
+pub(crate) struct TypePicker<'a> {
+    pub text: String,
+    pub width: f32,
+    pub base: Option<&'a Ty>,
+    pub definitions_only: bool,
+}
+
+impl TypePicker<'_> {
+    pub fn show(self, ui: &mut Ui, store: &TypeStore, current: Current<'_>) -> Option<TypeRef> {
+        let Self {
+            text,
+            width,
+            base,
+            definitions_only,
+        } = self;
+        let button = ui
         .add_sized(
-            [(ui.available_width() - 155.0).max(90.0), theme::ROW_HEIGHT],
+            [width, theme::ROW_HEIGHT],
             egui::Button::new(RichText::new(&text).monospace().color(theme::SYNTAX_TYPE))
                 .right_text("▼")
                 .truncate(),
         )
-        .on_hover_text(format!(
-            "{text}\nChoose a base type. Pointers and arrays are retained."
-        ));
-    let popup_id = ui.make_persistent_id("base-type");
-    if !button.enabled() {
-        egui::Popup::close_id(ui.ctx(), popup_id);
-        return None;
-    }
-    let mut picked = None;
-    egui::Popup::from_toggle_button_response(&button)
-        .id(popup_id)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(380.0)
-        .show(|ui| {
-            // Popups are mutually exclusive. Retain one list of IDs, never
-            // a copy per field or an expanded category path per stored type.
-            let id = egui::Id::unique("type-manager-base-search");
-            let mut search = ui
-                .data_mut(|d| d.remove_temp::<Search>(id))
-                .unwrap_or_default();
-            picked = search.show(ui, button.clicked(), base, store, current);
-            if picked.is_some() {
-                ui.close();
-            } else {
-                ui.data_mut(|d| d.insert_temp(id, search));
-            }
+        .on_hover_text(if definitions_only {
+            "Copy the parameters, return type and convention of a project function definition into this draft.".into()
+        } else {
+            format!("{text}\nChoose a base type. Pointers and arrays are retained.")
         });
-    picked
+        let popup_id = ui.make_persistent_id("base-type");
+        if !button.enabled() {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+            return None;
+        }
+        let mut picked = None;
+        egui::Popup::from_toggle_button_response(&button)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(380.0)
+            .show(|ui| {
+                // Popups are mutually exclusive. Retain one list of IDs, never
+                // a copy per field or an expanded category path per stored type.
+                let id = egui::Id::unique("type-manager-base-search");
+                let mut search = ui
+                    .data_mut(|d| d.remove_temp::<Search>(id))
+                    .unwrap_or_default();
+                let opened = button.clicked() || search.definitions_only != definitions_only;
+                search.definitions_only = definitions_only;
+                picked = search.show(ui, opened, base, store, current);
+                if picked.is_some() {
+                    ui.close();
+                } else {
+                    ui.data_mut(|d| d.insert_temp(id, search));
+                }
+            });
+        picked
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

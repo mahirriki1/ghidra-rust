@@ -260,6 +260,17 @@ impl Change {
                 selection
             }
         };
+        Prepared::new(types, selected, abi, reindex)
+    }
+}
+
+impl Prepared {
+    pub(super) fn new(
+        types: ProjectTypes,
+        selected: Item,
+        abi: Abi,
+        reindex: bool,
+    ) -> Result<Self, String> {
         let store = types.store();
         let selected = match selected {
             Item::Record(id) if store.get(id).is_none() => Item::ROOT,

@@ -26,9 +26,10 @@ Open a function from the Functions list. Click an instruction or mapped
 pseudocode to highlight its counterpart. Double-click a resolved call to
 follow it, and use Back to return.
 
-If the binary has supported DWARF debug info, the Decompiler shows inferred
-code first and then updates it in place with the source prototype once it
-is checked. Turn this off with **Analysis → Use debug info**.
+The Decompiler shows inferred code first and can update it in place with
+a checked DWARF or PDB prototype. For PE files, choose a local symbol file
+with **Analysis → Load PDB…**. The worker checks its CodeView GUID and age.
+Turn optional prototype recovery off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
 
 Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
@@ -113,6 +114,20 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
+In the manager, choose **Import…** to review DWARF or PDB records, local C
+declarations, a versioned `.grtypes` library or built-in collections for C,
+Linux, ELF, Mach-O and Windows. Optional C preprocessing can resolve includes
+among the files you select. Check the layouts and conflicts before applying
+the batch. **Export…** saves reusable definitions with their dependencies.
+Imported types remain editable even after you move the source files.
+
+Use **Signature…** in the Decompiler to edit the return type, ordered
+parameters and calling convention. Choose a project type or copy a saved
+function definition, then inspect register and stack storage before applying.
+The worker reanalyzes known direct callers with the new prototype. **T** on
+a parameter changes only its type inside that function.
+[Editing prototypes](docs/analysis.md#function-prototypes)
+
 A `.grproj` project stores annotations, types, listing edits and selected analysis results.
 It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**
@@ -129,6 +144,7 @@ Browse the full guide set online if you are reading from a portable archive.
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
 | Preview and edit listing definitions from the console | [Headless listing edits](docs/headless-listing.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
+| Import C headers or share project types | [Type imports and libraries](docs/type-imports.md) |
 | Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |
 | Interpret C++, Rust, or MSVC names | [Demangled display names](docs/demangling.md) |
 | Decode bytes or identify crypto constants | [Decode and FindCrypt](docs/crypto-signatures.md) |

@@ -63,7 +63,11 @@ impl DesktopApp {
             else {
                 return Some(opened);
             };
-            let Some(types) = Replay::new(&install.prepared.types, &info.sha256) else {
+            let signatures = self
+                .session
+                .as_ref()
+                .map_or(&[][..], |s| s.signatures.as_slice());
+            let Some(types) = Replay::new(&install.prepared.types, &info.sha256, signatures) else {
                 return Some(opened);
             };
             if self
@@ -133,7 +137,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let types = Replay::new(&prepared.types, &info.sha256).unwrap();
+        let types = Replay::new(&prepared.types, &info.sha256, &[]).unwrap();
         let request = types.request();
         let Request::SyncTypes { total, .. } = request else {
             unreachable!()

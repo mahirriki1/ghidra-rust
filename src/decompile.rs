@@ -11,7 +11,10 @@ mod preserved;
 mod probe_process;
 mod typed;
 
-pub(crate) use typed::{AppliedTypes, install_types};
+pub(crate) use typed::{
+    AppliedTypes, install_for_replay,
+    registry::{Cache as TypeCache, Registry as TypeRegistry},
+};
 
 use crate::model::{
     CodeMapping, MAX_CODE_ADDRESS_REFS, MAX_CODE_MAPPINGS, MAX_DECOMPILED_BYTES,
@@ -120,6 +123,10 @@ impl Action for CaptureAction {
     }
     fn perform(&mut self, data: &mut Funcdata, architecture: &mut Architecture) -> Result<i32> {
         let engine = crate::performance::span("engine_action");
+        if self.signature_owned && crate::signatures::has_array_wrapper(data, architecture) {
+            architecture.split_datatype_config &=
+                !ghidra_decompiler::options::OptionSplitDatatypes::OPTION_ARRAY;
+        }
         let mut analysis = preserved::Analysis::new(
             self.inner.as_deref_mut().expect("Installed action"),
             &self.executable,
@@ -585,10 +592,12 @@ fn render_impl(
         }),
     );
     let engine = crate::performance::span("engine_decompile_inclusive");
+    let split_datatype_config = architecture.split_datatype_config;
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| program.decompile(address)));
     engine.finish(0);
     let architecture = program.architecture();
+    architecture.split_datatype_config = split_datatype_config;
     drop(architecture.allacts.actionmap.remove(&name));
     if let Some(original_action) = returned
         .lock()

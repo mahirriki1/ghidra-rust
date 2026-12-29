@@ -24,6 +24,7 @@ mod eval;
 mod hash;
 pub mod history;
 pub mod layout;
+pub mod sources;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -724,6 +725,17 @@ impl TypeStore {
     /// Validates every record and every archive record they reach,
     /// resolving archive references through `archives` after overrides.
     pub fn validate_with(&self, archives: &dyn ArchiveSource, abi: Abi) -> Result<(), String> {
+        self.validate_reporting(archives, abi, |record, error| {
+            format!("{}: {error}", record.name)
+        })
+    }
+
+    pub(crate) fn validate_reporting(
+        &self,
+        archives: &dyn ArchiveSource,
+        abi: Abi,
+        report: impl Fn(&TypeRecord, String) -> String,
+    ) -> Result<(), String> {
         if self.records.len() > MAX_TYPE_RECORDS || self.categories.len() > MAX_CATEGORIES {
             return Err("Type store exceeds its record or category limit".into());
         }
@@ -766,7 +778,7 @@ impl TypeStore {
         for record in self.records.values() {
             layouts
                 .check(TypeRef::User(record.id))
-                .map_err(|e| format!("{}: {e}", record.name))?;
+                .map_err(|e| report(record, e))?;
         }
         self.check_assignments(&mut layouts)
     }
@@ -1132,7 +1144,7 @@ fn for_each_ty(kind: &Kind, f: &mut dyn FnMut(&Ty)) {
 
 /// Visits every node of an inline type, pre-order. Depth is bounded by
 /// [`check_ty`] before any caller walks untrusted input.
-fn walk_ty(ty: &Ty, f: &mut dyn FnMut(&Ty)) {
+pub(crate) fn walk_ty(ty: &Ty, f: &mut dyn FnMut(&Ty)) {
     f(ty);
     match ty {
         Ty::Ref(_) => {}

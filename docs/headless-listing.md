@@ -16,6 +16,12 @@ cannot edit definitions. Ask for `hello` at version 2 to see both
 [version 1 schema](headless-v1.schema.json). Each request is one JSON
 line up to 64 KiB. An unreadable frame may receive a version 1 error.
 
+The separate `--allow-debug-type-imports` option grants permission to
+apply a reviewed debug type import. When the host enables both options,
+one import batch takes one step in the same history as listing edits.
+Any committed listing change invalidates an outstanding debug review.
+Request the preview again to obtain a fresh token.
+
 ## Define a string, a pointer table and an array
 
 Replace these example virtual addresses with mapped addresses from
@@ -70,7 +76,7 @@ in the element size.
 | `disassemble` | Supply a `selection` for one instruction or exact linear ranges. |
 | `function` | Supply an `entry`, a boolean `create` and a `selection`. False edits an existing body. Include its entry instruction. |
 | `remove` | Supply an `entry`. Keep retained instructions, prevent automatic promotion and preserve annotations. |
-| `undo`, `redo` | Move one step in this session's bounded listing history. A committed new edit drops redo. |
+| `undo`, `redo` | Move one step in this session's bounded edit history. A committed new edit drops redo. |
 
 A selection can be `{"mode":"one","address":4096}`,
 `{"mode":"ranges","ranges":[{"start":4096,"end":4102}]}` or
@@ -82,6 +88,7 @@ The controller verifies the retained source, replays the proposal in a
 fresh worker and waits for bounded reference work before publication.
 A successful `listing_edited` reply reports `address`, `can_undo`,
 `can_redo` and the number of `refreshed_functions` examined, including
-failed walks. Partial evidence may include independent saved results.
+failed walks. A type-only history step reports a null address and zero walks.
+Partial evidence may include independent saved results.
 Run `discover` for whole-program coverage. Save and reopen to share
 decisions with the desktop. History stays in memory.

@@ -73,6 +73,15 @@ impl std::io::Write for EncodedLength {
     }
 }
 
+// Public in-process callers, like disposable workers, must never observe
+// a program after a failed mid-installation or an interrupted type import.
+#[derive(PartialEq, Eq)]
+enum SignatureState {
+    Fresh,
+    Installing,
+    Applied,
+}
+
 pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
@@ -97,7 +106,7 @@ pub struct LoadedProgram {
     search: Option<search::CachedSearch>,
     signatures: Vec<crate::signatures::FunctionSignature>,
     applied_signatures: BTreeSet<u64>,
-    signature_state: Option<String>,
+    signature_state: SignatureState,
     types: crate::type_replay::Receiver,
     definitions: crate::listing_edits::Definitions,
     analysis_started: bool,
@@ -1017,13 +1026,14 @@ impl LoadedProgram {
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
     ) -> Result<Self, String> {
-        Self::open_with_companion_policy(path, debug_options, true)
+        Self::open_with_companion_policy(path, debug_options, true, true)
     }
 
     pub(crate) fn open_with_companion_policy(
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
         automatic_companion: bool,
+        allow_pdb: bool,
     ) -> Result<Self, String> {
         let path = Path::new(path);
         #[cfg(windows)]
@@ -1174,7 +1184,12 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let debug = if debug_options.enabled {
+            if info.format == "PE"
+                && allow_pdb
+                && let Some(path) = &debug_options.companion_path
             {
+                crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+            } else if info.format == "Mach-O" {
                 let companion = debug_options
                     .companion_path
                     .as_ref()
@@ -1189,12 +1204,15 @@ impl LoadedProgram {
                 } else {
                     crate::debug_info::DebugIndex::build(&snapshot, &info)
                 }
+            } else {
+                crate::debug_info::DebugIndex::build(&snapshot, &info)
             }
         } else {
             Default::default()
         };
         if debug_options.enabled
             && debug_options.companion_path.is_some()
+            && (allow_pdb || info.format == "Mach-O")
             && debug
                 .summary
                 .as_ref()
@@ -1203,14 +1221,25 @@ impl LoadedProgram {
         {
             warning(
                 &mut info.warnings,
-                "Debug companion rejected: UUID, architecture, file format, or file validation did not match.",
+                if info.format == "PE" {
+                    "Debug companion rejected: PE CodeView GUID, age, architecture or PDB stream validation failed."
+                } else {
+                    "Debug companion rejected: UUID, architecture, file format, or file validation did not match."
+                },
             );
         }
         if let Some(summary) = &debug.summary {
             match summary.status {
                 crate::debug_info::DebugStatus::Partial => warning(
                     &mut info.warnings,
-                    "DWARF indexing is partial; unsupported functions retain inference.",
+                    match summary.format {
+                        crate::debug_info::DebugFormat::Dwarf => {
+                            "DWARF indexing is partial; unsupported functions retain inference."
+                        }
+                        crate::debug_info::DebugFormat::Pdb => {
+                            "PDB indexing is partial. Unsupported types or symbols were skipped and affected functions retain inference."
+                        }
+                    },
                 ),
                 crate::debug_info::DebugStatus::Unsupported => warning(
                     &mut info.warnings,
@@ -1237,7 +1266,7 @@ impl LoadedProgram {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             definitions: Default::default(),
             analysis_started: false,
@@ -1308,6 +1337,16 @@ impl LoadedProgram {
         }
         self.trace_request(&job, label);
         Ok(self.finish(&job, &settled, published))
+    }
+
+    /// The printer can expose an indirect machine-level prototype. Keep the
+    /// exact, acknowledged formal types and ordinals in semantic metadata.
+    fn formal_signature(&self, address: u64, semantics: &mut crate::semantic::SemanticInfo) {
+        if self.applied_signatures.contains(&address)
+            && let Some(signature) = self.signatures.iter().find(|s| s.function == address)
+        {
+            semantics.prototype = Some(crate::signatures::InferredSignature::formal(signature));
+        }
     }
 
     /// Everything before optional debug work: validation, import resolution,
@@ -1421,6 +1460,7 @@ impl LoadedProgram {
             calls_complete,
             ..
         } = reference;
+        self.formal_signature(address, &mut semantics);
         self.no_return
             .exceptions
             .annotate_decompilation(address, &mut semantics);
@@ -1842,10 +1882,14 @@ impl LoadedProgram {
     ) -> Result<Response, String> {
         // Peer workers call this directly to report the start event. They
         // must obey the same transfer gate as ordinary request dispatch.
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() {
             return Err("Complete the pending project type transfer before analysis".into());
         }
         self.analysis_started = true;
+        self.types.definitions = None;
         let ticket = job.ticket;
         let unavailable = |reason| Ok(managed::unavailable(ticket, reason));
         job.check()?;
@@ -2447,6 +2491,7 @@ impl LoadedProgram {
             let target_owns = target_owned
                 && self.debug.state(address).status == crate::debug_info::Status::Verified;
             let mut semantics = render.semantics;
+            self.formal_signature(address, &mut semantics);
             self.no_return
                 .exceptions
                 .annotate_decompilation(address, &mut semantics);
@@ -2839,6 +2884,9 @@ impl LoadedProgram {
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
     ) -> Result<Response, String> {
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() && !matches!(request, Request::SyncTypes { .. }) {
             return Err("Complete the pending project type transfer before analysis".into());
         }
@@ -2856,6 +2904,7 @@ impl LoadedProgram {
                 | Request::DiscoverBatch { .. }
         ) {
             self.analysis_started = true;
+            self.types.definitions = None;
         }
         // Requests that can change names, signatures, the inventory or the
         // engine's functions retire every cached render.
@@ -2872,6 +2921,7 @@ impl LoadedProgram {
                 | Request::RenderDebugOnce { .. }
                 | Request::SearchMemory { .. }
                 | Request::PreviewData { .. }
+                | Request::DebugTypes { .. }
                 | Request::Bytes { .. }
                 | Request::Strings
                 | Request::StringsWithOptions { .. }
@@ -2888,6 +2938,13 @@ impl LoadedProgram {
             self.debug_program_digest = None;
         }
         match request {
+            Request::DebugTypes { binding } => Ok(Response::DebugTypes {
+                recovered: self.debug.recover(
+                    &self.info.sha256,
+                    binding,
+                    crate::project::type_abi(&self.info)?,
+                )?,
+            }),
             request @ Request::SearchMemory { .. } => self.search_memory(request),
             Request::Disassemble { selection } => self.disassemble_selection(selection),
             Request::PreviewData { item } => Ok(Response::DataPreview {
@@ -3118,7 +3175,7 @@ impl LoadedProgram {
                 })
             }
             request @ Request::SyncTypes { .. } => {
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err("Type replacement requires a fresh worker before analysis".into());
                 }
                 self.types
@@ -3135,7 +3192,7 @@ impl LoadedProgram {
                 {
                     return Err("Signature state does not match this binary or its digest".into());
                 }
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err(
                         "Signature replacement requires a fresh worker before analysis".into(),
                     );
@@ -3157,13 +3214,27 @@ impl LoadedProgram {
                         compatible.push(signature.clone());
                     }
                 }
-                crate::signatures::apply(&mut self.program, &compatible, &abi)?;
+                let layout = crate::signatures::layout_abi(&self.info)?;
+                self.signature_state = SignatureState::Installing;
+                crate::signatures::apply_replay(
+                    &mut self.program,
+                    &compatible,
+                    layout,
+                    self.types.definitions.take(),
+                    &mut unapplied,
+                )?;
+                unapplied.sort_unstable_by_key(|status| status.function);
                 self.applied_signatures = compatible
                     .iter()
                     .map(|signature| signature.function)
+                    .filter(|entry| {
+                        unapplied
+                            .binary_search_by_key(entry, |status| status.function)
+                            .is_err()
+                    })
                     .collect();
                 self.signatures = signatures;
-                self.signature_state = Some(context.clone());
+                self.signature_state = SignatureState::Applied;
                 Ok(Response::SignaturesSynced {
                     binary_sha256,
                     context,
@@ -4306,7 +4377,7 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             definitions: Default::default(),
             analysis_started: false,
@@ -5350,7 +5421,7 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
             definitions: Default::default(),
             analysis_started: false,
@@ -6241,6 +6312,8 @@ pub(crate) mod tests {
                 pointer_depth: 0,
             };
             let signatures = vec![FunctionSignature {
+                convention: Default::default(),
+                type_context: String::new(),
                 function: branch,
                 engine: SIGNATURE_FINGERPRINT.into(),
                 abi: "x86:LE:64:default:gcc".into(),

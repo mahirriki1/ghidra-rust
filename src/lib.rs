@@ -66,6 +66,7 @@ mod switch_analysis;
 pub mod symbol_names;
 mod table_sort;
 pub mod theme;
+pub mod type_library;
 mod type_replay;
 pub mod type_store;
 mod update_ui;

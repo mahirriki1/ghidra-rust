@@ -99,6 +99,8 @@ fn set_void_signatures(data: &mut ProjectData, helpers: [u64; 2]) {
     // Identical void declarations say nothing about register preservation.
     for function in helpers {
         data.session.signatures.push(FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function,
             engine: SIGNATURE_FINGERPRINT.into(),
             abi: signatures::current_abi(&data.info).unwrap(),

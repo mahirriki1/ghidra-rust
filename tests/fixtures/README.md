@@ -31,6 +31,59 @@ Open the resulting file. Check these behaviors in the desktop.
    Check annotations, selection, and **Saved analysis** provenance. Verify
    the input's SHA-256 stays the same and the worker exits with the app.
 
+## Type imports
+
+With the same fixture open, use **Data Type Manager → Import…**. Add
+[`shared.h`](type_import/shared.h) before [`frame.h`](type_import/frame.h).
+Inspect the include notice, select only `Queue`, and update the preview.
+The dependencies include `Frame`, `Ticket` and `Visitor`. Check the packed
+`Frame` offsets against [the C11 assertions](type_import/layout.c).
+Apply the batch, undo and redo it, then save and reopen the project.
+Check the **Source** history and export `Queue` to a new library.
+Import it into a second project with the same ABI and reimport it to
+check for duplicate definitions.
+
+Adding [`unsupported.h`](type_import/unsupported.h) should diagnose its
+conditional directive without installing `NeverPublish`. Adding `frame.h`
+alone to an empty project should report the missing `Ticket` declaration.
+
+With **Preprocess selected headers** on, add
+[selected.h](type_import/selected.h) and [slot.h](type_import/slot.h) in
+that order. Leave the paste box empty. Compare the field offsets to the
+[target-specific example](../../docs/type-imports.md#preprocess-selected-headers).
+Removing the second file should produce a missing include diagnostic.
+
+## Debug records
+
+[debug_records.cpp](debug_records.cpp) is an original freestanding
+declaration fixture. Inspect it with the worker. It has no application
+startup routine and must never be launched as a program. The Windows build
+script supplies the following paths to [debug_records.rs](../debug_records.rs).
+
+| Variable | Fixture |
+| --- | --- |
+| `GHIDRA_RUST_TEST_RECORDS` | MSVC x64 DLL built with `/Z7` and linked with `/debug:full` |
+| `GHIDRA_RUST_TEST_RECORDS_PDB` | Matching MSF 7 PDB |
+| `GHIDRA_RUST_TEST_RECORDS_DWARF` | Clang DWARF 4 x64 PE DLL |
+| `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
+| `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
+
+The Mach-O test constructs a type-only dSYM from that object and the
+image UUID. Its debug addresses are unlinked. The test checks layouts,
+identity rejection and project replay without asserting a function mapping.
+Linux x86-64 also builds the source with G++ and DWARF 4 and 5.
+
+On Windows try the DLL with and without the PDB. A matching selection
+should make `plus_weight` available under **Analysis** debug information.
+Open **Data Type Manager → Import… → Debug info**. Review `Packet`
+(40 bytes, `head` at 16, `bytes` at 24), `Packed` (5 bytes), bit ranges
+in `Flags` and the recursive `Queue` and `Link` pointers. Import and
+undo the selection. Reapply it, save and reopen without the PDB. The
+copied types and their source hashes should remain. Run `cargo test
+--locked --test debug_records` with the corresponding variables to
+exercise damaged companions and stale requests.
+[Import workflow and limits](../../docs/type-imports.md)
+
 ## Worker integration
 
 The Linux build script exercises the direct protocol and the production
@@ -79,6 +132,27 @@ The [correctness corpus](../../docs/analysis-correctness.md) exercises
 cross-block data references, nested switch tables, exception metadata and
 no-return inference using [original C, C++ and assembly](correctness/).
 The worker reads the compiled binaries without running them.
+
+### Function prototypes
+
+`prototype_abi.c` is an original freestanding fixture. The storage tests
+compile x86, x64 and ARM64 objects with Clang. The desktop and headless
+tests analyze linked images, including calls made before the callee is
+first displayed. Linux uses GCC for the linked x86 and x64 ELF fixtures.
+The Windows build script supplies `GHIDRA_RUST_TEST_PROTOTYPE_CLANG` and
+`GHIDRA_RUST_TEST_PROTOTYPE_LINK` with paths to `clang.exe` and
+`lld-link.exe`. Set both for direct Windows test runs. When `ld.lld.exe`
+is available alongside `lld-link.exe`, Windows workers also analyze linked
+ELF callers for System V, Microsoft x64 and i386 regparm. Compiled fixture
+tests skip on Windows when the compiler variable is absent.
+
+For a desktop check, open a linked x64 build of this fixture. Create a
+structure with two 32-bit signed fields named `reading` and `adjustment`.
+Give `next_meter` a pointer to that structure as its return and first
+parameter, followed by a signed 32-bit index. Check the storage preview
+and apply. In `read_next`, check the field names and hover over the direct
+call. Save and reopen the project, rename a field in the manager, then
+refresh the caller and check the updated name.
 
 ## Optional large PE
 

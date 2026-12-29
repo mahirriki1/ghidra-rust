@@ -390,31 +390,88 @@ when the worker repeats analysis for a custom local type.
 - **;** edits a comment. Comments appear in the Listing and Graph and beside
   mapped pseudocode where possible. **View → Annotations** browses edits.
   Ctrl+Z undoes project edits outside text fields.
-- **Signature…** edits a function's prototype under the binary's ABI. Choose
-  `void` for a scalar return, signed or unsigned 8-, 16-, 32-, or 64-bit
-  integers, or pointers up to four levels deep. Up to 32 named parameters
-  are supported. Types apply to known direct calls. Variadics, aggregates,
-  floats, alternate calling conventions, and general storage editing are
-  outside the supported subset.
+- **Signature…** edits the open function and updates direct calls to its
+  exact entry. **T** on a parameter retypes the variable in this function only.
+
+### Function prototypes
+
+1. Open a known function and choose **Signature…** in the Decompiler. Start
+   from the existing override or the inferred types. **Use definition…**
+   copies a project function definition. Later changes to that template
+   leave the address-owned copy alone.
+2. Search for a built-in or project type. The picker shows its folder.
+   Use **value** or add up to four native pointer levels. Choose `void` for
+   no result. Name, add, remove or reorder up to 32 fixed parameters.
+   For example, set a return type to `Meter*` to help the caller recover
+   `next_meter(p, i)->bias`. Structures, unions, enums, typedefs, `float`
+   and `double` are supported. Use pointers to forward declarations and
+   named function types.
+3. Choose the calling convention. The preview shows register names with
+   byte counts, low pieces first, and stack offsets from the entry stack
+   pointer. **indirect** means the ABI passes a pointer. A return **via**
+   a hidden pointer can shift the register or stack slot of the first
+   declared parameter. The editor keeps the declared parameter order.
+   Some engine output shows the effective pointer or register pieces.
+   Hover the override label or a direct call to see the formal declaration.
+4. **Apply** starts a fresh worker. It verifies the binary, entry, types and
+   installed storage before committing the edit. Known direct callers use
+   these inputs and results on reanalysis, even if opened before the callee.
+   Explicit prototypes take precedence over debug information. **Remove override** restores
+   inference or eligible debug types. **Ctrl+Z** undoes a committed change.
+
+| Image | Supported choices and storage |
+| --- | --- |
+| x86-64 ELF | System V integer and SSE registers, mixed two-piece records, whole-argument stack spills, or Microsoft x64 |
+| x86-64 Mach-O | System V storage with Darwin LP64 layouts, including 8-byte `long` and pointers |
+| x86-64 PE | Microsoft x64 positional integer and FP registers, shadow space, indirect records and explicit-object `__thiscall`. Definitions marked `__cdecl`, `__stdcall` or `__fastcall` use the Microsoft x64 ABI |
+| x86 ELF | `__cdecl` and GCC `regparm(1)` through `regparm(3)` |
+| x86 PE | `__stdcall`, `__cdecl`, `__fastcall` and explicit-object `__thiscall` |
+| x86 Mach-O | C convention with Darwin layout |
+| AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
+
+The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
+cleanup. For `__thiscall`, provide the object pointer first. Unsupported
+cases include variadics, custom register assignments, extended precision,
+by-value arrays, flexible or bitfield records, over-aligned objects beyond
+16 bytes and member-function aggregate returns. Use pointers for unsupported
+record layouts. The editor also rejects ambiguous x86 register conventions
+with hidden results, wide or aggregate arguments in GCC register slots,
+single floating-field aggregate results on i386 Darwin and layouts
+exceeding the compiler model's stack resource. It does not infer
+indirect call targets from names or apply a prototype to a similarly named
+function. A project allows 64 overrides, 256 parameters total and 48 KiB
+of encoded signatures.
+
+Named types stay linked by ID. Editing a field, alias or another dependency
+rechecks affected storage and invalidates callers, graph results and discovery.
+The Data Type Manager rejects deletion of a required type or an incompatible
+layout change, including through type undo. Remove the use in **Signature…**
+first. Local names and types remain saved but require the same verified
+function, storage and analysis identity to reapply.
 
 ## Debug information
 
-The worker can read DWARF function prototypes: parameter names, parameter
-types, and return types. Functions without a usable prototype keep the
-decompiler's inferred signature.
+The worker can use DWARF and PDB function prototypes to recover parameter
+names, parameter types and return types. Functions without a usable prototype
+keep the decompiler's inferred signature. You can also
+[review and import declarations](type-imports.md#recover-debug-types)
+without changing any prototype.
 
 ### What is read
 
-- **Sources:** DWARF inside an ELF, PE, or Mach-O binary on any supported
-  architecture. For arm64 Mach-O, also a dSYM companion (see
-  [Mach-O companions](#mach-o-companions)).
-- **Types:** integers, characters, booleans, floats, pointers, and typedefs.
+- **Sources** include uncompressed DWARF in an ELF, PE or Mach-O image,
+  a matching [local PDB](#local-pdb-files) for PE and a matching
+  [dSYM](#mach-o-companions) for baseline arm64 or x86-64 Mach-O.
+- **Automatic prototypes** can use integers, characters, booleans, floats,
+  pointers and aliases.
   A pointer to a named structure, union, or class shows the name with an
   opaque one-byte pointee, so pointer arithmetic works as for `void *`.
-  Fields are not modeled.
-- **Not read:** aggregate values, variadic functions, compressed DWARF
-  sections, PDB, split DWARF, separate ELF debug files, and local variable
-  names and types.
+  To use recovered fields, import the layout and apply that project type
+  with **T** or **Signature…**. The automatic pass never creates assignments.
+- **Limits** exclude automatic prototypes with aggregates passed by value,
+  variadic functions,
+  compressed or split DWARF, separate ELF debug files and local variable
+  recovery. Partial data may still yield names or reviewable records.
 - Assembler, GCC/G++ `-g1`, and Rust `debuginfo=1` usually give names and
   locations without types, so those functions keep inferred signatures. This
   includes Rust's precompiled standard library when it ships limited debug
@@ -424,9 +481,10 @@ decompiler's inferred signature.
 
 ### When a prototype applies
 
-A prototype needs an exact known function entry and a matching original
-function symbol of up to 256 bytes. DWARF supplies no storage. The engine
-assigns it from the binary's default ABI, so every register input the
+A prototype needs an exact known function entry in executable file-backed
+code. DWARF also needs a matching original function symbol of up to 256
+bytes. PDB procedures use validated PE section and offset pairs. The engine
+assigns storage from the binary's default ABI, so every register input the
 decompiler sees must lie inside a declared parameter's default storage. Stack,
 segment, and return-address registers are exempt. On x86-32, the decoded
 return stack adjustment must also match, including the Windows stdcall pop.
@@ -439,12 +497,12 @@ Inference stays in place for:
 - other calling conventions, including GCC conventions with no DWARF marker
 - malformed or unsupported records, and any exhausted budget
 
-Applied user signatures take precedence over DWARF. Verified local renames
-apply afterwards.
+Applied user signatures take precedence. Embedded DWARF takes priority
+over a companion at a shared entry. Verified local renames apply afterwards.
 
 ### In the desktop
 
-The Decompiler shows the ordinary inferred render first. If DWARF could improve
+The Decompiler shows the ordinary inferred render first. If debug data could improve
 it, one optional render may then replace the text and mappings in place. The
 function, selected address, scroll position, and history stay put. If only
 callees improve, the function keeps its own inferred signature. The label
@@ -456,17 +514,51 @@ that can be reused opens directly, as does a reopened project view.
 **Refresh function** renders anew with the current prototype decisions.
 Saving while optional work runs saves the inferred view shown at that moment.
 
-Projects bind pseudocode to the debug state, recorded as `debug-dwarf-v8`. A
-changed state, or pseudocode saved by earlier rules, is recomputed while
-graphs, discovery, and annotations are kept.
+Projects bind pseudocode to the active debug rules and source. Embedded
+DWARF uses `debug-dwarf-v8`. The `debug-pdb-v1` key also covers the PDB GUID,
+age and file SHA-256. A changed debug state invalidates saved pseudocode.
+Graphs, discovery, annotations and imported definitions stay available.
+
+### Local PDB files
+
+1. Open a PE image and choose **Analysis → Load PDB…**. Select a local
+   `.pdb` file of at most 128 MiB. The headless equivalent is the host
+   option `--debug-info PATH`. No PDB is chosen automatically. The loader
+   ignores the filename in the image, including network paths, and never
+   queries a symbol server or opens a referenced type server.
+2. Check **Analysis** for the matching companion, a partial index or a
+   rejection reason. Hover for source details. Inspect the Functions pane
+   for PDB names at known entries. These names are searchable aliases
+   and preserve analyst labels. **Unload PDB** drops the selection.
+3. Choose **Data Type Manager → Import… → Debug info → Review loaded
+   companion** for type definitions. Save a project to keep the copies.
+   Select the file again after reopening to use its debug prototypes.
+
+The worker requires a single bounded RSDS CodeView record, a matching
+GUID and age in a PDB 7 (MSF 7) information stream, and matching age and
+machine in the debug information stream (DBI) when present. The desktop
+or headless controller independently verifies the selected file's digest.
+These checks establish correspondence. They cannot authenticate a publisher.
+
+The reader handles a subset of modern TPI type records and module procedure
+symbols. Parameter names require matching type records and unambiguous
+parameter evidence, including fixed x64 stack homes where available.
+Parameters inside inlined calls and nested blocks are excluded. The reader
+checks scope ends and limits nesting to 64 scopes. Procedure IDs and public
+symbols can supply names alone. Missing symbol data can leave usable
+declarations. An incomplete module scan disables PDB prototypes because
+duplicate entries could be hidden. Legacy NB10, OMAP address remapping,
+member function prototypes and external type resolution are unsupported.
+A mismatched PDB leaves embedded debug data or inference available.
 
 ### Mach-O companions
 
 For Mach-O the worker checks the adjacent
 `<binary>.dSYM/Contents/Resources/DWARF/<name>` file. Use **Analysis → Load
 debug info…** to choose another dSYM bundle or companion file. A companion
-must match the binary's LC_UUID and baseline arm64 slice and be at most
-128 MiB.
+must match the binary's nonzero LC_UUID, architecture and baseline CPU
+subtype (arm64 or x86-64) and be at most 128 MiB. A universal companion
+requires exactly one matching slice.
 
 - The desktop resolves candidates off the GUI thread and rejects links,
   directories, and special files. On Linux the worker gets a read-only bind
@@ -719,6 +811,17 @@ significant bit. Only an unnamed computed bitfield may have width zero.
   Save the project as a
   `.grproj` file. Exporting annotations as JSON does not save types.
 
+### Import and share types
+
+Use **Import…** to add local C headers in order, paste declarations, choose
+an ABI-compatible collection or open a `.grtypes` library. Check the notices,
+select types and compare the incoming, current and proposed layouts.
+**Update preview** checks changed choices. **Apply import** commits one
+undoable edit. Click **Source** on a copied type to see its origin.
+**Export…** previews the definitions and dependencies that will travel
+with a library. See [Type imports and libraries](type-imports.md) for a
+worked example, conflicts, supported syntax and limits.
+
 ### Apply a type
 
 1. Select a variable in the **Decompiler**, a data row in **Listing → Program**,
@@ -812,10 +915,9 @@ source paths are display hints. The desktop reads versions 1–8 and the
 supported version 9 records described below.
 
 Version 9 requires at least one of three independent extension records.
-The format allows combinations. A build must understand every extension in
-the file to open it. This listing build reports an unsupported extension
-if it encounters `prototypes` or `type_sources`, so a subsequent save
-cannot drop work from a different build.
+This build supports all three and their combinations. Unknown records
+block opening the project so a later save cannot discard them. The type
+store and its optional source metadata share one integrity check.
 
 | Record | When it is present |
 | --- | --- |
@@ -832,9 +934,14 @@ worker re-decodes instructions on reopen and rejects mismatched boundaries.
 Code-only edits do not require a type layout. Older versions start without
 manual listing decisions.
 
-Without extensions, projects with assignments use version 8, including
-built-ins. Without assignments, saves use version 7 if the project has ever
-issued a type or category ID and version 6 otherwise. Old IDs stay reserved.
+If any signature uses an extended type or convention, the project stores
+all overrides together in `prototypes` and uses version 4 annotations.
+Otherwise scalar overrides stay inline, even when another extension requires
+version 9. Removing the last extended override lets project saves use the
+older formats again. Without extensions, assignments select version 8,
+including assignments of built-ins. Without assignments, saves use version 7
+if the project has ever issued a type or category ID and version 6 otherwise.
+Old IDs stay reserved.
 Older releases may reject newer formats. Incompatible analysis caches are
 dropped while annotations, type definitions and assignments are retained.
 Projects saved before the switch, no-return and symbol updates need new
@@ -849,12 +956,16 @@ back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or
 `set_memory_type` with the base address inside the edit. Pass `Some(ty)`
 to assign a type and `None` to clear it. `undo_types` and `redo_types` use the same
 session-local history, limited to 32 edits or 16 MiB of encoded snapshots.
-Changes clear saved pseudocode, mappings and semantic information while
-preserving graphs and discovery. A project can store up to 4,096 typed
+Changes clear saved pseudocode, mappings and semantic information. Graphs and
+discovery stay available unless a prototype changes. Older x86-32 projects
+with manual signatures also rebuild callers to recover stack cleanup.
+A project can store up to 4,096 typed
 variables (64 per function) and 4,096 typed memory objects. Definitions,
-categories and assignments share an 8 MiB limit. Layout validation uses the binary's architecture
-and container. x86-64 Mach-O lacks a supported type layout and can still be
-analyzed without custom types. Definitions stay in the project and are
+categories and assignments share an 8 MiB limit. Layout validation uses the
+binary's architecture and container. Thin x86-64 Mach-O uses Darwin LP64,
+including 8-byte pointers and `long` and 16-byte storage and alignment for
+`long double`. Its type libraries are separate from x86-64 ELF libraries.
+Definitions stay in the project and are
 excluded from JSON annotation exports.
 
 The saved Listing address reopens in its known function or lands on its
@@ -864,6 +975,11 @@ Program row when possible. Reopening labels results **Saved analysis**.
 checks file identity while the saved analysis retains its own provenance.
 
 **Export annotations (JSON)…** and **Open annotations…** support sidecars.
+Versions 1–3 remain readable. Version 4 keeps signatures inline in the JSON.
+An override using named types includes their project IDs and a digest
+of their transitive definitions. Import these sidecars into the matching
+project. Missing or changed definitions reject the import. Use the full
+project to transfer definitions and assignments.
 Project saves and annotation exports verify the retained image before atomic
 publication and protect the input binary from being overwritten. There is no
 autosave or Ghidra/IDA project import.
@@ -873,6 +989,8 @@ autosave or Ghidra/IDA project import.
 | Operation | Main limit |
 | --- | --- |
 | Binary / project / annotation JSON | 128 MiB / 224 MiB / 8 MiB |
+| C declarations per batch | 32 inputs / 2 MiB / 200,000 tokens |
+| Project types / source history | 8 MiB / 4 MiB, up to 8 source entries per type |
 | Debugger trace | 4,096 stops / 32 MiB expanded records / 64 MiB on disk |
 | Function inventory | 262,144 entries, with a separate name budget |
 | Single function walk / graph | 2,048 instruction attempts / 128 displayed blocks |

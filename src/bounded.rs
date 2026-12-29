@@ -145,7 +145,17 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         + 5 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
-        "opened" => FUNCTION * MAX_FUNCTIONS + (SECTION + 1) * MAX_SECTIONS + MAX_WARNINGS + 12,
+        "opened" => {
+            FUNCTION * (MAX_FUNCTIONS + crate::debug_info::MAX_DEBUG_NAMES)
+                + (SECTION + 1) * MAX_SECTIONS
+                + MAX_WARNINGS
+                + 12
+        }
+        "debug_types" => {
+            3 * crate::debug_info::recovery::MAX_RECORDS
+                + crate::debug_info::recovery::MAX_NOTICES
+                + 24
+        }
         "functions" | "discovery_batch" => {
             FUNCTION * MAX_FUNCTIONS
                 + CALL * MAX_CALL_REFERENCES
@@ -268,6 +278,8 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "debug_types" {
+                    crate::debug_info::recovery::MAX_CONTENTS
                 } else if kind == "types_synced" {
                     256
                 } else if kind == "symbol_names" {

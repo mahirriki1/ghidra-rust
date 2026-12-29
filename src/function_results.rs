@@ -350,7 +350,7 @@ impl FunctionResults {
             listing_state: self.listing_state.clone(),
             binary_sha256: self.binary_sha256.clone(),
             engine_fingerprint: crate::project::ENGINE_FINGERPRINT,
-            signature_fingerprint: crate::signatures::SIGNATURE_FINGERPRINT,
+            signature_fingerprint: crate::signatures::STORAGE_FINGERPRINT,
             signature_state: self.signature_state.clone(),
             inventory_state: self.inventory_state.clone(),
             function_name_state: self.function_name_state.clone(),

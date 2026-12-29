@@ -418,6 +418,9 @@ pub(crate) fn program_digest(
             match &summary.source {
                 Some(source) => {
                     hasher.bytes(source.uuid.as_bytes());
+                    if let Some(age) = source.pdb_age {
+                        hasher.bytes(&age.to_le_bytes());
+                    }
                     hasher.bytes(source.sha256.as_bytes());
                     hasher.json(&source.identity);
                 }

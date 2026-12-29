@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n\
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
-Options: --no-debug-info, --use-debug-info, --debug-info PATH, --listing-edits\n\
+Options: --no-debug-info, --use-debug-info, --debug-info PATH, --listing-edits, --allow-debug-type-imports\n\
+--debug-info selects a matching local PDB or dSYM file. No automatic PDB lookup.\n\
+--listing-edits enables API v2 for listing previews and in-memory edits.\n\
+--allow-debug-type-imports enables API v2 for copying reviewed declarations into this session.\n\
 --use-debug-info re-enables debug info for a saved project and clears its per-function skips.\n\
-Reads API v1 JSON lines from stdin and writes JSON replies to stdout.\n\
---listing-edits also accepts API v2 listing previews and project edits.\n\
+Reads API v1 (read-only) and optionally v2 JSON lines from stdin and writes JSON replies to stdout.\n\
 Example: {\"api_version\":1,\"id\":1,\"command\":{\"kind\":\"info\"}}\n\
 Project source hints are display-only. External projects need --binary.\n\
 See docs/headless.md for commands, worker limits, and host containment.\n";
@@ -36,19 +38,27 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::SUCCESS;
     }
-    let mut listing_edits = false;
     let result = (|| {
         let mut binary = None;
         let mut project = None;
         let mut output = None;
         let mut debug_info = None;
+        let mut allow_debug_type_imports = false;
+        let mut allow_listing_edits = false;
         let mut use_debug_info = None;
         while let Some(arg) = args.next() {
             if arg == "--listing-edits" {
-                if listing_edits {
+                if allow_listing_edits {
                     return Err(invalid("Options may be specified only once"));
                 }
-                listing_edits = true;
+                allow_listing_edits = true;
+                continue;
+            }
+            if arg == "--allow-debug-type-imports" {
+                if allow_debug_type_imports {
+                    return Err(invalid("Options may be specified only once"));
+                }
+                allow_debug_type_imports = true;
                 continue;
             }
             if arg == "--no-debug-info" || arg == "--use-debug-info" {
@@ -89,23 +99,24 @@ fn main() -> std::process::ExitCode {
                 output_project: output,
                 use_debug_info,
                 debug_info,
-                allow_listing_edits: listing_edits,
+                allow_debug_type_imports,
+                allow_listing_edits,
                 ..Default::default()
             },
         )
     })();
     match result {
-        Ok(mut analyzer) => {
-            let input = std::io::stdin().lock();
-            let output = std::io::stdout().lock();
-            match headless::protocol::serve(input, output, &mut analyzer) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::ExitCode::FAILURE
-                }
+        Ok(mut analyzer) => match headless::protocol::serve(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            &mut analyzer,
+        ) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
             }
-        }
+        },
         Err(error) => {
             let _ = headless::protocol::write_error(&mut std::io::stdout().lock(), error);
             std::process::ExitCode::FAILURE

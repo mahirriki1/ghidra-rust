@@ -8,11 +8,23 @@ struct Fixture {
     check: fn(&ProjectData),
 }
 
-const FIXTURES: &[Fixture] = &[Fixture {
-    key: records::LISTING,
-    add: listing::add_for_matrix,
-    check: listing::check_for_matrix,
-}];
+const FIXTURES: &[Fixture] = &[
+    Fixture {
+        key: records::LISTING,
+        add: listing::add_for_matrix,
+        check: listing::check_for_matrix,
+    },
+    Fixture {
+        key: records::PROTOTYPES,
+        add: prototypes::add,
+        check: prototypes::check,
+    },
+    Fixture {
+        key: records::TYPE_SOURCES,
+        add: type_sources::add,
+        check: type_sources::check,
+    },
+];
 
 #[test]
 fn supported_extensions_survive_save_reopen_and_resave_in_both_storage_modes() {

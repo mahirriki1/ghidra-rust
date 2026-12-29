@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v2.schema.json",
-  "title": "ghidra-rust headless API v2 with listing edits",
-  "description": "Enable with --listing-edits. Resolve headless-v1.schema.json from this directory. The same byte, numeric-spelling, mapping and request ID rules still apply.",
+  "title": "ghidra-rust headless API v2",
+  "description": "Enable listing operations with --listing-edits and reviewed debug imports with --allow-debug-type-imports. Each switch grants only its own operations. Resolve headless-v1.schema.json from this directory. The byte, numeric spelling, mapping and request ID rules still apply.",
   "anyOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/reply"}],
   "$defs": {
     "request": {
@@ -29,7 +29,7 @@
           "additionalProperties": false,
           "properties": {
             "api_version": {"const": 2},
-            "id": {"$ref": "headless-v1.schema.json#/$defs/next_address"},
+            "id": {"anyOf": [{"$ref": "#/$defs/request_id"}, {"type": "null"}]},
             "error": {"$ref": "headless-v1.schema.json#/$defs/error"}
           }
         }
@@ -44,6 +44,7 @@
     "command": {
       "oneOf": [
         {"$ref": "headless-v1.schema.json#/$defs/command"},
+        {"$ref": "#/$defs/command_import_debug_types"},
         {
           "type": "object",
           "required": ["kind", "item"],
@@ -57,6 +58,21 @@
           "properties": {"kind": {"const": "edit_listing"}, "edit": {"$ref": "#/$defs/edit"}}
         }
       ]
+    },
+    "command_import_debug_types": {
+      "description": "Use the final page's token from the current completed v2 preview exactly once.",
+      "type": "object", "required": ["kind", "token"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "import_debug_types" },
+        "token": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "result_debug_types_imported": {
+      "type": "object", "required": ["kind", "changes"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_types_imported" },
+        "changes": { "type": "integer", "minimum": 1, "maximum": 2048 }
+      }
     },
     "span": {
       "description": "End is exclusive. The runtime checks order, byte limits, mapped sections and overlap.",
@@ -220,6 +236,7 @@
     "result": {
       "oneOf": [
         {"$ref": "headless-v1.schema.json#/$defs/result"},
+        {"$ref": "#/$defs/result_debug_types_imported"},
         {
           "type": "object",
           "required": ["kind", "item", "value"],
@@ -236,7 +253,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": {"const": "listing_edited"},
-            "address": {"$ref": "headless-v1.schema.json#/$defs/u64"},
+            "address": {"$ref": "headless-v1.schema.json#/$defs/next_address"},
             "can_undo": {"type": "boolean"},
             "can_redo": {"type": "boolean"},
             "refreshed_functions": {"type": "integer", "minimum": 0, "maximum": 128}

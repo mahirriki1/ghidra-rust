@@ -222,14 +222,25 @@ pub fn resolve(
     if equivalent(added, added_view, existing, existing_view) {
         return ConflictResult::UseExisting;
     }
+    resolve_distinct(
+        policy,
+        added_view.resolve(added).map(|(_, r)| &r.kind),
+        existing_view.resolve(existing).map(|(_, r)| &r.kind),
+    )
+}
+
+/// Batch imports have already compared both reachable graphs.
+pub(crate) fn resolve_distinct(
+    policy: ConflictPolicy,
+    added: Option<&Kind>,
+    existing: Option<&Kind>,
+) -> ConflictResult {
     match policy {
         ConflictPolicy::RenameAndAdd => ConflictResult::RenameAndAdd,
         ConflictPolicy::UseExisting => ConflictResult::UseExisting,
         ConflictPolicy::ReplaceExisting => ConflictResult::ReplaceExisting,
         ConflictPolicy::ReplaceEmptyOrRenameAndAdd => {
-            let a = added_view.resolve(added).map(|(_, r)| &r.kind);
-            let e = existing_view.resolve(existing).map(|(_, r)| &r.kind);
-            let (Some(a), Some(e)) = (a, e) else {
+            let (Some(a), Some(e)) = (added, existing) else {
                 return ConflictResult::RenameAndAdd;
             };
             let same_known_tag = match (tag(a), tag(e)) {
@@ -304,7 +315,9 @@ fn refs_match(
     }
 }
 
-fn kinds_match(a: &Kind, b: &Kind, pairs: &mut Vec<(TypeRef, TypeRef)>) -> bool {
+/// Compare the definitions themselves. On success the caller must still
+/// compare every pair of corresponding references in the two namespaces.
+pub(crate) fn kinds_match(a: &Kind, b: &Kind, pairs: &mut Vec<(TypeRef, TypeRef)>) -> bool {
     match (a, b) {
         (Kind::Struct(x), Kind::Struct(y)) | (Kind::Union(x), Kind::Union(y)) => {
             composites_match(x, y, pairs)

@@ -1132,6 +1132,7 @@ fn run_peer(
             expected.identity == actual.identity
                 && expected.sha256 == actual.sha256
                 && expected.uuid == actual.uuid
+                && expected.pdb_age == actual.pdb_age
         }
         (None, None) => true,
         _ => false,

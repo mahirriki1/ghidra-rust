@@ -16,3 +16,6 @@
 - Read explicit formats and pointer references from saved projects in the
   console. Enable API v2 with --listing-edits to preview, edit, undo and
   redo in memory. Only save_project writes to the host-selected destination.
+- Combine listing edits, extended signatures and imported type metadata
+  in a version 9 project. When the console host enables both editing
+  options, reviewed debug imports join the listing undo history.
