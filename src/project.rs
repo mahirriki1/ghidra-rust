@@ -981,10 +981,11 @@ fn validate_function(
     }
     if let Some(text) = decompiled {
         validate_mappings(text, mappings, &info.sections)?;
-        semantics.validate(
+        semantics.validate_in_image(
             text,
             view.ok_or("Semantic cache has no function")?.address,
             &info.sections,
+            Some(&info.architecture),
         )?;
     } else if !mappings.is_empty()
         || !semantics.tokens.is_empty()
@@ -2858,6 +2859,75 @@ mod tests {
                 .unwrap_err()
                 .contains("complete coverage")
         );
+    }
+
+    #[test]
+    fn decompiler_evidence_roundtrips_and_rejects_stale_or_forged_sites() {
+        use crate::semantic::{AccessKind, IntegerToken, LocalVariable, RecoveryFact};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.semantics.locals.push(LocalVariable {
+            identity: typed_local(),
+            name: "reading".into(),
+            signature_parameter: None,
+        });
+        data.semantics.integers.push(IntegerToken {
+            start: 24,
+            end: 25,
+            bytes: 4,
+            value: 0,
+        });
+        let base = RecoveryFact {
+            local: 0,
+            kind: AccessKind::FieldRead,
+            offset: 0,
+            bytes: 1,
+            pc: 0x1000,
+        };
+        data.semantics.recovery.extend([
+            base,
+            RecoveryFact {
+                offset: 4,
+                bytes: 4,
+                pc: 0x1004,
+                ..base
+            },
+        ]);
+        let path = directory.path().join("evidence.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let restored = ProjectData::load(&path).unwrap();
+        assert!(restored.cache_compatible);
+        assert_eq!(restored.data.semantics, data.semantics);
+
+        let check = |architecture: &str, pc: u64| {
+            let mut code = data.semantics.clone();
+            code.recovery[1].pc = pc;
+            code.validate_in_image(
+                data.decompiled.as_deref().unwrap(),
+                0x1000,
+                &data.info.sections,
+                Some(architecture),
+            )
+        };
+        check("AArch64", 0x1004).unwrap();
+        assert!(check("AArch64", 0x1005).is_err()); // unaligned
+        assert!(check("AArch64", 0x100c).is_err()); // incomplete instruction
+        assert!(check("x86", 0x1004).is_err()); // incompatible pointer width
+        for change in [
+            ("recovery", "pc", 0x2000),
+            ("recovery", "local", 1),
+            ("recovery", "bytes", 8),
+            ("integers", "value", 1),
+            ("integers", "end", 26),
+        ] {
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| {
+                v["semantics"][change.0][0][change.1] = change.2.into();
+            });
+            drop(db);
+            assert!(ProjectData::load(&path).is_err(), "{change:?}");
+        }
     }
 
     #[test]

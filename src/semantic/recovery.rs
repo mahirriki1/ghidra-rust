@@ -70,8 +70,22 @@ pub(crate) fn plausible_layout(facts: &[RecoveryFact]) -> bool {
 }
 
 impl SemanticInfo {
-    pub(super) fn validate_recovery(&self, executable: &ExecutableRanges) -> Result<(), String> {
+    pub(super) fn validate_recovery(
+        &self,
+        executable: &ExecutableRanges,
+        architecture: Option<&str>,
+    ) -> Result<(), String> {
         use AccessKind::*;
+        if self.recovery.is_empty() {
+            return Ok(());
+        }
+        let abi = architecture
+            .map(|name| {
+                crate::architecture::properties(name)
+                    .ok_or("Unknown architecture for recovered accesses")
+            })
+            .transpose()?;
+        let alignment = abi.map_or(1, |(_, alignment)| alignment);
         if self.recovery.len() > MAX_RECOVERY_FACTS
             || !self.recovery.windows(2).all(|pair| {
                 let [a, b] = [pair[0], pair[1]];
@@ -86,15 +100,19 @@ impl SemanticInfo {
                 .get(facts[0].local)
                 .ok_or("Unknown recovery local")?;
             let id = &local.identity;
-            if facts.iter().any(|f| f.kind.field())
+            if facts.iter().any(|f| f.kind.field() || f.kind == TableCall)
                 && (local.signature_parameter.is_some()
                     || !matches!(id.size, 4 | 8)
-                    || !plausible_layout(facts))
+                    || abi.is_some_and(|(width, _)| u64::from(id.size) != width))
             {
+                return Err("Invalid inferred pointer storage".into());
+            }
+            if facts.iter().any(|f| f.kind.field()) && !plausible_layout(facts) {
                 return Err("Inconsistent candidate field layout".into());
             }
             for fact in facts {
-                if !executable.contains(fact.pc)
+                if !fact.pc.is_multiple_of(alignment)
+                    || !executable.contains_span(fact.pc, alignment)
                     || !match fact.kind {
                         StackUse | StackDefinition | StackAddress => {
                             id.storage == LocalStorage::Stack
@@ -102,8 +120,7 @@ impl SemanticInfo {
                                 && fact.bytes == id.size
                         }
                         TableCall => {
-                            matches!(id.size, 4 | 8)
-                                && fact.bytes == id.size
+                            fact.bytes == id.size
                                 && fact.offset.is_multiple_of(id.size)
                                 && fact.offset / id.size < crate::class_tables::MAX_PER_TABLE as u32
                         }

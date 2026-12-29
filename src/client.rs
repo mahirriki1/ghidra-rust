@@ -494,6 +494,7 @@ impl WorkerClient {
                 let mut reader = BufReader::new(output);
                 let mut answered = 0;
                 let mut sections = Vec::new();
+                let mut architecture = String::new();
                 let mut binary_sha256 = String::new();
                 let mut image_len = 0;
                 loop {
@@ -577,6 +578,7 @@ impl WorkerClient {
                                             .unwrap_or_else(|e| e.into_inner()) = accepted.cloned();
                                         info.path.clone_from(&display_path);
                                         sections.clone_from(&info.sections);
+                                        architecture.clone_from(&info.architecture);
                                         binary_sha256.clone_from(&info.sha256);
                                         image_len = info.file_len;
                                     }
@@ -620,6 +622,7 @@ impl WorkerClient {
                                             mappings,
                                             semantics,
                                             &sections,
+                                            &architecture,
                                             &signature_context,
                                         );
                                         if let Err(error) = checked {

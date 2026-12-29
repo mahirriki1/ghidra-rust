@@ -16,7 +16,8 @@ pub struct IntegerToken {
 
 impl IntegerToken {
     pub(crate) fn valid_span(self, text: &str) -> bool {
-        let continuation = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_');
+        let continuation =
+            |b: &u8| !b.is_ascii() || b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_');
         text.get(self.start..self.end)
             .is_some_and(|s| self.matches(s))
             && !text.as_bytes()[..self.start]
@@ -144,6 +145,15 @@ mod tests {
         assert!(info.integer_at(3).is_none());
         assert!(info.validate_integers("25é;").is_err());
         assert!(info.validate_integers("2550").is_err());
+        assert!(info.validate_integers("255α").is_err());
+        assert!(
+            !IntegerToken {
+                start: 2,
+                end: 5,
+                ..one
+            }
+            .valid_span("α255")
+        );
         assert!(info.validate_integers("255.0").is_err());
         info.integers.push(one);
         assert!(info.validate_integers("255;").is_err());

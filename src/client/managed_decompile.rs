@@ -101,13 +101,14 @@ pub(crate) fn check_code(
     mappings: &[CodeMapping],
     semantics: &SemanticInfo,
     sections: &[SectionInfo],
+    architecture: &str,
     signature_context: &str,
 ) -> Result<(), String> {
     if text.len() > crate::model::MAX_DECOMPILED_BYTES {
         return Err("Decompiler text exceeds limit".into());
     }
     crate::selection::validate_mappings(text, mappings, sections)?;
-    semantics.validate(text, address, sections)?;
+    semantics.validate_in_image(text, address, sections, Some(architecture))?;
     let expected = crate::semantic::local_fingerprint(signature_context);
     if semantics
         .locals
@@ -578,6 +579,7 @@ pub(crate) fn admit_prepared(
         &mappings,
         &semantics,
         &info.sections,
+        &info.architecture,
         signature_context,
     )?;
     if semantics.prototype_source != crate::semantic::PrototypeSource::Inferred {
@@ -672,6 +674,7 @@ pub(crate) fn check_candidate(
         &render.mappings,
         &render.semantics,
         &info.sections,
+        &info.architecture,
         signature_context,
     )?;
     if render.semantics.prototype_source != crate::semantic::PrototypeSource::Inferred

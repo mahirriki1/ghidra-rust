@@ -324,6 +324,19 @@ impl SemanticInfo {
         function: u64,
         sections: &[SectionInfo],
     ) -> Result<(), String> {
+        self.validate_in_image(text, function, sections, None)
+    }
+
+    /// The worker reader and project loader also have the target ABI. Use
+    /// it to reject a corrupted access size or misaligned operation PC
+    /// before a candidate can be displayed or copied into a type draft.
+    pub(crate) fn validate_in_image(
+        &self,
+        text: &str,
+        function: u64,
+        sections: &[SectionInfo],
+        architecture: Option<&str>,
+    ) -> Result<(), String> {
         if self.globals.len() > MAX_GLOBAL_TOKENS
             || self.integers.len() > MAX_INTEGERS
             || self.tokens.len()
@@ -408,7 +421,7 @@ impl SemanticInfo {
                 previous = global.end;
             }
         }
-        self.validate_recovery(&executable)?;
+        self.validate_recovery(&executable, architecture)?;
         self.validate_integers(text)
     }
 }
