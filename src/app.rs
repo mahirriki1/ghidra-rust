@@ -8388,9 +8388,15 @@ impl DesktopApp {
         if let Some(view) = graph_view(&self.graph) {
             let entry = view.address;
             let (name, raw) = self.function_names(entry).unwrap_or(("function", None));
-            let response = ui
-                .horizontal(|ui| function_title(ui, name, raw, entry))
+            let (response, step) = ui
+                .horizontal(|ui| {
+                    let step = self.variable_use_controls(ui);
+                    (function_title(ui, name, raw, entry), step)
+                })
                 .inner;
+            if let Some(forward) = step {
+                self.step_variable_use(forward);
+            }
             response.context_menu(|ui| {
                 if ui.button("Edit signature…").clicked() {
                     self.begin_signature_editor();
@@ -8462,7 +8468,6 @@ impl DesktopApp {
                 });
             }
         }
-        self.show_variable_uses(ui);
         let mut navigate = None;
         let mut select_code = None;
         let mut edit_comment = None;

@@ -36,7 +36,7 @@ impl DesktopApp {
         self.variable_uses = uses;
     }
 
-    fn step_variable_use(&mut self, forward: bool) {
+    pub(super) fn step_variable_use(&mut self, forward: bool) {
         let uses = &self.variable_uses;
         let count = uses.ranges.len();
         if count == 0 {
@@ -53,33 +53,37 @@ impl DesktopApp {
             Some(code_lines(&self.code).partition_point(|&(_, end)| end <= byte));
     }
 
-    pub(super) fn show_variable_uses(&mut self, ui: &mut egui::Ui) {
+    /// Keep the controls inside the existing function title row. Inserting
+    /// a row when a variable is selected moves calls between double clicks.
+    pub(super) fn variable_use_controls(&self, ui: &mut egui::Ui) -> Option<bool> {
         let count = self.variable_uses.ranges.len();
         if count < 2 {
-            return;
+            return None;
         }
-        ui.horizontal(|ui| {
-            if ui
-                .small_button("‹")
-                .on_hover_text("Previous variable occurrence")
-                .clicked()
-            {
-                self.step_variable_use(false);
-            }
-            if ui
-                .small_button("›")
-                .on_hover_text("Next variable occurrence")
-                .clicked()
-            {
-                self.step_variable_use(true);
-            }
-            let position = self.variable_uses.current.map_or_else(
-                || format!("{count} uses"),
-                |index| format!("{} / {count} uses", index + 1),
-            );
+        let mut step = None;
+        if ui
+            .small_button("‹")
+            .on_hover_text("Previous variable occurrence")
+            .clicked()
+        {
+            step = Some(false);
+        }
+        if ui
+            .small_button("›")
+            .on_hover_text("Next variable occurrence")
+            .clicked()
+        {
+            step = Some(true);
+        }
+        let position = self.variable_uses.current.map_or_else(
+            || format!("{count} uses"),
+            |index| format!("{} / {count} uses", index + 1),
+        );
+        if ui.available_width() > 150.0 {
             ui.weak(position)
                 .on_hover_text("Verified occurrences in this pseudocode, including declarations");
-        });
+        }
+        step
     }
 }
 
@@ -147,6 +151,78 @@ mod tests {
         app.select_decompiled_byte(4);
         app.clear_decompilation();
         assert!(app.variable_uses.ranges.is_empty() && app.selected_local.is_none());
+    }
+
+    #[test]
+    fn deselecting_a_variable_does_not_move_the_call_between_double_clicks() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = semantic_app();
+        let text = "x = x + next();";
+        let info = SemanticInfo {
+            locals: vec![LocalVariable {
+                identity: LocalIdentity {
+                    function: 0x1000,
+                    engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+                    storage: LocalStorage::Register,
+                    offset: 4,
+                    size: 4,
+                    verification: "a".repeat(64),
+                },
+                name: "x".into(),
+                signature_parameter: None,
+            }],
+            tokens: vec![
+                SemanticToken {
+                    start: 0,
+                    end: 1,
+                    kind: TokenKind::Local { local: Some(0) },
+                },
+                SemanticToken {
+                    start: 4,
+                    end: 5,
+                    kind: TokenKind::Local { local: Some(0) },
+                },
+                SemanticToken {
+                    start: 8,
+                    end: 12,
+                    kind: TokenKind::Call { target: 0x1040 },
+                },
+            ],
+            ..Default::default()
+        };
+        show_code(&mut app, text, vec![], info);
+        app.select_decompiled_byte(0);
+        let output = ctx.run_ui(Default::default(), |ui| app.side_panel(ui));
+        let point = output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::epaint::Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                (t.galley.text() == text).then(|| {
+                    t.pos
+                        + t.galley
+                            .pos_from_cursor(egui::text::CCursor::new(10))
+                            .center()
+                            .to_vec2()
+                })
+            })
+            .unwrap();
+        for time in [1.0, 1.15] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events: crate::app::tests::pointer_events(point),
+                    ..Default::default()
+                },
+                |ui| app.side_panel(ui),
+            );
+        }
+        assert_eq!(app.selected, Some(0x1040));
+        assert!(app.variable_uses.ranges.is_empty());
+        assert_eq!(app.history.len(), 2);
     }
 
     #[test]

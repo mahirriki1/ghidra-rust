@@ -1216,6 +1216,26 @@ mod tests {
     }
 
     #[test]
+    fn indirect_navigation_uses_exact_call_history_and_does_not_create_a_direct_edge() {
+        let mut app = branch_app();
+        let mut view = branch_view();
+        view.calls[0].target = None;
+        view.calls[0].inferred = Some(crate::model::IndirectTarget {
+            target: 0x1040,
+            pointer_slot: None,
+        });
+        fixture::show_view(&mut app, view);
+        let mut h = Harness::new(app, 1.0, egui::vec2(700.0, 400.0));
+        h.click(0x1001);
+        assert!(h.app.view().unwrap().calls[0].target.is_none());
+        assert_eq!(h.app.listing_follow_target(0x1001), Some(0x1040));
+        h.keys(&[egui::Key::Enter]);
+        assert_eq!(history(&h.app), [0x1001, 0x1040]);
+        h.app.history_step(false, &h.context);
+        assert_eq!(h.app.selected, Some(0x1001));
+    }
+
+    #[test]
     fn listing_enter_follows_call_and_returns_to_departure() {
         let mut h = Harness::new(branch_app(), 1.0, egui::vec2(700.0, 400.0));
         let original = h.app.graph.clone().unwrap();

@@ -1917,6 +1917,19 @@ mod tests {
             instruction_action(&view, 0x40115d, true),
             GraphAction::Select(0x40115d)
         );
+        view.calls[1].inferred = Some(crate::model::IndirectTarget {
+            target: 0x402000,
+            pointer_slot: None,
+        });
+        assert_eq!(
+            instruction_action(&view, 0x40115d, false),
+            GraphAction::Select(0x40115d)
+        );
+        assert_eq!(
+            instruction_action(&view, 0x40115d, true),
+            GraphAction::Navigate(0x402000)
+        );
+        assert_eq!(view.calls[1].target, None);
     }
 
     #[test]
