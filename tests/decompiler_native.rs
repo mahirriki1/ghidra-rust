@@ -558,7 +558,18 @@ fn optional_x86_msvc_absolute_rtti_and_four_byte_slots() {
 
 #[cfg(windows)]
 #[test]
-fn optional_arm64_pe_layouts_and_callbacks() {
+fn optional_arm64_pe_layouts_and_callbacks_unoptimized() {
+    inspect_arm64_pe("decompiler-arm64-O0.dll");
+}
+
+#[cfg(windows)]
+#[test]
+fn optional_arm64_pe_layouts_and_callbacks_optimized() {
+    inspect_arm64_pe("decompiler-arm64-O2.dll");
+}
+
+#[cfg(windows)]
+fn inspect_arm64_pe(name: &str) {
     let Some(directory) = std::env::var_os("GHIDRA_RUST_TEST_DECOMPILER_PE") else {
         return;
     };
@@ -568,23 +579,79 @@ fn optional_arm64_pe_layouts_and_callbacks() {
         eprintln!("Use -Arm64Clang and -Arm64Linker with scripts/build-decompiler-fixtures.ps1");
         return;
     }
-    for path in images {
-        eprintln!("Inspecting {}", path.display());
-        let bytes = std::fs::read(&path).unwrap();
-        let mut sample = Sample::open(&path);
-        assert_eq!(sample.info.architecture, "AArch64");
-        let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables)
-        else {
-            panic!("expected class evidence")
-        };
-        assert_eq!(report.abi, TableAbi::Msvc);
-        assert!(report.tables.is_empty(), "C callbacks are not class tables");
-        inspect_callbacks(&mut sample, 8);
-        sample.check_layout();
-        sample.check_recursive_stack();
-        sample.worker.stop_and_wait().unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let path = Path::new(&directory).join(name);
+    eprintln!("Inspecting {}", path.display());
+    let bytes = std::fs::read(&path).unwrap();
+    let mut sample = Sample::open(&path);
+    assert_eq!(sample.info.architecture, "AArch64");
+    let Response::ClassTables { report } = request(&mut sample.worker, Request::ClassTables) else {
+        panic!("expected class evidence")
+    };
+    assert_eq!(report.abi, TableAbi::Msvc);
+    assert!(report.tables.is_empty(), "C callbacks are not class tables");
+    inspect_callbacks(&mut sample, 8);
+    sample.check_layout();
+    sample.check_recursive_stack();
+    sample.worker.stop_and_wait().unwrap();
+    check_manual_comparison(&path);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+/// Replay the source-level signature before any caller analysis. Both stack
+/// arguments must remain independently selectable with a locked callee.
+#[cfg(windows)]
+fn check_manual_comparison(path: &Path) {
+    use ghidra_rust::signatures::{
+        self, FunctionSignature, SignatureBase, SignatureParameter, SignatureType,
+    };
+
+    let mut sample = Sample::open(path);
+    let uint = |pointer_depth| SignatureType {
+        base: SignatureBase::U32,
+        pointer_depth,
+    };
+    let signatures = vec![FunctionSignature {
+        convention: Default::default(),
+        type_context: String::new(),
+        function: sample.entry("compare_samples"),
+        engine: signatures::SIGNATURE_FINGERPRINT.into(),
+        abi: signatures::current_abi(&sample.info).unwrap(),
+        return_type: uint(0),
+        parameters: ["first_sample", "second_sample"]
+            .map(|name| SignatureParameter {
+                name: name.into(),
+                ty: uint(1),
+            })
+            .into(),
+    }];
+    let context = signatures::state_digest(&signatures);
+    let Response::SignaturesSynced {
+        binary_sha256,
+        context: echoed,
+        unapplied,
+    } = request(
+        &mut sample.worker,
+        Request::SyncSignatures {
+            binary_sha256: sample.info.sha256.clone(),
+            context: context.clone(),
+            signatures,
+        },
+    )
+    else {
+        panic!("missing signature acknowledgement");
+    };
+    assert_eq!(binary_sha256, sample.info.sha256);
+    assert_eq!(echoed, context);
+    assert!(unapplied.is_empty(), "{unapplied:?}");
+    sample.check_recursive_stack();
+    let (text, code) = sample.decompile("compare_samples");
+    let params = code.prototype.unwrap().parameters;
+    assert_eq!(params.len(), 2, "{text}");
+    for (param, name) in params.iter().zip(["first_sample", "second_sample"]) {
+        assert_eq!(param.name, name);
+        assert_eq!(param.ty, Some(uint(1)));
     }
+    sample.worker.stop_and_wait().unwrap();
 }
 
 #[cfg(windows)]
