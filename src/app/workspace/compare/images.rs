@@ -1,7 +1,7 @@
 //! Compare the exact two images already admitted by the worker. No container
 //! parsing, path reopen, whole-image copy or guessed function boundary.
 use super::super::*;
-use super::observed;
+use super::{observed, sections};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,6 +22,7 @@ pub(super) struct Delta {
 
 #[derive(Default)]
 pub(super) struct Report {
+    pub sections: sections::Report,
     pub observed: observed::Report,
     pub changed: u64,
     pub runs: u64,
@@ -168,6 +169,7 @@ struct Inventory {
 }
 
 pub(super) struct Image {
+    sections: sections::Capture,
     observed: observed::Capture,
     protection: BinaryProtection,
     // Dropped after the retained handle, including on error or cancellation.
@@ -217,6 +219,7 @@ impl Image {
             })
         };
         Ok(Self {
+            sections: Default::default(),
             observed: observed::Capture::new(app, info),
             protection: protection.clone(),
             _extraction: app.project_binary.clone(),
@@ -230,7 +233,7 @@ impl Image {
     // Pace name and entry capture over frames. An incomplete inventory cannot
     // prove uniqueness, so a single budget failure omits both entry tables.
     pub fn capture(&mut self, info: &BinaryInfo) -> bool {
-        if !self.observed.capture(info, BATCH) {
+        if !self.sections.capture(info, BATCH, MAX_NAMES) || !self.observed.capture(info, BATCH) {
             return false;
         }
         let Ok(inventory) = &mut self.inventory else {
@@ -284,6 +287,7 @@ impl Image {
 
     fn prepare(&mut self) -> Result<(), String> {
         self.check_length()?;
+        self.sections.prepare(self.length);
         self.observed.prepare();
         if let Ok(inventory) = &mut self.inventory {
             inventory
@@ -328,6 +332,7 @@ impl Image {
             }
         }
         self.digest.update(&buffer[..len]);
+        self.sections.page(offset, &buffer[..len]);
         self.observed.verify(offset, &buffer[..len]);
         if let Ok(inventory) = &mut self.inventory {
             let end = offset + len as u64;
@@ -500,6 +505,7 @@ pub(super) fn compare(
     }
     left.finish()?;
     right.finish()?;
+    report.sections = sections::compare(left.sections, right.sections);
     report.observed = observed::compare(left.observed, right.observed, cancel)?;
     match (left.inventory, right.inventory) {
         (Ok(a), Ok(b)) => {

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod images;
 mod observed;
 mod panel;
+mod sections;
 
 #[derive(PartialEq, Eq)]
 struct Version {

@@ -28,6 +28,8 @@ impl DesktopApp {
             panic!("Comparison failed: {:?}", dialog.message)
         };
         assert_eq!((report.changed, report.runs), (1, 1));
+        assert_eq!(report.sections.changed, 1);
+        assert_eq!(report.sections.rows[0].description(), "Bytes changed");
         let delta = &report.deltas[0];
         assert_eq!(delta.offset, offset);
         assert_eq!(delta.left, [0x01]);
@@ -111,6 +113,11 @@ impl DesktopApp {
         {
             return Err("Comparison did not isolate the second build's appended bytes".into());
         }
+        if report.sections.changed != 0
+            || !report.sections.rows.iter().any(|pair| pair.name == ".text")
+        {
+            return Err("Appended bytes changed the shared loaded sections".into());
+        }
         if !report.names.iter().any(|pair| {
             pair.name.ends_with("branch_loop")
                 && pair.left.as_ref().is_some_and(|site| site.address == entry)
@@ -169,6 +176,114 @@ fn image(app: &DesktopApp) -> Image {
     let mut input = Image::begin(app).unwrap();
     while !input.capture(app.info.as_ref().unwrap()) {}
     input
+}
+
+fn section(name: &str, address: u64, file_offset: u64, len: u64) -> SectionInfo {
+    SectionInfo {
+        name: name.into(),
+        address,
+        size: len,
+        file_offset,
+        file_size: len,
+        executable: name == ".text",
+    }
+}
+
+#[test]
+fn section_digests_follow_relocated_bytes_across_pages_and_skip_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vec![0; 65_568];
+    let mut b = a.clone();
+    // A moved section crosses the 64 KiB read boundary in the left file.
+    let code = b"12345678";
+    a[65_532..65_540].copy_from_slice(code);
+    b[65_548..65_556].copy_from_slice(code);
+    a[..8].copy_from_slice(b"bluebird");
+    b[..8].copy_from_slice(b"bluebell");
+    a[64..72].copy_from_slice(b"tile..x.");
+    b[64..72].copy_from_slice(b"tile..y.");
+    let mut left = fixture(&dir.path().join("first"), &a, &[(0x1000, "named")]);
+    let mut right = fixture(&dir.path().join("other"), &b, &[(0x2000, "named")]);
+    for (program, address, offset) in [(&mut left, 0x1000, 65_532), (&mut right, 0x2000, 65_548)] {
+        program.info.as_mut().unwrap().sections = vec![
+            section(".text", address, offset, 8),
+            section(".data", 0x3000, 0, 8),
+            SectionInfo {
+                size: 4,
+                ..section(".tile", 0x4000, 64, 8)
+            },
+            section(".bss", 0x5000, 0, 0),
+        ];
+    }
+    right
+        .info
+        .as_mut()
+        .unwrap()
+        .sections
+        .push(section(".extra", 0x6000, 72, 8));
+    let report = images::compare([image(&left), image(&right)], &AtomicBool::new(false)).unwrap();
+    let sections = &report.sections;
+    assert_eq!(sections.omitted, None);
+    assert_eq!(sections.excluded, 1);
+    assert_eq!(sections.changed, 3);
+    assert_eq!(
+        sections
+            .rows
+            .iter()
+            .map(|s| (s.name.as_str(), s.description()))
+            .collect::<Vec<_>>(),
+        [
+            (".data", "Bytes changed"),
+            (".extra", "Right only"),
+            (".text", "Mapping only"),
+            (".tile", "Same")
+        ]
+    );
+    let sides = &sections.rows[2].sides;
+    assert_eq!(
+        sides[0].as_ref().unwrap().digest,
+        format!("{:x}", Sha256::digest(code))
+    );
+    assert_eq!(sides[1].as_ref().unwrap().offset, 65_548);
+    let tile = sections.rows[3].sides[0].as_ref().unwrap();
+    assert_eq!(tile.len, 4);
+    assert_eq!(tile.digest, format!("{:x}", Sha256::digest(b"tile")));
+    assert_eq!(fs::read(dir.path().join("first")).unwrap(), a);
+    assert_eq!(fs::read(dir.path().join("other")).unwrap(), b);
+}
+
+#[test]
+fn section_comparison_omits_ambiguous_names_and_fails_closed_on_bad_file_extents() {
+    let (_dir, mut app) = programs();
+    let compare = |app: &DesktopApp| {
+        images::compare(
+            [image(app), image(&app.workspace.parked[0].program)],
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    app.info
+        .as_mut()
+        .unwrap()
+        .sections
+        .push(section(".text", 0x2000, 0, 0));
+    let info = app.info.as_mut().unwrap();
+    info.sections[0].file_size = 4;
+    info.sections.extend([
+        section("<unnamed>", 0x3000, 4, 1),
+        section(&"A".repeat(256), 0x4000, 5, 1),
+        section(".bad\nname", 0x5000, 6, 1),
+    ]);
+    let names = compare(&app).sections;
+    assert!(names.rows.is_empty());
+    assert_eq!(names.excluded, 4);
+    for offset in [2, 8, u64::MAX] {
+        app.info.as_mut().unwrap().sections[1] = section(".data", 0x2000, offset, 4);
+        let report = compare(&app);
+        assert!(report.sections.omitted.is_some());
+        assert!(report.sections.rows.is_empty());
+        assert_eq!(report.changed, 1);
+    }
 }
 
 fn programs() -> (tempfile::TempDir, DesktopApp) {

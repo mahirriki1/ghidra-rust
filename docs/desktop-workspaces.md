@@ -125,7 +125,17 @@ deleted files can no longer be protected.
    tail ranges show bytes present on one side only. Counts cover the entire
    pair, with up to 4,096 displayed ranges. Each side previews the first 16
    bytes of a range. Insertions can make many later offsets differ.
-4. **Function names** pairs exact, case-sensitive names in the two loaded
+4. **Sections** compares complete file-backed contents by exact section
+   name using SHA-256. The table separates content changes from changes
+   in address, file offset, virtual size or executable status. Select
+   **Differences only** to hide unchanged pairs. Hover over a digest for
+   the full value. **Go to left** and **Go to right** open the corresponding
+   section's first byte in Hex. The comparison skips raw padding beyond
+   the loaded size and virtual zero-fill. It excludes blank, repeated,
+   substituted, control-bearing and potentially clipped names (256 or
+   more characters), and sections with no backed bytes. Overlapping file
+   spans or over 2 MiB of section names per input disable this table.
+5. **Function names** pairs exact, case-sensitive names in the two loaded
    inventories. Combine a name prefix with **Changed bytes**, **Moved**,
    **Left only** or **Right only**. A function can appear under both changed
    and moved. A duplicate on either side excludes that name.
@@ -138,7 +148,7 @@ deleted files can no longer be protected.
    Missing names can reflect incomplete discovery. Saved analysis can supply
    names until recomputed. A truncated inventory, more than 32,768 functions
    or over 2 MiB of names on one side disables name comparison.
-5. **Entry bytes** pairs matching 16-byte prefixes independently of names,
+6. **Entry bytes** pairs matching 16-byte prefixes independently of names,
    so a stripped build can still be compared to a named build. Both
    architectures must match. Each prefix must occur at exactly one known
    entry per side. Repeated prefixes, single-byte fills and windows clipped
@@ -146,7 +156,7 @@ deleted files can no longer be protected.
    limits apply as for name comparison. Use **Moved only** to narrow the
    table to pairs at different addresses. These are candidates for inspection.
    Different functions can start with identical instructions.
-6. **Open functions** compares the two functions currently displayed, even
+7. **Open functions** compares the two functions currently displayed, even
    when they have different names or addresses. Open one function per program
    before starting the comparison. The architectures must agree. Refresh
    saved results first. Each side can contain up to 4,096 recovered
@@ -156,7 +166,7 @@ deleted files can no longer be protected.
    A shifted block, changed relocation or incomplete walk can produce
    differences. No unobserved instructions are inferred. Changing either
    displayed graph invalidates this table.
-7. Select a result and choose **Go to left** or **Go to right**. Function
+8. Select a result and choose **Go to left** or **Go to right**. Function
    entries open in Listing. Byte differences select the first byte in Hex
    only when its offset has exactly one navigable loaded address. Missing
    bytes, headers, unmapped gaps and ambiguous mappings do not create links.

@@ -34,6 +34,9 @@
   function equivalence. Compare stripped or renamed builds by unique,
   full 16-byte entry prefixes on the same architecture and filter to moved
   candidates. Navigation requires a genuine mapped destination.
+- Compare file-backed contents of uniquely named sections even after a linker
+  changes their position. See changes to addresses, file offsets, virtual sizes
+  and executable flags separately. Ambiguous names and zero-fill are excluded.
 - Compare two open functions by observed instruction offsets from their
   entries, including code beyond the entry previews. Each side is limited
   to 4,096 instructions from a current worker graph. The comparison checks

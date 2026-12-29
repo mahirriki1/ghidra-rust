@@ -5,6 +5,7 @@ use images::NameFilter;
 enum Page {
     #[default]
     Offsets,
+    Sections,
     Names,
     Prefixes,
     Instructions,
@@ -16,6 +17,7 @@ pub(super) struct Table {
     prefix: String,
     names: NameFilter,
     moved_only: bool,
+    changed_sections: bool,
     row: usize,
     reveal: bool,
 }
@@ -35,6 +37,7 @@ impl Table {
         ui.horizontal_wrapped(|ui| {
             let before = self.page;
             ui.selectable_value(&mut self.page, Page::Offsets, "File offsets");
+            ui.selectable_value(&mut self.page, Page::Sections, "Sections");
             ui.selectable_value(&mut self.page, Page::Names, "Function names");
             ui.selectable_value(&mut self.page, Page::Prefixes, "Entry bytes");
             ui.selectable_value(&mut self.page, Page::Instructions, "Open functions");
@@ -58,7 +61,34 @@ impl Table {
         let observed = &report.observed;
         let prefixes = &report.prefixes;
         let mut name_rows = &[][..];
-        let count = if self.page == Page::Instructions {
+        let sections = &report.sections;
+        let count = if self.page == Page::Sections {
+            if let Some(reason) = sections.omitted {
+                ui.label(reason);
+                return None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut self.changed_sections, "Differences only")
+                    .changed()
+                {
+                    self.row = 0;
+                    self.reveal = true;
+                }
+                ui.weak(format!(
+                    "{} different · {} names · {} excluded",
+                    sections.changed,
+                    sections.rows.len(),
+                    sections.excluded
+                ));
+            });
+            ui.weak("Unique names with file-backed bytes. Mapping covers address, file offset, virtual size and executable flag.");
+            if self.changed_sections {
+                sections.changed
+            } else {
+                sections.rows.len()
+            }
+        } else if self.page == Page::Instructions {
             if let Some(reason) = observed.reason {
                 ui.label(reason);
                 return None;
@@ -147,6 +177,10 @@ impl Table {
                     "No moved entries with unique matching prefixes"
                 }
                 Page::Prefixes => "No entries with unique matching prefixes",
+                Page::Sections if self.changed_sections => {
+                    "No differences among comparable sections."
+                }
+                Page::Sections => "No uniquely named file-backed sections.",
                 Page::Names => "No matching names",
                 Page::Offsets => "The binary images are identical.",
             });
@@ -166,7 +200,14 @@ impl Table {
             }
         }
         let width = ui.available_width();
-        let columns = if self.page == Page::Instructions {
+        let columns = if self.page == Page::Sections {
+            [
+                ("Section", 0.),
+                ("Left address / bytes", width * 0.23),
+                ("Right address / bytes", width * 0.49),
+                ("Observation", width * 0.75),
+            ]
+        } else if self.page == Page::Instructions {
             [
                 ("From entry", 0.),
                 ("Left instruction", width * 0.14),
@@ -206,7 +247,16 @@ impl Table {
                 0.,
                 std::mem::take(&mut self.reveal).then_some(self.row),
                 |ui, row, rect| {
-                    let cells = if self.page == Page::Instructions {
+                    let cells = if self.page == Page::Sections {
+                        let pair = &sections.rows[row];
+                        let site = |s: &sections::Site| format!("{:#x} / {}", s.address, s.len);
+                        [
+                            pair.name.clone(),
+                            pair.sides[0].as_ref().map(site).unwrap_or_default(),
+                            pair.sides[1].as_ref().map(site).unwrap_or_default(),
+                            pair.description().to_owned(),
+                        ]
+                    } else if self.page == Page::Instructions {
                         let diff = &observed.rows[row];
                         let [a, b] = &diff.sides;
                         let display =
@@ -290,6 +340,30 @@ impl Table {
             self.row = row;
         }
         for (side, label) in ["Go to left", "Go to right"].into_iter().enumerate() {
+            if self.page == Page::Sections {
+                let site = sections.rows[self.row].sides[side].as_ref();
+                ui.horizontal_wrapped(|ui| {
+                    let go = ui.add_enabled(site.is_some(), egui::Button::new(label));
+                    if let Some(site) = site {
+                        if go.clicked() {
+                            jump = Some((side, Destination::Byte(site.offset)));
+                        }
+                        let kind = if site.executable {
+                            "executable"
+                        } else {
+                            "non-executable"
+                        };
+                        ui.monospace(format!(
+                            "File {:#x} · virtual size {:#x} · {kind} · SHA-256 {}…",
+                            site.offset,
+                            site.size,
+                            &site.digest[..16]
+                        ))
+                        .on_hover_text(&site.digest);
+                    }
+                });
+                continue;
+            }
             let (bytes, destination) = if self.page == Page::Instructions {
                 observed.rows[self.row].sides[side]
                     .as_ref()
@@ -483,6 +557,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {label}: {:?}", rendered_text(&out)));
             frame(table, pointer_events(center)).1
         };
+        assert!(click(&mut table, "Sections").is_none());
+        assert!(click(&mut table, "Differences only").is_none());
+        assert!(table.changed_sections);
+        assert!(matches!(
+            click(&mut table, "Go to right"),
+            Some((1, Destination::Byte(0)))
+        ));
         assert!(click(&mut table, "Entry bytes").is_none());
         assert!(table.page == Page::Prefixes);
         assert!(click(&mut table, "Moved only").is_none());
