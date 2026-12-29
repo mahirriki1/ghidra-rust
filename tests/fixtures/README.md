@@ -31,6 +31,78 @@ Open the resulting file. Check these behaviors in the desktop.
    Check annotations, selection, and **Saved analysis** provenance. Verify
    the input's SHA-256 stays the same and the worker exits with the app.
 
+## Type imports
+
+With the same fixture open, use **Data Type Manager → Import…**. Add
+[`shared.h`](type_import/shared.h) before [`frame.h`](type_import/frame.h).
+Inspect the include notice, select only `Queue`, and update the preview.
+The dependencies include `Frame`, `Ticket` and `Visitor`. Check the packed
+`Frame` offsets against [the C11 assertions](type_import/layout.c).
+Apply the batch, undo and redo it, then save and reopen the project.
+Check the **Source** history and export `Queue` to a new library.
+Import it into a second project with the same ABI and reimport it to
+check for duplicate definitions.
+
+Adding [`unsupported.h`](type_import/unsupported.h) should diagnose its
+conditional directive without installing `NeverPublish`. Adding `frame.h`
+alone to an empty project should report the missing `Ticket` declaration.
+
+With **Preprocess selected headers** on, add
+[selected.h](type_import/selected.h) and [slot.h](type_import/slot.h) in
+that order. Leave the paste box empty. Compare the field offsets to the
+[target-specific example](../../docs/type-imports.md#preprocess-selected-headers).
+Removing the second file should produce a missing include diagnostic.
+
+## Debug records
+
+[debug_records.cpp](debug_records.cpp) is an original freestanding
+declaration fixture. Inspect it with the worker. It has no application
+startup routine and must never be launched as a program. The Windows build
+script supplies the following paths to [debug_records.rs](../debug_records.rs).
+
+| Variable | Fixture |
+| --- | --- |
+| `GHIDRA_RUST_TEST_RECORDS` | MSVC x64 DLL built with `/Z7` and linked with `/debug:full` |
+| `GHIDRA_RUST_TEST_RECORDS_PDB` | Matching MSF 7 PDB |
+| `GHIDRA_RUST_TEST_RECORDS_DWARF` | Clang DWARF 4 x64 PE DLL |
+| `GHIDRA_RUST_TEST_RECORDS_X86` | Clang x86 PE DLL and matching same-stem PDB |
+| `GHIDRA_RUST_TEST_RECORDS_ARM64` | Clang ARM64 PE DLL and matching same-stem PDB |
+| `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
+| `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
+
+The Mach-O test constructs a type-only dSYM from that object and the
+image UUID. Its debug addresses are unlinked. The test checks layouts,
+identity rejection and project replay without asserting a function mapping.
+Linux x86-64 also builds the source with G++ and DWARF 4 and 5.
+
+On Windows try the DLL with and without the PDB. A matching selection
+should make `plus_weight` available under **Analysis** debug information.
+Open **Data Type Manager → Import… → Debug info**. Review `Packet`
+(40 bytes, `head` at 16, `bytes` at 24), `Packed` (5 bytes), bit ranges
+in `Flags` and the recursive `Queue` and `Link` pointers. Import and
+undo the selection. Reapply it, save and reopen without the PDB. The
+copied types and their source hashes should remain. Run `cargo test
+--locked --test debug_records` with the corresponding variables to
+exercise damaged companions and stale requests.
+[Import workflow and limits](../../docs/type-imports.md)
+
+For a repeatable desktop check, build with `cargo build --locked --features
+capture`. Run the application with the original MSVC DLL as its argument
+and these variables set to absolute paths in a disposable directory.
+
+| Variable | Value |
+| --- | --- |
+| `GHIDRA_RUST_CAPTURE_PDB_CHECK` | Matching local PDB for the DLL |
+| `GHIDRA_RUST_CAPTURE_PROJECT` | New file ending in `.grproj` |
+| `GHIDRA_RUST_CAPTURE_TO` | New `.ppm` image |
+
+The check submits the path through the in-app chooser and navigates to
+`plus_weight`. It verifies instruction and pseudocode selection, applies
+the review, tests undo and redo, and reopens an embedded project without
+reselecting the PDB. Look for `native debug import check passed` on stderr
+and a screenshot of the reopened Data Type Manager. This scenario is
+compiled only with the developer capture feature.
+
 ## Worker integration
 
 The Linux build script exercises the direct protocol and the production
@@ -40,6 +112,36 @@ integration compares direct-call addresses and targets with GNU objdump.
 The Windows build script sets `GHIDRA_RUST_TEST_PE` for the native PE worker
 test in debug and release. Run that integration separately by pointing the
 variable at the built fixture. Without it, the PE check skips.
+
+The editable listing test uses `listing_edits.S` on Linux and Windows x64.
+It has a call to an ordinary function at entry + 16 and two unnamed
+six-byte sequences at entry + 64 and entry + 80 (decimal offsets).
+The data section includes a UTF-8 string at +4, UTF-16BE with a surrogate
+pair at +12, five absolute pointer slots at +24, a 2 × 3 array of 16-bit
+integers at +64 and UTF-32BE at +76. The table includes two references
+to the entry, one to the ordinary function, a null and an unmapped value.
+The Windows script sets `GHIDRA_RUST_TEST_PE_LISTING` to the resulting
+`listing-edits.exe`. To repeat the test with that variable set, run
+`cargo test --locked --features test-hooks real_worker_edit_refresh_discovery_undo_and_project_reopen`.
+For the native event loop, build with `--features capture`, set
+`GHIDRA_RUST_CAPTURE_TO` to a disposable PPM file and
+`GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new absolute `.grproj` path,
+then open the fixture. The check exercises Hex, the listing editor, function
+boundaries, exact byte and instruction navigation, removal, clearing,
+typed data, string and pointer previews, pointer navigation, arrays,
+undo, redo, project reopen and Refresh before capturing the body editor.
+The default embeds the input. To repeat in external mode, choose fresh
+output paths and set `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL` to the fixture's
+absolute path. The check uses that path when the project binary chooser
+appears. Both output files are disposable.
+
+The project tests exercise record-set validation for all seven combinations
+of version 9 extensions. The save, reopen, resave and corruption checks in
+`src/project/tests/extensions.rs` run for every subset supported by the
+current build, with and without the binary. When combining extensions, add
+each payload's `add` and `check` fixture to `FIXTURES` along with the reader's
+`SUPPORTED_EXTENSIONS` entry. Run `cargo test --locked --features test-hooks project::`
+before merging, including the legacy version and type-assignment tests.
 
 ```powershell
 $env:GHIDRA_RUST_TEST_PE = (Resolve-Path target/windows-fixture/sample.exe).Path
@@ -53,6 +155,27 @@ The [correctness corpus](../../docs/analysis-correctness.md) exercises
 cross-block data references, nested switch tables, exception metadata and
 no-return inference using [original C, C++ and assembly](correctness/).
 The worker reads the compiled binaries without running them.
+
+### Function prototypes
+
+`prototype_abi.c` is an original freestanding fixture. The storage tests
+compile x86, x64 and ARM64 objects with Clang. The desktop and headless
+tests analyze linked images, including calls made before the callee is
+first displayed. Linux uses GCC for the linked x86 and x64 ELF fixtures.
+The Windows build script supplies `GHIDRA_RUST_TEST_PROTOTYPE_CLANG` and
+`GHIDRA_RUST_TEST_PROTOTYPE_LINK` with paths to `clang.exe` and
+`lld-link.exe`. Set both for direct Windows test runs. When `ld.lld.exe`
+is available alongside `lld-link.exe`, Windows workers also analyze linked
+ELF callers for System V, Microsoft x64 and i386 regparm. Compiled fixture
+tests skip on Windows when the compiler variable is absent.
+
+For a desktop check, open a linked x64 build of this fixture. Create a
+structure with two 32-bit signed fields named `reading` and `adjustment`.
+Give `next_meter` a pointer to that structure as its return and first
+parameter, followed by a signed 32-bit index. Check the storage preview
+and apply. In `read_next`, check the field names and hover over the direct
+call. Save and reopen the project, rename a field in the manager, then
+refresh the caller and check the updated name.
 
 ## Optional large PE
 

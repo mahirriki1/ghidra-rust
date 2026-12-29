@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 
 use eframe::egui;
 
+use super::listing_commands::{Action, Target};
 use super::{DesktopApp, Tab, code_lines, graph_view, hex, semantics_of};
 use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
 use crate::model::{BinaryInfo, Instruction, StringEntry, function_at};
@@ -57,6 +58,8 @@ pub(super) enum MenuSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuCommand {
+    Listing(Action),
+    FollowPointer,
     GoTo,
     ShowGraph,
     ShowHex,
@@ -143,6 +146,10 @@ impl MenuItem {
             enabled: true,
             hover: None,
         }
+    }
+
+    fn listing(action: Action) -> Self {
+        Self::new(MenuCommand::Listing(action), action.label())
     }
 
     fn enabled(mut self, enabled: bool, disabled_hover: &str) -> Self {
@@ -352,27 +359,59 @@ impl DesktopApp {
         source: MenuSource,
         chosen: &mut Option<(MenuSource, MenuCommand)>,
     ) {
-        let mut first = true;
-        for group in self.menu_items(source) {
-            if group.is_empty() {
-                continue;
+        let groups = self.menu_items(source);
+        let count = groups.iter().map(Vec::len).sum::<usize>();
+        // Keep the new actions and existing copy tools reachable on a short
+        // display. Compact only the popup, leaving all listing rows untouched.
+        let height = ui.ctx().content_rect().height();
+        let mut scroll = false;
+        if groups[1]
+            .iter()
+            .any(|item| matches!(item.command, MenuCommand::Listing(_)))
+        {
+            // Leave room for the frame, separators and fractional-DPI rounding.
+            let pitch = ((height - 40.0) / count as f32).floor();
+            if pitch < ui.spacing().interact_size.y + ui.spacing().item_spacing.y {
+                let minimum = ui
+                    .text_style_height(&egui::TextStyle::Button)
+                    .ceil()
+                    .max(16.);
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.y = 0.;
+                spacing.interact_size.y = spacing.interact_size.y.min(pitch.max(minimum));
+                scroll = pitch < minimum;
             }
-            if !first {
-                ui.separator();
-            }
-            first = false;
-            for item in group {
-                let response = ui.add_enabled(item.enabled, egui::Button::new(item.label));
-                let response = match &item.hover {
-                    Some(hover) if item.enabled => response.on_hover_text(hover),
-                    Some(hover) => response.on_disabled_hover_text(hover),
-                    None => response,
-                };
-                if response.clicked() {
-                    *chosen = Some((source, item.command));
-                    ui.close();
+        }
+        let draw = |ui: &mut egui::Ui| {
+            let mut first = true;
+            for group in groups {
+                if group.is_empty() {
+                    continue;
+                }
+                if !first {
+                    ui.separator();
+                }
+                first = false;
+                for item in group {
+                    let response = ui.add_enabled(item.enabled, egui::Button::new(item.label));
+                    let response = match &item.hover {
+                        Some(hover) if item.enabled => response.on_hover_text(hover),
+                        Some(hover) => response.on_disabled_hover_text(hover),
+                        None => response,
+                    };
+                    if response.clicked() {
+                        *chosen = Some((source, item.command));
+                        ui.close();
+                    }
                 }
             }
+        };
+        if scroll {
+            egui::ScrollArea::vertical()
+                .max_height((height - 24.0).max(1.0))
+                .show(ui, draw);
+        } else {
+            draw(ui);
         }
     }
 
@@ -430,6 +469,40 @@ impl DesktopApp {
             return;
         }
         match command {
+            MenuCommand::FollowPointer => {
+                if let MenuSource::Span { address, .. } = source {
+                    self.follow_manual_pointer(address, context);
+                }
+            }
+            MenuCommand::Listing(action) => {
+                let target = match source {
+                    MenuSource::Instruction { entry, pc } => Target {
+                        address: pc,
+                        from_hex: false,
+                        length: self
+                            .menu_instruction(entry, pc)
+                            .map(|i| i.bytes.len() as u64),
+                        owner: Some(entry),
+                    },
+                    MenuSource::FunctionRow(entry) | MenuSource::TreeFunction(entry) => {
+                        Target::function(entry)
+                    }
+                    MenuSource::Span { address, length } => {
+                        let Some(row) = self.span_row(source) else {
+                            return;
+                        };
+                        let length = matches!(
+                            row,
+                            crate::program_listing::Row::Defined { .. }
+                                | crate::program_listing::Row::Data { .. }
+                        )
+                        .then_some(length);
+                        self.listing_target(address, length)
+                    }
+                    _ => return,
+                };
+                self.open_listing_dialog(target, action);
+            }
             MenuCommand::CopyAddress
             | MenuCommand::CopyFileOffset
             | MenuCommand::CopyBytes
@@ -594,6 +667,7 @@ impl DesktopApp {
         (matches!(
             row,
             Row::Undefined { .. }
+                | Row::Defined { .. }
                 | Row::ZeroFill { .. }
                 | Row::Byte { .. }
                 | Row::Data { .. }
@@ -605,6 +679,9 @@ impl DesktopApp {
     /// The cached bytes of a span menu's row, when all are loaded.
     fn span_bytes(&self, source: MenuSource) -> Option<Vec<u8>> {
         let (start, end) = self.span_row(source)?.span()?;
+        if let Some(instruction) = self.manual_instruction(start) {
+            return Some(instruction.bytes.clone());
+        }
         self.program.bytes.span(start, end)
     }
 
@@ -728,6 +805,13 @@ impl DesktopApp {
                     [pc],
                 );
                 xref_items(edit, &targets, Some(entry));
+                edit.push(MenuItem::listing(Action::Clear));
+                if function_at(&info.functions, entry).is_some() {
+                    edit.push(MenuItem::listing(Action::Body));
+                    edit.push(MenuItem::listing(Action::Remove));
+                } else {
+                    edit.push(MenuItem::listing(Action::Create));
+                }
                 let bytes = !instruction.bytes.is_empty();
                 copy.push(MenuItem::new(MenuCommand::CopyAddress, "Copy address"));
                 copy.push(file_offset_item(info, pc));
@@ -809,6 +893,8 @@ impl DesktopApp {
                 edit.push(MenuItem::new(MenuCommand::Rename, "Rename…"));
                 edit.push(MenuItem::new(MenuCommand::Comment, "Comment…"));
                 xref_items(edit, &TargetSet::default(), Some(address));
+                edit.push(MenuItem::listing(Action::Body));
+                edit.push(MenuItem::listing(Action::Remove));
                 copy.push(MenuItem::new(MenuCommand::CopyRow, "Copy row"));
             }
             MenuSource::TreeFunction(address) => {
@@ -816,6 +902,15 @@ impl DesktopApp {
                     return groups;
                 }
                 navigation.push(MenuItem::new(MenuCommand::GoTo, "Go to"));
+                edit.push(MenuItem::new(
+                    MenuCommand::Xrefs(XrefTarget {
+                        address,
+                        kind: TargetKind::Function,
+                    }),
+                    "Xrefs to this function",
+                ));
+                edit.push(MenuItem::listing(Action::Body));
+                edit.push(MenuItem::listing(Action::Remove));
                 copy.push(MenuItem::new(MenuCommand::CopyRow, "Copy row"));
             }
             MenuSource::StringRow { address, .. } | MenuSource::TreeString { address, .. } => {
@@ -872,7 +967,55 @@ impl DesktopApp {
                     }
                     _ => {}
                 }
-                edit.push(self.memory_type_item(address));
+                let defined = matches!(row, Row::Defined { .. });
+                let typed = matches!(row, Row::Typed { .. });
+                if typed && let Some(target) = self.pointer_destination(address) {
+                    navigation.push(
+                        MenuItem::new(MenuCommand::FollowPointer, "Follow pointer")
+                            .hover(format!("Go to {target:#x}")),
+                    );
+                }
+                let executable = backed
+                    && info
+                        .sections
+                        .iter()
+                        .any(|s| s.executable && s.backs(address, 1));
+                if !defined && !typed && executable {
+                    edit.push(MenuItem::listing(Action::Disassemble));
+                }
+                if !defined && !typed {
+                    edit.push(MenuItem::listing(Action::Data));
+                    edit.push(MenuItem::listing(Action::Array));
+                    if backed {
+                        edit.push(MenuItem::listing(Action::String));
+                        edit.push(MenuItem::listing(Action::Pointer));
+                    }
+                    if self.definitions.cleared(address).is_some() {
+                        edit.push(MenuItem::listing(Action::AllowAnalysis));
+                    }
+                }
+                if typed || defined || backed {
+                    edit.push(MenuItem::listing(Action::Clear));
+                }
+                if !defined {
+                    edit.push(self.memory_type_item(address));
+                }
+                if let Some(owner) = row
+                    .function()
+                    .or_else(|| function_at(&info.functions, address).map(|f| f.address))
+                    && function_at(&info.functions, owner).is_some()
+                {
+                    edit.push(MenuItem::listing(Action::Body));
+                    edit.push(MenuItem::listing(Action::Remove));
+                } else if executable && !typed {
+                    edit.push(MenuItem::listing(Action::Create));
+                }
+                if defined {
+                    copy.push(MenuItem::new(
+                        MenuCommand::CopyInstruction,
+                        "Copy instruction",
+                    ));
+                }
                 let targets = TargetSet::single(XrefTarget {
                     address,
                     kind: TargetKind::Address,
@@ -912,8 +1055,15 @@ impl DesktopApp {
             (MenuSource::Instruction { entry, pc }, MenuCommand::CopyBytes) => {
                 hex(&self.menu_instruction(entry, pc)?.bytes)
             }
-            (MenuSource::Instruction { entry, pc }, MenuCommand::CopyInstruction) => {
-                let instruction = self.menu_instruction(entry, pc)?;
+            (
+                MenuSource::Instruction { pc, .. } | MenuSource::Span { address: pc, .. },
+                MenuCommand::CopyInstruction,
+            ) => {
+                let instruction = if let MenuSource::Instruction { entry, .. } = source {
+                    self.menu_instruction(entry, pc)?
+                } else {
+                    self.manual_instruction(pc)?
+                };
                 let operands = !instruction.operands.is_empty();
                 bounded_text([
                     instruction.mnemonic.as_str(),
@@ -1227,6 +1377,35 @@ mod tests {
         entry: 0x1000,
         pc: 0x1001,
     };
+
+    #[test]
+    fn listing_actions_use_the_clicked_instruction_and_its_owner_without_navigating() {
+        for (action, expected) in [
+            (Action::Clear, &["0x1001", "0x1006"][..]),
+            (Action::Body, &["Entry 0x1000"][..]),
+            (Action::Remove, &["Entry 0x1000"][..]),
+        ] {
+            let mut desk = Desk::new(menu_app());
+            desk.app.select_instruction(0x1000);
+            let before = position(&desk.app);
+            let menu = desk.open(Pane::Listing, "00001001", 3);
+            desk.choose(Pane::Listing, &menu, action.label());
+            let mut draw = || {
+                let mut output = desk
+                    .context
+                    .run_ui(Default::default(), |ui| desk.app.listing_dialog(ui.ctx()));
+                output.textures_delta.clear();
+                output
+            };
+            let _ = draw();
+            let output = draw();
+            for &label in expected {
+                assert!(shows(&output, label), "{label} missing for {action:?}");
+            }
+            assert_eq!(position(&desk.app), before);
+            assert!(desk.app.undo.is_empty());
+        }
+    }
 
     #[test]
     fn listing_menu_acts_on_the_clicked_row_and_opening_changes_nothing() {
@@ -1831,7 +2010,7 @@ mod tests {
     fn menus_fit_narrow_fractional_screens_and_keep_fixed_rows() {
         let mut desk = Desk::new(menu_app());
         desk.context.set_pixels_per_point(1.25);
-        // Short enough that the 11-item row menu needs nearly all of it.
+        // The full instruction menu exceeds this height at normal spacing.
         desk.size = egui::vec2(360.0, 260.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, desk.size);
         let rows = |output: &egui::FullOutput| {
@@ -1844,6 +2023,9 @@ mod tests {
         let menu = desk.open(Pane::Listing, "00001007", 7);
         for item in [
             "Comment…",
+            "Clear code / data…",
+            "Edit function body…",
+            "Remove function…",
             "Copy address",
             "Copy file offset",
             "Copy instruction",

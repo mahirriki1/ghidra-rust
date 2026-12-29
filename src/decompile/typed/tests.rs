@@ -539,6 +539,8 @@ fn parameter_overlay_leaves_the_explicit_function_signature_intact() {
     let (mut program, sections) = fixture(PAIR_READ);
     render(&mut program, ADDRESS, &sections).unwrap();
     let signature = FunctionSignature {
+        convention: Default::default(),
+        type_context: String::new(),
         function: ADDRESS,
         engine: signatures::SIGNATURE_FINGERPRINT.into(),
         abi: ABI.language().into(),

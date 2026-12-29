@@ -318,6 +318,7 @@ impl super::DesktopApp {
             || self.docks.dialog_open()
             || self.extensions.open
             || self.comparing()
+            || self.listing_edit.active()
             || self.intent.is_some()
             || self.browser_dialog.is_some()
             || self.help_dialog.is_some()

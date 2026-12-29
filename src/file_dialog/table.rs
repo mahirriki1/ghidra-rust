@@ -88,14 +88,18 @@ pub(super) enum TypeFilter {
     Projects,
     Extensions,
     Traces,
+    Headers,
+    TypeLibraries,
     Annotations,
     Pe,
+    Pdb,
 }
 
 impl TypeFilter {
     /// The choices for `kind`; the first is the default.
     pub(super) fn choices(kind: FileDialogKind) -> &'static [Self] {
         match kind {
+            FileDialogKind::OpenPdb => &[Self::Pdb, Self::All],
             FileDialogKind::OpenDebugInfo
             | FileDialogKind::OpenBinary
             | FileDialogKind::LocateProjectBinary => &[Self::All, Self::Pe],
@@ -109,6 +113,10 @@ impl TypeFilter {
             FileDialogKind::OpenTrace
             | FileDialogKind::CompareTrace
             | FileDialogKind::ExportTrace => &[Self::Traces, Self::All],
+            FileDialogKind::OpenHeader => &[Self::Headers, Self::All],
+            FileDialogKind::OpenTypeLibrary | FileDialogKind::ExportTypeLibrary => {
+                &[Self::TypeLibraries, Self::All]
+            }
         }
     }
 
@@ -118,8 +126,11 @@ impl TypeFilter {
             Self::Projects => "Projects (*.grproj)",
             Self::Extensions => "Search extensions (*.grext)",
             Self::Traces => "Traces (*.grtrace)",
+            Self::Headers => "C headers (*.h, *.inc, *.i)",
+            Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
+            Self::Pdb => "Program databases (*.pdb)",
         }
     }
 
@@ -129,8 +140,11 @@ impl TypeFilter {
             Self::Projects => &["grproj"],
             Self::Extensions => &["grext"],
             Self::Traces => &["grtrace"],
+            Self::Headers => &["h", "inc", "i"],
+            Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
             Self::Pe => &["exe", "dll", "sys"],
+            Self::Pdb => &["pdb"],
         }
     }
 

@@ -34,6 +34,7 @@ pub(super) fn recover_graph_counted(
     let recovered = recover_graph_budgeted(
         program,
         &Bounds {
+            definitions: &Default::default(),
             tail_entry: None,
             sections,
             is_function: &|address| function_at(functions, address).is_some(),
@@ -115,6 +116,7 @@ impl Coverage {
 /// Where a walk may decode: aligned file-backed executable bytes, stopping at
 /// other established function entries and PE runtime-function starts.
 pub(super) struct Bounds<'a> {
+    pub(super) definitions: &'a crate::listing_edits::Definitions,
     pub(super) sections: &'a [SectionInfo],
     pub(super) is_function: &'a dyn Fn(u64) -> bool,
     pub(super) pe_ranges: &'a [(u64, u64)],
@@ -183,7 +185,7 @@ pub(super) fn recover_walk_switched(
         data.as_deref_mut(),
     )?;
     walk.run(program, bounds, remaining, data.as_deref_mut());
-    if walk.switches(program, bounds.sections, budget) {
+    if walk.switches(program, bounds.sections, bounds.definitions, budget) {
         walk.run(program, bounds, remaining, data);
     }
     Ok(walk)
@@ -304,17 +306,27 @@ impl Walk {
         mut data: Option<&mut crate::data_analysis::DataCollector<'_>>,
     ) {
         let Bounds {
+            definitions,
             sections,
             is_function,
             pe_ranges,
             tail_entry,
         } = *bounds;
         let (entry, alignment) = (self.entry, self.alignment);
+        let explicit = definitions.body(entry).is_some();
+        // Explicit bodies may include disconnected blocks. Visit their starts
+        // only after ordinary flow, without inventing edges into those blocks.
+        let mut body = definitions.body_units(entry);
         // Give ordinary instruction boundaries priority over metadata.
         while let Some(address) = self
             .pending
             .pop_front()
             .or_else(|| self.pending_handlers.pop_front())
+            .or_else(|| {
+                let pc = body.find(|pc| !self.visited.contains(pc))?;
+                self.leaders.insert(pc);
+                Some(pc)
+            })
         {
             let warnings = &mut self.warnings;
             let nodes = &mut self.nodes;
@@ -339,8 +351,16 @@ impl Walk {
                 );
                 continue;
             }
+            if !definitions.allows_pc(entry, address) {
+                warning(
+                    warnings,
+                    "Flow stops at an edited function boundary, cleared byte or defined data.",
+                );
+                continue;
+            }
             if (address != entry && is_function(address))
-                || (address != entry
+                || (!explicit
+                    && address != entry
                     && pe_ranges
                         .binary_search_by_key(&address, |range| range.0)
                         .is_ok())
@@ -390,6 +410,13 @@ impl Walk {
                 warning(warnings, "Instruction address overflow.");
                 continue;
             };
+            if !definitions.allows_instruction(entry, address, next_address) {
+                warning(
+                    warnings,
+                    "An instruction overlaps an edited listing boundary and was omitted.",
+                );
+                continue;
+            }
             if nodes.range(address + 1..next_address).next().is_some() {
                 warning(
                     warnings,
@@ -462,6 +489,7 @@ impl Walk {
                         self.pending_handlers.push_back(*target);
                     } else if *kind == EdgeKind::Branch
                         && *target != entry
+                        && !explicit
                         && tail_entry.is_some_and(|test| test(*target))
                     {
                         warning(warnings, EXTERNAL_EXIT);
@@ -503,9 +531,10 @@ impl Walk {
         &mut self,
         program: &mut Program,
         sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
         budget: &mut SwitchBudget,
     ) -> bool {
-        self.switches_from(program, self.entry, sections, budget)
+        self.switches_from(program, self.entry, sections, definitions, budget)
     }
 
     /// The engine can already see an unregistered tail destination through
@@ -515,6 +544,7 @@ impl Walk {
         program: &mut Program,
         established: u64,
         sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
         budget: &mut SwitchBudget,
     ) -> bool {
         if self.indirect.is_empty() {
@@ -526,7 +556,9 @@ impl Walk {
         }
         budget.invocations += 1;
         let started = Instant::now();
-        let recovered = crate::switch_analysis::recover(program, established);
+        let recovered = super::boundaries::scoped(program, established, definitions, |program| {
+            crate::switch_analysis::recover(program, established)
+        });
         budget.spent += started.elapsed();
         match recovered {
             Ok(recovered) => self.apply(recovered, sections),

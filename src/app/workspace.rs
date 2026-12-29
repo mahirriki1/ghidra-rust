@@ -393,6 +393,7 @@ impl DesktopApp {
             self.symbol_failed = None;
             self.peer_functions = None;
             self.debug_source = None;
+            self.debug_names = Vec::new();
             self.debug_path = None;
             self.debug_state.clear();
             self.debug_skip.clear();

@@ -41,7 +41,15 @@ impl Expansion {
     };
 }
 
-pub(super) struct Registry<'a> {
+/// The assignment and prototype frames share one arena, identity map and
+/// import budget. Only keep these between frames, never a borrowed layout.
+pub(crate) struct Cache {
+    done: BTreeMap<TypeId, Result<EngineId>>,
+    expansions: BTreeMap<TypeId, Expansion>,
+    work: usize,
+}
+
+pub(crate) struct Registry<'a> {
     store: &'a TypeStore,
     layouts: Layouts<'a>,
     done: BTreeMap<TypeId, Result<EngineId>>,
@@ -56,7 +64,7 @@ fn error(message: &str) -> Error {
 }
 
 impl<'a> Registry<'a> {
-    pub(super) fn new(store: &'a TypeStore, abi: Abi) -> Self {
+    pub(crate) fn new(store: &'a TypeStore, abi: Abi) -> Self {
         Self {
             store,
             layouts: store.layouts(abi),
@@ -68,10 +76,27 @@ impl<'a> Registry<'a> {
         }
     }
 
+    pub(crate) fn resume(store: &'a TypeStore, abi: Abi, cache: Cache) -> Self {
+        Self {
+            done: cache.done,
+            expansions: cache.expansions,
+            work: cache.work,
+            ..Self::new(store, abi)
+        }
+    }
+
+    pub(super) fn finish(self) -> Cache {
+        Cache {
+            done: self.done,
+            expansions: self.expansions,
+            work: self.work,
+        }
+    }
+
     /// The engine treats an unknown scalar's type lock as a size hint and
     /// can replace its type during analysis, even on a shared global symbol.
     /// Undefined members, array elements and pointees do not have that lock.
-    pub(super) fn assignment(
+    pub(crate) fn assignment(
         &mut self,
         arch: &mut Architecture,
         ty: &Ty,
@@ -373,11 +398,13 @@ impl<'a> Registry<'a> {
         shape: &FunctionShape,
         depth: usize,
     ) -> Result<EngineId> {
-        let model = match shape.convention.engine_name() {
-            Some(name) => arch.get_model(name),
-            None => arch.defaultfp,
-        }
-        .ok_or_else(|| error("unsupported calling convention"))?;
+        let abi = self.layouts.abi();
+        let model = crate::signatures::CallingConvention::declared(shape.convention, abi)
+            .and_then(|cc| cc.model(abi))
+            .map_err(Error::Lowlevel)?;
+        let model = arch
+            .get_model(model)
+            .ok_or_else(|| error("unsupported calling convention"))?;
         let outtype = self.lower(arch, &shape.ret, depth)?;
         let intypes = shape
             .params

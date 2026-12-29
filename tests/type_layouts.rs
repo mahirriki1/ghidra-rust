@@ -21,7 +21,8 @@
 //! Visual Studio developer shell) and compares each with its own file and
 //! the port. `=write` regenerates the Clang files; `=write-cl` (with
 //! `GHIDRA_RUST_LAYOUT_CL_ARCH=x64|x86`) regenerates one native `cl` file
-//! per suite.
+//! per suite. Set `GHIDRA_RUST_LAYOUT_WRITE_TARGET` to a triple with
+//! `=write` to refresh just that target against unchanged corpus sources.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -59,7 +60,7 @@ struct Target {
     pointer: u32,
 }
 
-const TARGETS: [Target; 8] = [
+const TARGETS: [Target; Abi::ALL.len()] = [
     Target {
         abi: Abi::X86Gcc,
         triple: "i686-linux-gnu",
@@ -87,6 +88,14 @@ const TARGETS: [Target; 8] = [
     Target {
         abi: Abi::X64Gcc,
         triple: "x86_64-linux-gnu",
+        ms: false,
+        authority: Authority::Clang,
+        arch: "x64",
+        pointer: 8,
+    },
+    Target {
+        abi: Abi::X64Darwin,
+        triple: "x86_64-apple-darwin",
         ms: false,
         authority: Authority::Clang,
         arch: "x64",
@@ -3040,10 +3049,25 @@ fn compilers_agree_with_port() {
             let version = clang_version
                 .clone()
                 .expect("regeneration needs clang on PATH (or CLANG=...)");
+            let filter = std::env::var("GHIDRA_RUST_LAYOUT_WRITE_TARGET").ok();
+            let targets: Vec<_> = TARGETS
+                .iter()
+                .filter(|t| filter.as_ref().is_none_or(|s| s == t.triple))
+                .collect();
+            assert!(!targets.is_empty(), "unknown layout target {filter:?}");
             for corpus in &corpora {
                 let (path, text) = &sources[&corpus.suite];
-                publish(&corpus.suite.dir().join(corpus.suite.source_name()), text);
-                for t in &TARGETS {
+                let source = corpus.suite.dir().join(corpus.suite.source_name());
+                if filter.is_some() {
+                    let old = std::fs::read_to_string(&source).expect("existing corpus");
+                    assert!(
+                        old.replace("\r\n", "\n") == *text,
+                        "regenerate all targets after changing the corpus"
+                    );
+                } else {
+                    publish(&source, text);
+                }
+                for &t in &targets {
                     let lines = clang_lines(&clang, path, corpus, t).unwrap_or_else(|e| {
                         panic!("clang {} {}: {e}", corpus.suite.name(), t.triple)
                     });
@@ -3067,9 +3091,8 @@ fn compilers_agree_with_port() {
                 }
             }
             eprintln!(
-                "regenerated {} sources and {} Clang files from {version}; native cl files untouched",
-                corpora.len(),
-                corpora.len() * TARGETS.len()
+                "regenerated {} Clang files from {version}; native cl files untouched",
+                corpora.len() * targets.len()
             );
         }
         Mode::WriteCl(arch) => {

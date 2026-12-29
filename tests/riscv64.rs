@@ -187,6 +187,7 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
         },
     );
     let mut data = ProjectData {
+        definitions: Default::default(),
         types: Default::default(),
         debug_source: None,
         debug_state: String::new(),

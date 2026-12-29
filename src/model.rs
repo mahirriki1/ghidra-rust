@@ -50,7 +50,8 @@ pub const MAX_SYMBOL_NAME_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_FUNCTION_NAME_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Largest encoded worker reply, excluding its newline. Fits the largest
 /// function inventory (19.7 MB) with either all three reference classes
-/// (about 6.3 MB) or worst-case section metadata (6.8 MB).
+/// (about 6.3 MB) or worst-case section metadata (6.8 MB) plus the live
+/// PDB name index (under 4.6 MB even when each name byte needs escaping).
 pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 /// Largest byte range one `Bytes` request may read.
 pub const MAX_BYTE_READ: usize = 64 * 1024;
@@ -1071,6 +1072,9 @@ pub struct CryptoMatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    DebugTypes {
+        binding: crate::debug_info::recovery::Binding,
+    },
     Open {
         #[serde(default)]
         debug: crate::debug_info::DebugOptions,
@@ -1144,6 +1148,21 @@ pub enum Request {
         )]
         functions: Vec<FunctionInfo>,
     },
+    /// Decode a bounded selection without changing the program.
+    Disassemble {
+        selection: crate::listing_edits::Selection,
+    },
+    /// Interpret one explicitly bounded selection without changing the image.
+    PreviewData {
+        item: crate::listing_edits::data::Formatted,
+    },
+    /// Install definitions on a fresh worker before any analysis or type replay.
+    #[doc(hidden)]
+    SyncListing {
+        binary_sha256: String,
+        context: String,
+        listing: crate::listing_edits::Record,
+    },
     /// One contiguous part of the project type snapshot, before any analysis.
     #[doc(hidden)]
     SyncTypes {
@@ -1213,6 +1232,7 @@ impl Request {
                 | Self::DiscoverBatch { .. }
                 | Self::SyncFunctions { .. }
                 | Self::SyncTypes { .. }
+                | Self::SyncListing { .. }
                 | Self::SyncSignatures { .. }
                 | Self::Rename { .. }
         )
@@ -1223,12 +1243,16 @@ impl Request {
 #[serde(deny_unknown_fields)]
 pub struct SignatureStatus {
     pub function: u64,
+    #[serde(deserialize_with = "crate::bounded::string::<_, 1024>")]
     pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    DebugTypes {
+        recovered: crate::debug_info::recovery::Recovered,
+    },
     Opened {
         #[serde(default)]
         debug: Option<crate::debug_info::DebugSummary>,
@@ -1291,6 +1315,34 @@ pub enum Response {
         ticket: crate::analysis::managed::Ticket,
         measured: crate::analysis::managed::Binding,
         outcome: crate::analysis::managed::PeerOutcome,
+    },
+    DataPreview {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        item: crate::listing_edits::data::Formatted,
+        value: crate::listing_edits::data::Value,
+    },
+    Disassembled {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_GRAPH_INSTRUCTIONS>")]
+        instructions: Vec<Instruction>,
+    },
+    #[doc(hidden)]
+    ListingSynced {
+        data: crate::listing_edits::data::Replay,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(
+            deserialize_with = "crate::bounded::vec::<_, _, { crate::listing_edits::MAX_INSTRUCTIONS }>"
+        )]
+        instructions: Vec<Instruction>,
     },
     FunctionsSynced,
     #[doc(hidden)]

@@ -4,14 +4,17 @@
 //! been idle for `GHIDRA_RUST_CAPTURE_DELAY` seconds (default 6) and exits.
 //! `GHIDRA_RUST_CAPTURE_GOTO=<hex>` navigates once the binary is open,
 //! `GHIDRA_RUST_CAPTURE_TAB=<graph|strings|crypto|decode|hex|references>`
-//! `GHIDRA_RUST_CAPTURE_CACHE_CHECK=A,B` exercises cache/history/selection/Refresh;
-//! `GHIDRA_RUST_CAPTURE_PROJECT=<new.grproj>` also saves and reopens a project.
-//! The cache check uses hexadecimal function entries and asserts its results.
 //! shows that view, and `GHIDRA_RUST_CAPTURE_SELECT=<hex>` then selects one of
 //! its instructions. `GHIDRA_RUST_CAPTURE_ANALYZE=1` runs every automatic
 //! analysis first; otherwise the first-open prompt is dismissed without
 //! analyzing. `GHIDRA_RUST_CAPTURE_SIZE=<width>x<height>` resizes the window.
 //! `GHIDRA_RUST_CAPTURE_UPDATES=1` opens the update dialog after analysis/checks.
+//! `GHIDRA_RUST_CAPTURE_CACHE_CHECK=A,B` checks cache/history/selection/Refresh
+//! for two hex function entries. `GHIDRA_RUST_CAPTURE_PROJECT=<new.grproj>`
+//! also saves and reopens a project. On the listing_edits.S fixture use
+//! `GHIDRA_RUST_CAPTURE_LISTING_PROJECT=<new.grproj>` for the listing editor.
+//! Optionally pass `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL=<fixture>` to
+//! save an external project and explicitly answer the Locate Binary dialog.
 use eframe::egui;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -19,12 +22,14 @@ use std::time::{Duration, Instant};
 pub struct Capture {
     path: std::path::PathBuf,
     pub cache_check: Option<CacheCheck>,
+    pub listing_check: Option<ListingCheck>,
     delay: Duration,
     pub goto: Option<u64>,
     pub select: Option<u64>,
     pub tab: Option<String>,
     pub analyze: bool,
     pub updates: bool,
+    pub pdb_check: Option<PdbCheck>,
     pub size: Option<egui::Vec2>,
     idle_since: Option<Instant>,
     requested: bool,
@@ -50,6 +55,15 @@ impl Capture {
             });
         Some(Self {
             path,
+            listing_check: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_PROJECT").map(|path| {
+                ListingCheck {
+                    project: path.into(),
+                    external: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL")
+                        .map(Into::into),
+                    located: false,
+                    step: 0,
+                }
+            }),
             cache_check: std::env::var("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
                 .ok()
                 .map(|value| {
@@ -73,6 +87,13 @@ impl Capture {
             tab: std::env::var("GHIDRA_RUST_CAPTURE_TAB").ok(),
             analyze: std::env::var_os("GHIDRA_RUST_CAPTURE_ANALYZE").is_some(),
             updates: std::env::var_os("GHIDRA_RUST_CAPTURE_UPDATES").is_some(),
+            pdb_check: std::env::var_os("GHIDRA_RUST_CAPTURE_PDB_CHECK").map(|pdb| PdbCheck {
+                pdb: pdb.into(),
+                project: std::env::var_os("GHIDRA_RUST_CAPTURE_PROJECT")
+                    .expect("PDB check needs a new GHIDRA_RUST_CAPTURE_PROJECT")
+                    .into(),
+                ..Default::default()
+            }),
             size,
             idle_since: None,
             requested: false,
@@ -119,6 +140,13 @@ fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
 
 /// Developer-only native scenario. Assertions are exercised through the actual
 /// desktop's worker/event/render loop, without a user-visible automation flow.
+pub struct ListingCheck {
+    pub project: std::path::PathBuf,
+    pub external: Option<std::path::PathBuf>,
+    pub located: bool,
+    pub step: u8,
+}
+
 pub struct CacheCheck {
     pub a: u64,
     pub b: u64,
@@ -129,4 +157,17 @@ pub struct CacheCheck {
     pub code:
         Option<crate::result_store::Shared<crate::function_presentation::PreparedDecompilation>>,
     pub project: Option<std::path::PathBuf>,
+}
+
+/// Original debug_records.cpp fixture. The capture host supplies both paths.
+#[derive(Default)]
+pub struct PdbCheck {
+    pub pdb: std::path::PathBuf,
+    pub project: std::path::PathBuf,
+    pub submitted: bool,
+    pub step: u8,
+    pub entry: u64,
+    pub pc: u64,
+    pub epoch: u64,
+    pub digest: String,
 }

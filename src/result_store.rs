@@ -138,10 +138,12 @@ impl<T> Drop for Stored<T> {
 
 pub type Shared<T> = Arc<Stored<T>>;
 
-/// Every program-wide input that can change engine output. A change to any
-/// field makes all stored function results unreachable.
+/// Every program-wide input that can change engine output. Only a verified
+/// listing transaction can transfer independent records to a new context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramContext {
+    /// Digest of analyst-owned instruction, data and function boundaries.
+    pub listing_state: String,
     pub debug_state: String,
     pub binary_sha256: String,
     pub engine_fingerprint: &'static str,
@@ -348,6 +350,36 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         true
     }
 
+    /// Called only with the invalidation set computed over the full resident
+    /// snapshot. Keep the leases, provenance and LRU order of other entries.
+    pub(crate) fn listing_edited(
+        &mut self,
+        context: Arc<ProgramContext>,
+        impact: &crate::listing_edits::Impact,
+    ) {
+        if self.context.as_ref().is_none_or(|old| {
+            old.binary_sha256 != context.binary_sha256
+                || old.debug_state != context.debug_state
+                || old.engine_fingerprint != context.engine_fingerprint
+                || old.signature_fingerprint != context.signature_fingerprint
+                || old.signature_state != context.signature_state
+        }) {
+            self.invalidate_all();
+        } else {
+            self.records.retain(|entry, record| {
+                if impact.graphs.contains(entry) {
+                    self.counters.invalidated += 1;
+                    return false;
+                }
+                if impact.consumers.contains(entry) && record.decompiled.take().is_some() {
+                    self.counters.invalidated += 1;
+                }
+                !record.is_empty()
+            });
+        }
+        self.context = Some(context);
+    }
+
     /// Drops every stored result and the context, as for a closed binary.
     pub fn clear(&mut self) {
         self.invalidate_all();
@@ -383,6 +415,18 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
                 .map(|(_, code)| (code.value.clone(), code.origin));
         }
         hit
+    }
+
+    pub(crate) fn resident_graphs(&self) -> impl Iterator<Item = &Shared<G>> {
+        self.records
+            .values()
+            .filter_map(|record| record.graph.as_ref().map(|graph| &graph.value))
+    }
+
+    pub(crate) fn resident_decompilations(&self) -> impl Iterator<Item = &Shared<D>> {
+        self.records
+            .values()
+            .filter_map(|record| record.decompiled.as_ref().map(|(_, code)| &code.value))
     }
 
     /// Pins a bounded most-recent-first save snapshot without copying payloads.
@@ -842,6 +886,7 @@ mod tests {
 
     fn context(signature_state: &str) -> Arc<ProgramContext> {
         Arc::new(ProgramContext {
+            listing_state: String::new(),
             debug_state: String::new(),
             binary_sha256: "a".repeat(64),
             engine_fingerprint: "engine",
@@ -869,6 +914,29 @@ mod tests {
     const UNIT: usize = 1000;
     fn unit() -> usize {
         UNIT + COMPONENT_OVERHEAD
+    }
+
+    #[test]
+    fn an_instruction_conflict_can_outlive_the_project_save_window() {
+        let mut store = Store::new(RESULT_STORE_BUDGET);
+        let current = context("one");
+        store.set_context(current.clone());
+        let limit = crate::project::MAX_SAVED_FUNCTIONS;
+        for i in 0..=limit {
+            assert!(
+                store
+                    .admit_graph(
+                        &key(&current, i as u64),
+                        Blob(UNIT + i),
+                        ResultOrigin::Computed,
+                        None
+                    )
+                    .stored()
+            );
+        }
+        let saved = store.snapshot(limit);
+        assert!(saved.iter().all(|(address, ..)| *address != 0));
+        assert!(store.resident_graphs().any(|graph| graph.0 == UNIT));
     }
 
     #[test]
@@ -923,6 +991,48 @@ mod tests {
         assert!(store.reserve_transient(unit() * 2, &[]).is_none());
         drop(pinned);
         assert!(store.reserve_transient(unit(), &[]).is_some());
+    }
+
+    #[test]
+    fn listing_edits_preserve_unaffected_leases_and_provenance_but_drop_consumers_code() {
+        let mut store = Store::new(RESULT_STORE_BUDGET);
+        let old = context("one");
+        store.set_context(old.clone());
+        for entry in [0x10, 0x20, 0x30] {
+            store.admit_graph(&key(&old, entry), Blob(UNIT), ResultOrigin::Computed, None);
+            store.admit_decompilation(
+                &code_key(&old, entry, "name"),
+                Blob(UNIT),
+                ResultOrigin::Saved,
+                None,
+            );
+        }
+        let pinned = store.lookup(&key(&old, 0x30), "name");
+        let edited = Arc::new(ProgramContext {
+            listing_state: "edit".into(),
+            inventory_state: "new function".into(),
+            ..(*old).clone()
+        });
+        let mut impact = crate::listing_edits::Impact::default();
+        impact.graphs.insert(0x10);
+        impact.consumers.insert(0x20);
+        store.listing_edited(edited.clone(), &impact);
+        assert!(store.lookup(&key(&old, 0x30), "name").graph.is_none());
+        let removed = store.lookup(&key(&edited, 0x10), "name");
+        assert!(removed.graph.is_none() && removed.decompiled.is_none());
+        let caller = store.lookup(&key(&edited, 0x20), "name");
+        assert!(caller.graph.is_some() && caller.decompiled.is_none());
+        let unchanged = store.lookup(&key(&edited, 0x30), "name");
+        assert!(Arc::ptr_eq(
+            &pinned.graph.unwrap().0,
+            &unchanged.graph.unwrap().0
+        ));
+        let (code, origin) = unchanged.decompiled.unwrap();
+        assert_eq!(origin, ResultOrigin::Saved);
+        assert!(Arc::ptr_eq(&pinned.decompiled.unwrap().0, &code));
+        let other = context("changed signature");
+        store.listing_edited(other.clone(), &Default::default());
+        assert!(store.lookup(&key(&other, 0x30), "name").graph.is_none());
     }
 
     #[test]

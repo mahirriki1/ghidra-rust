@@ -35,6 +35,7 @@ fn analyze(language: &str, bytes: Vec<u8>) -> (DataAnalysis, AddressAnalysis) {
     recover_graph_budgeted(
         &program,
         &Bounds {
+            definitions: &Default::default(),
             sections: &sections,
             is_function: &|_| false,
             pe_ranges: &[],

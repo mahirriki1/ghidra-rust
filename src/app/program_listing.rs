@@ -254,6 +254,26 @@ impl ProgramPane {
         };
     }
 
+    /// Discard derived rows and outstanding reads. The immutable image,
+    /// independent bodies and analyst expansion choices have not changed.
+    pub(super) fn listing_edited(
+        &mut self,
+        before: Option<&Arc<ProgramContext>>,
+        after: Option<&Arc<ProgramContext>>,
+        impact: &crate::listing_edits::Impact,
+    ) {
+        let mut cache = std::mem::take(&mut self.cache);
+        let bytes = std::mem::take(&mut self.bytes);
+        let expanded = std::mem::take(&mut self.expanded);
+        let members = std::mem::take(&mut self.members);
+        self.reset();
+        cache.listing_edited(before, after, impact);
+        self.cache = cache;
+        self.bytes = bytes;
+        self.members = members;
+        self.expanded = expanded;
+    }
+
     /// Where `position` was drawn last frame, in points below the view's
     /// top, when it was in the materialized window.
     fn drawn_distance(&self, position: Position) -> Option<f32> {
@@ -412,7 +432,8 @@ impl DesktopApp {
                         listing: body.listing(),
                     }),
             );
-        let rows = ProgramRows::new(&info.sections, bodies, self.program.cache.failed());
+        let rows = ProgramRows::new(&info.sections, bodies, self.program.cache.failed())
+            .with_definitions(&self.definitions);
         let scale = AddressScale::new(&rows);
         self.program.rows = Some((key, rows, scale));
         self.program.rows_serial = self.program.rows_serial.wrapping_add(1);
@@ -546,10 +567,11 @@ impl DesktopApp {
     /// Data and address references to exactly `address` in the current
     /// report: the references that make it a split mark.
     fn xref_count(&self, address: u64) -> usize {
-        self.call_index.as_deref().map_or(0, |calls| {
-            calls.data_incoming.get(&address).map_or(0, Vec::len)
-                + calls.address_incoming.get(&address).map_or(0, Vec::len)
-        })
+        self.manual_data.incoming(address).len()
+            + self.call_index.as_deref().map_or(0, |calls| {
+                calls.data_incoming.get(&address).map_or(0, Vec::len)
+                    + calls.address_incoming.get(&address).map_or(0, Vec::len)
+            })
     }
 
     /// What a split mark at `address` shows on the row starting there: the
@@ -889,10 +911,11 @@ impl DesktopApp {
         let mut follow = None;
         let mut menu_opened = None;
         let mut menu_chosen = None;
-        let mut header_xrefs = None;
+
         let mut stop = None;
         let mut toggled = None;
         let mut witness = None;
+        let mut pointer = None;
         let bytes = &self.program.bytes;
         let evidence = &self.program.evidence.index;
         let anchored = theme::anchored_rows(
@@ -957,17 +980,18 @@ impl DesktopApp {
                         cursor == Some(row.position()),
                     );
                     let mut hover = vec![name_hover(name, raw)];
+                    if let Some(parts) = self.definitions.body(entry) {
+                        hover.push(format!("Manual function · {} body range(s)", parts.len()));
+                    }
                     hover.extend(warnings.iter().take(8).map(|w| crop(w, 400)));
                     let response = response.on_hover_text(hover.join("\n\n"));
                     if response.clicked() {
                         clicked = Some((entry, row.position()));
                     }
-                    response.context_menu(|ui| {
-                        if ui.button("Xrefs to this function").clicked() {
-                            header_xrefs = Some(entry);
-                            ui.close();
-                        }
-                    });
+                    let source = super::MenuSource::TreeFunction(entry);
+                    if let Some(source) = self.menu_shown(&response, source, &mut menu_opened) {
+                        response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
+                    }
                 }
                 Row::Instruction { owner, start, .. } => {
                     let Some((view, instruction)) =
@@ -1012,6 +1036,9 @@ impl DesktopApp {
                         },
                     );
                     let mut hover = Vec::new();
+                    if self.definitions.unit_at(start).is_some() {
+                        hover.push("Manually defined instruction".to_string());
+                    }
                     if let Some((_, Some(raw))) = callee {
                         hover.push(crop(raw, MAX_HOVER_NAME));
                     }
@@ -1059,6 +1086,61 @@ impl DesktopApp {
                         response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
                     }
                 }
+                Row::Defined { start, end, owner } => {
+                    let Some(instruction) = self.manual_instruction(start) else {
+                        return;
+                    };
+                    let response = theme::row_response(
+                        ui,
+                        ui.scope_id().with(("manual-instruction", start)),
+                        rect,
+                        cursor == Some(row.position()),
+                        false,
+                    );
+                    theme::listing_cells(
+                        ui,
+                        rect,
+                        &columns,
+                        &theme::ListingRow {
+                            address: start,
+                            address_digits: digits,
+                            bytes: &instruction.bytes,
+                            mnemonic: &instruction.mnemonic,
+                            operands: &instruction.operands,
+                            callee: None,
+                            comment: self
+                                .annotation_browser
+                                .comments
+                                .get(&start)
+                                .map(String::as_str),
+                        },
+                    );
+                    let ownership = owner.map_or_else(
+                        || "No function".to_owned(),
+                        |entry| format!("Function {entry:#x}"),
+                    );
+                    let response = response.on_hover_text(format!(
+                        "Manually defined instruction · {ownership}\n{start:#x}  {}  {} {}\n{}",
+                        hex(&instruction.bytes),
+                        instruction.mnemonic,
+                        instruction.operands,
+                        self.mark_hover(start)
+                    ));
+                    if response.clicked() {
+                        if let Some(entry) = owner {
+                            clicked = Some((entry, row.position()));
+                        } else {
+                            stop = Some(*row);
+                        }
+                    }
+                    let source = super::MenuSource::Span {
+                        address: start,
+                        length: end - start,
+                    };
+                    if let Some(source) = self.menu_shown(&response, source, &mut menu_opened) {
+                        response.context_menu(|ui| self.menu_body(ui, source, &mut menu_chosen));
+                    }
+                }
                 Row::Undefined { start, end } | Row::ZeroFill { start, end } => {
                     let length = end - start;
                     let zero = matches!(row, Row::ZeroFill { .. });
@@ -1086,6 +1168,9 @@ impl DesktopApp {
                     let selected = cursor == Some(row.position());
                     theme::listing_mark(ui, rect, &columns, start, digits, mark, selected);
                     let mut hover = format!("{start:#x}–{end:#x}  ({length:#x})");
+                    if self.definitions.cleared(start).is_some() {
+                        hover.push_str("\nCleared · automatic disassembly stops here");
+                    }
                     if marked {
                         hover.push_str("\n\n");
                         hover.push_str(&self.mark_hover(start));
@@ -1175,7 +1260,9 @@ impl DesktopApp {
                     if response.clicked() {
                         stop = Some(*row);
                     }
-                    if toggle {
+                    if response.double_clicked() && self.pointer_active(*row) {
+                        pointer = Some(start);
+                    } else if toggle {
                         toggled = Some(*row);
                     }
                     let source = super::MenuSource::Span {
@@ -1403,16 +1490,13 @@ impl DesktopApp {
         if let Some(entry) = witness {
             self.follow_witness(entry, context);
         }
+        if let Some(source) = pointer {
+            self.follow_manual_pointer(source, context);
+        }
         if let Some((owner, target)) = follow {
             self.follow_row_target(owner, target, context);
         }
         self.finish_menu(menu_opened, menu_chosen, context);
-        if let Some(entry) = header_xrefs {
-            self.open_xrefs(crate::xrefs::XrefTarget {
-                address: entry,
-                kind: crate::xrefs::TargetKind::Function,
-            });
-        }
     }
 
     /// Whether a Listing request may start once a worker is available:

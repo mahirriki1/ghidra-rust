@@ -143,6 +143,61 @@ fn dropping_multiple_files_retains_explicit_choices_and_protects_pending_inputs(
 }
 
 #[test]
+fn type_exports_protect_vacated_input_paths_from_other_programs() {
+    use crate::model::FileIdentity;
+    use crate::session::BinaryProtection;
+    use crate::type_library::{self, Header};
+    use crate::type_store::{Abi, CategoryId};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_path = dir.path().join("first.exe");
+    let renamed = dir.path().join("renamed.exe");
+    let second_path = dir.path().join("second.exe");
+    let new_file = dir.path().join("approved.grtypes");
+    let make = |path: &Path, tag: &str| {
+        fs::write(path, tag).unwrap();
+        let mut tab = program(path.to_str().unwrap(), tag);
+        let info = tab.info.as_mut().unwrap();
+        let guard = BinaryProtection::open(path).unwrap();
+        info.source_identity = FileIdentity::from_file(guard.retained_file());
+        info.sha256 = format!("{:x}", Sha256::digest(tag.as_bytes()));
+        info.file_len = tag.len() as u64;
+        tab.binary_protection = Some(guard.bind_snapshot(info).unwrap());
+        tab
+    };
+    let mut app = make(&first_path, "one");
+    let second = make(&second_path, "two");
+    app.exchange(Parked::new(1, second), false, &egui::Context::default());
+
+    let abi = Abi::X64Gcc;
+    let root = CategoryId::ROOT;
+    let header = Header {
+        name: "types.h".into(),
+        text: "typedef int Count;".into(),
+    };
+    let catalog = type_library::parse_headers(&[header], abi, &app.types, root).unwrap();
+    let plan = catalog
+        .preview(&app.types, abi, &catalog.all(root))
+        .unwrap();
+    let roots = plan.result().store().records().map(|r| r.id).collect();
+    let library = type_library::export(plan.result(), abi, &roots, "Example", "1.0.0").unwrap();
+    let other = app.other_tab_guards();
+    let binary = app.binary_protection.as_ref().unwrap();
+    fs::rename(&first_path, &renamed).unwrap();
+    let other = other.resolve().unwrap();
+    let save = |path| library.save_with_guards(path, binary, &second_path, &[], &other);
+    assert!(save(&first_path).is_err());
+    assert!(!first_path.exists());
+    save(&new_file).unwrap();
+    assert_eq!(fs::read(&new_file).unwrap(), library.bytes());
+    assert!(save(&new_file).is_err());
+    assert_eq!(fs::read(renamed).unwrap(), b"one");
+    assert_eq!(fs::read(second_path).unwrap(), b"two");
+}
+
+#[test]
 fn tab_and_unsaved_prompt_labels_cannot_reorder_the_file_suffix() {
     let app = program("build\u{202e}txt.exe", "keep");
     assert_eq!(app.program_label(), "build\\u{202e}txt.exe");

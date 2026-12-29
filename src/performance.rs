@@ -414,6 +414,7 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
     use crate::model::Request::*;
     match request {
         Open { .. } => "open",
+        DebugTypes { .. } => "debug_types",
         Graph { .. } => "graph",
         Decompile { .. } | DecompileWithLocals { .. } | RefreshDecompile { .. } => "decompile",
         PrepareDecompile { .. } => "prepare_decompile",
@@ -422,6 +423,9 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
         Discover | DiscoverBatch { .. } => "discover",
         SyncFunctions { .. } => "sync_functions",
         SyncTypes { .. } => "sync_types",
+        SyncListing { .. } => "sync_listing",
+        PreviewData { .. } => "preview_data",
+        Disassemble { .. } => "disassemble",
         SyncSignatures { .. } => "sync_signatures",
         Rename { .. } => "rename",
         Bytes { .. } => "bytes",

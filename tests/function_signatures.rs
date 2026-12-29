@@ -22,6 +22,8 @@ fn ty(base: signatures::SignatureBase, pointer_depth: u8) -> SignatureType {
 }
 fn signature(function: u64, parameters: &[(&str, SignatureType)]) -> FunctionSignature {
     FunctionSignature {
+        convention: Default::default(),
+        type_context: String::new(),
         function,
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: ABI.into(),
@@ -255,17 +257,23 @@ fn preflight_rejects_incompatible_or_nonentry_batch_before_any_prototype_changes
 }
 
 #[test]
-fn inferred_unsupported_types_remain_visible_without_integer_fallback() {
+fn inferred_double_is_editable_without_integer_fallback() {
     let f = Fixture::new();
     let mut engine = f.engine();
     let (text, _, semantics) = render(&mut engine, f.address("unsupported"), &f.sections).unwrap();
     let prototype = semantics.prototype.unwrap();
-    assert!(prototype.return_type.is_none(), "{text}\n{prototype:?}");
-    assert!(
-        prototype.parameters.iter().any(|p| p.ty.is_none()),
+    assert_eq!(
+        prototype.return_type,
+        Some(ty(F64, 0)),
         "{text}\n{prototype:?}"
     );
-    assert!(!prototype.unsupported.is_empty());
+    assert!(
+        prototype
+            .parameters
+            .iter()
+            .any(|p| p.ty == Some(ty(F64, 0))),
+        "{text}\n{prototype:?}"
+    );
 }
 
 #[test]
@@ -320,7 +328,7 @@ fn supported_scalar_and_pointer_types_round_trip_through_engine() {
     let f = Fixture::new();
     let mut engine = f.engine();
     let function = f.address("zero");
-    for base in [Void, I8, U8, I16, U16, I32, U32, I64, U64] {
+    for base in [Void, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64] {
         for pointer_depth in [0, signatures::MAX_POINTER_DEPTH] {
             let mut edit = signature(function, &[]);
             edit.return_type = ty(base, pointer_depth);

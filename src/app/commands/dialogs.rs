@@ -66,10 +66,10 @@ impl Dialog {
             let label = if self.listening == Some(action) {
                 "Press a key…".into()
             } else {
-                key.map_or_else(|| "Unbound".into(), Chord::label)
+                key.map_or_else(|| "Unbound".into(), |_| edit.label(action))
             };
             if ui
-                .add_sized([140., 22.], egui::Button::new(label))
+                .add_sized([174., 22.], egui::Button::new(label))
                 .clicked()
             {
                 ui.memory_mut(|m| m.stop_text_input());

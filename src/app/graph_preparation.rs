@@ -446,6 +446,7 @@ mod tests {
         let source = "int entry() { return 7; }";
         let displayed_entry = Some(view.address);
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -470,6 +471,7 @@ mod tests {
             discovery: None,
         };
         ProjectOpen {
+            cached_listing: Default::default(),
             function_results: Vec::new(),
             project: LoadedProject {
                 data,

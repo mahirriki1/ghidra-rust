@@ -393,6 +393,33 @@ fn shortcuts_are_reversible_and_help_shows_the_active_bindings() {
 }
 
 #[test]
+fn both_redo_defaults_follow_configuration_and_reset_checks_both_for_conflicts() {
+    let mut keys = Bindings::default();
+    let y = key_event(Key::Y, Modifiers::CTRL);
+    let shift_z = key_event(Key::Z, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(keys.lookup(&y), Some(Action::Redo));
+    assert_eq!(keys.lookup(&shift_z), Some(Action::Redo));
+    assert!(keys.label(Action::Redo).contains("Shift+Z"));
+    keys.set(Action::Redo, Some(Chord::ctrl(Key::J))).unwrap();
+    assert_eq!(keys.lookup(&y), None);
+    assert_eq!(keys.lookup(&shift_z), None);
+    keys.set(Action::Rename, Chord::pressed(&shift_z)).unwrap();
+    let mut keys = Bindings::from_overrides(&keys.overrides()).unwrap();
+    assert!(keys.set(Action::Redo, Action::Redo.default_key()).is_err());
+    assert_eq!(keys.lookup(&shift_z), Some(Action::Rename));
+    assert_eq!(
+        keys.lookup(&key_event(Key::J, Modifiers::CTRL)),
+        Some(Action::Redo)
+    );
+    keys.set(Action::Rename, None).unwrap();
+    keys.set(Action::Redo, Action::Redo.default_key()).unwrap();
+    assert_eq!(keys.lookup(&shift_z), Some(Action::Redo));
+    keys.set(Action::Redo, None).unwrap();
+    assert_eq!(keys.lookup(&y), None);
+    assert_eq!(keys.lookup(&shift_z), None);
+}
+
+#[test]
 fn binding_collisions_and_reserved_local_controls_never_displace_an_action() {
     let mut keys = Bindings::default();
     for key in [

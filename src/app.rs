@@ -96,8 +96,7 @@ pub(crate) fn test_worker() -> std::io::Result<PathBuf> {
 }
 /// Decompiler line pitch: denser than table rows, like a code editor.
 const CODE_ROW_HEIGHT: f32 = 18.0;
-const HISTORY_LIMIT: usize = 32;
-const UNDO_BYTES: usize = 4 * 1024 * 1024;
+use crate::listing_edits::HISTORY_LIMIT;
 /// Per-frame work for the function filter, keeping typing responsive.
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
@@ -112,8 +111,10 @@ mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_trace;
 mod decompiler_tabs;
+mod edit_history;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
+mod listing_commands;
 mod listing_cursor;
 mod listing_destinations;
 mod managed_upgrade;
@@ -122,6 +123,7 @@ mod program_listing;
 mod project_restore;
 mod type_manager;
 mod workspace;
+pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
@@ -265,6 +267,7 @@ fn resumes_discovery(request: &Request) -> bool {
     !matches!(
         request,
         Request::Open { .. }
+            | Request::SyncListing { .. }
             | Request::SyncFunctions { .. }
             | Request::SyncTypes { .. }
             | Request::SyncSignatures { .. }
@@ -741,6 +744,7 @@ fn function_display<'a>(
 fn request_task(request: &Request) -> &'static str {
     match request {
         Request::Open { .. } => "Opening binary",
+        Request::DebugTypes { .. } => "Reading debug types",
         Request::Graph { .. } => "Building graph",
         Request::Decompile { .. }
         | Request::DecompileWithLocals { .. }
@@ -751,6 +755,9 @@ fn request_task(request: &Request) -> &'static str {
         Request::Discover | Request::DiscoverBatch { .. } => "Discovering functions",
         Request::SyncFunctions { .. } => "Restoring function context",
         Request::SyncTypes { .. } => "Applying project types",
+        Request::SyncListing { .. } => "Checking listing definitions",
+        Request::Disassemble { .. } => "Disassembling selection",
+        Request::PreviewData { .. } => "Previewing data",
         Request::SyncSignatures { .. } => "Applying function signatures",
         Request::Rename { .. } => "Renaming function",
         Request::Bytes { .. } => "Reading bytes",
@@ -781,6 +788,7 @@ enum FileEvent {
         Result<Box<preferences::Snapshot>, String>,
         preferences::Change,
     ),
+    TypeTransfer(Box<type_manager::TransferReply>),
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     Trace {
         binding: crate::debugger::live_panel::timeline::Binding,
@@ -824,6 +832,7 @@ enum FileEvent {
 
 struct ProjectOpen {
     project: LoadedProject,
+    cached_listing: crate::project::CachedListing,
     project_path: PathBuf,
     binary_path: PathBuf,
     /// Prepared by the file job, so restoring a large reference index never
@@ -832,8 +841,12 @@ struct ProjectOpen {
     function_results: Vec<crate::project::PreparedFunction>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Edit {
+    listing: Option<Box<crate::listing_edits::Edit>>,
+    types: Option<crate::type_store::history::Step>,
+    // Signature history is moved off its stack until worker acknowledgement.
+    from_redo: bool,
     address: u64,
     before: Option<Annotation>,
     function_name: Option<String>,
@@ -884,6 +897,10 @@ pub struct DesktopApp {
     binary_path: Option<PathBuf>,
     binary_protection: Option<BinaryProtection>,
     session: Option<Session>,
+    definitions: crate::listing_edits::Definitions,
+    manual_code: Vec<Instruction>,
+    manual_data: crate::listing_edits::data::Values,
+    listing_edit: listing_commands::State,
     types: crate::type_store::history::ProjectTypes,
     type_manager: Option<Box<type_manager::Manager>>,
     type_warnings: Vec<String>,
@@ -903,6 +920,7 @@ pub struct DesktopApp {
     saved_result_revision: u64,
     result_scope: Option<u64>,
     undo: VecDeque<Edit>,
+    redo: VecDeque<Edit>,
     /// Retained per-function results; the displayed ones are shared, not copied.
     results: FunctionResults,
     graph: Option<Shared<PreparedGraph>>,
@@ -993,6 +1011,7 @@ pub struct DesktopApp {
     code_chars: usize,
     auto_decompile: bool,
     debug_source: Option<crate::debug_info::companion::DebugSource>,
+    debug_names: Vec<crate::debug_info::DebugName>,
     debug_path: Option<PathBuf>,
     debug_open_override: Option<bool>,
     debug_fallback_pending: bool,
@@ -1125,6 +1144,10 @@ impl DesktopApp {
             binary_path: None,
             binary_protection: None,
             session: None,
+            definitions: Default::default(),
+            manual_code: Vec::new(),
+            manual_data: Default::default(),
+            listing_edit: Default::default(),
             types: Default::default(),
             type_manager: None,
             type_warnings: Vec::new(),
@@ -1142,6 +1165,7 @@ impl DesktopApp {
             saved_result_revision: 0,
             result_scope: None,
             undo: VecDeque::new(),
+            redo: VecDeque::new(),
             results: FunctionResults::default(),
             graph: None,
             code: None,
@@ -1209,6 +1233,7 @@ impl DesktopApp {
             code_chars: 0,
             auto_decompile: true,
             debug_source: None,
+            debug_names: Vec::new(),
             debug_path: None,
             debug_open_override: None,
             debug_fallback_pending: false,
@@ -1399,12 +1424,17 @@ impl DesktopApp {
         self.result_revision = 0;
         self.saved_result_revision = 0;
         self.undo.clear();
+        self.redo.clear();
         self.clear_views();
         self.status = "Binary closed".into();
     }
 
     fn clear_views(&mut self) {
         self.decompiler_tabs = Default::default();
+        self.definitions = Default::default();
+        self.manual_code = Vec::new();
+        self.manual_data = Default::default();
+        self.listing_edit.reset();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -1557,6 +1587,7 @@ impl DesktopApp {
     /// Restarting to verify a retained snapshot may carry a deferred byte origin over
     /// the disposable worker boundary. Explicit stops use `stop_worker` above.
     fn stop_worker_inner(&mut self) {
+        self.listing_edit.stopped();
         // Reply ids restart with the next worker; nothing optional survives.
         self.cancel_upgrade();
         self.sent_intent = None;
@@ -1568,7 +1599,7 @@ impl DesktopApp {
                     .map_or(change.function, |(function, _)| function),
             );
             if let Some(edit) = change.undone {
-                self.undo.push_back(edit);
+                self.restore_source(edit);
             }
             self.signature_error = Some("Signature change was not committed; the worker stopped. The saved signature state is unchanged.".into());
         }
@@ -1778,11 +1809,28 @@ impl DesktopApp {
             && self.signature_replay.is_none()
     }
 
+    fn debug_companion_warning(&self) -> Option<&str> {
+        self.info
+            .as_ref()?
+            .warnings
+            .iter()
+            .find(|w| {
+                w.starts_with("Debug companion rejected:")
+                    || w.starts_with("PDB indexing is partial.")
+            })
+            .map(String::as_str)
+    }
+
     fn choose_debug_info(&mut self, context: &egui::Context) {
-        if !self.debug_actions_enabled() || self.info.as_ref().is_none_or(|i| i.format != "Mach-O")
-        {
+        if !self.debug_actions_enabled() {
             return;
         }
+        let kind = match self.info.as_ref().map(|i| i.format.as_str()) {
+            Some("Mach-O") => FileDialogKind::OpenDebugInfo,
+            Some("PE") => FileDialogKind::OpenPdb,
+            _ => return,
+        };
+        let directory = self.dialog_directory();
         let sender = self.file_dialogs.sender();
         let generation = self.generation;
         let revision = self.revision;
@@ -1792,14 +1840,15 @@ impl DesktopApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_owned());
         self.file_task(context, move || {
-            let path =
-                request_file(&sender, FileDialogKind::OpenDebugInfo, None).and_then(|path| {
-                    if path.extension().is_some_and(|e| e == "dSYM") {
-                        name.map(|name| path.join("Contents/Resources/DWARF").join(name))
-                    } else {
-                        Some(path)
-                    }
-                });
+            let path = request_file(&sender, kind, directory).and_then(|path| {
+                if kind == FileDialogKind::OpenDebugInfo
+                    && path.extension().is_some_and(|e| e == "dSYM")
+                {
+                    name.map(|name| path.join("Contents/Resources/DWARF").join(name))
+                } else {
+                    Some(path)
+                }
+            });
             FileEvent::DebugChosen {
                 generation,
                 revision,
@@ -1989,6 +2038,7 @@ impl DesktopApp {
 
     fn update_result_inputs(&mut self, reason: crate::function_results::Invalidation) {
         self.peer_functions = None;
+        self.results.set_listing_state(self.definitions.digest());
         self.results.inputs_changed(reason);
         let Some(info) = &self.info else {
             return;
@@ -2326,6 +2376,7 @@ impl DesktopApp {
             }
             HexAction::Decode { address, bytes } => self.decode_loaded_bytes(address, bytes),
             HexAction::ApplyType(address) => self.begin_memory_type(address),
+            HexAction::EditListing { address, length } => self.edit_hex_listing(address, length),
             HexAction::ShowListing { address, length } => {
                 self.show_in_listing(address, length, context);
             }
@@ -2429,6 +2480,10 @@ impl DesktopApp {
         intent: ScheduledAction,
         context: &egui::Context,
     ) {
+        if !self.definitions.allows_entry(address) {
+            self.show_defined_address(focus.unwrap_or(address), record, context);
+            return;
+        }
         if self.result_scope != Some(address) {
             self.result_revision = self.result_revision.wrapping_add(1);
         }
@@ -2791,7 +2846,11 @@ impl DesktopApp {
             });
             self.discovery_summary = Some(
                 discovery_summary(
-                    "Discovery",
+                    if state.targeted() {
+                        "Listing refresh"
+                    } else {
+                        "Discovery"
+                    },
                     state.report.functions_examined,
                     state.remaining(),
                     state.batches,
@@ -2812,6 +2871,7 @@ impl DesktopApp {
     /// Discard all discovery results, including saved ones, and start again
     /// from the current function inventory.
     fn rediscover(&mut self, context: &egui::Context) {
+        self.forget_listing_refresh();
         if self.pending.as_ref().is_some_and(|pending| {
             matches!(
                 pending.request,
@@ -2858,6 +2918,7 @@ impl DesktopApp {
     }
 
     fn finish_discovery(&mut self) {
+        self.forget_listing_refresh();
         if self.discovery_running {
             crate::performance::event("discovery_action_adopted", self.generation);
         }
@@ -2871,6 +2932,10 @@ impl DesktopApp {
 
     fn start_discovery(&mut self, context: &egui::Context) {
         if self.info.is_none() {
+            return;
+        }
+        if self.refreshing_listing() {
+            self.rediscover(context);
             return;
         }
         self.begin_discovery_activity(Instant::now());
@@ -2892,6 +2957,7 @@ impl DesktopApp {
             let seeds: Vec<_> = info.functions.iter().map(|f| f.address).collect();
             let entry = crate::call_analysis::code_address(info, info.entry).then_some(info.entry);
             let partial = info.functions_truncated;
+            let definitions = self.definitions.clone();
             let patterns = crate::discovery::Discovery::patterns_apply(info);
             let elf_pointers = info.architecture == "x86-64" && info.format == "ELF";
             let generation = self.generation;
@@ -2899,7 +2965,12 @@ impl DesktopApp {
             self.discovery_job = Some(receiver);
             let context = context.clone();
             std::thread::spawn(move || {
-                let mut state = crate::discovery::Discovery::new(entry, seeds, partial);
+                let mut state = crate::discovery::Discovery::with_definitions(
+                    definitions,
+                    entry,
+                    seeds,
+                    partial,
+                );
                 if patterns {
                     state.start_sources(elf_pointers);
                 }
@@ -2945,6 +3016,10 @@ impl DesktopApp {
         let _install = crate::performance::span("gui_discovery_install_filter");
         self.discovery_job = None;
         if update.generation != self.generation {
+            return;
+        }
+        let targeted = update.state.targeted();
+        if targeted && !self.listing_refresh_current() {
             return;
         }
         let index = update
@@ -3003,6 +3078,17 @@ impl DesktopApp {
             self.set_call_index(Some(index));
         }
         match update.publication {
+            Ok(Some(publication)) if targeted => {
+                // The disposable worker may discover more functions, but this
+                // pass only republishes references for the requested owners.
+                self.set_call_index(Some(publication.index));
+                self.worker_inventory = None;
+                self.inventory_synced = false;
+                self.status =
+                    "Updated affected references. Full analysis remains available.".into();
+                self.program_evidence_commit(evidence_current);
+                self.grant_listing_turn();
+            }
             Ok(Some(publication)) => {
                 self.set_call_index(Some(publication.index));
                 let changed = publication.functions.is_some();
@@ -3075,6 +3161,14 @@ impl DesktopApp {
             || !self.queue.is_empty()
             || self.discovery_bytes.is_some()
             || self.client.is_none()
+        {
+            return;
+        }
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|state| state.targeted())
+            && !self.listing_refresh_current()
         {
             return;
         }
@@ -3217,7 +3311,17 @@ impl DesktopApp {
         }
         self.debug_fallback_pending = false;
         self.debug_open_restore = None;
-        let (state, source) = debug.map(|d| (d.state, d.source)).unwrap_or_default();
+        let (state, source, names) = debug
+            .map(|d| (d.state, d.source, d.names))
+            .unwrap_or_default();
+        if !self.debug_names.is_empty() || !names.is_empty() {
+            self.symbol_revision = self.symbol_revision.wrapping_add(1);
+        }
+        self.debug_names = names;
+        if enabled && source.is_none() {
+            // Never retry a rejected path on subsequent worker restarts.
+            self.debug_path = None;
+        }
         // Save Project captures the displayed code separately from the
         // result store. A replacement can lose its debug source even on a
         // byte read. If a type edit already cleared the render, leave its
@@ -3417,8 +3521,10 @@ impl DesktopApp {
         }
         // A failed/canceled edit restores the committed state once. Recovery
         // has no staged edit, so another failure cannot start a retry loop.
-        if let Some(function) = self.signature_recovery.take()
-            && self.client.is_none()
+        if self.client.is_none()
+            && self.file_job.is_none()
+            && self.opening.is_none()
+            && let Some(function) = self.signature_recovery.take()
             && let Some(path) = self.binary_path.clone()
         {
             self.start_open(
@@ -3503,6 +3609,9 @@ impl DesktopApp {
         self.poll_baseline(context);
         self.poll_upgrade(context);
         self.dispatch_queued(context);
+        if self.poll_listing_change(context) {
+            return;
+        }
         // Foreground navigation can preempt a fork. Maintenance waits for
         // its bounded exchange so an idle table page cannot cancel it.
         if self.managed_preempts_maintenance() {
@@ -3591,6 +3700,29 @@ impl DesktopApp {
     fn receive(&mut self, pending: Pending, response: Response, context: &egui::Context) {
         let _trace_context = crate::performance::context(pending.id);
         let _adoption = crate::performance::span("gui_reply_adoption");
+        if matches!(
+            pending.request,
+            Request::Disassemble { .. } | Request::PreviewData { .. }
+        ) {
+            self.receive_disassembly(pending, response, context);
+            return;
+        }
+        if (matches!(pending.request, Request::SyncListing { .. })
+            || self.listing_edit.checking_types())
+            && let Response::Error { message } = &response
+        {
+            self.stop_worker();
+            self.listing_error(format!(
+                "Listing verification failed. {}",
+                crop(message, 4096)
+            ));
+            return;
+        }
+        if let Request::DebugTypes { binding } = pending.request {
+            self.receive_debug_types(pending.id, binding, response);
+            self.dispatch_queued(context);
+            return;
+        }
         if let Response::Error { message } = response {
             if matches!(pending.request, Request::Bytes { .. }) {
                 let origin = RequestOrigin {
@@ -3646,6 +3778,9 @@ impl DesktopApp {
             self.status = format!("Invalid worker response: {error}; worker stopped");
             return;
         }
+        let Some((pending, response, decoded)) = self.verify_listing_open(pending, response) else {
+            return;
+        };
         if let Request::Bytes {
             address: expected,
             length,
@@ -3722,6 +3857,13 @@ impl DesktopApp {
                 let Some(opening) = self.opening.take() else {
                     return;
                 };
+                if !self.listing_install_current() {
+                    self.stop_worker();
+                    self.listing_error(
+                        "The selection or program changed. The listing edit was discarded.",
+                    );
+                    return;
+                }
                 let protection = match self
                     .client
                     .as_ref()
@@ -3754,7 +3896,7 @@ impl DesktopApp {
                     && self
                         .info
                         .as_ref()
-                        .is_some_and(|old| old.sha256 != info.sha256)
+                        .is_some_and(|old| !crate::project::same_image(old, &info))
                 {
                     self.stop_worker();
                     self.status = "Binary changed on disk. Existing notes were retained; save them, then reopen explicitly.".into();
@@ -3764,6 +3906,27 @@ impl DesktopApp {
                     && let Err(error) = project.project.accept_opened(&info, macho_legacy.as_ref())
                 {
                     self.debug_retry_failed();
+                    self.stop_worker();
+                    self.status = error;
+                    return;
+                }
+                // SyncListing projects the raw inventory using generated names.
+                // For a migrated project the display projection below may
+                // already contain saved names which still need worker replay.
+                let replay =
+                    self.opening_project.is_some() || opening.preserve && self.info.is_some();
+                let worker_functions = if replay {
+                    info.functions.clone()
+                } else {
+                    Vec::new()
+                };
+                if let Some(project) = &self.opening_project
+                    && !project.project.cache_compatible
+                    && let Err(error) = project.project.data.definitions.project_inventory(
+                        &mut info.functions,
+                        &project.project.data.info.functions,
+                    )
+                {
                     self.stop_worker();
                     self.status = error;
                     return;
@@ -3807,6 +3970,7 @@ impl DesktopApp {
                     self.generation = self.generation.wrapping_add(1);
                     self.clear_views();
                     self.undo.clear();
+                    self.redo.clear();
                     self.revision = 0;
                     self.saved_revision = 0;
                     self.result_revision = 0;
@@ -3823,16 +3987,13 @@ impl DesktopApp {
                     self.project_path = None;
                     self.project_binary = None;
                 }
-                // Replay only names the fresh worker inventory lacks or differs on.
-                let replay = project.is_some() || opening.preserve && self.info.is_some();
-                let worker_functions = if replay {
-                    info.functions.clone()
-                } else {
-                    Vec::new()
-                };
+                let applied = self.adopt_listing_change();
+                self.manual_code = decoded.instructions;
+                self.manual_data = decoded.data;
                 if let Some(project) = &project {
                     self.session = Some(project.project.data.session.clone());
                     self.types = project.project.data.types.clone();
+                    self.definitions = project.project.data.definitions.clone();
                     self.program.evidence.replace_annotations();
                     if project.project.cache_compatible {
                         info.functions = project.project.data.info.functions.clone();
@@ -3906,10 +4067,15 @@ impl DesktopApp {
                             .map(|session| session.signatures.clone())
                     })
                     .unwrap_or_default();
-                let types = self
-                    .info
-                    .as_ref()
-                    .and_then(|info| crate::type_replay::Replay::new(&self.types, &info.sha256));
+                // A listing transaction installed its exact candidate types
+                // before publication. Each worker accepts only one transfer.
+                let types = if applied.is_some() {
+                    None
+                } else {
+                    self.info.as_ref().and_then(|info| {
+                        crate::type_replay::Replay::new(&self.types, &info.sha256, &signatures)
+                    })
+                };
                 if types.is_some() || !signatures.is_empty() || self.signature_change.is_some() {
                     self.signature_replay = Some(SignatureReplay {
                         types,
@@ -3937,6 +4103,7 @@ impl DesktopApp {
                     memory.interrupted = false;
                 }
                 self.rebuild_filter();
+                self.listing_worker_opened();
                 self.status = if self
                     .info
                     .as_ref()
@@ -3950,11 +4117,21 @@ impl DesktopApp {
                         .find(|w| crate::debug_info::is_fallback_warning(w))
                         .unwrap()
                         .as_str()
+                } else if let Some(reason) = self.debug_companion_warning() {
+                    reason
+                } else if self
+                    .debug_source
+                    .as_ref()
+                    .is_some_and(|s| s.pdb_age.is_some())
+                {
+                    "Matching PDB loaded. Review types in Data Type Manager → Import → Debug info."
                 } else {
                     "Binary loaded"
                 }
                 .into();
-                if let Some(project) = project {
+                if let Some(applied) = applied {
+                    self.finish_listing_change(applied, context);
+                } else if let Some(project) = project {
                     if self.results.preparing() {
                         self.deferred_restore = Some(project);
                     } else {
@@ -4147,13 +4324,7 @@ impl DesktopApp {
                             && replay.revision == self.revision
                             && replay.epoch == self.worker_epoch
                     })
-                    && unapplied.len() <= signatures.len()
-                    && unapplied.iter().all(|status| {
-                        status.reason.len() <= 1024
-                            && signatures
-                                .iter()
-                                .any(|signature| signature.function == status.function)
-                    });
+                    && signatures::valid_statuses(&signatures, &unapplied);
                 if !valid {
                     self.stop_worker();
                     self.status = "Signature acknowledgement was stale or incompatible; saved signatures were retained".into();
@@ -4181,15 +4352,27 @@ impl DesktopApp {
                             && unapplied.iter().any(|s| s.function == change.function)
                     {
                         if let Some(edit) = change.undone {
-                            self.undo.push_back(edit);
+                            self.restore_source(edit);
                         }
                         self.stop_worker();
-                        self.signature_recovery = Some(change.function);
-                        self.signature_error = Some("Signature change was not committed: the replay could not confirm the edited function".into());
+                        self.signature_recovery = Some(
+                            self.signature_restore_pc
+                                .map_or(change.function, |(function, _)| function),
+                        );
+                        let reason = unapplied
+                            .iter()
+                            .find(|s| s.function == change.function)
+                            .map_or("the replay could not confirm the edited function", |s| {
+                                s.reason.as_str()
+                            });
+                        self.signature_error =
+                            Some(format!("Signature change was not committed: {reason}"));
                         self.status = self.signature_error.clone().unwrap_or_default();
                         return;
                     }
+                    let refresh = self.pending_type_refresh;
                     self.invalidate_signature_analysis();
+                    self.pending_type_refresh = refresh;
                     self.result_revision = self.result_revision.wrapping_add(1);
                     if let Some(session) = &mut self.session {
                         session.signatures = change.signatures;
@@ -4197,15 +4380,15 @@ impl DesktopApp {
                         // Only an acknowledged state becomes the result context.
                         self.results.signatures_committed(&session.signatures);
                     }
-                    if change.undone.is_none() {
-                        self.undo.push_back(Edit {
-                            address: change.function,
-                            before: None,
-                            function_name: None,
-                            local: None,
-                            signature: Some((change.function, change.before)),
-                        });
-                        self.trim_undo();
+                    let inverse = Edit {
+                        address: change.function,
+                        signature: Some((change.function, change.before)),
+                        ..Default::default()
+                    };
+                    if let Some(source) = change.undone {
+                        self.record_inverse(inverse, source.from_redo);
+                    } else {
+                        self.record_edit(inverse);
                     }
                     self.revision = self.revision.wrapping_add(1);
                 }
@@ -4234,6 +4417,14 @@ impl DesktopApp {
                 {
                     self.stop_worker();
                     self.status = "Stale discovery reply rejected".into();
+                    return;
+                }
+                if self
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|state| state.targeted())
+                    && !self.listing_refresh_current()
+                {
                     return;
                 }
                 let Some(state) = self.discovery.take() else {
@@ -4513,19 +4704,42 @@ impl DesktopApp {
         };
         match response {
             Response::Opened {
-                info, macho_legacy, ..
+                info,
+                macho_legacy,
+                debug,
+                ..
             } => {
                 validate_info(info, MAX_FUNCTION_NAME_BYTES, true)?;
+                if let Some(debug) = debug {
+                    debug.validate_for(info)?;
+                }
                 if let Some(legacy) = macho_legacy {
                     crate::project::validate_macho_legacy(info, legacy)?;
                 }
                 Ok(())
             }
-            Response::Graph { view } => validate_view(
-                view,
-                &ranges()?,
-                self.info.as_ref().ok_or("No binary is open")?,
-            ),
+            Response::Graph { view } => {
+                validate_view(
+                    view,
+                    &ranges()?,
+                    self.info.as_ref().ok_or("No binary is open")?,
+                )?;
+                self.definitions.validate_live_view(view, &self.manual_code)
+            }
+            Response::Decompiled {
+                address, mappings, ..
+            }
+            | Response::PreparedDecompile {
+                address, mappings, ..
+            } => self.definitions.validate_mappings(*address, mappings),
+            Response::Functions {
+                functions,
+                analysis,
+                ..
+            } => {
+                self.definitions.validate_inventory(functions)?;
+                self.definitions.validate_evidence(analysis)
+            }
             Response::Strings { strings, .. } => {
                 validate_strings(strings, MAX_STRING_RESULTS, &ranges()?)
             }
@@ -4534,11 +4748,15 @@ impl DesktopApp {
                 let info = self.info.as_ref().ok_or("No binary is open")?;
                 let mapped = ranges()?;
                 for outcome in outcomes {
-                    if !crate::call_analysis::code_address(info, outcome.entry) {
+                    if !self.definitions.allows_entry(outcome.entry)
+                        || !crate::call_analysis::code_address(info, outcome.entry)
+                    {
                         return Err("Listing entry is not executable file-backed code".into());
                     }
                     if let Some(view) = &outcome.view {
                         validate_view(view, &mapped, info)?;
+                        self.definitions
+                            .validate_live_view(view, &self.manual_code)?;
                     }
                 }
                 Ok(())
@@ -4610,6 +4828,10 @@ impl DesktopApp {
                 if let Some(raw) = raw {
                     key.push('\0');
                     key.push_str(&raw.to_lowercase());
+                }
+                if let Some(pdb) = self.pdb_name(function.address) {
+                    key.push('\0');
+                    key.push_str(&pdb.to_lowercase());
                 }
                 self.filter_keys.push(key);
             }
@@ -4690,6 +4912,9 @@ impl DesktopApp {
         let Some(session) = &mut self.session else {
             return;
         };
+        if session.annotations.get(&address) == Some(&annotation) {
+            return;
+        }
         let old_label = session
             .annotations
             .get(&address)
@@ -4714,89 +4939,14 @@ impl DesktopApp {
                     .find(|function| function.address == address)
             })
             .map(|function| function.name.clone());
-        self.undo.push_back(Edit {
+        self.record_edit(Edit {
             address,
             before,
             function_name,
-            local: None,
-            signature: None,
+            ..Default::default()
         });
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
         self.annotation_edited();
         self.program_evidence_annotation(address);
-    }
-
-    fn undo(&mut self, context: &egui::Context) {
-        let Some(mut edit) = self.undo.pop_back() else {
-            return;
-        };
-        if let Some((function, before)) = edit.signature.clone() {
-            if let Err(error) = self.stage_signature(function, before, Some(edit.clone()), context)
-            {
-                self.undo.push_back(edit);
-                self.status = error;
-            }
-            return;
-        }
-        if let Some((identity, before)) = edit.local.take() {
-            if let Some(session) = &mut self.session {
-                session.local_renames.retain(|r| r.identity != identity);
-                if let Some(before) = before {
-                    session.local_renames.push(before);
-                }
-                self.annotation_edited();
-                self.refresh_local_function(identity.function, context);
-            }
-            return;
-        }
-        if let Some(session) = &mut self.session {
-            let old_label = session
-                .annotations
-                .get(&edit.address)
-                .map(|a| a.label.clone())
-                .unwrap_or_default();
-            let new_label = edit.before.as_ref().map(|a| a.label.as_str()).unwrap_or("");
-            let name_changed = old_label != new_label;
-            match edit.before {
-                Some(annotation) => {
-                    session.annotations.insert(edit.address, annotation);
-                }
-                None => {
-                    session.annotations.remove(&edit.address);
-                }
-            }
-            self.editor_address = None;
-            let name = session
-                .annotations
-                .get(&edit.address)
-                .map(|annotation| annotation.label.clone())
-                .filter(|label| !label.is_empty())
-                .or(edit.function_name)
-                .unwrap_or_else(|| format!("FUN_{:x}", edit.address));
-            self.annotation_edited();
-            if name_changed
-                && self.info.as_ref().is_some_and(|info| {
-                    info.functions
-                        .iter()
-                        .any(|function| function.address == edit.address)
-                })
-            {
-                self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-                self.result_revision = self.result_revision.wrapping_add(1);
-                self.request(
-                    Request::Rename {
-                        address: edit.address,
-                        name,
-                    },
-                    context,
-                );
-            }
-            self.program_evidence_annotation(edit.address);
-        }
     }
 
     fn dialog_directory(&self) -> Option<PathBuf> {
@@ -4838,6 +4988,7 @@ impl DesktopApp {
             .view()
             .map(|view| crate::project::persistable_view(view, &info.sections));
         let mut data = ProjectData {
+            definitions: self.definitions.clone(),
             types: self.types.clone(),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
@@ -5323,9 +5474,11 @@ impl DesktopApp {
                         saved.clone(),
                     ))
                 });
+                let cached_listing = project.data.cached_listing()?;
                 let function_results = crate::project::prepare_functions(&mut project.data);
                 Ok(Some(Box::new(ProjectOpen {
                     function_results,
+                    cached_listing,
                     project,
                     project_path,
                     binary_path,
@@ -5402,6 +5555,7 @@ impl DesktopApp {
         let generation = self.generation;
         let revision = self.revision;
         let hash = session.binary_sha256.clone();
+        let types = self.types.clone();
         let sections = self
             .info
             .as_ref()
@@ -5420,6 +5574,9 @@ impl DesktopApp {
                 .map(|path| {
                     let session = Session::load(&path, &hash)?;
                     session.validate_ranges(&sections, &architecture)?;
+                    for signature in &session.signatures {
+                        signature.check_types(&types)?;
+                    }
                     Ok((session, path))
                 })
                 .transpose();
@@ -5457,6 +5614,7 @@ impl DesktopApp {
         match event {
             FileEvent::Extension(result) => self.review_extension(result),
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
+            FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             FileEvent::Trace { binding, result } => {
                 if binding == self.trace_binding() {
@@ -5551,8 +5709,11 @@ impl DesktopApp {
             } if generation == self.generation => match result {
                 Ok(Some(path)) => {
                     self.session_path = Some(path);
-                    // A JSON sidecar cannot persist project types.
-                    if self.project_path.is_none() && self.types.pristine() {
+                    // A JSON sidecar cannot persist project types or listing edits.
+                    if self.project_path.is_none()
+                        && self.types.pristine()
+                        && self.definitions.is_empty()
+                    {
                         self.saved_revision = revision;
                     }
                     self.status = "Annotations exported (JSON)".into();
@@ -5632,10 +5793,10 @@ impl DesktopApp {
                             .session
                             .as_ref()
                             .is_none_or(|old| old.local_renames != session.local_renames);
+                        self.reconcile_sidecar_history(&session, signature_changed, locals_changed);
                         self.session = Some(session);
                         self.program.evidence.replace_annotations();
                         self.session_path = Some(path);
-                        self.undo.clear();
                         if signature_changed || names_changed {
                             // A different worker inventory or prototype set
                             // requires a fresh replay below.
@@ -5643,7 +5804,10 @@ impl DesktopApp {
                         } else {
                             self.annotation_edited();
                         }
-                        if self.project_path.is_none() && self.types.pristine() {
+                        if self.project_path.is_none()
+                            && self.types.pristine()
+                            && self.definitions.is_empty()
+                        {
                             self.saved_revision = self.revision;
                         }
                         self.editor_address = None;
@@ -5930,14 +6094,6 @@ impl DesktopApp {
             .unwrap_or_default()
     }
 
-    fn trim_undo(&mut self) {
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
-    }
-
     fn pump_signature_replay(&mut self) {
         if self.pending.is_some() || self.opening.is_some() || self.client.is_none() {
             return;
@@ -5990,6 +6146,8 @@ impl DesktopApp {
     /// Prototypes can change caller types and CFG recovery. Retain only the
     /// immutable byte scans and exact inventory; every engine result is rebuilt.
     fn invalidate_signature_analysis(&mut self) {
+        self.forget_listing_refresh();
+        self.decision_book = Default::default();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.keep_for_signature_restore();
         self.graph = None;
@@ -6024,8 +6182,8 @@ impl DesktopApp {
     fn stage_signature(
         &mut self,
         function: u64,
-        replacement: Option<FunctionSignature>,
-        undone: Option<Edit>,
+        mut replacement: Option<FunctionSignature>,
+        mut undone: Option<Edit>,
         context: &egui::Context,
     ) -> Result<(), String> {
         if self.signature_change.is_some() || self.file_job.is_some() || self.opening.is_some() {
@@ -6036,25 +6194,34 @@ impl DesktopApp {
             return Err("Choose an exact known function entry".into());
         }
         let session = self.session.as_ref().ok_or("Open a binary first")?;
+        if let Some(signature) = &mut replacement {
+            if let Some(edit) = &mut undone {
+                // Type history is independent. Restore the same referenced
+                // IDs against the current definitions, never a stale layout.
+                signature.bind_types(&self.types)?;
+                if let Some((_, saved)) = &mut edit.signature {
+                    *saved = Some(signature.clone());
+                }
+            } else {
+                signature.check_types(&self.types)?;
+            }
+        }
         let before = session
             .signatures
             .iter()
             .find(|s| s.function == function)
             .cloned();
         if before == replacement {
+            if undone.is_some() {
+                return Err("The requested signature is already applied".into());
+            }
             return Ok(());
         }
-        if replacement.as_ref().is_some_and(|s| s.function != function) {
-            return Err("Signature function does not match the editor".into());
-        }
-        let mut signatures = session.signatures.clone();
-        signatures.retain(|s| s.function != function);
-        signatures.extend(replacement);
-        signatures.sort_by_key(|s| s.function);
-        signatures::validate_signatures(&signatures)?;
+        let signatures = signatures::replacing(&session.signatures, function, replacement)?;
         let path = self.binary_path.clone().ok_or("No binary is available")?;
         let restore_function = self.view().map_or(function, |view| view.address);
         let restore_pc = self.selected.map(|pc| (restore_function, pc));
+        let manual_refresh = self.code.is_some() && !self.auto_decompile;
         self.stop_worker();
         self.signature_recovery = None;
         // Pending signature edits cannot destroy committed discovery evidence.
@@ -6076,9 +6243,14 @@ impl DesktopApp {
             }),
             context,
         );
-        if self.client.is_none() {
+        // Worker startup is asynchronous. The client is only installed
+        // once WorkerStarted arrives for this exact opening epoch.
+        if self.opening.is_none() || self.file_job.is_none() {
+            self.opening = None;
+            self.signature_recovery = Some(restore_function);
             return Err(self.status.clone());
         }
+        self.pending_type_refresh = manual_refresh.then_some(restore_function);
         self.signature_error = None;
         self.signature_change = Some(SignatureChange {
             function,
@@ -6108,7 +6280,7 @@ impl DesktopApp {
             self.status = "Signature editing requires an exact known function entry".into();
             return;
         };
-        let abi = match signatures::current_abi(info) {
+        let abi = match signatures::layout_abi(info) {
             Ok(abi) => abi,
             Err(error) => {
                 self.status = error;
@@ -6159,6 +6331,15 @@ impl DesktopApp {
         {
             notes.push(status.reason.clone());
         }
+        let convention = saved
+            .map(|s| s.convention)
+            .or_else(|| {
+                semantics_of(&self.code)
+                    .prototype
+                    .as_ref()
+                    .map(|p| p.convention)
+            })
+            .unwrap_or_default();
         self.signature_editor = Some(SignatureEditor {
             function,
             generation: self.generation,
@@ -6166,6 +6347,8 @@ impl DesktopApp {
             selection: self.selection_generation,
             name: entry.name.clone(),
             abi,
+            convention,
+            preview: Default::default(),
             return_type,
             parameters,
             notes,
@@ -6203,7 +6386,7 @@ impl DesktopApp {
         {
             return;
         }
-        match editor.show(context) {
+        match editor.show(context, &self.types) {
             Some(SignatureAction::Cancel) => {}
             Some(SignatureAction::Apply(signature)) => {
                 if let Err(error) =
@@ -6276,18 +6459,11 @@ impl DesktopApp {
         crate::semantic::validate_renames(&updated, None)?;
         session.local_renames = updated;
         session.upgrade_version();
-        self.undo.push_back(Edit {
+        self.record_edit(Edit {
             address: identity.function,
-            before: None,
-            function_name: None,
             local: Some((identity.clone(), before)),
-            signature: None,
+            ..Default::default()
         });
-        while self.undo.len() > HISTORY_LIMIT
-            || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
-        {
-            self.undo.pop_front();
-        }
         self.annotation_edited();
         self.refresh_local_function(identity.function, context);
         Ok(())
@@ -6436,6 +6612,9 @@ impl DesktopApp {
                 if graph {
                     self.tab = Tab::Graph;
                 }
+            }
+            Destination::Data { address, .. } if self.manual_instruction(address).is_some() => {
+                self.show_defined_address(address, true, context);
             }
             Destination::Data { address, length } => {
                 self.open_search_data(address, length, context);
@@ -7468,9 +7647,13 @@ impl DesktopApp {
                     RichText::new(label).monospace(),
                     theme::TEXT,
                 );
-                let detail = witness
+                let mut detail = witness
                     .map(|w| format!("\n{}", w.hover_text()))
                     .unwrap_or_default();
+                if let Some(name) = self.pdb_name(function.address) {
+                    detail.push_str("\nPDB · ");
+                    detail.push_str(name);
+                }
                 let response = response.on_hover_text(format!(
                     "{:x}  {}{}",
                     function.address,
@@ -7577,6 +7760,7 @@ impl DesktopApp {
         context: &egui::Context,
     ) {
         self.update_comment_rows();
+        let owner = self.definitions.instruction_owner(address).or(owner);
         let explicit = owner.is_some();
         let current_owner = self
             .view()
@@ -7785,6 +7969,47 @@ impl DesktopApp {
         }
     }
 
+    /// Only reached for a verified call token or the open function. Show
+    /// the formal declaration even when the printer exposes a hidden result.
+    fn signature_hover(&self, ui: &mut egui::Ui, entry: u64) {
+        let Some(sig) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.signatures.iter().find(|s| s.function == entry))
+        else {
+            return;
+        };
+        ui.set_max_width(460.0);
+        if let Some(status) = self
+            .signature_unapplied
+            .iter()
+            .find(|s| s.function == entry)
+        {
+            ui.colored_label(theme::WARNING, &status.reason);
+        }
+        ui.weak(format!("Saved prototype · {}", sig.convention.label()));
+        let describe =
+            |ty: signatures::SignatureType| crop(&self.types.store().describe_type(&ty.ty()), 96);
+        let name = self
+            .function_names(entry)
+            .map_or("function", |(name, _)| name);
+        let mut params = sig
+            .parameters
+            .iter()
+            .map(|p| format!("{} {}", describe(p.ty), p.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if params.is_empty() {
+            params = "void".into();
+        }
+        let declaration = format!(
+            "{} {}({params})",
+            describe(sig.return_type),
+            crop(name, MAX_HOVER_NAME)
+        );
+        ui.add(egui::Label::new(egui::RichText::new(crop(&declaration, 1024)).monospace()).wrap());
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         #[derive(Clone, Copy)]
@@ -7900,6 +8125,12 @@ impl DesktopApp {
                     ui.close();
                 }
             });
+            if let Some(name) = self.pdb_name(entry)
+                && let Some(source) = &self.debug_source
+            {
+                ui.add(egui::Label::new(RichText::new(format!("PDB · {name}")).weak()).truncate())
+                    .on_hover_text(format!("{name}\n{}", source.description()));
+            }
             if let Some(status) = self
                 .signature_unapplied
                 .iter()
@@ -7918,7 +8149,8 @@ impl DesktopApp {
                     "Saved signature · worker inactive"
                 } else {
                     "Applied signature override"
-                });
+                })
+                .on_hover_ui(|ui| self.signature_hover(ui, entry));
             } else if self.semantics().prototype.is_some() {
                 let label = ui.weak(
                     if self.semantics().prototype_source
@@ -7930,10 +8162,7 @@ impl DesktopApp {
                     },
                 );
                 if let Some(source) = &self.debug_source {
-                    label.on_hover_text(format!(
-                        "{}\n{}\n{}",
-                        source.path, source.uuid, source.sha256
-                    ));
+                    label.on_hover_text(source.description());
                 }
             }
         }
@@ -8075,7 +8304,10 @@ impl DesktopApp {
                             response
                                 .clone()
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(hover);
+                                .on_hover_ui(|ui| {
+                                    self.signature_hover(ui, target);
+                                    ui.label(hover);
+                                });
                             if clicked {
                                 navigate = Some(target);
                             }
@@ -8382,6 +8614,14 @@ impl DesktopApp {
     }
 
     /// [`function_display`] for an exact inventory entry.
+    fn pdb_name(&self, address: u64) -> Option<&str> {
+        let i = self
+            .debug_names
+            .binary_search_by_key(&address, |name| name.entry)
+            .ok()?;
+        Some(&self.debug_names[i].name)
+    }
+
     fn function_names(&self, address: u64) -> Option<(&str, Option<&str>)> {
         let function = function_at(&self.info.as_ref()?.functions, address)?;
         Some(function_display(
@@ -9257,6 +9497,11 @@ impl DesktopApp {
             });
         }
         let scope = self.reference_scope(ui);
+        if let Some((address, _)) = scope
+            && self.pointer_references(ui, address)
+        {
+            return;
+        }
         if self.reference_data {
             self.data_references_panel(ui, scope);
             return;
@@ -10108,7 +10353,7 @@ impl DesktopApp {
                         .as_ref()
                         .map(|info| info.sections.as_slice())
                         .unwrap_or(&[]);
-                    self.hex.show(ui, sections)
+                    self.hex.show(ui, sections, &self.definitions)
                 };
                 if let Some(action) = action {
                     self.handle_hex_action(action, &context);
@@ -10484,6 +10729,7 @@ impl DesktopApp {
         self.search_dialog_window(&context);
         self.signature_window(&context);
         self.type_manager_window(&context);
+        self.listing_dialog(&context);
         if self.intent.is_none()
             && self.after_save.is_none()
             && self.file_job.is_none()
@@ -10719,10 +10965,26 @@ impl DesktopApp {
             || self.graph_preparation.awaits(|_| true)
             || self.results.preparing()
             || self.deferred_restore.is_some()
+            || self.signature_replay.is_some()
+            || self.listing_edit.busy()
             || self.info.is_none();
+        if let Some(check) = &mut capture.listing_check {
+            if self.capture_listing_check(check, context, busy) {
+                capture.listing_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
         if !busy && let Some(check) = &mut capture.cache_check {
             if self.capture_cache_check(check, context) {
                 capture.cache_check = None;
+            }
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if let Some(check) = &mut capture.pdb_check {
+            if self.capture_pdb_check(check, context, busy) {
+                capture.pdb_check = None;
             }
             context.request_repaint_after(Duration::from_millis(50));
             return;
@@ -11229,6 +11491,9 @@ impl DesktopApp {
     /// The function whose recovered CFG, genuine semantic mapping or recorded
     /// history observed exactly `pc` as an instruction.
     fn observed_owner(&self, pc: u64) -> Option<u64> {
+        if let Some(owner) = self.definitions.instruction_owner(pc) {
+            return Some(owner);
+        }
         self.view()
             .filter(|view| {
                 pc == view.address
@@ -11434,24 +11699,29 @@ fn is_project_path(path: &std::path::Path) -> bool {
 }
 
 fn edit_size(edit: &Edit) -> usize {
-    edit.local.as_ref().map_or(0, |(id, before)| {
-        id.engine.len()
-            + id.verification.len()
-            + 64
-            + before.as_ref().map_or(0, |r| {
-                r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
-            })
-    }) + edit.signature.as_ref().map_or(0, |(_, before)| {
-        16 + before.as_ref().map_or(0, |s| {
-            s.engine.len()
-                + s.abi.len()
+    std::mem::size_of::<Edit>()
+        + edit.listing.as_ref().map_or(0, |edit| edit.bytes())
+        + edit.local.as_ref().map_or(0, |(id, before)| {
+            id.engine.len()
+                + id.verification.len()
                 + 64
-                + s.parameters
-                    .iter()
-                    .map(|p| p.name.len() + 32)
-                    .sum::<usize>()
+                + before.as_ref().map_or(0, |r| {
+                    r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
+                })
         })
-    }) + edit.function_name.as_ref().map_or(0, String::len)
+        + edit.signature.as_ref().map_or(0, |(_, before)| {
+            16 + before.as_ref().map_or(0, |s| {
+                s.engine.len()
+                    + s.abi.len()
+                    + s.type_context.len()
+                    + 64
+                    + s.parameters
+                        .iter()
+                        .map(|p| p.name.len() + 32)
+                        .sum::<usize>()
+            })
+        })
+        + edit.function_name.as_ref().map_or(0, String::len)
         + edit.before.as_ref().map_or(0, |annotation| {
             annotation.label.len()
                 + annotation.comment.len()
@@ -11676,10 +11946,13 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod prototypes;
     use super::*;
 
     fn test_signature() -> FunctionSignature {
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function: 0x1000,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "x86:LE:64:default:gcc".into(),
@@ -11786,6 +12059,44 @@ mod tests {
         assert_eq!(app.session.as_ref().unwrap().signatures, [signature]);
         assert_eq!((app.revision, app.undo.len()), (3, 1));
         assert!(app.signature_recovery.is_none());
+        let mut redo = app.redo.pop_back().unwrap();
+        redo.from_redo = true;
+        assert!(redo.signature.as_ref().unwrap().1.is_none());
+        let _ = signature_ack(&mut app, vec![], Some(redo));
+        app.stop_worker();
+        assert_eq!((app.revision, app.undo.len(), app.redo.len()), (3, 1, 1));
+        assert_eq!(app.session.as_ref().unwrap().signatures.len(), 1);
+        let redo = app.redo.pop_back().unwrap();
+        let (pending, reply) = signature_ack(&mut app, vec![], Some(redo));
+        app.receive(pending, reply, &context);
+        assert_eq!((app.revision, app.undo.len(), app.redo.len()), (4, 2, 0));
+        assert!(app.session.as_ref().unwrap().signatures.is_empty());
+    }
+
+    #[test]
+    fn intervening_project_edit_cannot_resurrect_a_staged_signature_redo() {
+        let mut app = keyboard_app();
+        let ctx = egui::Context::default();
+        let sig = test_signature();
+        let redo = Edit {
+            from_redo: true,
+            signature: Some((sig.function, Some(sig.clone()))),
+            ..Default::default()
+        };
+        let (pending, reply) = signature_ack(&mut app, vec![sig], Some(redo));
+        app.edit_annotation(
+            0x1000,
+            Annotation {
+                comment: "new branch".into(),
+                ..Default::default()
+            },
+        );
+        app.receive(pending, reply, &ctx);
+        assert!(app.session.as_ref().unwrap().signatures.is_empty());
+        assert!(app.redo.is_empty());
+        assert_eq!(app.undo.len(), 1);
+        app.undo(&ctx);
+        assert!(app.session.as_ref().unwrap().annotations.is_empty());
     }
 
     #[test]
@@ -11861,7 +12172,7 @@ mod tests {
                     edit.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt32)))
                 })
                 .unwrap();
-            let types = crate::type_replay::Replay::new(&app.types, &info.sha256).unwrap();
+            let types = crate::type_replay::Replay::new(&app.types, &info.sha256, &[]).unwrap();
             let request = types.request();
             let Request::SyncTypes {
                 binary_sha256,
@@ -11959,10 +12270,8 @@ mod tests {
             replacement.parameters[0].ty.pointer_depth = 2;
             let undo = Edit {
                 address: 0x1000,
-                before: None,
-                function_name: None,
-                local: None,
                 signature: Some((0x1000, Some(committed.clone()))),
+                ..Default::default()
             };
             let (pending, mut reply) = signature_ack(&mut app, vec![replacement], Some(undo));
             match failure {
@@ -12136,6 +12445,7 @@ mod tests {
         let mut app = semantic_app();
         edit_semantics(&mut app, |semantics| {
             semantics.prototype = Some(signatures::InferredSignature {
+                convention: Default::default(),
                 return_type: None,
                 abi: "x86:LE:64:default:gcc".into(),
                 parameters: vec![signatures::InferredParameter {
@@ -16720,6 +17030,7 @@ mod tests {
         );
         let source = "int restored_entry() { return 7; }\n";
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -16761,6 +17072,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,
                 project_path: project_path.clone(),
@@ -16888,6 +17200,7 @@ mod tests {
         crate::discovery::commit_replacement(&mut state, &info, &batch).unwrap();
         let saved = Arc::new(state.save());
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -16909,6 +17222,7 @@ mod tests {
         };
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 discovery_index: Some(Arc::new(crate::call_analysis::CallIndex::from_snapshot(
                     saved.clone(),
@@ -19346,6 +19660,7 @@ mod tests {
         );
         assert_eq!(functions.len(), 1);
         let mut data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -19378,6 +19693,7 @@ mod tests {
         }
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 project: LoadedProject {
                     data,
                     binary: None,
@@ -20652,6 +20968,7 @@ mod tests {
             },
         );
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -20709,6 +21026,7 @@ mod tests {
                 .to_owned();
             let mut app = DesktopApp::empty(None);
             app.opening_project = Some(Box::new(ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project: loaded,
                 project_path: path.clone(),
@@ -21067,6 +21385,7 @@ mod tests {
         app.function_filter = "shared".into();
         app.restart_filter();
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -21107,6 +21426,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,
                 project_path,
@@ -22311,6 +22631,7 @@ mod tests {
             format: DebugFormat::Dwarf,
             status: DebugStatus::Applied,
             source: None,
+            names: Vec::new(),
         };
         app.debug_state = debug.state.clone();
         let code = app.code.clone().unwrap();

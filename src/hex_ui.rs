@@ -21,6 +21,10 @@ const ROW_BYTES: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HexAction {
+    EditListing {
+        address: u64,
+        length: u64,
+    },
     ApplyType(u64),
     Read {
         token: u64,
@@ -77,6 +81,7 @@ impl HexPanel {
         &mut self,
         ui: &mut egui::Ui,
         sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
     ) -> Option<HexAction> {
         let mut action = self.initialize(sections);
         if sections.is_empty() {
@@ -147,18 +152,38 @@ impl HexPanel {
             {
                 action = Some(HexAction::Decode { address, bytes });
             }
-            let data = self.focused_span().map(|(address, _)| address).filter(|_| {
-                self.section
-                    .and_then(|i| sections.get(i))
-                    .is_some_and(|s| !s.executable)
-            });
+            if ui
+                .add_enabled(
+                    action.is_none() && self.focused_span().is_some() && self.loaded.is_some(),
+                    egui::Button::new("Edit listing…"),
+                )
+                .on_hover_text(
+                    "Disassemble, define data, clear or create a function in this selection",
+                )
+                .clicked()
+                && let Some((address, length)) = self.focused_span()
+            {
+                action = Some(HexAction::EditListing { address, length });
+            }
+            let data = self
+                .focused_span()
+                .map(|(address, _)| address)
+                .filter(|&address| {
+                    definitions.cleared(address).is_some()
+                        || self
+                            .section
+                            .and_then(|i| sections.get(i))
+                            .is_some_and(|s| !s.executable)
+                });
             if ui
                 .add_enabled(
                     action.is_none() && data.is_some(),
                     egui::Button::new("Set type…"),
                 )
                 .on_hover_text("Apply a project type at the first selected byte.")
-                .on_disabled_hover_text("Select bytes in a data section.")
+                .on_disabled_hover_text(
+                    "Select data or use Edit listing to reserve executable bytes for data.",
+                )
                 .clicked()
                 && let Some(address) = data
             {
@@ -1024,7 +1049,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                if let Some(next) = panel.show(ui, sections) {
+                if let Some(next) = panel.show(ui, sections, &Default::default()) {
                     assert!(action.is_none(), "more than one action in one UI frame");
                     action = Some(next);
                 }
@@ -1381,7 +1406,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    if let Some(next) = panel.show(ui, &sections) {
+                    if let Some(next) = panel.show(ui, &sections, &Default::default()) {
                         assert!(action.is_none());
                         action = Some(next);
                     }
@@ -1413,6 +1438,14 @@ mod tests {
         assert_eq!(panel.selected_bytes(), Some((0x1000, vec![0x41, 0x7e])));
         let (_, output) = frame(&mut panel, None, false);
         let decode = position(&output, "Decode selection");
+        let edit = position(&output, "Edit listing…");
+        assert_eq!(
+            frame(&mut panel, Some(edit), false).0,
+            Some(HexAction::EditListing {
+                address: 0x1000,
+                length: 2
+            })
+        );
         assert_eq!(
             frame(&mut panel, Some(decode), false).0,
             Some(HexAction::Decode {

@@ -110,7 +110,7 @@ impl DesktopApp {
                 self.await_landing(address, length);
                 return Outcome::Pending;
             }
-            Row::Instruction { .. } if covering => {
+            Row::Instruction { .. } | Row::Defined { .. } if covering => {
                 self.land_on(row, context);
                 return Outcome::Row;
             }

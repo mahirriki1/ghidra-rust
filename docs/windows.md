@@ -176,10 +176,11 @@ desktop. **Use trusted binaries and projects.**
 
 ### Debug info on Windows
 
-Windows always runs optional DWARF work in a separate, single-use sibling
-worker with its own Job Object. The sibling opens its own copy of the binary,
-so it can briefly add a second snapshot to memory use. Starting it, opening
-the image, and replaying names count against a setup budget. The budget is
+Windows runs optional DWARF and PDB prototype renders in a separate,
+single-use sibling worker with its own Job Object. The sibling opens its
+own copy of the binary and any companion, so it can briefly add a second
+snapshot of each to memory use. Starting it, opening the image and replaying
+names, types and signatures count against a setup budget. The budget is
 two seconds for the first sibling of an image, then adapts between one and
 five seconds. The render gets its own budget once the sibling is ready. On a
 cold or busy system, the function can keep its inferred prototype with
@@ -203,6 +204,21 @@ in debug and release, and the DWARF tests check the fixture's named
 declarations in both. Release tests also run the desktop executable in worker
 mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
+
+The [debug record fixtures](../tests/fixtures/README.md#debug-records)
+exercise a local MSVC PDB, a PE DLL with DWARF, Clang/LLD x86 and ARM64
+PE/PDB pairs, and cross-linked ELF and Mach-O images. These tests parse
+the files in a native x64 worker. They never run the cross-compiled images.
+Clang compiles freestanding C++ declarations. The Rust
+toolchain's `rust-lld.exe` links the non-Windows images. These checks run
+the Windows analysis worker and never execute the fixture images.
+Use **Analysis → Load PDB…** with the matching DLL and PDB to
+[review the types](analysis.md#local-pdb-files) in the desktop.
+
+The script also supplies Clang and LLD to the
+[function prototype tests](../tests/fixtures/README.md#function-prototypes).
+They inspect target-specific object storage and analyze linked PE callers
+on x86, x64 and ARM64. The test workers never execute these input images.
 
 To check the packaging gate natively, pass release pairs built with and
 without the feature:

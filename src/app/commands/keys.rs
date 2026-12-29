@@ -71,7 +71,7 @@ impl Chord {
     fn reserved(self) -> bool {
         use Key::*;
         // Never steal text editing, OS window commands, list navigation,
-        // debugger controls, or the alternate redo bindings.
+        // and debugger controls.
         if self.ctrl && self.alt {
             return true; // AltGr can type printable characters.
         }
@@ -82,8 +82,7 @@ impl Chord {
             ArrowUp | ArrowDown | ArrowLeft | ArrowRight => !self.ctrl && !self.alt,
             F5 | F6 | F9 | F10 | F11 if !self.ctrl && !self.alt => true,
             F4 | Space if self.alt => true,
-            A | C | V | X | Y | L if self.ctrl && !self.alt && !self.shift => true,
-            Z if self.ctrl && self.shift => true,
+            A | C | V | X | L if self.ctrl && !self.alt && !self.shift => true,
             _ => false,
         }
     }
@@ -199,32 +198,51 @@ impl Bindings {
             .map_or_else(|| action.default_key(), |(_, key)| *key)
     }
 
+    // Redo historically accepts either key. The alternative follows the
+    // default so clearing or replacing the binding frees both combinations.
+    fn chords(action: Action, primary: Chord) -> impl Iterator<Item = Chord> {
+        std::iter::once(primary).chain(
+            (action == Action::Redo && Some(primary) == action.default_key())
+                .then_some(Chord::ctrl(Key::Z).shifted()),
+        )
+    }
+
+    fn matches(&self, action: Action, key: Chord) -> bool {
+        self.get(action)
+            .is_some_and(|primary| Self::chords(action, primary).any(|chord| chord == key))
+    }
+
     pub fn label(&self, action: Action) -> String {
-        self.get(action).map(Chord::label).unwrap_or_default()
+        let Some(primary) = self.get(action) else {
+            return String::new();
+        };
+        Self::chords(action, primary)
+            .map(Chord::label)
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
 
     pub fn lookup(&self, event: &Event) -> Option<Action> {
         let key = Chord::pressed(event)?;
-        Action::ALL
-            .iter()
-            .copied()
-            .find(|&a| self.get(a) == Some(key))
+        Action::ALL.iter().copied().find(|&a| self.matches(a, key))
     }
 
-    fn check(&self, action: Action, key: Chord) -> Result<(), String> {
-        if key.reserved() || Key::from_name(key.key.name()) != Some(key.key) {
-            return Err(format!("{} is reserved or unsupported", key.label()));
-        }
-        if let Some(used) = Action::ALL
-            .iter()
-            .copied()
-            .find(|&a| a != action && self.get(a) == Some(key))
-        {
-            return Err(format!(
-                "{} is assigned to {}. Clear it first.",
-                key.label(),
-                used.label()
-            ));
+    fn check(&self, action: Action, primary: Chord) -> Result<(), String> {
+        for key in Self::chords(action, primary) {
+            if key.reserved() || Key::from_name(key.key.name()) != Some(key.key) {
+                return Err(format!("{} is reserved or unsupported", key.label()));
+            }
+            if let Some(used) = Action::ALL
+                .iter()
+                .copied()
+                .find(|&a| a != action && self.matches(a, key))
+            {
+                return Err(format!(
+                    "{} is assigned to {}. Clear it first.",
+                    key.label(),
+                    used.label()
+                ));
+            }
         }
         Ok(())
     }

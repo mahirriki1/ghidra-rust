@@ -77,6 +77,9 @@ impl Manager {
                     ui.label("Category");
                     changed |= self.browser.category_picker(ui, &mut r.category);
                 });
+                if let Some(entry) = self.types.provenance(r.id) {
+                    super::transfer::provenance(ui, entry, r.revision);
+                }
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(

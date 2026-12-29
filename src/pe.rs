@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use crate::model::{MAX_FUNCTIONS, SectionInfo};
 
 mod arm64;
+mod codeview;
 mod linkage;
 
 pub(crate) use crate::linkage::MAX_IMPORTS;
+pub(crate) use codeview::codeview;
 const MAX_TABLE_ENTRIES: u32 = 500_000;
 const MAX_DIRECTORY_BYTES: u32 = 8 * 1024 * 1024;
 pub(crate) const MAX_NAME_BYTES: usize = 256;

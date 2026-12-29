@@ -192,7 +192,17 @@ mod tests {
         for abi in [Abi::X86Gcc, Abi::X86Darwin] {
             assert_eq!(abi.language(), elf.language);
         }
-        assert!(Abi::for_container("x86-64", BinaryFormat::MachO).is_err());
+        let (mut bytes, _) = fixtures::macho();
+        bytes[4..8].copy_from_slice(&object::macho::CPU_TYPE_X86_64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&object::macho::CPU_SUBTYPE_X86_64_ALL.to_le_bytes());
+        let x64 = target(&bytes).unwrap();
+        assert_eq!(x64.type_abi(), Ok(Abi::X64Darwin));
+        assert_eq!(x64.language, Abi::X64Gcc.language());
+        assert_eq!(x64.pointer_bytes, 8);
+        assert_eq!(
+            Abi::for_container("x86-64", BinaryFormat::Elf),
+            Ok(Abi::X64Gcc)
+        );
         assert!(Abi::for_container("x86", BinaryFormat::Coff).is_err());
     }
 

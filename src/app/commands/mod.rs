@@ -51,7 +51,9 @@ actions! {
     Close, "File", "Close binary", Chord::ctrl(Key::W);
     NextProgram, "Navigation", "Next program", Chord::ctrl(Key::PageDown);
     PreviousProgram, "Navigation", "Previous program", Chord::ctrl(Key::PageUp);
-    Undo, "Edit", "Undo annotation", Chord::ctrl(Key::Z);
+    Undo, "Edit", "Undo project edit", Chord::ctrl(Key::Z);
+    Redo, "Edit", "Redo project edit", Chord::ctrl(Key::Y);
+    EditListing, "Edit", "Edit listing…";
     Rename, "Edit", "Rename function / label / local…", Chord::plain(Key::L);
     ApplyType, "Edit", "Set data type…", Chord::plain(Key::T);
     Comment, "Edit", "Edit comment…", Chord::plain(Key::Semicolon);
@@ -79,6 +81,8 @@ actions! {
     UnpinDecompiler, "Decompiler", "Unpin decompiler tab";
     AutoDecompile, "Decompiler", "Automatic decompilation";
     DebugInfo, "Analysis", "Load debug info…";
+    LoadPdb, "Analysis", "Load PDB…";
+    UnloadPdb, "Analysis", "Unload PDB";
     UseDebugInfo, "Analysis", "Use debug info";
     Analyze, "Analysis", "Auto analyze…";
     Refresh, "Analysis", "Refresh function";
@@ -125,7 +129,7 @@ impl Commands {
             .filter_map(|&action| {
                 self.bindings
                     .get(action)
-                    .map(|chord| (chord.label(), action.label()))
+                    .map(|_| (self.bindings.label(action), action.label()))
             })
             .collect()
     }
@@ -133,7 +137,7 @@ impl Commands {
     pub fn tooltip(&self, action: Action) -> String {
         let label = action.label();
         match self.bindings.get(action) {
-            Some(key) => format!("{label} ({})", key.label()),
+            Some(_) => format!("{label} ({})", self.bindings.label(action)),
             None => label.to_owned(),
         }
     }
@@ -183,7 +187,11 @@ impl DesktopApp {
                 self.program_switchable()?;
                 self.multiple_programs()
             }
-            Undo => !self.undo.is_empty(),
+            Undo => self.can_undo_edit(),
+            Redo => self.can_redo_edit(),
+            EditListing => {
+                self.selected.is_some() || self.tab == Tab::Hex && self.hex.focused_span().is_some()
+            }
             Rename | Comment => self.selected.is_some(),
             GoTo | Xrefs => true,
             ApplyType => return self.type_action_available(true),
@@ -201,6 +209,11 @@ impl DesktopApp {
             DebugInfo => {
                 self.debug_actions_enabled()
                     && self.info.as_ref().is_some_and(|i| i.format == "Mach-O")
+            }
+            LoadPdb | UnloadPdb => {
+                self.debug_actions_enabled()
+                    && self.info.as_ref().is_some_and(|i| i.format == "PE")
+                    && (action == LoadPdb || self.debug_path.is_some())
             }
             UseDebugInfo if !self.debug_info_supported() => {
                 return Err("DWARF recovery is unavailable for this architecture".into());
@@ -239,6 +252,8 @@ impl DesktopApp {
             Close => self.request_intent(Intent::Close, context),
             NextProgram | PreviousProgram => self.cycle_program(action == NextProgram, context),
             Undo => self.undo(context),
+            Redo => self.redo(context),
+            EditListing => self.edit_listing_selection(),
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
             Comment => {
@@ -276,7 +291,11 @@ impl DesktopApp {
             PinDecompiler => self.pin_decompiler(),
             UnpinDecompiler => self.unpin_decompiler(),
             AutoDecompile => self.auto_decompile = !self.auto_decompile,
-            DebugInfo => self.choose_debug_info(context),
+            DebugInfo | LoadPdb => self.choose_debug_info(context),
+            UnloadPdb => {
+                self.debug_path = None;
+                self.set_debug_info(self.use_debug_info, context);
+            }
             UseDebugInfo => self.set_debug_info(!self.use_debug_info, context),
             Analyze => {
                 self.analyze_prompt = Some(AnalyzePrompt {
@@ -344,7 +363,12 @@ impl DesktopApp {
                 _ => action.tab() == Some(self.tab),
             };
             let enabled = self.action_available(action);
-            let label = match action {
+            let history;
+            let label: &str = match action {
+                Undo | Redo => {
+                    history = self.history_label(action == Redo);
+                    &history
+                }
                 SearchMemory => "Memory…",
                 SearchText => "Program text…",
                 SearchResults => "Search",
@@ -353,7 +377,10 @@ impl DesktopApp {
             let button = egui::Button::new(label)
                 .selected(selected)
                 .shortcut_text(self.commands.bindings.label(action));
-            let response = ui.add_enabled(enabled.is_ok(), button);
+            let mut response = ui.add_enabled(enabled.is_ok(), button);
+            if matches!(action, DebugInfo | LoadPdb) {
+                response = response.on_hover_text("Choose a local companion. Verify the PE CodeView GUID and age or the Mach-O UUID before use.");
+            }
             if let Err(error) = enabled {
                 response.on_disabled_hover_text(error);
             } else if response.clicked() {
@@ -378,7 +405,9 @@ impl DesktopApp {
             self.items(ui, &[ExportAnnotations, LoadAnnotations, Close]);
         });
         ui.menu_button("Edit", |ui| {
-            self.items(ui, &[Undo, Rename, ApplyType, Comment]);
+            self.items(ui, &[Undo, Redo]);
+            ui.separator();
+            self.items(ui, &[Rename, EditListing, ApplyType, Comment]);
         });
         ui.menu_button("Navigation", |ui| {
             self.items(ui, &[GoTo, Back, Forward, Xrefs]);
@@ -423,7 +452,32 @@ impl DesktopApp {
             ui.checkbox(&mut self.debugger.open, "Debugger simulator");
         });
         ui.menu_button("Analysis", |ui| {
-            self.items(ui, &[DebugInfo, UseDebugInfo, Analyze, ComparePrograms]);
+            if let Some(source) = &self.debug_source {
+                let description = if source.pdb_age.is_some() {
+                    format!("Matching PDB · {} function names", self.debug_names.len())
+                } else {
+                    "Matching dSYM".to_string()
+                };
+                ui.weak(description).on_hover_text(source.description());
+            }
+            if let Some(reason) = self.debug_companion_warning() {
+                let warning = if reason.starts_with("PDB indexing") {
+                    "Partial PDB index"
+                } else {
+                    "Debug companion rejected"
+                };
+                ui.colored_label(theme::WARNING, warning)
+                    .on_hover_text(reason);
+            }
+            if self.info.as_ref().is_some_and(|i| i.format == "PE") {
+                self.items(ui, &[LoadPdb]);
+                if self.debug_path.is_some() {
+                    self.items(ui, &[UnloadPdb]);
+                }
+            } else {
+                self.items(ui, &[DebugInfo]);
+            }
+            self.items(ui, &[UseDebugInfo, Analyze, ComparePrograms]);
             ui.separator();
             self.items(
                 ui,

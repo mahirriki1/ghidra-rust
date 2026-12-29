@@ -11,7 +11,11 @@ mod layout_view;
 mod links;
 mod number;
 mod other;
-mod picker;
+pub(super) mod picker;
+mod transfer;
+
+pub(super) use picker::choose_base;
+pub(super) use transfer::TransferReply;
 
 use crate::theme;
 use crate::type_store::{Abi, BuiltinId, CategoryId, Kind, TypeId, history::ProjectTypes};
@@ -53,6 +57,8 @@ enum Action {
     Delete,
     Undo,
     Redo,
+    Import,
+    Export,
     Close,
 }
 
@@ -60,6 +66,8 @@ pub(super) struct Manager {
     generation: u64,
     abi: Abi,
     types: ProjectTypes,
+    history_allowed: [bool; 2],
+    history_only: bool,
     browser: Browser,
     draft: Draft,
     composite: composite::State,
@@ -70,13 +78,14 @@ pub(super) struct Manager {
     confirm: Option<Action>,
     checks: Checks,
     editor: Option<Box<assignment::Editor>>,
+    transfer: Option<Box<transfer::Transfer>>,
     applied: Option<Vec<assignment::Target>>,
     pub(super) warnings: Vec<String>,
 }
 
 /// TextEdit retains undo history by widget ID, even across visits to the
 /// same record or assignment. Scope every independent draft separately.
-fn next_draft_id() -> u64 {
+pub(crate) fn next_draft_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_DRAFT: AtomicU64 = AtomicU64::new(1);
     NEXT_DRAFT.fetch_add(1, Ordering::Relaxed)
@@ -98,6 +107,8 @@ impl Manager {
             generation,
             abi,
             types,
+            history_allowed: [false; 2],
+            history_only: false,
             browser,
             draft: Draft::Home,
             composite: Default::default(),
@@ -108,6 +119,7 @@ impl Manager {
             confirm: None,
             checks: Checks::default(),
             editor: None,
+            transfer: None,
             applied: None,
             warnings: Vec::new(),
         }
@@ -225,22 +237,59 @@ impl Manager {
             Action::Delete if self.can_delete() => self
                 .checks
                 .schedule(Operation::Delete(selected), Duration::ZERO),
-            Action::Undo if !self.dirty && self.types.can_undo() => self
+            Action::Undo if !self.dirty && self.history_allowed[0] => self
                 .checks
                 .schedule(Operation::Undo(selected), Duration::ZERO),
-            Action::Redo if !self.dirty && self.types.can_redo() => self
+            Action::Redo if !self.dirty && self.history_allowed[1] => self
                 .checks
                 .schedule(Operation::Redo(selected), Duration::ZERO),
+            Action::Import | Action::Export if !self.dirty => {
+                self.transfer = Some(Box::new(transfer::Transfer::new(
+                    self.draft.category(),
+                    selected,
+                    matches!(action, Action::Export),
+                )));
+            }
             Action::Close => return true,
             _ => {}
         }
         false
     }
 
-    fn show(&mut self, ctx: &egui::Context, can_publish: bool) -> bool {
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        can_publish: bool,
+        bindings: &super::commands::Bindings,
+    ) -> bool {
         self.checks.poll(ctx, &self.types, self.abi, &self.draft);
+        if self.history_only {
+            let modal = egui::Modal::new(egui::Id::unique("type-history")).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking project types…");
+                    ui.button("Cancel").clicked()
+                })
+                .inner
+            });
+            if modal.inner || modal.should_close() || self.checks.error.is_some() {
+                return true;
+            }
+            if can_publish
+                && !self.checks.pending()
+                && let Some(prepared) = self.checks.ready.take()
+            {
+                self.finish(prepared);
+                return true;
+            }
+            return false;
+        }
         if self.editor.is_some() {
             return self.edit_assignment(ctx, can_publish);
+        }
+        if self.transfer.is_some() {
+            self.show_transfer(ctx, can_publish);
+            return false;
         }
         if self.checks.applying
             && !self.checks.pending()
@@ -311,12 +360,21 @@ impl Manager {
         } else if modal.is_top_modal && !modal.any_popup_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
                 action = Some(Action::Apply);
-            } else if !ctx.egui_wants_keyboard_input() {
-                for (key, command) in [(egui::Key::Z, Action::Undo), (egui::Key::Y, Action::Redo)] {
-                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                        action = Some(command);
-                    }
-                }
+            } else if !ctx.egui_wants_keyboard_input()
+                && let Some(command) = ctx.input_mut(|i| {
+                    let (index, command) =
+                        i.events.iter().enumerate().find_map(|(index, event)| {
+                            match bindings.lookup(event)? {
+                                super::commands::Action::Undo => Some((index, Action::Undo)),
+                                super::commands::Action::Redo => Some((index, Action::Redo)),
+                                _ => None,
+                            }
+                        })?;
+                    i.events.remove(index);
+                    Some(command)
+                })
+            {
+                action = Some(command);
             }
         }
         if action.is_some() {
@@ -340,19 +398,41 @@ impl Manager {
                 }
                 ui.separator();
                 for (label, enabled, command) in [
-                    ("Redo", self.types.can_redo(), Action::Redo),
-                    ("Undo", self.types.can_undo(), Action::Undo),
+                    ("Redo", self.history_allowed[1], Action::Redo),
+                    ("Undo", self.history_allowed[0], Action::Undo),
                 ] {
                     if ui
                         .add_enabled(enabled && !self.dirty, Button::new(label))
                         .on_hover_text(format!("{label} the last project type change"))
                         .on_disabled_hover_text(
-                            "Apply or revert a draft before using available type history.",
+                            "Finish the draft first. Use the Edit menu for intervening project edits.",
                         )
                         .clicked()
                     {
                         *action = Some(command);
                     }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.dirty && !self.types.store().is_empty(),
+                        Button::new("Export…"),
+                    )
+                    .on_hover_text("Export project definitions to a reusable type library")
+                    .on_disabled_hover_text(
+                        "Apply or revert drafts and select a project with definitions.",
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Export);
+                }
+                if ui
+                    .add_enabled(!self.dirty, Button::new("Import…"))
+                    .on_hover_text("Preview C headers, type libraries or standard types")
+                    .on_disabled_hover_text("Apply or revert the current draft first.")
+                    .clicked()
+                {
+                    *action = Some(Action::Import);
                 }
             });
         });

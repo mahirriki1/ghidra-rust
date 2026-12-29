@@ -103,6 +103,7 @@ impl LoadedProgram {
                 let walk = recover_walk_switched(
                     &mut self.program,
                     &Bounds {
+                        definitions: &self.definitions,
                         tail_entry: Some(&|a| metadata.fdes.contains_key(&a)),
                         sections: &self.info.sections,
                         is_function: &|a| function_at(&self.info.functions, a).is_some(),
@@ -164,6 +165,7 @@ impl LoadedProgram {
                     let walk = recover_walk_switched(
                         &mut self.program,
                         &Bounds {
+                            definitions: &self.definitions,
                             tail_entry: Some(&|a| state.metadata.fdes.contains_key(&a)),
                             sections: &self.info.sections,
                             is_function: &|a| function_at(&self.info.functions, a).is_some(),
@@ -395,6 +397,7 @@ impl LoadedProgram {
             None,
         )?;
         let bounds = Bounds {
+            definitions: &self.definitions,
             tail_entry: None,
             sections: &self.info.sections,
             is_function: &|a| {
@@ -408,7 +411,13 @@ impl LoadedProgram {
         // budgets, then require the same complete walk and boundary checks.
         if witness.reason == AdmissionReason::CorroboratedTail
             && let Some(owner) = witness.owner
-            && walk.switches_from(&mut self.program, owner, &self.info.sections, switches)
+            && walk.switches_from(
+                &mut self.program,
+                owner,
+                &self.info.sections,
+                &self.definitions,
+                switches,
+            )
         {
             walk.run(&self.program, &bounds, &mut budget, None);
         }

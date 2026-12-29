@@ -110,6 +110,21 @@ struct TypedRow<'a> {
 }
 
 impl TypedRow<'_> {
+    fn array_index(&self) -> String {
+        use std::fmt::Write;
+        let mut label = String::new();
+        let _ = crate::program_listing::array_element(
+            self.store,
+            self.ty,
+            self.size,
+            self.offset,
+            |i| {
+                let _ = write!(label, "[{i}]");
+            },
+        );
+        label
+    }
+
     fn value(&self, ty: &Ty, offset: u32, size: u32, bits: Option<(u8, u8)>) -> String {
         let Some(start) = offset.checked_sub(self.offset) else {
             return String::new();
@@ -143,8 +158,8 @@ impl TypedRow<'_> {
         }
         match members {
             Members::Array { element, stride } => format!(
-                "[{}]{}  {}",
-                offset / stride,
+                "{}{}  {}",
+                self.array_index(),
                 self.value(element, offset, stride, None),
                 short_name(self.store, element),
             ),
@@ -201,7 +216,11 @@ impl TypedRow<'_> {
         let (members, origin) = match self.members {
             Some(Members::Array { element, stride }) => {
                 let index = self.offset / stride;
-                ui.monospace(format!("[{index}]  {}", short_name(self.store, element)));
+                ui.monospace(format!(
+                    "{}  {}",
+                    self.array_index(),
+                    short_name(self.store, element)
+                ));
                 (Members::new(self.store, element, stride), index * stride)
             }
             other => (other, 0),
@@ -255,6 +274,12 @@ impl TypedRow<'_> {
 
 impl DesktopApp {
     pub(in crate::app) fn expandable_type(&self, base: u64) -> bool {
+        if matches!(
+            self.manual_data.at(base),
+            Some((_, crate::listing_edits::data::Value::String(_)))
+        ) {
+            return false;
+        }
         let store = self.types.store();
         store.memory_at(base).is_some_and(|(at, ty, size)| {
             at == base && Members::new(store, ty, size).is_some_and(Members::expandable)
@@ -310,9 +335,11 @@ impl DesktopApp {
             members: Members::new(store, ty, size),
             bytes: &prefix[..available],
         };
-        let expandable = line.members.is_some_and(Members::expandable);
+        let expandable = self.expandable_type(base);
         let expanded = expandable && self.program.members.contains(&base);
-        let (mnemonic, mut operands) = line.cells(expanded);
+        let (mnemonic, mut operands) = self
+            .defined_cells(start, expanded)
+            .unwrap_or_else(|| line.cells(expanded));
         let note = self.listing_note(start);
         if note.xrefs != 0 {
             operands.push_str(&format!("  XREF[{}]", note.xrefs));
@@ -356,7 +383,19 @@ impl DesktopApp {
                         expanded,
                     )));
         let response = response.on_hover_ui(|ui| {
-            line.hover(ui, expandable, expanded);
+            if let Some((item, _)) = self.manual_data.at(start) {
+                ui.label(item.format.label());
+                ui.monospace(format!("{base:#x}  ·  {size} B  ·  +{:#x}", start - base));
+                if self.pointer_destination(start).is_some() {
+                    ui.weak(if expandable && !expanded {
+                        "Expand to follow individual pointers, or right-click to follow this one."
+                    } else {
+                        "Enter or double-click to follow. Alt+Left returns."
+                    });
+                }
+            } else {
+                line.hover(ui, expandable, expanded);
+            }
             if elided.code {
                 ui.monospace(&operands);
             }
@@ -429,6 +468,28 @@ impl DesktopApp {
 mod tests {
     use super::*;
     use crate::type_store::{EnumValue, TypeRecord};
+
+    #[test]
+    fn expanded_nested_array_uses_the_exact_leaf_value_and_all_dimensions() {
+        let mut store = TypeStore::new();
+        let words = Ty::array(Ty::builtin(BuiltinId::UInt16), 3);
+        let row = store
+            .insert(TypeRecord::new("Words", Kind::typedef(words)))
+            .unwrap();
+        let ty = Ty::array(Ty::user(row), 2);
+        let line = TypedRow {
+            store: &store,
+            ty: &ty,
+            base: 0x1000,
+            size: 12,
+            offset: 10,
+            members: Members::new(&store, &ty, 12),
+            bytes: &[0x34, 0x12],
+        };
+        assert_eq!(line.members.unwrap().part(11), (10, 12, &[][..]));
+        assert!(line.cells(true).1.starts_with("[1][2] = 4660"));
+        assert!(Members::new(&store, &ty, 10).is_none());
+    }
 
     #[test]
     fn scalar_previews_use_target_width_signedness_bit_order_and_aliases() {
