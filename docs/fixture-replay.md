@@ -36,10 +36,10 @@ and OS interactions are outside the model. The tool rejects a missing step,
 wrong branch, changed supported register, missing mapping, or extra stop.
 It never fills in missing observations.
 
-`rerun` checks the recording and executes the local built-in fixture again
-under the debugger. It compares the two validated runs. This requires the
-same built example, including matching image size, SHA-256 and code location
-relative to its entry point. The process IDs and relocated load addresses can
+`rerun` checks the recording, file size and SHA-256 against the local build
+before launching the built-in fixture under the debugger. It then compares
+the two validated runs, including the code location relative to the image
+entry point. The process IDs and relocated load addresses can
 differ. The example cannot restore an arbitrary process or rewind live state.
 
 ## Compare across authorized machines offline

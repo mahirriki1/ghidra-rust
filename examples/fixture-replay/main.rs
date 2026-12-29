@@ -18,7 +18,7 @@ fn run() -> Result<(), String> {
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         [mode, path] if mode == "record" => {
-            let (trace, guard) = native::capture()?;
+            let (trace, guard) = native::capture(None)?;
             model::check(&trace)?;
             store::save(Path::new(path), &trace, true, &[guard])?;
             println!("Recorded all 13 arithmetic transitions and the final return site.");
@@ -41,7 +41,7 @@ fn run() -> Result<(), String> {
         [mode, path] if mode == "rerun" => {
             let trace = store::load(Path::new(path))?;
             model::check(&trace)?;
-            let (observed, _) = native::capture()?;
+            let (observed, _) = native::capture(Some(&trace.header))?;
             model::compare(&trace, &observed)?;
             println!("The local fixture reproduced all 14 states under the Windows debugger.");
         }

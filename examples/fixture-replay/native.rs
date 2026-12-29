@@ -2,7 +2,7 @@
 use super::model::{self, STOPS};
 use ghidra_rust::{
     debugger::{
-        trace::{Trace, TraceConfig},
+        trace::{Trace, TraceConfig, TraceHeader},
         windows::{Command, LiveSession, Snapshot, Status, Target},
     },
     model::FileIdentity,
@@ -51,7 +51,20 @@ fn wait(session: &LiveSession, deadline: Instant) -> Result<Snapshot, String> {
     }
 }
 
-pub(super) fn capture() -> Result<(Trace, BinaryProtection), String> {
+fn verify_build(
+    expected: &TraceHeader,
+    binary: &BinaryProtection,
+    length: u64,
+) -> Result<(), String> {
+    if expected.image_size != length {
+        return Err("The local fixture size differs from the recording".into());
+    }
+    binary
+        .verify_sha256(&expected.sha256)
+        .map_err(|e| format!("Cannot verify the recorded fixture against this build: {e}"))
+}
+
+pub(super) fn capture(expected: Option<&TraceHeader>) -> Result<(Trace, BinaryProtection), String> {
     // The target is always a second invocation of this very example. Neither
     // a trace nor the command line supplies a launch target or arguments.
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -62,6 +75,19 @@ pub(super) fn capture() -> Result<(Trace, BinaryProtection), String> {
         .open(guard.path())
         .map_err(|e| e.to_string())?;
     let identity = FileIdentity::from_file(&file).ok_or("Cannot identify the local fixture")?;
+    // The second open excludes writes and deletion. Check that no replacement
+    // occurred between resolving the path and acquiring that handle. A trace
+    // for a different build must fail before starting another process.
+    if !guard.same_source(&BinaryProtection::open(guard.path())?) {
+        return Err("The local fixture changed before launch".into());
+    }
+    if let Some(expected) = expected {
+        verify_build(
+            expected,
+            &guard,
+            file.metadata().map_err(|e| e.to_string())?.len(),
+        )?;
+    }
     let mut session = LiveSession::start(Target::Launch {
         program: guard.path().to_path_buf(),
         directory: guard.path().parent().map(ToOwned::to_owned),
@@ -172,4 +198,33 @@ fn sample(
         stop.function_delta = None;
     }
     Ok(trace)
+}
+
+#[test]
+fn rerun_requires_the_recorded_build_before_launch() {
+    use ghidra_rust::debugger::trace::TraceFormat;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("comparison.dat");
+    let bytes = b"fixture version A";
+    std::fs::write(&path, bytes).unwrap();
+    let binary = BinaryProtection::open(&path).unwrap();
+    let len = bytes.len() as u64;
+    let mut header = TraceHeader {
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+        image_size: len,
+        format: TraceFormat::Pe,
+        pid: 1,
+        started_ms: 0,
+        config: TraceConfig {
+            max_stops: STOPS,
+            ranges: Vec::new(),
+        },
+        attached: false,
+    };
+    verify_build(&header, &binary, len).unwrap();
+    assert!(verify_build(&header, &binary, len + 1).is_err());
+    header.sha256 = format!("{:x}", Sha256::digest(b"fixture version B"));
+    assert!(verify_build(&header, &binary, len).is_err());
 }
