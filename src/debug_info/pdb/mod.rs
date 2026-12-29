@@ -29,6 +29,10 @@ pub(super) struct Pdb {
 }
 
 impl Pdb {
+    pub(super) fn valid_type_index(index: u32) -> bool {
+        types::valid_type_index(index)
+    }
+
     pub(super) fn open(binary: &Arc<[u8]>, info: &BinaryInfo, path: &Path) -> Option<DebugIndex> {
         let codeview = crate::pe::codeview(binary, &info.sections)?;
         let (bytes, file) = companion::snapshot(path)?;

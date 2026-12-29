@@ -141,7 +141,7 @@ impl Recovered {
                         && r.origin == Origin::User
                         && r.overrides.is_none()
                         && match self.binding.format {
-                            DebugFormat::Pdb => *location >= 0x1000,
+                            DebugFormat::Pdb => super::pdb::Pdb::valid_type_index(*location),
                             DebugFormat::Dwarf => (1..crate::analysis::MAX_IMAGE_BYTES)
                                 .contains(&u64::from(*location)),
                         }

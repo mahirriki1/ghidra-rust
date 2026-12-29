@@ -98,6 +98,45 @@ fn resolves_forward_links_once_and_preserves_named_analyst_records() {
     assert_eq!(link.fields[1].ty, Ty::pointer(Ty::user(id)));
     let again = catalog.preview(result, ABI, &options).unwrap();
     assert_eq!(again.changes(), 0);
+
+    // A second project gets new identities and the original debug source
+    // before its own library import. Neither project needs an external file.
+    let archive =
+        crate::type_library::export(result, ABI, &[id].into(), "Records", "1.2.3").unwrap();
+    let reopened = Catalog::decode(archive.bytes(), ABI).unwrap();
+    let copy = reopened
+        .preview(&ProjectTypes::default(), ABI, &reopened.all(ROOT))
+        .unwrap();
+    let imported = copy.result();
+    let provenance = imported
+        .store()
+        .records()
+        .find_map(|item| {
+            imported
+                .provenance(item.id)
+                .filter(|p| p.sources.first() == Some(source))
+        })
+        .unwrap();
+    assert_eq!(provenance.sources.len(), 2);
+    assert_eq!(provenance.sources[1].kind, SourceKind::Library);
+    assert_eq!(provenance.sources[1].version.as_deref(), Some("1.2.3"));
+}
+
+#[test]
+fn source_labels_cannot_disguise_a_header_or_a_primitive_as_a_debug_declaration() {
+    use crate::type_store::sources::Source as Origin;
+    for (kind, name) in [
+        (SourceKind::Dwarf, "DWARF DIE 0x0"),
+        (SourceKind::Dwarf, "DWARF DIE 0x000a"),
+        (SourceKind::Dwarf, "PDB TPI 0x1000"),
+        (SourceKind::Pdb, "PDB TPI 0xfff"),
+        (SourceKind::Pdb, "PDB TPI 0x100000000"),
+        (SourceKind::Pdb, "custom.h"),
+    ] {
+        let mut source = Origin::debug(kind, 0x1100, "a".repeat(64)).unwrap();
+        source.name = name.into();
+        assert!(source.validate().is_err(), "{name}");
+    }
 }
 
 #[test]
@@ -242,6 +281,13 @@ fn untrusted_reply_rejects_aliases_wrong_context_and_unreviewable_data() {
     let mut bad = encoded.clone();
     bad.locations[1].1 = bad.locations[0].1;
     assert!(bad.decode(&binding(), ABI).is_err());
+    let mut bad = encoded.clone();
+    bad.binding.format = DebugFormat::Pdb;
+    bad.binding.source = Source::Companion;
+    bad.locations[0].1 = 0x1000;
+    bad.locations[1].1 = u32::MAX;
+    let expected = bad.binding.clone();
+    assert!(bad.decode(&expected, ABI).is_err());
     let mut bad = encoded.clone();
     bad.notices.push("x\nwarning".into());
     assert!(bad.decode(&binding(), ABI).is_err());

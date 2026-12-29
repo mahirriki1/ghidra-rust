@@ -21,9 +21,9 @@ impl Catalog {
 
     pub fn from_debug(reply: Recovered, expected: &Binding, abi: Abi) -> Result<Self, String> {
         let definitions = reply.decode(expected, abi)?;
-        let (kind, label, unit) = match expected.format {
-            DebugFormat::Dwarf => (SourceKind::Dwarf, "DWARF", "DIE"),
-            DebugFormat::Pdb => (SourceKind::Pdb, "PDB", "TPI"),
+        let (kind, label) = match expected.format {
+            DebugFormat::Dwarf => (SourceKind::Dwarf, "DWARF"),
+            DebugFormat::Pdb => (SourceKind::Pdb, "PDB"),
         };
         let mut sources = Sources::new();
         for (&id, &location) in &definitions.locations {
@@ -31,14 +31,7 @@ impl Catalog {
                 .store
                 .get(id)
                 .ok_or("Unknown debug type identity")?;
-            let source = Source {
-                kind,
-                name: format!("{label} {unit} {location:#x}"),
-                sha256: expected.source_sha256.clone(),
-                version: None,
-                line: None,
-            };
-            source.validate()?;
+            let source = Source::debug(kind, location, expected.source_sha256.clone())?;
             sources.insert(id, Provenance::copied(None, 0, source, record.revision)?);
         }
         sources::encode(&definitions.store, &sources, abi)?;

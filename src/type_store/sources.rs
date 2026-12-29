@@ -20,6 +20,16 @@ pub enum SourceKind {
     Preprocessed,
 }
 
+impl SourceKind {
+    fn debug_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Dwarf => Some("DWARF DIE 0x"),
+            Self::Pdb => Some("PDB TPI 0x"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
@@ -53,8 +63,33 @@ pub(crate) fn check_release(version: &str) -> Result<(), String> {
 }
 
 impl Source {
+    pub(crate) fn debug(kind: SourceKind, location: u32, sha256: String) -> Result<Self, String> {
+        let prefix = kind.debug_prefix().ok_or("Invalid debug source kind")?;
+        let source = Self {
+            kind,
+            name: format!("{prefix}{location:x}"),
+            sha256,
+            version: None,
+            line: None,
+        };
+        source.validate()?;
+        Ok(source)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         check_name(&self.name)?;
+        // Debug provenance names encode a location. An archive may not
+        // relabel an arbitrary filename or a primitive index as that record.
+        if let Some(prefix) = self.kind.debug_prefix() {
+            let location = self
+                .name
+                .strip_prefix(prefix)
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .filter(|&n| n > 0 && (self.kind != SourceKind::Pdb || n >= 0x1000));
+            if location.is_none_or(|n| self.name != format!("{prefix}{n:x}")) {
+                return Err("Invalid debug type source location".into());
+            }
+        }
         if self.sha256.len() != 64
             || !self
                 .sha256

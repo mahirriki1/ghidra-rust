@@ -15,6 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const MAX_TPI_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORDS: usize = 524_288;
 const FIRST: Id = 0x1000;
+
+pub(super) fn valid_type_index(index: Id) -> bool {
+    index
+        .checked_sub(FIRST)
+        .is_some_and(|i| (i as usize) < MAX_RECORDS)
+}
+
 const LF_MODIFIER: u16 = 0x1001;
 const LF_POINTER: u16 = 0x1002;
 const LF_PROCEDURE: u16 = 0x1008;
