@@ -106,6 +106,7 @@ mod context_menu;
 mod debug_follow;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_trace;
+mod decompiler_tabs;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
 mod listing_cursor;
@@ -1040,6 +1041,7 @@ pub struct DesktopApp {
     cached_strings: bool,
     cached_crypto: bool,
     semantic: SemanticSelection,
+    decompiler_tabs: decompiler_tabs::Tabs,
     selected_local: Option<usize>,
     /// A verified data symbol in this exact render. The instruction
     /// selection still follows the code mapping under the clicked byte.
@@ -1254,6 +1256,7 @@ impl DesktopApp {
             cached_strings: false,
             cached_crypto: false,
             semantic: SemanticSelection::default(),
+            decompiler_tabs: Default::default(),
             selected_local: None,
             selected_global: None,
             decompiler_rename_context: false,
@@ -1460,6 +1463,7 @@ impl DesktopApp {
     }
 
     fn clear_views(&mut self) {
+        self.decompiler_tabs = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -2523,7 +2527,8 @@ impl DesktopApp {
                 decompiled: None,
             }
         };
-        let requests = FunctionResults::miss_requests(&hit, address, self.should_auto_decompile());
+        let requests =
+            FunctionResults::miss_requests(&hit, address, self.wants_decompilation(address));
         if let Some((graph, origin)) = hit.graph {
             self.adopt_graph(graph, origin);
         }
@@ -2653,6 +2658,7 @@ impl DesktopApp {
         .then(|| self.results.current_context().cloned())
         .flatten();
         self.result_scope = Some(address);
+        self.restore_decompiler_pin(address);
         if let Some((function, pc)) = self.signature_restore_pc.take()
             && function == address
         {
@@ -2735,6 +2741,7 @@ impl DesktopApp {
         self.set_selected_address(address);
         self.pending_comment_scroll = Some(address);
         self.semantic.select_instruction(address);
+        self.remember_pin_instruction(address);
         self.pending_code_scroll =
             self.semantic.ranges.first().map(|range| {
                 code_lines(&self.code).partition_point(|(_, end)| *end <= range.start)
@@ -2791,6 +2798,7 @@ impl DesktopApp {
         };
         self.program.cursor = None;
         self.selected = Some(primary);
+        self.remember_pin_instruction(primary);
         self.address = format!("{primary:x}");
         self.editor_address = None;
         self.pending_listing_scroll = self.listing().position(primary);
@@ -4681,7 +4689,11 @@ impl DesktopApp {
     }
 
     fn wants_decompilation(&self, address: u64) -> bool {
-        self.should_auto_decompile() || self.pending_type_refresh == Some(address)
+        self.should_auto_decompile()
+            || self.pending_type_refresh == Some(address)
+            || self
+                .decompiler_tabs
+                .requested(address, self.selection_generation)
     }
 
     fn string_request(&self) -> Request {
@@ -8193,7 +8205,6 @@ impl DesktopApp {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        self.update_comment_rows();
         let context = ui.ctx().clone();
         #[derive(Clone, Copy)]
         enum Action {
@@ -8201,6 +8212,7 @@ impl DesktopApp {
             Refresh,
             Auto,
             Signature,
+            Pin,
             Warnings,
         }
         let warnings = &semantics_of(&self.code).warnings;
@@ -8219,6 +8231,18 @@ impl DesktopApp {
                 tooltip: "Refresh pseudocode",
                 enabled: true,
                 priority: 1,
+                kind: theme::DockActionKind::Button,
+            },
+            theme::DockAction {
+                id: Action::Pin,
+                label: if self.can_unpin_decompiler() {
+                    "Unpin"
+                } else {
+                    "Pin"
+                },
+                tooltip: "Keep this function in a tab for this binary (up to 8)",
+                enabled: self.can_pin_decompiler() || self.can_unpin_decompiler(),
+                priority: 5,
                 kind: theme::DockActionKind::Button,
             },
             theme::DockAction {
@@ -8259,9 +8283,13 @@ impl DesktopApp {
             Some(Action::Copy) => context.copy_text(self.decompiled().to_owned()),
             Some(Action::Refresh) => self.refresh_decompilation(&context),
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
+            Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
+            Some(Action::Pin) => self.pin_decompiler(),
             Some(Action::Signature) => self.begin_signature_editor(),
             Some(Action::Warnings) | None => {}
         }
+        self.show_decompiler_tabs(ui);
+        self.update_comment_rows();
         if let Some(error) = &self.signature_error {
             ui.colored_label(theme::WARNING, error);
         }
