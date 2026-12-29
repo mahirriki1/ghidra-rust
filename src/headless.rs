@@ -26,6 +26,9 @@ mod tests;
 
 /// Version of the public console protocol, independent of worker/project formats.
 pub const API_VERSION: u16 = 1;
+/// Hosts enabling reviewed type imports also serve API v2. API v1 never
+/// authorizes a project type edit, including in an opted-in session.
+pub const IMPORT_API_VERSION: u16 = 2;
 
 #[derive(Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
@@ -999,7 +1002,26 @@ impl Analyzer {
     }
 
     pub fn execute(&mut self, command: Command) -> Result<Output, Error> {
-        let result = self.execute_inner(command);
+        self.execute_version(command, self.maximum_api_version())
+    }
+
+    fn maximum_api_version(&self) -> u16 {
+        if self.options.allow_debug_type_imports {
+            IMPORT_API_VERSION
+        } else {
+            API_VERSION
+        }
+    }
+
+    fn execute_version(&mut self, command: Command, version: u16) -> Result<Output, Error> {
+        let allow_import = self.options.allow_debug_type_imports && version == IMPORT_API_VERSION;
+        if !allow_import && matches!(command, Command::ImportDebugTypes { .. }) {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "Debug type imports require API v2 and --allow-debug-type-imports",
+            ));
+        }
+        let result = self.execute_inner(command, allow_import);
         if result.as_ref().is_err_and(|e| {
             matches!(
                 e.code,
@@ -1011,7 +1033,7 @@ impl Analyzer {
         result
     }
 
-    fn execute_inner(&mut self, command: Command) -> Result<Output, Error> {
+    fn execute_inner(&mut self, command: Command, allow_import: bool) -> Result<Output, Error> {
         if self.options.cancellation.is_cancelled() {
             self.stop();
         }
@@ -1036,13 +1058,13 @@ impl Analyzer {
             self.active()?;
         }
         match command {
-            Command::DebugInfo { start, limit } => self.debug_info_page(start, limit),
+            Command::DebugInfo { start, limit } => self.debug_info_page(start, limit, allow_import),
             Command::DebugTypes {
                 source,
                 selected,
                 cursor,
                 limit,
-            } => self.debug_types_page(source, selected, cursor, limit),
+            } => self.debug_types_page(source, selected, cursor, limit, allow_import),
             Command::ImportDebugTypes { token } => self.import_debug_types(token),
             Command::Info {} => {
                 let mut info = self.data.info.clone();
@@ -1157,7 +1179,7 @@ impl Analyzer {
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }
-            Command::Hello {} => Ok(self.hello()),
+            Command::Hello {} => Ok(self.hello(allow_import)),
             Command::Functions { start, limit } => self.functions(start, limit),
             Command::Symbols { cursor, limit } => self.symbols(cursor, limit),
             Command::Xrefs {

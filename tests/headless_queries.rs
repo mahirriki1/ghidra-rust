@@ -1,6 +1,5 @@
-//! Read-only API v1 queries driven through the real console and worker.
-//! Every request sent and every reply received is checked against the
-//! published schema in `docs/headless-v1.schema.json`.
+//! API v1 queries and host-authorized API v2 imports driven through the real
+//! console and worker. Check the corresponding published schemas in docs/.
 #![cfg(any(target_os = "linux", windows))]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -8,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const SCHEMA: &str = include_str!("../docs/headless-v1.schema.json");
+const SCHEMA_V2: &str = include_str!("../docs/headless-v2.schema.json");
 const GUIDE: &str = include_str!("../docs/headless.md");
 
 /// The subset of JSON Schema 2020-12 the published schema uses. Any other
@@ -17,6 +17,10 @@ struct Schema(Value);
 impl Schema {
     fn load() -> Self {
         Self(serde_json::from_str(SCHEMA).expect("schema is JSON"))
+    }
+
+    fn v2() -> Self {
+        Self(serde_json::from_str(SCHEMA_V2).expect("v2 schema is JSON"))
     }
 
     fn check(&self, definition: &str, value: &Value) -> Result<(), String> {
@@ -76,6 +80,14 @@ impl Schema {
         for (keyword, rule) in rules {
             match keyword.as_str() {
                 "$ref" => {
+                    if let Some(reference) = rule
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("headless-v1.schema.json")
+                    {
+                        Self::load().validate(&json!({"$ref": reference}), value, path)?;
+                        continue;
+                    }
                     let pointer = rule.as_str().unwrap().trim_start_matches('#');
                     let target = self
                         .0
@@ -248,13 +260,24 @@ fn examples() -> Vec<Value> {
         json!({"kind":"data","address":4198400}),
         json!({"kind":"debug_info","start":4198400,"limit":20}),
         json!({"kind":"debug_types","source":"companion","selected":[1,7]}),
-        json!({"kind":"import_debug_types","token":"3-0123456789abcdef"}),
     ]
 }
 
 #[test]
 fn schema_commands_serde_and_documented_examples_agree() {
     let schema = Schema::load();
+    let v2 = Schema::v2();
+    let import = json!({"kind":"import_debug_types","token":"3-0123456789abcdef"});
+    assert!(schema.check("command", &import).is_err());
+    v2.assert("command", &import);
+    serde_json::from_value::<ghidra_rust::headless::Command>(import).unwrap();
+    for invalid in [
+        json!({"kind":"import_debug_types","token":"x","path":"a.pdb"}),
+        json!({"kind":"import_debug_types","token":""}),
+        json!({"kind":"import_debug_types","token":"A".repeat(65)}),
+    ] {
+        assert!(v2.check("command", &invalid).is_err());
+    }
     let listed: Vec<String> = schema.0["$defs"]["command"]["oneOf"]
         .as_array()
         .unwrap()
@@ -273,6 +296,7 @@ fn schema_commands_serde_and_documented_examples_agree() {
     for (command, kind) in examples.iter().zip(&listed) {
         assert_eq!(command["kind"], kind.as_str());
         schema.assert("command", command);
+        v2.assert("command", command);
         serde_json::from_value::<ghidra_rust::headless::Command>(command.clone())
             .unwrap_or_else(|e| panic!("{command}: {e}"));
     }
@@ -305,7 +329,7 @@ fn schema_commands_serde_and_documented_examples_agree() {
     ] {
         assert!(serde_json::from_value::<ghidra_rust::headless::Command>(command).is_err());
     }
-    // Every request line documented in the guide is a valid v1 frame.
+    // Every documented example must match the version it uses.
     let documented: Vec<&str> = GUIDE
         .lines()
         .map(str::trim)
@@ -314,6 +338,11 @@ fn schema_commands_serde_and_documented_examples_agree() {
     assert!(documented.len() >= 8);
     for line in documented {
         let value: Value = serde_json::from_str(line).unwrap();
+        let schema = if value["api_version"] == 2 {
+            &v2
+        } else {
+            &schema
+        };
         if value.get("command").is_some() {
             schema.assert("request", &value);
         } else {
@@ -468,7 +497,8 @@ impl Console {
     /// Requests meant to be rejected may fall outside the schema.
     fn frame(&mut self, command: Value, ending: &str, valid: bool) -> Value {
         self.id += 1;
-        let request = json!({"api_version": 1, "id": self.id, "command": command});
+        let version = &self.schema.0["$defs"]["request"]["properties"]["api_version"]["const"];
+        let request = json!({"api_version": version, "id": self.id, "command": command});
         if valid {
             self.schema.assert("request", &request);
         }
@@ -651,7 +681,30 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
         output.as_os_str(),
     ];
     let mut write = Console::path(binary, args);
+    let hello = write.ok(json!({"kind":"hello"}));
+    assert_eq!(hello["api_versions"], json!({"minimum":1,"maximum":2}));
+    assert_eq!(
+        hello["commands"],
+        json!(ghidra_rust::headless::queries::COMMANDS)
+    );
+    assert_eq!(
+        write.ok(json!({"kind":"debug_info"}))["allow_import"],
+        false
+    );
+    assert!(write.ok(query.clone())["token"].is_null());
+    let first = write.ok(json!({"kind":"debug_types","source":"companion","limit":1}));
+    write.schema = Schema::v2();
+    let hello = write.ok(json!({"kind":"hello"}));
+    assert_eq!(
+        hello["commands"].as_array().unwrap().last().unwrap(),
+        "import_debug_types"
+    );
+    assert_eq!(
+        write.error(json!({"kind":"debug_types","source":"companion","cursor":first["next"]})),
+        "invalid_request"
+    );
     let info = write.ok(json!({"kind":"debug_info"}));
+    assert_eq!(info["allow_import"], true);
     let entry = info["names"]
         .as_array()
         .unwrap()
@@ -697,6 +750,9 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
     assert!(last["next"].is_null() && last["token"].is_string());
     assert_eq!(write.error(subset), "invalid_request");
     let token = &last["token"];
+    write.schema = Schema::load();
+    assert_eq!(write.error(apply(token)), "invalid_request");
+    write.schema = Schema::v2();
     let changes = write.ok(apply(token));
     assert_eq!(changes["changes"], last["changes"]);
     assert_eq!(write.error(apply(token)), "invalid_request");

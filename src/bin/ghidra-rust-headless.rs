@@ -6,9 +6,9 @@ const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
 Options: --no-debug-info, --use-debug-info, --debug-info PATH, --allow-debug-type-imports\n\
 --debug-info selects a matching local PDB or dSYM file. No automatic PDB lookup.\n\
---allow-debug-type-imports enables copying reviewed declarations into this session.\n\
+--allow-debug-type-imports enables API v2 for copying reviewed declarations into this session.\n\
 --use-debug-info re-enables debug info for a saved project and clears its per-function skips.\n\
-Reads API v1 JSON lines from stdin and writes JSON replies to stdout.\n\
+Reads API v1 (read-only) and optionally v2 JSON lines from stdin and writes JSON replies to stdout.\n\
 Example: {\"api_version\":1,\"id\":1,\"command\":{\"kind\":\"info\"}}\n\
 Project source hints are display-only. External projects need --binary.\n\
 See docs/headless.md for commands, worker limits, and host containment.\n";

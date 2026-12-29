@@ -72,8 +72,7 @@
         { "$ref": "#/$defs/command_listing" },
         { "$ref": "#/$defs/command_data" },
         { "$ref": "#/$defs/command_debug_info" },
-        { "$ref": "#/$defs/command_debug_types" },
-        { "$ref": "#/$defs/command_import_debug_types" }
+        { "$ref": "#/$defs/command_debug_types" }
       ]
     },
     "command_hello": {
@@ -259,15 +258,6 @@
         "limit": { "$ref": "#/$defs/limit" }
       }
     },
-    "command_import_debug_types": {
-      "description": "Host opt-in required. Only the final page of the current preview can supply a token.",
-      "type": "object", "required": ["kind", "token"], "additionalProperties": false,
-      "properties": {
-        "kind": { "const": "import_debug_types" },
-        "token": { "type": "string", "minLength": 1, "maxLength": 64 }
-      }
-    },
-
     "reply": {
       "oneOf": [
         {
@@ -320,8 +310,7 @@
         { "$ref": "#/$defs/result_listing" },
         { "$ref": "#/$defs/result_data" },
         { "$ref": "#/$defs/result_debug_info" },
-        { "$ref": "#/$defs/result_debug_types" },
-        { "$ref": "#/$defs/result_debug_types_imported" }
+        { "$ref": "#/$defs/result_debug_types" }
       ]
     },
     "result_info": {
@@ -786,7 +775,7 @@
           }
         },
         "next": { "$ref": "#/$defs/next_address" },
-        "allow_import": { "type": "boolean" }
+        "allow_import": { "description": "Always false in API v1. API v2 reuses this shape.", "type": "boolean" }
       }
     },
     "result_debug_types": {
@@ -836,14 +825,7 @@
           }
         },
         "next": { "$ref": "#/$defs/next_continuation" },
-        "token": { "$ref": "#/$defs/next_continuation" }
-      }
-    },
-    "result_debug_types_imported": {
-      "type": "object", "required": ["kind", "changes"], "additionalProperties": false,
-      "properties": {
-        "kind": { "const": "debug_types_imported" },
-        "changes": { "type": "integer", "minimum": 1, "maximum": 2048 }
+        "token": { "description": "Always null in API v1. Only API v2 can issue an import token.", "$ref": "#/$defs/next_continuation" }
       }
     },
     "result_data": {

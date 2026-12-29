@@ -34,7 +34,7 @@ pub const MAX_PAGE_RECORDS: usize = MAX_SYMBOL_NAME_PAGE_RECORDS;
 /// Bytes in one continuation token.
 pub const MAX_CONTINUATION_BYTES: usize = 64;
 
-/// Every command kind this server accepts, in documentation order.
+/// Commands available on all API versions, in documentation order.
 pub const COMMANDS: &[&str] = &[
     "hello",
     "info",
@@ -55,7 +55,6 @@ pub const COMMANDS: &[&str] = &[
     "data",
     "debug_info",
     "debug_types",
-    "import_debug_types",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -864,15 +863,19 @@ fn variants(bits: u8) -> Vec<&'static str> {
 }
 
 impl Analyzer {
-    pub(super) fn hello(&self) -> Output {
+    pub(super) fn hello(&self, allow_import: bool) -> Output {
+        let mut commands = COMMANDS.to_vec();
+        if allow_import {
+            commands.push("import_debug_types");
+        }
         Output::Hello(Box::new(Hello {
             server: "ghidra-rust",
             version: env!("CARGO_PKG_VERSION"),
             api_versions: VersionRange {
                 minimum: API_VERSION,
-                maximum: API_VERSION,
+                maximum: self.maximum_api_version(),
             },
-            commands: COMMANDS.to_vec(),
+            commands,
             limits: Limits {
                 request_bytes: super::protocol::MAX_REQUEST_BYTES,
                 reply_bytes: MAX_REPLY_BYTES,

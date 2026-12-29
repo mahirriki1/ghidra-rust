@@ -59,6 +59,7 @@ pub struct TypesPage {
 
 pub(super) struct Review {
     binding: Binding,
+    allow_import: bool,
     catalog: Catalog,
     selected: Vec<TypeId>,
     plan: ImportPlan,
@@ -78,6 +79,7 @@ impl Analyzer {
         &self,
         start: u64,
         limit: Option<usize>,
+        allow_import: bool,
     ) -> Result<Output, Error> {
         let limit = queries::page_limit(limit)?;
         let debug = self.debug_summary.as_ref();
@@ -96,7 +98,7 @@ impl Analyzer {
             companion,
             names: names[at..end].to_vec(),
             next: names.get(end).map(|n| n.entry),
-            allow_import: self.options.allow_debug_type_imports,
+            allow_import,
         })))
     }
 
@@ -110,7 +112,12 @@ impl Analyzer {
         .map_err(failed)
     }
 
-    fn begin_debug_review(&mut self, binding: Binding, selected: Vec<TypeId>) -> Result<(), Error> {
+    fn begin_debug_review(
+        &mut self,
+        binding: Binding,
+        selected: Vec<TypeId>,
+        allow_import: bool,
+    ) -> Result<(), Error> {
         self.debug_review = None;
         self.debug_review_id = self.debug_review_id.wrapping_add(1);
         if selected.len() > MAX_RECORDS
@@ -151,6 +158,7 @@ impl Analyzer {
         self.active()?;
         self.debug_review = Some(Review {
             binding,
+            allow_import,
             catalog,
             selected,
             plan,
@@ -166,6 +174,7 @@ impl Analyzer {
         selected: Vec<TypeId>,
         cursor: Option<queries::Continuation>,
         limit: Option<usize>,
+        allow_import: bool,
     ) -> Result<Output, Error> {
         let limit = queries::page_limit(limit)?;
         let binding = self.source_binding(source)?;
@@ -173,6 +182,7 @@ impl Analyzer {
             let stale = || invalid("Start a new debug preview without a cursor");
             let r = self.debug_review.as_ref().ok_or_else(stale)?;
             if r.binding != binding
+                || r.allow_import != allow_import
                 || r.selected != selected
                 || r.offset >= r.plan.rows.len()
                 || cursor.0
@@ -183,7 +193,7 @@ impl Analyzer {
                 return Err(stale());
             }
         } else {
-            self.begin_debug_review(binding, selected)?;
+            self.begin_debug_review(binding, selected, allow_import)?;
         }
         let r = self.debug_review.as_mut().expect("active preview");
         let total = r.plan.rows.len();
@@ -228,7 +238,7 @@ impl Analyzer {
         r.offset = end;
         let next =
             (end < total).then(|| self.queries.debug_ticket(self.debug_review_id, end, false));
-        let token = (end == total && changes != 0 && self.options.allow_debug_type_imports)
+        let token = (end == total && changes != 0 && r.allow_import)
             .then(|| self.queries.debug_ticket(self.debug_review_id, end, true));
         Ok(Output::DebugTypes(Box::new(TypesPage {
             binding: r.binding.clone(),
@@ -250,7 +260,8 @@ impl Analyzer {
         let stale = || invalid("Finish a fresh debug type preview and use its final import token");
         let r = self.debug_review.as_ref().ok_or_else(stale)?;
         let changes = r.plan.changes();
-        if r.offset != r.plan.rows.len()
+        if !r.allow_import
+            || r.offset != r.plan.rows.len()
             || changes == 0
             || self.source_binding(r.binding.source)? != r.binding
             || self

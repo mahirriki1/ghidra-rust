@@ -1,4 +1,4 @@
-# Headless analysis API v1
+# Headless analysis API
 
 Use `ghidra-rust-headless` to analyze a binary or checkpoint a project without
 a desktop window or OpenGL context. The native archives include the console
@@ -23,15 +23,18 @@ startup syntax.
 | `--output-project PATH` | Allow commands to save a checkpoint at this path |
 | `--no-debug-info` | Open without reading debug info or any companion file |
 | `--use-debug-info` | Re-enable debug info for a saved project and clear its saved per-function skips |
-| `--debug-info PATH` | Use this Mach-O dSYM companion. Project paths never select one. |
+| `--debug-info PATH` | Select a local PE PDB or Mach-O dSYM companion file. Saved paths never select one. |
+| `--allow-debug-type-imports` | Enable API v2 for explicitly reviewed debug type imports into the current session |
 
 A session belongs to one verified image. Start a new process to change it.
 Project source hints never select a file automatically.
 
 ## Framing and commands
 
-Send one UTF-8 JSON request per stdin line. Each request uses `api_version: 1`
-and a strictly increasing, nonzero unsigned 64-bit `id`. Addresses are
+Send one UTF-8 JSON request per stdin line. Use `api_version: 1` for the
+read-only interface. Hosts can also enable [API v2](#versions-and-schema).
+Request IDs are strictly increasing, nonzero unsigned 64-bit integers
+across both versions in a session. Addresses are
 unsigned JSON integers in decimal. Preserve 64-bit values exactly, including
 when using JavaScript clients.
 
@@ -68,6 +71,9 @@ Startup and transport failures return a failing process exit status.
 | `search_text` | `query`, optional `match_case` (false), `sources` (all), `cursor`, `limit` | Matches in names, imports, exports, labels, comments and scanned strings |
 | `listing` | `address`, `length`, optional `rank` (`section`), `limit` | Program-listing rows that start in the range |
 | `data` | `address` | Section, saved type definition if present, candidate data item, exact function entry, and reference counts |
+| `debug_info` | optional `start` (0), `limit` | Active source, status, number of candidate prototypes and PDB names by entry |
+| `debug_types` | `source`, optional `selected`, `cursor`, `limit` | Read a page of the debug type import review |
+| `import_debug_types` (v2 only) | `token` | Apply the completed review once in an opted-in session |
 
 In a session started with `--output-project PATH`, send these lines after
 `info`. Replace `4198400` with a function entry from that reply.
@@ -218,6 +224,62 @@ type-editing command. Use the desktop to edit assignments and reopen the
 saved project in a new session. The `annotations` command returns the
 session annotations only. Applying types leaves the input bytes unchanged.
 
+### Review and import debug types
+
+Choose the image and optional companion when starting the process. A PE
+PDB requires explicit `--debug-info PATH` and a matching CodeView GUID and
+age. The worker never follows an embedded PDB path. For a dSYM, pass its
+file under `Contents/Resources/DWARF`. An automatic dSYM is also possible
+for [supported Mach-O images](analysis.md#mach-o-companions).
+
+```json
+{"api_version":1,"id":1,"command":{"kind":"hello"}}
+{"api_version":1,"id":2,"command":{"kind":"debug_info","limit":50}}
+{"api_version":1,"id":3,"command":{"kind":"debug_types","source":"companion","limit":100}}
+```
+
+`debug_info` reports the active format, indexing status, prototype count
+and a page of PDB aliases at known function entries. For another page,
+use its numeric `next` as `start`. Companion metadata contains the file's
+SHA-256, UUID or canonical GUID in `uuid` and `pdb_age` for a PDB. Paths
+are excluded. A rejected companion can leave embedded DWARF available.
+Check `info.warnings` for rejection or partial indexing.
+
+For `debug_types` choose `embedded` for in-image DWARF or `companion` for
+a verified PDB or dSYM. The first page reports diagnostics. Every row
+includes an incoming ID and definition, its source, a proposed project
+ID and name, the conflict decision and whether it is a dependency.
+Definitions refer to IDs in the incoming catalog. An empty or omitted
+`selected` requests the whole catalog. To narrow the review, start again
+with up to 2,048 distinct positive incoming IDs in increasing order.
+Required dependencies come along. Each new review replaces the previous
+one. Follow the opaque `next` as `cursor` with the same version, `source`
+and `selected` until `next` is null. Both queries accept a `limit` from 1
+to 1,024. The default is 1,024.
+
+To apply a selection, the host must start the process with
+`--allow-debug-type-imports`. Check that `hello.api_versions.maximum` is
+at least 2. Start a v2 preview. Inspect every page, then use the final
+`token` if `changes` is positive. Replace the example ID and token below
+with values from your session. If you also enabled `--output-project PATH`,
+`save_project` persists this edit.
+
+```json
+{"api_version":2,"id":4,"command":{"kind":"debug_types","source":"companion","selected":[7]}}
+{"api_version":2,"id":5,"command":{"kind":"import_debug_types","token":"3-0123456789abcdef"}}
+{"api_version":2,"id":6,"command":{"kind":"save_project"}}
+```
+
+The import uses the project root. It reuses equivalent definitions,
+renames incoming conflicts and preserves existing definitions. A stale,
+replayed or cross-session token fails. The result `debug_types_imported`
+reports the number of changes. Importing invalidates affected results,
+checks any bound signatures and replays the worker when required. No
+prototype or assignment is created. Reopening a project retains copied
+records and provenance even without a companion.
+
+### Replay saved prototypes
+
 Saved function overrides replay before analysis of any direct caller.
 `annotations` includes formal types, non-default conventions and project
 type bindings. Check `info.unapplied_signatures` for per-entry failures.
@@ -315,14 +377,15 @@ or stale match leaves the saved assignment available for desktop review.
 Debug info is on for a new binary. A reopened project keeps its saved
 setting. The Rust `Options` equivalents of the startup options are
 `use_debug_info: Some(false)`, `use_debug_info: Some(true)`, and
-`debug_info: Some(path)`. These additions keep the API at version 1.
+`debug_info: Some(path)`. Set `allow_debug_type_imports: true` to let
+`Analyzer::execute` review and apply debug type imports.
 
 - **Function** semantics include `prototype_source`: `inferred` or
   `debug_info`.
 - **Info** adds `use_debug_info` (the effective setting), `debug_status`
   (`enabled`, `disabled`, or `disabled_after_open_failure`), and
   `debug_skipped_functions`. The status describes the setting, not whether
-  a given function has usable DWARF.
+  a given function has a usable prototype.
 - If Open fails or times out with debug info on, the controller retries once
   with it off and adds a warning to `info.warnings`. Checkpoints save the
   disabled setting and the warning, so later opens keep both. A successful
@@ -330,7 +393,7 @@ setting. The Rust `Options` equivalents of the startup options are
   debug info back on automatically.
 
 Each `function` command still returns one response. The worker finishes the
-ordinary inferred render first. Optional DWARF work then runs in a disposable
+ordinary inferred render first. Optional debug work then runs in a disposable
 fork on a single-threaded Linux worker, or in a separate single-use sibling
 worker on Windows and with threaded workers. The response carries the checked
 debug render if it was accepted in time, or the inferred render with a
@@ -365,12 +428,15 @@ An engine error in a debug render keeps the function's inferred render, with
 
 ## Versions and schema
 
-Every request and reply carries `api_version: 1`. `hello` reports the
-supported range, the command kinds and the limits. A server older than
-`hello` rejects it with `invalid_request`; treat that as version 1 with only
-the commands listed before `hello` in the table above. Version 1 stays
-read-only. A later version will add annotation edits; servers will keep
-accepting version 1 requests unchanged. Within a version, replies may gain
+Every session accepts version 1. `hello` reports the supported range,
+commands for the requested version and limits. Older servers may reject
+`hello` with `invalid_request`. Treat those as version 1 with only the
+commands listed before `hello` in the table above. Version 1 stays
+read-only even in an opted-in process. It never issues an import token.
+Only `--allow-debug-type-imports` enables version 2, which also accepts all
+version 1 commands. Replies use the supported request version. Startup,
+oversized, unrecognizable and unsupported-version errors use version 1.
+Within a version, replies may gain
 fields and new commands may be added, so clients must ignore unknown fields.
 
 [`headless-v1.schema.json`](headless-v1.schema.json) is a JSON Schema
@@ -387,6 +453,12 @@ bounds it at 128 characters). A `search_text` query is at most 256 UTF-8 bytes
 `1.0` or `1e0` wherever it accepts `1`; the server requires the
 plain-digit spelling described under
 [Framing and commands](#framing-and-commands).
+
+The [v2 schema](headless-v2.schema.json) extends the same commands and
+results with `import_debug_types` and `debug_types_imported`. Resolve
+references to the [v1 schema](headless-v1.schema.json) from the same
+directory. The authorization flag, review ownership and token freshness
+are checked by the server.
 
 ## Limits and lifecycle
 

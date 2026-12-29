@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v2.schema.json",
+  "title": "ghidra-rust headless API v2",
+  "description": "Enabled only by --allow-debug-type-imports. Resolve the v1 schema from the same directory. Its bounds and integer spelling rules still apply. A v1 request never edits project types.",
+  "anyOf": [{ "$ref": "#/$defs/request" }, { "$ref": "#/$defs/reply" }],
+  "$defs": {
+    "request": {
+      "type": "object", "required": ["api_version", "id", "command"], "additionalProperties": false,
+      "properties": {
+        "api_version": { "const": 2 },
+        "id": { "$ref": "headless-v1.schema.json#/$defs/request/properties/id" },
+        "command": { "$ref": "#/$defs/command" }
+      }
+    },
+    "command": {
+      "oneOf": [
+        { "$ref": "headless-v1.schema.json#/$defs/command" },
+        { "$ref": "#/$defs/command_import_debug_types" }
+      ]
+    },
+    "command_import_debug_types": {
+      "description": "Use the final page's token from the current completed v2 preview exactly once.",
+      "type": "object", "required": ["kind", "token"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "import_debug_types" },
+        "token": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "reply": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["api_version", "id", "result"], "additionalProperties": false,
+          "properties": {
+            "api_version": { "const": 2 },
+            "id": { "$ref": "headless-v1.schema.json#/$defs/request/properties/id" },
+            "result": { "$ref": "#/$defs/result" }
+          }
+        },
+        {
+          "type": "object", "required": ["api_version", "id", "error"], "additionalProperties": false,
+          "properties": {
+            "api_version": { "const": 2 },
+            "id": { "anyOf": [{ "$ref": "headless-v1.schema.json#/$defs/request/properties/id" }, { "type": "null" }] },
+            "error": { "$ref": "headless-v1.schema.json#/$defs/error" }
+          }
+        }
+      ]
+    },
+    "result": {
+      "oneOf": [
+        { "$ref": "headless-v1.schema.json#/$defs/result" },
+        { "$ref": "#/$defs/result_debug_types_imported" }
+      ]
+    },
+    "result_debug_types_imported": {
+      "type": "object", "required": ["kind", "changes"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_types_imported" },
+        "changes": { "type": "integer", "minimum": 1, "maximum": 2048 }
+      }
+    }
+  }
+}
