@@ -244,6 +244,77 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
 }
 
 #[test]
+#[ignore = "set GHIDRA_RUST_TEST_RV64_ELF to the linked rv64_calls.c fixture"]
+fn compiler_generated_rv64_functions_match_file_bytes_and_engine_pcs() {
+    let path = std::env::var_os("GHIDRA_RUST_TEST_RV64_ELF").expect("Build rv64_calls.c first");
+    let path = Path::new(&path);
+    assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
+    let original = std::fs::read(path).unwrap();
+    let mut worker = start(path);
+    let info = open(&mut worker, path);
+    let entry = |name: &str| {
+        info.functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("Missing fixture symbol {name}"))
+            .address
+    };
+    let caller = entry("reading_total");
+    let callee = entry("adjust_reading");
+    assert_eq!(info.entry, caller);
+    assert_ne!(caller, callee);
+    let mut widths = std::collections::BTreeSet::new();
+    for address in [caller, callee] {
+        let view = graph(&mut worker, address);
+        let mut starts = std::collections::BTreeSet::new();
+        for i in view.blocks.iter().flat_map(|b| &b.instructions) {
+            assert!(i.address.is_multiple_of(2));
+            assert!(starts.insert(i.address));
+            widths.insert(i.bytes.len());
+            let section = info
+                .sections
+                .iter()
+                .find(|s| s.executable && s.backs(i.address, i.bytes.len() as u64))
+                .unwrap();
+            let offset = section.file_offset_at(i.address).unwrap() as usize;
+            assert_eq!(i.bytes, original[offset..offset + i.bytes.len()]);
+        }
+        assert!(starts.contains(&address));
+        if address == caller {
+            assert_eq!(view.calls.len(), 1, "{view:#x?}");
+            let call = &view.calls[0];
+            assert!(starts.contains(&call.address));
+            // A linker may leave a two-instruction indirect call unrelaxed.
+            if let Some(target) = call.target {
+                assert_eq!(target, callee);
+            }
+        }
+        let reply = request(&mut worker, Request::Decompile { address });
+        let Response::Decompiled {
+            address: returned,
+            text,
+            mappings,
+            ..
+        } = reply
+        else {
+            panic!("No compiler fixture decompilation: {reply:?}");
+        };
+        assert_eq!(returned, address);
+        assert!(text.contains("return"), "{text}");
+        assert!(!mappings.is_empty());
+        ghidra_rust::selection::validate_mappings(&text, &mappings, &info.sections).unwrap();
+        assert!(
+            mappings
+                .iter()
+                .flat_map(|m| &m.addresses)
+                .all(|pc| starts.contains(pc))
+        );
+    }
+    assert_eq!(widths, [2, 4].into());
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn rv64_worker_rejects_other_abis_before_loading_engine_context() {
     let dir = tempfile::tempdir().unwrap();
     for flags in [0u32, 1, 3, 4, 7, 13, 37] {

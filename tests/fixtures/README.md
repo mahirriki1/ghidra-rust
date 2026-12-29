@@ -121,6 +121,27 @@ alignment. The symbol-bearing and stripped variants are never executed.
 cargo test --locked --test riscv64
 ```
 
+The optional compiler check uses [rv64_calls.c](rv64_calls.c). It verifies
+the entry and call sites of a linked ELF, the instruction bytes in executable
+sections, and the engine's pseudocode addresses. The test accepts a path to
+this fixture via `GHIDRA_RUST_TEST_RV64_ELF`. Keep the symbols and build
+without a C runtime. For example, in Windows PowerShell with Clang and the
+pinned Rust MSVC toolchain, use Clang's bitcode output and Rust's linker.
+
+```powershell
+$out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))
+$linker = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+$env:GHIDRA_RUST_TEST_RV64_ELF = Join-Path $out.FullName 'rv64_calls.elf'
+$bitcode = Join-Path $out.FullName 'rv64_calls.bc'
+clang --no-default-config --target=riscv64-unknown-linux-gnu -march=rv64gc -mabi=lp64d -ffreestanding -fno-stack-protector -fno-pic -O1 -emit-llvm -c tests/fixtures/rv64_calls.c -o $bitcode
+if ($LASTEXITCODE) { throw 'Clang could not produce RV64 bitcode' }
+& $linker -flavor gnu -m elf64lriscv -e reading_total --lto-O1 -o $env:GHIDRA_RUST_TEST_RV64_ELF $bitcode
+if ($LASTEXITCODE) { throw 'RV64 link failed' }
+cargo test --locked --test riscv64 compiler_generated_rv64 -- --ignored --test-threads=1
+```
+
+Remove the two generated files and the temporary directory when done.
+
 ## Type layout oracle
 
 `type_layouts/corpus.c` (C11) and `type_layouts/enums.c` (fixed-underlying
