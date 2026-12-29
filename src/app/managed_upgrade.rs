@@ -753,6 +753,7 @@ impl DesktopApp {
                 .unwrap_or_else(|| "Ready".into());
         }
         self.code = Some(code);
+        self.update_variable_uses(None);
     }
 }
 

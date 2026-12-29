@@ -116,6 +116,7 @@ mod program_cursor;
 mod program_listing;
 mod project_restore;
 mod type_manager;
+mod variable_uses;
 pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1042,6 +1043,7 @@ pub struct DesktopApp {
     cached_crypto: bool,
     semantic: SemanticSelection,
     decompiler_tabs: decompiler_tabs::Tabs,
+    variable_uses: variable_uses::Uses,
     selected_local: Option<usize>,
     /// A verified data symbol in this exact render. The instruction
     /// selection still follows the code mapping under the clicked byte.
@@ -1257,6 +1259,7 @@ impl DesktopApp {
             cached_crypto: false,
             semantic: SemanticSelection::default(),
             decompiler_tabs: Default::default(),
+            variable_uses: Default::default(),
             selected_local: None,
             selected_global: None,
             decompiler_rename_context: false,
@@ -1464,6 +1467,7 @@ impl DesktopApp {
 
     fn clear_views(&mut self) {
         self.decompiler_tabs = Default::default();
+        self.variable_uses = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
         self.pending_type_refresh = None;
@@ -2377,6 +2381,7 @@ impl DesktopApp {
     }
 
     fn focus_hex(&mut self) {
+        self.variable_uses = Default::default();
         self.decompiler_rename_context = false;
         self.selected_local = None;
         self.selected_global = None;
@@ -2625,6 +2630,8 @@ impl DesktopApp {
     /// Only navigation or an explicit choice in another pane moves input
     /// focus. A refresh must not retarget T or L to an old address.
     fn clear_decompilation(&mut self) {
+        self.variable_uses = Default::default();
+        self.code_text_revision = self.code_text_revision.wrapping_add(1);
         self.cancel_upgrade();
         self.pending_type_refresh = None;
         self.code = None;
@@ -2693,6 +2700,8 @@ impl DesktopApp {
 
     /// Shows one indivisible decompilation for the displayed graph.
     fn adopt_decompilation(&mut self, code: Shared<PreparedDecompilation>, origin: ResultOrigin) {
+        self.variable_uses = Default::default();
+        self.code_text_revision = self.code_text_revision.wrapping_add(1);
         let _adoption = crate::performance::span("function_result_adopt_decompilation");
         self.pending_type_refresh = None;
         self.selected_local = None;
@@ -2749,6 +2758,7 @@ impl DesktopApp {
     }
 
     fn set_selected_address(&mut self, address: u64) {
+        self.variable_uses = Default::default();
         self.string_focus = None;
         self.linkage_focus = false;
         self.selected_call = None;
@@ -2787,6 +2797,7 @@ impl DesktopApp {
         self.selected_call_byte = self
             .selected_call
             .and_then(|_| self.semantics().token_at(byte).map(|token| token.start));
+        self.update_variable_uses(Some(byte));
         let Some(primary) = self.semantic.select_code(byte) else {
             self.semantic.addresses.clear();
             self.semantic.ranges.clear();
@@ -8373,6 +8384,7 @@ impl DesktopApp {
                 });
             }
         }
+        self.show_variable_uses(ui);
         let mut navigate = None;
         let mut select_code = None;
         let mut edit_comment = None;
@@ -8453,6 +8465,11 @@ impl DesktopApp {
                         start..start + visible,
                         13.0,
                         &self.semantic.ranges,
+                    );
+                    crate::highlight::HighlightedCode::overlay_uses(
+                        &mut job,
+                        start..start + visible,
+                        &self.variable_uses.ranges,
                     );
                     if visible < line.len() {
                         job.append(
@@ -9044,6 +9061,7 @@ impl DesktopApp {
     /// selection, and so the Back/Forward departure point, stays where it was;
     /// tokens chosen in code views no longer apply.
     fn select_linkage(&mut self, item: crate::linkage_ui::LinkageItem) {
+        self.variable_uses = Default::default();
         self.string_focus = None;
         self.selected_call = None;
         self.selected_call_byte = None;

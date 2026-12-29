@@ -201,6 +201,29 @@ impl HighlightedCode {
         selected: &[Range<usize>],
     ) -> LayoutJob {
         let mut job = self.line_job(text, range.clone(), font_size);
+        Self::overlay_ranges(&mut job, range, selected, |format| {
+            format.background = theme::CURRENT_LINE;
+        });
+        job
+    }
+
+    /// Underline symbol uses over the machine selection, retaining both
+    /// indications and the original syntax foreground at intersections.
+    pub(crate) fn overlay_uses(job: &mut LayoutJob, range: Range<usize>, uses: &[Range<usize>]) {
+        Self::overlay_ranges(job, range, uses, |format| {
+            if format.background == Color32::TRANSPARENT {
+                format.background = theme::RELATED;
+            }
+            format.underline = egui::Stroke::new(1.0, theme::ACCENT);
+        });
+    }
+
+    fn overlay_ranges(
+        job: &mut LayoutJob,
+        range: Range<usize>,
+        selected: &[Range<usize>],
+        style: impl Fn(&mut TextFormat),
+    ) {
         let first = selected.partition_point(|r| r.end <= range.start);
         let selected: Vec<_> = selected[first..]
             .iter()
@@ -208,10 +231,10 @@ impl HighlightedCode {
             .map(|r| r.start.max(range.start) - range.start..r.end.min(range.end) - range.start)
             .collect();
         if selected.is_empty() {
-            return job;
+            return;
         }
         let mut output = Vec::new();
-        for section in job.sections {
+        for section in std::mem::take(&mut job.sections) {
             let mut cursor = section.byte_range.start.0;
             let end = section.byte_range.end.0;
             let first = selected.partition_point(|span| span.end <= cursor);
@@ -228,7 +251,7 @@ impl HighlightedCode {
                 }
                 let mut middle = section.clone();
                 middle.byte_range = start.into()..selected_end.into();
-                middle.format.background = theme::CURRENT_LINE;
+                style(&mut middle.format);
                 output.push(middle);
                 cursor = selected_end;
             }
@@ -239,7 +262,6 @@ impl HighlightedCode {
             }
         }
         job.sections = output;
-        job
     }
 
     /// Layout a visible range of the same source used by [`Self::new`].
@@ -630,6 +652,34 @@ mod tests {
         assert_eq!(job.sections.len(), 1);
         assert_eq!(job.sections[0].format.color, theme::TEXT);
         assert_eq!(job.sections[0].byte_range, 0.into()..job.text.len().into());
+    }
+
+    #[test]
+    fn variable_uses_overlay_a_partial_selection_without_losing_syntax_or_utf8() {
+        let text = "é = field + 12;";
+        let code = HighlightedCode::new(text);
+        let mut job = code.selected_line_job(text, 0..text.len(), 13.0, &[0..2, 5..7]);
+        let before = job.clone();
+        HighlightedCode::overlay_uses(&mut job, 0..text.len(), &[0..2, 5..10]);
+        assert_eq!(job.text, text);
+        for section in &job.sections {
+            let start = section.byte_range.start.0;
+            let end = section.byte_range.end.0;
+            let original = before
+                .sections
+                .iter()
+                .find(|item| item.byte_range.contains(&section.byte_range.start))
+                .unwrap();
+            assert_eq!(section.format.color, original.format.color);
+            assert!(text.get(start..end).is_some());
+            assert_eq!(
+                section.format.underline.width > 0.0,
+                start < 2 || (5..10).contains(&start)
+            );
+            if start < 2 || (5..7).contains(&start) {
+                assert_eq!(section.format.background, theme::CURRENT_LINE);
+            }
+        }
     }
 
     #[test]
