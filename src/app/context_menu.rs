@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 
 use eframe::egui;
 
+use super::constant_display::{Format, integer};
 use super::{DesktopApp, Tab, code_lines, graph_view, hex, semantics_of};
 use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
 use crate::model::{BinaryInfo, Instruction, StringEntry, function_at};
@@ -62,6 +63,7 @@ pub(super) enum MenuCommand {
     ShowHex,
     Rename,
     SetType,
+    Integer(Option<Format>),
     Comment,
     Xrefs(XrefTarget),
     CopyAddress,
@@ -500,6 +502,14 @@ impl DesktopApp {
                 _ => {}
             },
             MenuCommand::Rename => self.menu_rename(source),
+            MenuCommand::Integer(format) => {
+                if let MenuSource::Code {
+                    byte: Some(byte), ..
+                } = source
+                {
+                    self.set_integer_format(byte, format);
+                }
+            }
             MenuCommand::Comment => match source {
                 MenuSource::Instruction { pc, .. } => self.open_comment(pc),
                 MenuSource::FunctionRow(address) => {
@@ -796,6 +806,30 @@ impl DesktopApp {
                     None => {
                         if let Some(global) = self.menu_global(source) {
                             edit.push(self.memory_type_item(global.address));
+                        } else if let (Some(code), Some(byte)) = (self.code.as_deref(), byte)
+                            && let Some(token) = integer(code, byte)
+                        {
+                            let current = self.integer_formats.get(code, token);
+                            for (format, label) in Format::CHOICES {
+                                if let Some(value) = format.render(token) {
+                                    let mut item =
+                                        MenuItem::new(MenuCommand::Integer(Some(format)), label)
+                                            .enabled(current != Some(format), "Current display")
+                                            .hover(format!(
+                                                "{}-bit integer · {value} · session only",
+                                                token.bytes * 8
+                                            ));
+                                    item.label =
+                                        format!("{label} · {}", super::crop(&value, 18)).into();
+                                    edit.push(item);
+                                }
+                            }
+                            if current.is_some() {
+                                edit.push(MenuItem::new(
+                                    MenuCommand::Integer(None),
+                                    "Restore original display",
+                                ));
+                            }
                         }
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyLine, "Copy line"));
@@ -933,7 +967,12 @@ impl DesktopApp {
                 }
             }
             (MenuSource::Code { line, .. }, MenuCommand::CopyLine) => {
-                bounded_text([self.menu_line(line)?])
+                let code = self.code.as_ref()?;
+                let start = code.lines().get(line)?.0;
+                let text = self
+                    .integer_formats
+                    .copy(code, start..start + self.menu_line(line)?.len());
+                bounded_text([text.as_str()])
             }
             (MenuSource::FunctionRow(address), MenuCommand::CopyRow) => {
                 let function = function_at(&info.functions, address)?;
@@ -1533,6 +1572,40 @@ mod tests {
         assert_eq!(position(&desk.app), before);
         assert_eq!(desk.app.selected_global.unwrap().address, 0x2000);
         assert!(desk.app.types.store().memory_types().is_empty());
+    }
+
+    #[test]
+    fn value_menu_uses_the_clicked_occurrence_and_rejects_replaced_code() {
+        let mut app = menu_app();
+        let text = "65 + 65;";
+        let semantics = SemanticInfo {
+            integers: [0, 5]
+                .map(|start| crate::semantic::IntegerToken {
+                    start,
+                    end: start + 2,
+                    value: 65,
+                    bytes: 4,
+                })
+                .into(),
+            ..Default::default()
+        };
+        fixture::show_code(&mut app, text, vec![], semantics.clone());
+        let mut desk = Desk::new(app);
+        let pane = Pane::Decompiler;
+        let menu = desk.open(pane, text, 6);
+        desk.choose(pane, &menu, "Character · 'A'");
+        let shown = "65 + 'A';";
+        let menu = desk.open(pane, shown, 7);
+        let output = desk.choose(pane, &menu, "Copy line");
+        assert_eq!(copies(&output), [shown]);
+        let menu = desk.open(pane, shown, 5);
+        fixture::show_code(&mut desk.app, text, vec![], semantics);
+        desk.choose(pane, &menu, "Restore original display");
+        assert_eq!(desk.app.undo.len(), 1);
+        let output = desk.frame(pane, vec![]);
+        assert!(shows(&output, shown));
+        desk.app.undo(&desk.context);
+        assert!(shows(&desk.frame(pane, vec![]), text));
     }
 
     #[test]

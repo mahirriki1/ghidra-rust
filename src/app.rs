@@ -101,6 +101,7 @@ const UNDO_BYTES: usize = 4 * 1024 * 1024;
 /// Per-frame work for the function filter, keeping typing responsive.
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
+mod constant_display;
 mod context_menu;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
@@ -906,13 +907,14 @@ struct ProjectOpen {
     function_results: Vec<crate::project::PreparedFunction>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Edit {
     address: u64,
     before: Option<Annotation>,
     function_name: Option<String>,
     local: Option<(LocalIdentity, Option<LocalRename>)>,
     signature: Option<(u64, Option<FunctionSignature>)>,
+    integer: Option<constant_display::Change>,
 }
 
 struct SignatureReplay {
@@ -1047,6 +1049,7 @@ pub struct DesktopApp {
     decompiler_tabs: decompiler_tabs::Tabs,
     variable_uses: variable_uses::Uses,
     pseudocode_folds: pseudocode_folds::Folds,
+    integer_formats: constant_display::Formats,
     selected_local: Option<usize>,
     /// A verified data symbol in this exact render. The instruction
     /// selection still follows the code mapping under the clicked byte.
@@ -1264,6 +1267,7 @@ impl DesktopApp {
             decompiler_tabs: Default::default(),
             variable_uses: Default::default(),
             pseudocode_folds: Default::default(),
+            integer_formats: Default::default(),
             selected_local: None,
             selected_global: None,
             decompiler_rename_context: false,
@@ -1472,6 +1476,7 @@ impl DesktopApp {
     fn clear_views(&mut self) {
         self.decompiler_tabs = Default::default();
         self.pseudocode_folds = Default::default();
+        self.integer_formats = Default::default();
         self.variable_uses = Default::default();
         self.type_manager = None;
         self.type_warnings.clear();
@@ -4267,6 +4272,7 @@ impl DesktopApp {
                             function_name: None,
                             local: None,
                             signature: Some((change.function, change.before)),
+                            ..Default::default()
                         });
                         self.trim_undo();
                     }
@@ -4781,8 +4787,7 @@ impl DesktopApp {
             address,
             before,
             function_name,
-            local: None,
-            signature: None,
+            ..Default::default()
         });
         while self.undo.len() > HISTORY_LIMIT
             || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
@@ -4797,6 +4802,11 @@ impl DesktopApp {
         let Some(mut edit) = self.undo.pop_back() else {
             return;
         };
+        if let Some(change) = edit.integer {
+            self.integer_formats.restore(change);
+            self.integer_format_changed();
+            return;
+        }
         if let Some((function, before)) = edit.signature.clone() {
             if let Err(error) = self.stage_signature(function, before, Some(edit.clone()), context)
             {
@@ -6359,10 +6369,8 @@ impl DesktopApp {
         session.upgrade_version();
         self.undo.push_back(Edit {
             address: identity.function,
-            before: None,
-            function_name: None,
             local: Some((identity.clone(), before)),
-            signature: None,
+            ..Default::default()
         });
         while self.undo.len() > HISTORY_LIMIT
             || self.undo.iter().map(edit_size).sum::<usize>() > UNDO_BYTES
@@ -7951,6 +7959,9 @@ impl DesktopApp {
             })
             .max()
             .unwrap_or(0);
+        if let Some(code) = &self.code {
+            self.code_chars += self.integer_formats.extra_width(code);
+        }
         self.comment_owners.retain(|pc, _| {
             self.history.iter().any(|place| place.address() == *pc)
                 || self
@@ -8312,7 +8323,11 @@ impl DesktopApp {
             &actions,
         );
         match action {
-            Some(Action::Copy) => context.copy_text(self.decompiled().to_owned()),
+            Some(Action::Copy) => {
+                if let Some(code) = &self.code {
+                    context.copy_text(self.integer_formats.copy(code, 0..code.text().len()));
+                }
+            }
             Some(Action::Refresh) => self.refresh_decompilation(&context),
             Some(Action::Auto) => self.auto_decompile = !self.auto_decompile,
             Some(Action::Pin) if self.can_unpin_decompiler() => self.unpin_decompiler(),
@@ -8513,6 +8528,8 @@ impl DesktopApp {
                         start..start + visible,
                         &self.variable_uses.ranges,
                     );
+                    let projection = self.integer_formats.layout(code, start, &mut job);
+                    let display_len = job.text.len();
                     if visible < line.len() {
                         job.append(
                             "…",
@@ -8547,10 +8564,10 @@ impl DesktopApp {
                     {
                         pointer_byte = decompiler_byte_at(
                             &galley,
-                            &line[..visible],
+                            &galley.text()[..display_len],
                             pointer.x - response.rect.left(),
                         )
-                        .map(|at| start + at);
+                        .map(|at| start + projection.source(at));
                         if let Some(target) =
                             pointer_byte.and_then(|byte| self.decompiler_call_target(byte))
                         {
@@ -11996,25 +12013,28 @@ fn is_project_path(path: &std::path::Path) -> bool {
 }
 
 fn edit_size(edit: &Edit) -> usize {
-    edit.local.as_ref().map_or(0, |(id, before)| {
-        id.engine.len()
-            + id.verification.len()
-            + 64
-            + before.as_ref().map_or(0, |r| {
-                r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
-            })
-    }) + edit.signature.as_ref().map_or(0, |(_, before)| {
-        16 + before.as_ref().map_or(0, |s| {
-            s.engine.len()
-                + s.abi.len()
-                + s.type_context.len()
+    std::mem::size_of_val(&edit.integer)
+        + edit.local.as_ref().map_or(0, |(id, before)| {
+            id.engine.len()
+                + id.verification.len()
                 + 64
-                + s.parameters
-                    .iter()
-                    .map(|p| p.name.len() + 32)
-                    .sum::<usize>()
+                + before.as_ref().map_or(0, |r| {
+                    r.name.len() + r.identity.engine.len() + r.identity.verification.len() + 64
+                })
         })
-    }) + edit.function_name.as_ref().map_or(0, String::len)
+        + edit.signature.as_ref().map_or(0, |(_, before)| {
+            16 + before.as_ref().map_or(0, |s| {
+                s.engine.len()
+                    + s.abi.len()
+                    + s.type_context.len()
+                    + 64
+                    + s.parameters
+                        .iter()
+                        .map(|p| p.name.len() + 32)
+                        .sum::<usize>()
+            })
+        })
+        + edit.function_name.as_ref().map_or(0, String::len)
         + edit.before.as_ref().map_or(0, |annotation| {
             annotation.label.len()
                 + annotation.comment.len()
@@ -12529,6 +12549,7 @@ mod tests {
                 function_name: None,
                 local: None,
                 signature: Some((0x1000, Some(committed.clone()))),
+                ..Default::default()
             };
             let (pending, mut reply) = signature_ack(&mut app, vec![replacement], Some(undo));
             match failure {
