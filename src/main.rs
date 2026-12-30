@@ -48,6 +48,11 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(windows))]
     let initial_path = argument.clone().map(PathBuf::from);
     let worker = argument.as_deref() == Some(std::ffi::OsStr::new("--analysis-worker"));
+    #[cfg(feature = "capture")]
+    if !worker && let Err(error) = ghidra_rust::validate_capture() {
+        eprintln!("capture failed: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     if let Err(error) = ghidra_rust::performance::init() {
         if worker {
             eprintln!("{error}");

@@ -11142,10 +11142,10 @@ impl DesktopApp {
     }
 
     fn capture_tick(&mut self, context: &egui::Context) {
-        use std::sync::{Mutex, OnceLock};
-        static CAPTURE: OnceLock<Mutex<Option<crate::capture::Capture>>> = OnceLock::new();
-        let mut guard = CAPTURE
-            .get_or_init(|| Mutex::new(crate::capture::Capture::from_env()))
+        let Ok(configuration) = crate::capture::configuration() else {
+            return;
+        };
+        let mut guard = configuration
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let Some(capture) = guard.as_mut() else {

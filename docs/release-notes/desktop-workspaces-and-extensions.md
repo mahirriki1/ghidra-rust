@@ -77,4 +77,6 @@
 - Developer captures now require a fresh screenshot path. The desktop
   checks open inputs, waits for the worker to exit and reports write
   failures through the process exit status. A stale capture cannot close
-  another program or discard newly edited annotations.
+  another program or discard newly edited annotations. Empty optional
+  capture flags are ignored. Conflicting checks, invalid numeric options
+  and missing required project paths fail before starting the window.

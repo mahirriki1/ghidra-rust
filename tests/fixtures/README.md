@@ -146,6 +146,12 @@ and these variables set to absolute paths in a disposable directory.
 | `GHIDRA_RUST_CAPTURE_PROJECT` | New file ending in `.grproj` |
 | `GHIDRA_RUST_CAPTURE_TO` | New `.ppm` image |
 
+Use one fixture check per launch. Empty optional capture variables count as
+unset, including values cleared by a previous PowerShell run. A malformed
+address, delay or size, a missing required project path or conflicting
+checks fail before the desktop starts. The command reports the error on
+stderr and returns a failure status.
+
 The check submits the path through the in-app chooser and navigates to
 `plus_weight`. It verifies instruction and pseudocode selection, applies
 the review, tests undo and redo, and reopens an embedded project without

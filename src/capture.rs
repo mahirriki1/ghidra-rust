@@ -21,12 +21,18 @@
 //! to its matching PDB and GHIDRA_RUST_CAPTURE_PROJECT to a new project.
 //! Listing, PDB and decompiler checks publish a new PPM only after reaping
 //! their worker, then close normally to release the reopened project.
+mod settings;
+pub(crate) use settings::configuration;
+pub use settings::validate_capture;
+
 use eframe::egui;
 use std::io::Write;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+
+use std::time::{Duration, Instant};
 
 // The normal event-loop exit runs destructors and flushes performance
 // events. Report a failed file job to main without aborting that cleanup.
@@ -40,7 +46,6 @@ pub(crate) fn fail(reason: &str) {
 pub fn capture_failed() -> bool {
     FAILED.load(Ordering::Relaxed)
 }
-use std::time::{Duration, Instant};
 
 pub struct Capture {
     path: std::path::PathBuf,
@@ -61,78 +66,6 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn from_env() -> Option<Self> {
-        let path = std::env::var_os("GHIDRA_RUST_CAPTURE_TO")?.into();
-        let delay = std::env::var("GHIDRA_RUST_CAPTURE_DELAY")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(6.0);
-        let address = |name| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
-        };
-        let size = std::env::var("GHIDRA_RUST_CAPTURE_SIZE")
-            .ok()
-            .and_then(|size| {
-                let (width, height) = size.split_once('x')?;
-                Some(egui::vec2(width.parse().ok()?, height.parse().ok()?))
-            });
-        Some(Self {
-            path,
-            listing_check: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_PROJECT").map(|path| {
-                ListingCheck {
-                    project: path.into(),
-                    external: std::env::var_os("GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL")
-                        .map(Into::into),
-                    located: false,
-                    step: 0,
-                }
-            }),
-            fixture_frame: None,
-            decompiler_check: std::env::var_os("GHIDRA_RUST_CAPTURE_DECOMPILER").map(|project| {
-                DecompilerCheck {
-                    project: project.into(),
-                    step: 0,
-                    pc: 0,
-                }
-            }),
-            cache_check: std::env::var("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
-                .ok()
-                .map(|value| {
-                    let (a, b) = value
-                        .split_once(',')
-                        .expect("Cache check needs A,B hexadecimal function addresses");
-                    CacheCheck {
-                        a: u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("A"),
-                        b: u64::from_str_radix(b.trim_start_matches("0x"), 16).expect("B"),
-                        step: 0,
-                        epoch: 0,
-                        pc: 0,
-                        graph: None,
-                        code: None,
-                        project: std::env::var_os("GHIDRA_RUST_CAPTURE_PROJECT").map(Into::into),
-                    }
-                }),
-            delay: Duration::from_secs_f32(delay),
-            goto: address("GHIDRA_RUST_CAPTURE_GOTO"),
-            select: address("GHIDRA_RUST_CAPTURE_SELECT"),
-            tab: std::env::var("GHIDRA_RUST_CAPTURE_TAB").ok(),
-            analyze: std::env::var_os("GHIDRA_RUST_CAPTURE_ANALYZE").is_some(),
-            updates: std::env::var_os("GHIDRA_RUST_CAPTURE_UPDATES").is_some(),
-            pdb_check: std::env::var_os("GHIDRA_RUST_CAPTURE_PDB_CHECK").map(|pdb| PdbCheck {
-                pdb: pdb.into(),
-                project: std::env::var_os("GHIDRA_RUST_CAPTURE_PROJECT")
-                    .expect("PDB check needs a new GHIDRA_RUST_CAPTURE_PROJECT")
-                    .into(),
-                ..Default::default()
-            }),
-            size,
-            idle_since: None,
-            requested: false,
-        })
-    }
-
     pub(crate) fn checked(&mut self, key: FixtureKey) {
         match key.fixture {
             Fixture::Desktop => {}
