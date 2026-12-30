@@ -266,6 +266,41 @@ fn cancelling_local_preparation_keeps_unrelated_requests_and_limits_new_checks()
 }
 
 #[test]
+fn confirming_an_existing_label_preserves_the_refresh_but_a_real_rename_expires_it() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    app.discovery_running = true;
+    app.listing_edit.refresh = Some(Binding::new(&app));
+    let address = 0x1000;
+    for (name, current) in [("entry", true), ("new_label", false)] {
+        app.inventory_synced = true;
+        app.receive(
+            Pending {
+                id: 1,
+                request: Request::Rename {
+                    address,
+                    name: name.into(),
+                },
+                started: std::time::Instant::now(),
+                selection: app.selection_generation,
+                revision: app.revision,
+                byte_origin: (app.selected, app.tab),
+                bytes: None,
+                result: None,
+            },
+            Response::Renamed {
+                address,
+                name: name.into(),
+            },
+            &ctx,
+        );
+        assert!(!app.inventory_synced);
+        assert_eq!(app.applied_names[&address], name);
+        assert_eq!(app.listing_refresh_current(), current);
+    }
+}
+
+#[test]
 fn targeted_refresh_rejects_cancelled_or_obsolete_publications() {
     let ctx = egui::Context::default();
     for case in 0..6 {
@@ -684,6 +719,9 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     assert_eq!(app.selected, Some(first));
     assert_eq!(app.tab, Tab::Listing);
     assert!(app.view().is_none());
+    // Reopening deserializes a new lease. Creating a function in that
+    // project must preserve its own independent copy of the entry graph.
+    let reopened_graph = app.results.lookup(main, "").graph.unwrap().0;
     apply(
         &mut app,
         Change::Function {
@@ -696,9 +734,15 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
     assert_eq!(app.listing().len(), 2);
     let targeted = app.discovery_saved.as_ref().expect("automatic refresh");
     assert!(targeted.report.partial);
-    assert_eq!(targeted.done, vec![first]);
+    assert_eq!(
+        targeted.done,
+        vec![first],
+        "{}; {:?}",
+        app.status,
+        app.discovery_summary
+    );
     assert!(Arc::ptr_eq(
-        &original_graph,
+        &reopened_graph,
         &app.results.lookup(main, "").graph.unwrap().0
     ));
     assert_eq!(
