@@ -37,10 +37,9 @@ pub fn elf(symbols: bool) -> (Vec<u8>, u64) {
     linked_elf(&code(), 183, 0, &SYMBOLS, symbols)
 }
 
-#[allow(dead_code)] // Used by the RV64 tests only.
-pub fn rv64_elf(symbols: bool) -> (Vec<u8>, u64) {
+fn rv_text(source: &str) -> Vec<u8> {
     let mut text = Vec::new();
-    for line in include_str!("../fixtures/rv64gc.S").lines() {
+    for line in source.lines() {
         let mut words = line.split_ascii_whitespace();
         match words.next() {
             Some(".2byte") => text.extend(
@@ -56,13 +55,73 @@ pub fn rv64_elf(symbols: bool) -> (Vec<u8>, u64) {
             _ => {}
         }
     }
+    text
+}
+
+#[allow(dead_code)]
+pub fn rv64_elf(symbols: bool) -> (Vec<u8>, u64) {
     linked_elf(
-        &text,
+        &rv_text(include_str!("../fixtures/rv64gc.S")),
         243,
         5,
         &[("rv_entry", 0), ("rv_increment", 22)],
         symbols,
     )
+}
+
+/// Original ELF32 ET_EXEC with one RX load segment and optional symbols.
+/// Keep .text and the two functions at the same file and memory offsets as
+/// the ELF64 fixture so an incorrect cross-program cache hit is visible.
+#[allow(dead_code)]
+pub fn rv32_elf(symbols: bool) -> (Vec<u8>, u64) {
+    let text = rv_text(include_str!("../fixtures/rv32gc.S"));
+    let base = 0x401000;
+    let mut b = vec![0u8; 0x600];
+    b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    p16(&mut b, 16, 2);
+    p16(&mut b, 18, 243);
+    for (off, value) in [(20, 1), (24, base), (28, 52), (32, 0x400), (36, 5)] {
+        p32(&mut b, off, value);
+    }
+    for (off, value) in [(40, 52), (42, 32), (44, 1), (46, 40), (48, 5), (50, 4)] {
+        p16(&mut b, off, value);
+    }
+    let len = u32::try_from(text.len()).unwrap();
+    let load = [1, 0x100, base, base, len, len, 5, 0x100];
+    for (i, value) in load.into_iter().enumerate() {
+        p32(&mut b, 52 + i * 4, value);
+    }
+    b[0x100..0x100 + text.len()].copy_from_slice(&text);
+    let shnames = "\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    name(&mut b, 0x380, shnames);
+    let mut str_at = 1;
+    if symbols {
+        for (i, (symbol, offset)) in [("rv_entry", 0), ("rv_increment", 22)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 0x210 + i * 16;
+            p32(&mut b, at, str_at as u32);
+            p32(&mut b, at + 4, base + offset);
+            b[at + 12] = 0x12;
+            p16(&mut b, at + 14, 1);
+            name(&mut b, 0x300 + str_at, symbol);
+            str_at += symbol.len() + 1;
+        }
+    }
+    let sym_size = if symbols { 3 * 16 } else { 16 };
+    let sections = [
+        [1, 1, 6, base, 0x100, len, 0, 0, 2, 0],
+        [7, 2, 0, 0, 0x200, sym_size, 3, 1, 4, 16],
+        [15, 3, 0, 0, 0x300, str_at as u32, 0, 0, 1, 0],
+        [23, 3, 0, 0, 0x380, shnames.len() as u32, 0, 0, 1, 0],
+    ];
+    for (slot, fields) in sections.into_iter().enumerate() {
+        for (i, field) in fields.into_iter().enumerate() {
+            p32(&mut b, 0x400 + (slot + 1) * 40 + i * 4, field);
+        }
+    }
+    (b, base.into())
 }
 
 fn linked_elf(

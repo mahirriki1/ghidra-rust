@@ -3,10 +3,45 @@
 use object::read::macho::MachHeader;
 use object::{Architecture, BinaryFormat, Object};
 
-/// Only ELF LP64D with the compressed instruction flag is admitted. The
-/// display name is also used by validated worker and project metadata.
+/// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
+/// names are also used by validated worker and project metadata.
+pub(crate) const RV32: &str = "RISC-V 32";
 pub(crate) const RV64: &str = "RISC-V 64";
-const RV_LANGUAGE: &str = "RISCV:LE:64:default:gcc";
+const RV32_LANGUAGE: &str = "RISCV:LE:32:default:gcc";
+const RV64_LANGUAGE: &str = "RISCV:LE:64:default:gcc";
+
+pub(crate) fn is_riscv(name: &str) -> bool {
+    matches!(name, RV32 | RV64)
+}
+
+fn riscv_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    let (name, language, abi) = match (image.architecture(), image.is_64()) {
+        (Architecture::Riscv32, false) => (RV32, RV32_LANGUAGE, "ILP32D"),
+        (Architecture::Riscv64, true) => (RV64, RV64_LANGUAGE, "LP64D"),
+        _ => return Err("Inconsistent RISC-V container and pointer size".into()),
+    };
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("Unsupported architecture variant: RISC-V requires ELF".into());
+    };
+    if e_flags != (object::elf::EF_RISCV_FLOAT_ABI_DOUBLE | object::elf::EF_RISCV_RVC) {
+        return Err(format!(
+            "Unsupported architecture variant: {name} requires {abi} ELF with RVC and no additional flags (found {e_flags:#x})."
+        ));
+    }
+    Ok((name, language))
+}
+
+/// The worker and project reader must agree on the address span before
+/// admitting code. An exclusive end of 2^32 still fits an RV32 image.
+pub(crate) fn section_end(name: &str, address: u64, size: u64) -> Result<u64, &'static str> {
+    let end = address
+        .checked_add(size)
+        .ok_or("Section address overflows")?;
+    if name == RV32 && end > 1 << 32 {
+        return Err("RV32 section exceeds the 32-bit address space");
+    }
+    Ok(end)
+}
 
 /// Check the length prefix even on cached and worker-supplied encodings.
 /// Encodings of 48 bits or longer are outside the supported subset.
@@ -67,17 +102,9 @@ impl Target {
                 };
                 ("AArch64", language)
             }
-            Architecture::Riscv64 if image.is_64() => {
-                let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
-                    return Err("Unsupported architecture variant: RISC-V requires ELF".into());
-                };
-                if e_flags != (object::elf::EF_RISCV_FLOAT_ABI_DOUBLE | object::elf::EF_RISCV_RVC) {
-                    return Err(format!("Unsupported architecture variant: RV64 requires LP64D ELF with RVC and no additional flags (found {e_flags:#x})."));
-                }
-                (RV64, RV_LANGUAGE)
-            }
+            Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
             Architecture::Arm => return Err("ARM/Thumb is not supported yet: instruction-mode context and interworking require additional loader support.".into()),
-            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, little-endian AArch64 (64-bit ABI), and RV64 LP64D ELF with RVC.")),
+            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, little-endian AArch64 (64-bit ABI), and RV32 ILP32D or RV64 LP64D ELF with RVC.")),
         };
         let (pointer_bytes, instruction_alignment) = properties(name).expect("supported name");
         Ok(Self {
@@ -105,6 +132,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "x86" => Some((4, 1)),
         "x86-64" => Some((8, 1)),
         "AArch64" => Some((8, 4)),
+        RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
         _ => None,
     }
@@ -118,7 +146,7 @@ pub(crate) fn supports_debug_info(name: &str) -> bool {
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
     if language.starts_with("AARCH64:") {
         4
-    } else if language == RV_LANGUAGE {
+    } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE) {
         2
     } else {
         1
@@ -204,6 +232,24 @@ mod tests {
             Ok(Abi::X64Gcc)
         );
         assert!(Abi::for_container("x86", BinaryFormat::Coff).is_err());
+    }
+
+    #[test]
+    fn rv32_elf_requires_ilp32d_and_a_non_wrapping_32_bit_address_space() {
+        let (mut bytes, _) = fixtures::rv32_elf(true);
+        let selected = target(&bytes).unwrap();
+        assert_eq!(selected.language, "RISCV:LE:32:default:gcc");
+        assert_eq!(selected.pointer_bytes, 4);
+        assert_eq!(selected.instruction_alignment, 2);
+        assert!(selected.type_abi().is_err());
+        for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
+            bytes[36..40].copy_from_slice(&flags.to_le_bytes());
+            assert!(target(&bytes).unwrap_err().contains("ILP32D"));
+        }
+        assert_eq!(section_end(RV32, 0xffff_fffe, 2), Ok(1 << 32));
+        assert!(section_end(RV32, 0xffff_fffe, 4).is_err());
+        assert_eq!(section_end(RV64, 0xffff_fffe, 4), Ok(0x1_0000_0002));
+        assert!(section_end(RV64, u64::MAX, 2).is_err());
     }
 
     #[test]

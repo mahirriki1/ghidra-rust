@@ -103,11 +103,16 @@ fn evidence_action_uses_the_header_state_and_respects_hidden_panes() {
 }
 
 #[test]
-fn rv64_unsupported_actions_do_not_restart_or_mutate_the_program() {
+fn riscv_unsupported_actions_do_not_restart_or_mutate_the_program() {
+    check_riscv_actions(crate::architecture::RV32);
+    check_riscv_actions(crate::architecture::RV64);
+}
+
+fn check_riscv_actions(architecture: &str) {
     let ctx = egui::Context::default();
     let mut app = keyboard_app();
     assert!(app.action_available(Action::UseDebugInfo).is_ok());
-    app.info.as_mut().unwrap().architecture = crate::architecture::RV64.into();
+    app.info.as_mut().unwrap().architecture = architecture.into();
     let before = (app.revision, app.worker_epoch, app.use_debug_info);
     for action in [Action::UseDebugInfo, Action::ApplyType, Action::Types] {
         let message = app.action_available(action).unwrap_err();

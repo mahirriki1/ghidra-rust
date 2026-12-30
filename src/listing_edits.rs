@@ -225,7 +225,7 @@ impl Selection {
 fn check_unit(info: &BinaryInfo, pc: u64, len: usize) -> Result<Span, String> {
     if !(1..=MAX_INSTRUCTION_BYTES).contains(&len)
         || (info.architecture == "AArch64" && len != 4)
-        || (info.architecture == crate::architecture::RV64 && !matches!(len, 2 | 4))
+        || (crate::architecture::is_riscv(&info.architecture) && !matches!(len, 2 | 4))
         || (matches!(info.architecture.as_str(), "x86" | "x86-64") && len > 15)
     {
         return Err(format!("Invalid instruction length at {pc:#x}"));
@@ -247,7 +247,7 @@ fn check_instructions(info: &BinaryInfo, instructions: &[Instruction]) -> Result
     let mut text = MAX_TEXT;
     for i in instructions {
         if i.address < end
-            || info.architecture == crate::architecture::RV64
+            || crate::architecture::is_riscv(&info.architecture)
                 && !crate::architecture::rv_instruction(&i.bytes)
             || i.mnemonic.is_empty()
             || i.mnemonic.len() > 128
@@ -399,7 +399,11 @@ impl Definitions {
         for &span in &record.cleared {
             if span.section(&info.sections)?.executable {
                 span.executable(info)?;
-            } else if info.architecture == "x86" && span.end > 1 << 32 {
+            } else if matches!(
+                crate::architecture::properties(&info.architecture),
+                Some((4, _))
+            ) && span.end > 1 << 32
+            {
                 return Err("Cleared data exceeds the 32-bit address space".into());
             }
             if span.start < end

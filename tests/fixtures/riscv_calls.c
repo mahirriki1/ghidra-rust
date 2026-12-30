@@ -1,4 +1,4 @@
-// Original freestanding ELF input for static analysis. Never execute it.
+// Original freestanding RV32/RV64 ELF input for static analysis. Never execute it.
 // Both functions are retained even when the linker optimizes the bitcode.
 __attribute__((used, noinline))
 unsigned long adjust_reading(unsigned long value) {

@@ -191,6 +191,62 @@ fn settle(app: &mut DesktopApp, ctx: &egui::Context) {
     }
 }
 
+#[test]
+fn riscv_tabs_with_the_same_call_address_restore_their_own_instruction_starts() {
+    use crate::architecture::{RV32, RV64, fixtures};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = DesktopApp::empty(None);
+    let (left, base) = fixtures::rv32_elf(true);
+    let (right, other) = fixtures::rv64_elf(true);
+    assert_eq!(base, other);
+    let images = [(RV32, left, base + 8), (RV64, right, base + 10)];
+    for (name, bytes, return_site) in &images {
+        let path = dir.path().join(format!("{name}.elf"));
+        fs::write(&path, bytes).unwrap();
+        app.open_program(path, false, &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(app.view().unwrap().address, base, "{}", app.status);
+        app.select_instruction(*return_site);
+        assert_eq!(app.selected, Some(*return_site));
+        app.edit_annotation(
+            base + 6,
+            Annotation {
+                comment: name.to_string(),
+                ..Default::default()
+            },
+        );
+    }
+    for (name, bytes, return_site) in images {
+        frame(&mut app, &ctx, key(Key::PageDown));
+        settle(&mut app, &ctx);
+        assert_eq!(app.info.as_ref().unwrap().architecture, name);
+        assert_eq!(app.selected, Some(return_site));
+        assert!(app.listing().contains(return_site));
+        assert_eq!(app.listing().contains(base + 8), name == RV32);
+        let call = app
+            .view()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .find(|i| i.address == base + 6)
+            .unwrap();
+        assert_eq!(
+            call.bytes,
+            bytes[0x106..0x100 + (return_site - base) as usize]
+        );
+        assert_eq!(
+            app.session.as_ref().unwrap().annotations[&(base + 6)].comment,
+            name
+        );
+        assert_eq!(fs::read(app.binary_path.as_ref().unwrap()).unwrap(), bytes);
+        assert!(app.workspace.parked[0].program.client.is_none());
+    }
+    app.finish_program_workers();
+}
+
 fn prepare_seed(binary: &Path, seed: &Path) {
     Analyzer::open(
         Input::Binary(binary.to_owned()),

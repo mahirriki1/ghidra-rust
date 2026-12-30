@@ -841,10 +841,18 @@ fn reviewed_extension_commands_produce_only_v1_searches_on_the_original_fixture(
 
 #[test]
 fn rv64_mixed_width_manual_listing_survives_undo_and_both_project_modes() {
+    check_riscv_listing(common::rv64_elf(false), "RISC-V 64");
+}
+
+#[test]
+fn rv32_mixed_width_manual_listing_survives_undo_and_both_project_modes() {
+    check_riscv_listing(common::rv32_elf(false), "RISC-V 32");
+}
+
+fn check_riscv_listing((image, base): (Vec<u8>, u64), architecture: &str) {
     use std::ffi::OsStr;
     let root = tempfile::tempdir().unwrap();
     let binary = root.path().join("listing.elf");
-    let (image, base) = common::rv64_elf(false);
     std::fs::write(&binary, &image).unwrap();
     let start = base + 26;
     let select = |address, end| {
@@ -894,6 +902,7 @@ fn rv64_mixed_width_manual_listing_survives_undo_and_both_project_modes() {
         console.finish();
         let project = ghidra_rust::project::ProjectData::load(&output).unwrap();
         assert!(!project.data.definitions.is_empty());
+        assert_eq!(project.data.info.architecture, architecture);
         assert_eq!(project.binary.is_some(), embed);
         let mut args = vec![OsStr::new("--project"), output.as_os_str()];
         if !embed {

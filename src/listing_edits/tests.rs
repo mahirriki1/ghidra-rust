@@ -281,9 +281,14 @@ fn targeted_refresh_invalidates_consumers_beyond_its_walk_budget() {
 }
 
 #[test]
-fn rv64_manual_code_uses_exact_compressed_and_standard_prefix_lengths() {
+fn riscv_manual_code_uses_exact_compressed_and_standard_prefix_lengths() {
+    check_manual_riscv_code(crate::architecture::RV32);
+    check_manual_riscv_code(crate::architecture::RV64);
+}
+
+fn check_manual_riscv_code(architecture: &str) {
     let mut image = info();
-    image.architecture = crate::architecture::RV64.into();
+    image.architecture = architecture.into();
     let mut instruction = one(0x1002);
     let check = |unit: &Instruction| {
         Selection::One {

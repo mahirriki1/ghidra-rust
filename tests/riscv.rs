@@ -1,10 +1,11 @@
-//! Original RV64 LP64D inputs exercised through the actual analysis worker.
+//! Original RV32 ILP32D and RV64 LP64D inputs exercised through the actual worker.
 //! The tests never execute these inputs.
 #![cfg(any(target_os = "linux", windows))]
 #[allow(dead_code)]
 mod common;
 
 use ghidra_rust::client::{WorkerClient, WorkerEvent};
+use ghidra_rust::listing_edits::{Selection, Span};
 use ghidra_rust::model::{BinaryInfo, FunctionView, ListingBinding, Request, Response};
 use ghidra_rust::project::ProjectData;
 use ghidra_rust::session::{Annotation, Session};
@@ -41,7 +42,29 @@ fn start(path: &Path) -> WorkerClient {
     .unwrap()
 }
 
-fn open(worker: &mut WorkerClient, path: &Path) -> BinaryInfo {
+#[derive(Clone, Copy)]
+enum Target {
+    Rv32,
+    Rv64,
+}
+
+impl Target {
+    fn elf(self, symbols: bool) -> (Vec<u8>, u64) {
+        match self {
+            Self::Rv32 => common::rv32_elf(symbols),
+            Self::Rv64 => common::rv64_elf(symbols),
+        }
+    }
+
+    fn flags(self) -> usize {
+        match self {
+            Self::Rv32 => 36,
+            Self::Rv64 => 48,
+        }
+    }
+}
+
+fn open(worker: &mut WorkerClient, path: &Path, target: Target) -> BinaryInfo {
     let reply = request(
         worker,
         Request::Open {
@@ -52,10 +75,14 @@ fn open(worker: &mut WorkerClient, path: &Path) -> BinaryInfo {
     let Response::Opened { info, .. } = reply else {
         panic!("Open failed: {reply:?}")
     };
-    assert_eq!(info.architecture, "RISC-V 64");
+    let (name, abi) = match target {
+        Target::Rv32 => ("RISC-V 32", "ILP32D"),
+        Target::Rv64 => ("RISC-V 64", "LP64D"),
+    };
+    assert_eq!(info.architecture, name);
     assert_eq!(info.format, "ELF");
     assert!(ghidra_rust::signatures::current_abi(&info).is_err());
-    assert!(info.warnings.iter().any(|w| w.contains("LP64D")));
+    assert!(info.warnings.iter().any(|w| w.contains(abi)));
     info
 }
 
@@ -68,12 +95,21 @@ fn graph(worker: &mut WorkerClient, address: u64) -> FunctionView {
 
 #[test]
 fn mixed_width_call_discovery_and_listing_have_exact_addresses() {
+    check_discovery(Target::Rv64);
+}
+
+#[test]
+fn rv32_compressed_call_recovers_the_correct_two_byte_return_site() {
+    check_discovery(Target::Rv32);
+}
+
+fn check_discovery(target: Target) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("no symbols.elf");
-    let (bytes, base) = common::rv64_elf(false);
+    let (bytes, base) = target.elf(false);
     std::fs::write(&path, &bytes).unwrap();
     let mut worker = start(&path);
-    let info = open(&mut worker, &path);
+    let info = open(&mut worker, &path, target);
     assert_eq!(info.entry, base);
     assert!(info.functions.iter().all(|f| f.address != base + 22));
     for address in [base + 1, base + 23, base + 40] {
@@ -86,15 +122,52 @@ fn mixed_width_call_discovery_and_listing_have_exact_addresses() {
             Response::Error { .. }
         ));
     }
+    // A two-byte range ending mid-call is complete on RV32, but invalid
+    // on RV64 even though both endpoints satisfy two-byte alignment.
+    let short = request(
+        &mut worker,
+        Request::Disassemble {
+            selection: Selection::Ranges {
+                ranges: vec![Span::new(base + 6, 2).unwrap()],
+            },
+        },
+    );
+    match (target, short) {
+        (
+            Target::Rv32,
+            Response::Disassembled {
+                binary_sha256,
+                instructions,
+                ..
+            },
+        ) => {
+            assert_eq!(binary_sha256, info.sha256);
+            assert_eq!(instructions.len(), 1);
+            assert_eq!(instructions[0].address, base + 6);
+            assert_eq!(instructions[0].bytes, [1, 0x28]);
+        }
+        (Target::Rv64, Response::Error { message }) => {
+            assert!(message.contains("cuts"), "{message}")
+        }
+        (_, reply) => panic!("Wrong decoding of halfword at call site: {reply:?}"),
+    }
     let entry = graph(&mut worker, base);
-    assert!(entry.calls.iter().any(|c| c.target == Some(base + 22)));
+    assert_eq!(entry.calls.len(), 1);
+    assert_eq!(entry.calls[0].address, base + 6);
+    assert_eq!(entry.calls[0].target, Some(base + 22));
     let starts: Vec<_> = entry
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
         .map(|i| (i.address - base, i.bytes.len()))
         .collect();
-    assert_eq!(starts, [(0, 2), (2, 4), (6, 4), (10, 4), (14, 4), (18, 2)]);
+    match target {
+        Target::Rv32 => assert_eq!(
+            starts,
+            [(0, 2), (2, 4), (6, 2), (8, 2), (10, 4), (14, 4), (18, 2)]
+        ),
+        Target::Rv64 => assert_eq!(starts, [(0, 2), (2, 4), (6, 4), (10, 4), (14, 4), (18, 2)]),
+    }
     let reply = request(&mut worker, Request::Discover);
     let Response::Functions {
         functions,
@@ -138,13 +211,22 @@ fn mixed_width_call_discovery_and_listing_have_exact_addresses() {
 
 #[test]
 fn mapped_decompilation_persists_through_portable_and_external_projects() {
+    check_projects(Target::Rv64);
+}
+
+#[test]
+fn rv32_mapped_decompilation_and_project_roundtrip() {
+    check_projects(Target::Rv32);
+}
+
+fn check_projects(target: Target) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rv64 fixture.elf");
-    let (bytes, base) = common::rv64_elf(true);
+    let path = dir.path().join("fixture.elf");
+    let (bytes, base) = target.elf(true);
     let address = base + 22;
     std::fs::write(&path, &bytes).unwrap();
     let mut worker = start(&path);
-    let info = open(&mut worker, &path);
+    let info = open(&mut worker, &path, target);
     assert!(
         info.functions
             .iter()
@@ -207,7 +289,7 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
         selected_address: Some(address),
         discovery: None,
     };
-    let project = dir.path().join("rv64.grproj");
+    let project = dir.path().join("fixture.grproj");
     for embed in [false, true] {
         data.save(&project, &guard, embed).unwrap();
         let loaded = ProjectData::load(&project).unwrap();
@@ -223,7 +305,7 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
         if let Some(binary) = &loaded.binary {
             reopened.retain_source(Arc::new(binary.clone()));
         }
-        let fresh = open(&mut reopened, actual);
+        let fresh = open(&mut reopened, actual, target);
         loaded.data.validate_against(&fresh).unwrap();
         assert_eq!(graph(&mut reopened, address).address, address);
         let mut resaved = loaded.data;
@@ -234,6 +316,26 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
         assert!(ProjectData::load(&second).unwrap().cache_compatible);
     }
     let original = std::fs::read(&project).unwrap();
+    if matches!(target, Target::Rv32) {
+        // A 64-bit project field cannot extend a 32-bit entry or section.
+        let entry = data.info.entry;
+        data.info.entry = (1 << 32) + entry;
+        assert!(
+            data.save(&project, &guard, true)
+                .unwrap_err()
+                .contains("RV32 entry")
+        );
+        data.info.entry = entry;
+        let size = data.info.sections[0].size;
+        data.info.sections[0].size = 1 << 32;
+        assert!(
+            data.save(&project, &guard, true)
+                .unwrap_err()
+                .contains("RV32 section")
+        );
+        data.info.sections[0].size = size;
+        assert_eq!(std::fs::read(&project).unwrap(), original);
+    }
     // First two bytes still announce a 32-bit instruction. The whole file
     // range is backed, but the shortened cached instruction is invalid.
     data.view.as_mut().unwrap().blocks[0].instructions[0]
@@ -245,14 +347,24 @@ fn mapped_decompilation_persists_through_portable_and_external_projects() {
 }
 
 #[test]
-#[ignore = "set GHIDRA_RUST_TEST_RV64_ELF to the linked rv64_calls.c fixture"]
+#[ignore = "set GHIDRA_RUST_TEST_RV64_ELF to the linked riscv_calls.c fixture"]
 fn compiler_generated_rv64_functions_match_file_bytes_and_engine_pcs() {
-    let path = std::env::var_os("GHIDRA_RUST_TEST_RV64_ELF").expect("Build rv64_calls.c first");
+    check_compiler(Target::Rv64, "GHIDRA_RUST_TEST_RV64_ELF");
+}
+
+#[test]
+#[ignore = "set GHIDRA_RUST_TEST_RV32_ELF to the linked riscv_calls.c fixture"]
+fn compiler_generated_rv32_functions_match_file_bytes_and_engine_pcs() {
+    check_compiler(Target::Rv32, "GHIDRA_RUST_TEST_RV32_ELF");
+}
+
+fn check_compiler(target: Target, variable: &str) {
+    let path = std::env::var_os(variable).expect("Build riscv_calls.c first");
     let path = Path::new(&path);
     assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
     let original = std::fs::read(path).unwrap();
     let mut worker = start(path);
-    let info = open(&mut worker, path);
+    let info = open(&mut worker, path, target);
     let entry = |name: &str| {
         info.functions
             .iter()
@@ -316,12 +428,18 @@ fn compiler_generated_rv64_functions_match_file_bytes_and_engine_pcs() {
 }
 
 #[test]
-fn rv64_worker_rejects_other_abis_before_loading_engine_context() {
+fn worker_rejects_other_abis_before_loading_engine_context() {
+    for target in [Target::Rv32, Target::Rv64] {
+        reject_other_flags(target);
+    }
+}
+
+fn reject_other_flags(target: Target) {
     let dir = tempfile::tempdir().unwrap();
     for flags in [0u32, 1, 3, 4, 7, 13, 37] {
         let path = dir.path().join(format!("other-{flags}.elf"));
-        let (mut bytes, _) = common::rv64_elf(true);
-        bytes[48..52].copy_from_slice(&flags.to_le_bytes());
+        let (mut bytes, _) = target.elf(true);
+        bytes[target.flags()..target.flags() + 4].copy_from_slice(&flags.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
         let mut worker = start(&path);
         let reply = request(
@@ -333,4 +451,30 @@ fn rv64_worker_rejects_other_abis_before_loading_engine_context() {
         );
         assert!(matches!(&reply, Response::Error { .. }), "{reply:?}");
     }
+}
+
+#[test]
+fn rv32_rejects_a_section_that_crosses_the_top_of_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wrap.elf");
+    let (mut bytes, _) = common::rv32_elf(false);
+    // e_entry, PT_LOAD vaddr/paddr and .text sh_addr all agree on the
+    // start. The last 8 bytes of this section would wrap through zero.
+    for offset in [24, 60, 64, 0x400 + 40 + 12] {
+        bytes[offset..offset + 4].copy_from_slice(&0xffff_ffe0u32.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let mut worker = start(&path);
+    let response = request(
+        &mut worker,
+        Request::Open {
+            path: path.to_str().unwrap().into(),
+            debug: Default::default(),
+        },
+    );
+    let Response::Error { message } = response else {
+        panic!("Expected section validation failure: {response:?}")
+    };
+    assert!(message.contains("RV32 section"), "{message}");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }

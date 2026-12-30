@@ -847,10 +847,7 @@ fn metadata_with_migration(
         if macho && !executable && !legacy_allocated(kind) {
             continue;
         }
-        section
-            .address()
-            .checked_add(section.size())
-            .ok_or("Section address overflow")?;
+        crate::architecture::section_end(target.name, section.address(), section.size())?;
         let (file_offset, file_size) = section.file_range().unwrap_or((0, 0));
         if file_offset
             .checked_add(file_size)
@@ -1085,10 +1082,17 @@ impl LoadedProgram {
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
             );
         }
-        if target.name == crate::architecture::RV64 {
+        if crate::architecture::is_riscv(target.name) {
+            let abi = if target.pointer_bytes == 4 {
+                "RV32 ILP32D"
+            } else {
+                "RV64 LP64D"
+            };
             warning(
                 &mut info.warnings,
-                "Experimental RV64 LP64D ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported.",
+                format!(
+                    "Experimental {abi} ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported."
+                ),
             );
         }
         info.source_identity = FileIdentity::from_file(&file);

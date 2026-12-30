@@ -1375,8 +1375,11 @@ pub(crate) fn validate_info(
     }
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
-    if info.architecture == crate::architecture::RV64 && info.format != "ELF" {
-        return Err("RV64 metadata requires an ELF image".into());
+    if crate::architecture::is_riscv(&info.architecture) && info.format != "ELF" {
+        return Err("RISC-V metadata requires an ELF image".into());
+    }
+    if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
+        return Err("RV32 entry exceeds the 32-bit address space".into());
     }
     bounded(info.format.len(), 128, "Binary format")?;
     bounded(info.sha256.len(), 64, "Binary fingerprint")?;
@@ -1386,10 +1389,8 @@ pub(crate) fn validate_info(
     let mut previous_end = None;
     for section in &info.sections {
         bounded(section.name.len(), 4096, "Section name")?;
-        let end = section
-            .address
-            .checked_add(section.size)
-            .ok_or("Section address overflows")?;
+        let end =
+            crate::architecture::section_end(&info.architecture, section.address, section.size)?;
         let file_end = section
             .file_offset
             .checked_add(section.file_size)
@@ -1516,10 +1517,10 @@ pub(crate) fn validate_view(
             bounded(instruction.operands.len(), 4096, "Instruction operands")?;
             mapped_range(ranges, instruction.address, instruction.bytes.len())?;
             require_code_address(info, instruction.address)?;
-            if info.architecture == crate::architecture::RV64
+            if crate::architecture::is_riscv(&info.architecture)
                 && !crate::architecture::rv_instruction(&instruction.bytes)
             {
-                return Err("Invalid RV64 instruction encoding length".into());
+                return Err("Invalid RISC-V instruction encoding length".into());
             }
             if !executable.contains_span(instruction.address, instruction.bytes.len() as u64) {
                 return Err("Code instruction span is not executable file-backed bytes".into());
