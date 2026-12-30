@@ -83,7 +83,6 @@ impl DesktopApp {
         guards
     }
 
-    #[cfg(feature = "capture")]
     pub(super) fn active_program_id(&self) -> u64 {
         self.workspace.active
     }
