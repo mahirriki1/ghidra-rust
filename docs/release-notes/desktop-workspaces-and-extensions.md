@@ -20,6 +20,9 @@
   peer, including when navigation restarts analysis in the same tab.
   Drop up to four files together to open the first and choose when to open
   the others.
+- Keep ordinary discovery active through an asynchronous worker restart
+  during navigation or recovery. Dispatch waits for the original file
+  identity and image to be verified. A restart preserves the retry budget.
 - Pin up to eight functions per program in the decompiler. Revisiting a pin
   follows its entry through normal navigation and can recompute evicted data.
   Decompiler evidence and expansion commands use the header controls.

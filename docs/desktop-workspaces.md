@@ -114,6 +114,12 @@ buffers, background threads, the active worker, optional debug-info worker
 and coverage worker consume additional memory. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
+Within one tab, navigating while a worker is busy can replace the worker.
+An active discovery run retains its cursor and retry count across that restart.
+It waits for the same open file and image to be verified. Cancellation, an
+identity mismatch or a tab switch stops the run. An edit-specific reference
+refresh belongs only to the worker and selection that started it.
+
 Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
 cancels queued startup and waits for the file job to finish before allowing
 another file operation. If startup was already underway, it stops the late worker. Wait for a file operation, project restoration

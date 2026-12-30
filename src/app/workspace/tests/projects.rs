@@ -192,6 +192,95 @@ fn settle(app: &mut DesktopApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn discovery_survives_worker_replacement_only_for_the_same_live_input() {
+    #[derive(Debug, Clone, Copy)]
+    enum Restart {
+        Navigation,
+        Recover,
+        Cancel,
+        ReplacedFile,
+    }
+    use Restart::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (bytes, entry) = crate::architecture::fixtures::elf(true);
+    for restart in [Navigation, Recover, Cancel, ReplacedFile] {
+        let path = dir.path().join(format!("{restart:?}.elf"));
+        fs::write(&path, &bytes).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = DesktopApp::empty(None);
+        app.auto_decompile = false;
+        app.open_program(path.clone(), false, &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(app.view().unwrap().address, entry);
+        app.edit_annotation(
+            entry,
+            Annotation {
+                comment: "keep".into(),
+                ..Default::default()
+            },
+        );
+        let epoch = app.worker_epoch;
+        app.start_discovery(&ctx);
+        // Adopt the initial seed list without dispatching its first batch.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.discovery_job.is_some() {
+            app.poll_discovery(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.discovery_running && app.discovery.as_ref().unwrap().remaining() > 0);
+        if matches!(restart, Navigation) {
+            // Navigation supersedes a foreground scan before its reply is polled.
+            app.request(app.string_request(), &ctx);
+            assert!(matches!(
+                app.pending.as_ref().map(|p| &p.request),
+                Some(Request::StringsWithOptions { .. })
+            ));
+            app.navigate(entry + 48, true, &ctx);
+        } else {
+            if matches!(restart, ReplacedFile) {
+                fs::rename(&path, dir.path().join("original.elf")).unwrap();
+                fs::write(&path, &bytes).unwrap(); // same hash, different file identity
+            }
+            app.stop_after_failure(true, &ctx);
+            assert_eq!(app.discovery_resumes, 1);
+        }
+        assert_ne!(app.worker_epoch, epoch, "{restart:?}: {}", app.status);
+        assert!(app.opening.is_some() && app.client.is_none());
+        app.pump_discovery(&ctx);
+        assert!(app.pending.is_none(), "no dispatch before Open");
+        if matches!(restart, Cancel) {
+            app.cancel_analysis();
+        }
+        settle(&mut app, &ctx);
+        let discovery = app.discovery.as_ref().unwrap();
+        if matches!(restart, Cancel | ReplacedFile) {
+            assert!(app.client.is_none() && discovery.remaining() > 0);
+            assert_eq!(discovery.report.functions_examined, 0);
+            assert!(app.call_index.is_none());
+            if matches!(restart, ReplacedFile) {
+                assert!(app.status.contains("identity changed"), "{}", app.status);
+            }
+        } else {
+            assert_eq!(discovery.remaining(), 0, "{restart:?}: {}", app.status);
+            assert!(discovery.report.functions_examined > 0 && app.call_index.is_some());
+            assert_eq!(app.discovery_resumes, u8::from(matches!(restart, Recover)));
+            if matches!(restart, Navigation) {
+                assert_eq!(app.view().unwrap().address, entry + 48);
+            }
+        }
+        assert_eq!(
+            app.session.as_ref().unwrap().annotations[&entry].comment,
+            "keep"
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        app.finish_program_workers();
+    }
+}
+
+#[test]
 fn riscv_tabs_with_the_same_call_address_restore_their_own_instruction_starts() {
     use crate::architecture::{RV32, RV64, fixtures};
     let dir = tempfile::tempdir().unwrap();

@@ -1624,6 +1624,23 @@ impl DesktopApp {
         self.advance_byte_intent();
     }
 
+    /// A preserve-open has no client until the asynchronous startup reply.
+    /// Keep the original run (including its retry budget) alive through that
+    /// gap. pump_discovery waits for the Open identity and replay checks.
+    /// A targeted listing refresh is bound to the old epoch and cannot move.
+    fn resume_discovery_on_reopen(&mut self, running: bool) {
+        if running
+            && self
+                .opening
+                .as_ref()
+                .is_some_and(|opening| opening.preserve)
+            && !self.refreshing_listing()
+        {
+            self.discovery_running = true;
+            self.update_discovery_summary();
+        }
+    }
+
     /// Stop the worker after its current request failed. Discovery that the
     /// failure did not belong to continues on a fresh worker; interrupted
     /// batches retry within their own limits. Automatic resumes are bounded for
@@ -1642,8 +1659,7 @@ impl DesktopApp {
                 self.discovery_resumes -= 1;
             }
             self.start_open(path, true, None, context);
-            self.discovery_running = self.client.is_some();
-            self.update_discovery_summary();
+            self.resume_discovery_on_reopen(resume);
         } else {
             self.stop_worker();
         }
@@ -2241,8 +2257,7 @@ impl DesktopApp {
                 let continue_discovery = self.discovery_running;
                 let origin = self.request_origin();
                 self.start_open_at(path, true, Some(queued), origin, context);
-                self.discovery_running = continue_discovery && self.client.is_some();
-                self.update_discovery_summary();
+                self.resume_discovery_on_reopen(continue_discovery);
             }
         } else {
             self.schedule_action(queued);
@@ -3564,6 +3579,7 @@ impl DesktopApp {
             return false;
         };
         let project = self.opening_project.take();
+        let continue_discovery = self.discovery_running;
         self.stop_worker_inner();
         self.opening_project = project;
         self.debug_open_restore = Some(self.use_debug_info);
@@ -3584,6 +3600,7 @@ impl DesktopApp {
             opening.follow_origin,
             context,
         );
+        self.resume_discovery_on_reopen(continue_discovery);
         self.status = "Worker stopped during Open; retrying with debug info disabled".into();
         true
     }
@@ -4799,8 +4816,7 @@ impl DesktopApp {
                 // original consumer/context is allowed to receive anything.
                 let continue_discovery = self.discovery_running;
                 self.start_open_at(path, true, Some(request.into()), origin, context);
-                self.discovery_running = continue_discovery && self.client.is_some();
-                self.update_discovery_summary();
+                self.resume_discovery_on_reopen(continue_discovery);
             } else {
                 self.fail_byte_request(
                     &request,
@@ -11361,8 +11377,7 @@ impl DesktopApp {
         {
             let continue_discovery = self.discovery_running;
             self.start_open(path, true, None, context);
-            self.discovery_running = continue_discovery && self.client.is_some();
-            self.update_discovery_summary();
+            self.resume_discovery_on_reopen(continue_discovery);
         }
     }
 
