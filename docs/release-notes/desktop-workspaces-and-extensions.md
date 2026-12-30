@@ -20,6 +20,9 @@
   peer, including when navigation restarts analysis in the same tab.
   Drop up to four files together to open the first and choose when to open
   the others.
+- Review unexported debugger recordings when closing a program or quitting.
+  A new stop after an export requires another export. Closing the final
+  tab also releases that tab's timeline, launch settings and static mapping.
 - Keep ordinary discovery active through an asynchronous worker restart
   during navigation or recovery. Dispatch waits for the original file
   identity and image to be verified. A restart preserves the retry budget.

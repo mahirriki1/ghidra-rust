@@ -129,7 +129,10 @@ away from its program. Updates require a single program.
 `Ctrl+S` saves the active project. `Ctrl+W` closes the active program. On
 exit, every dirty program gets a save, discard or cancel decision. Cancel
 keeps even the tabs you had elected to discard earlier in the same quit
-attempt. A save that already finished stays on disk. Saving also checks
+attempt. A save that already finished stays on disk. Each program has
+its own [debugger timeline](tracing.md). If a recording is unexported,
+cancel the prompt to export it before closing the tab. Saving a project
+does not export recordings. Saving also checks
 other open inputs, their aliases, loaded project and annotation files,
 and retained recording inputs. Type-library exports use these same checks.
 Close an obsolete tab if its moved or

@@ -240,6 +240,85 @@ fn quit_disambiguates_equal_project_names_and_equal_binary_hashes() {
     assert!(app.quit_confirmed);
 }
 
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[test]
+fn close_and_quit_review_recordings_separately_from_project_edits() {
+    use crate::app::tests::{pointer_events, rendered_text, test_ui};
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    let click = |app: &mut DesktopApp, label: &str| {
+        let mut draw = |events| {
+            test_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.unsaved_window(&ctx),
+            )
+        };
+        draw(vec![]);
+        let out = draw(vec![]);
+        let text = rendered_text(&out);
+        assert!(
+            text.iter().any(|t| t == "Unexported debugger recordings"),
+            "{text:?}"
+        );
+        let point = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + 0.5 * t.galley.size())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}: {text:?}"));
+        draw(pointer_events(point));
+        text
+    };
+
+    let mut app = program("edits.exe", "do not drop");
+    let edits = Arc::downgrade(&app.live_debugger.history.observe_fixture(1));
+    let mut clean = program("clean.exe", "saved");
+    clean.saved_revision = clean.revision;
+    let recording = Arc::downgrade(&clean.live_debugger.history.observe_fixture(1));
+    app.exchange(Parked::new(1, clean), false, &ctx);
+    assert!(!app.dirty());
+    assert!(app.needs_confirmation(&Intent::InstallUpdate));
+    assert!(!app.needs_confirmation(&Intent::LoadAnnotations));
+    app.request_intent(Intent::Quit, &ctx);
+    let text = click(&mut app, "Discard recordings");
+    assert!(text.iter().any(|t| t.contains("clean.exe")));
+    assert!(!text.iter().any(|t| t.contains("Save project")));
+    assert_eq!(app.workspace.active, 0);
+    let text = click(&mut app, "Cancel");
+    assert!(
+        text.iter()
+            .any(|t| t.contains("Save project and discard recordings"))
+    );
+    assert!(app.dirty() && !app.quit_confirmed);
+    assert!(edits.upgrade().is_some() && recording.upgrade().is_some());
+
+    app.activate_program(1, &ctx);
+    app.request_intent(Intent::Close, &ctx);
+    click(&mut app, "Discard recordings");
+    assert!(recording.upgrade().is_none());
+    assert!(edits.upgrade().is_some());
+    assert_eq!(app.program_label(), "edits.exe");
+    app.debug_follow.active = Some((0x1000, 0x1004));
+    app.request_intent(Intent::Close, &ctx);
+    click(&mut app, "Discard both");
+    assert!(!app.needs_confirmation(&Intent::Quit));
+    assert!(app.info.is_none() && app.debug_follow.active.is_none());
+    assert!(edits.upgrade().is_none());
+}
+
 #[test]
 fn keyboard_switch_preserves_annotations_history_undo_and_widget_memory_at_identical_addresses() {
     let ctx = egui::Context::default();

@@ -1407,8 +1407,7 @@ impl DesktopApp {
     fn request_intent(&mut self, intent: Intent, context: &egui::Context) {
         if self.file_job.is_some() {
             self.status = "Wait for the current file dialog or annotation operation".into();
-        } else if self.dirty() && !matches!(intent, Intent::OpenDialog | Intent::OpenProjectDialog)
-        {
+        } else if self.needs_confirmation(&intent) {
             self.intent = Some(intent);
         } else {
             self.execute_intent(intent, context);
@@ -6014,47 +6013,6 @@ impl DesktopApp {
             self.execute_intent(intent, context);
         } else if let Some(intent) = self.after_save.take() {
             self.intent = Some(intent);
-        }
-    }
-
-    fn unsaved_window(&mut self, context: &egui::Context) {
-        if self.intent.is_none() {
-            return;
-        }
-        let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
-            ui.heading("Unsaved project changes");
-            self.save_prompt(ui);
-            ui.horizontal(|ui| {
-                if ui.button("Save and continue").clicked() {
-                    choice = Some(0);
-                }
-                if ui.button("Discard changes").clicked() {
-                    choice = Some(1);
-                }
-                if ui.button("Cancel").clicked() {
-                    choice = Some(2);
-                }
-            });
-        });
-        if modal.should_close() {
-            choice = Some(2);
-        }
-        match choice {
-            Some(0) => {
-                self.after_save = self.intent.take();
-                self.save_project(false, context);
-                if self.file_job.is_none() {
-                    self.intent = self.after_save.take();
-                }
-            }
-            Some(1) => {
-                if let Some(intent) = self.intent.take() {
-                    self.execute_intent(intent, context);
-                }
-            }
-            Some(2) => self.cancel_intent(),
-            _ => {}
         }
     }
 

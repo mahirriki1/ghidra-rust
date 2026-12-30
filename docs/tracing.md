@@ -110,7 +110,14 @@ With no debug session open, use **Debug → Open trace…** to browse a
 `.grtrace` file offline. Opening a trace does not launch a target, attach
 to a process or open any recorded path. **Last timeline** reopens the
 in-memory view. **Swap sessions** exchanges the two retained histories.
-Export before opening more traces or exiting the app. **Forget traces…**
+Each program tab has its own debugger and timeline. Closing a program or
+quitting with an unexported recording prompts you to cancel or discard it.
+Cancel, then export from the timeline to keep it. Use **Swap sessions** to
+check the other retained recording. A new stop after export makes the
+recording unsaved again. A project save does not export either recording.
+
+Export before opening more traces or starting more sessions. Replacing a
+retained history can evict the older recording. **Forget traces…**
 discards the in-memory histories without deleting files on disk.
 
 ### Format and limits

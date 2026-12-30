@@ -84,7 +84,10 @@ impl DesktopApp {
                             &guards,
                             &other.resolve()?,
                         )?;
-                        Ok(FileResult::Exported(path))
+                        Ok(FileResult::Exported {
+                            path,
+                            snapshot: Arc::downgrade(&trace),
+                        })
                     }
                 })
                 .transpose();

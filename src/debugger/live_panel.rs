@@ -71,6 +71,11 @@ impl LivePanel {
         self.session.as_ref().map(LiveSession::snapshot)
     }
 
+    pub(crate) fn unexported_recordings(&self) -> bool {
+        let latest = self.session.as_ref().and_then(|s| s.recording().trace);
+        self.history.needs_export(latest.as_ref())
+    }
+
     pub fn menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Debug").clicked() {
             self.history.open = false;

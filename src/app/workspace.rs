@@ -7,6 +7,7 @@ use std::mem::swap;
 
 mod compare;
 mod dropped;
+mod review;
 mod workers;
 
 const MAX_PROGRAMS: usize = 4;
@@ -395,6 +396,13 @@ impl DesktopApp {
             self.switch_to(slot.id, true, context);
         } else {
             self.clear_binary();
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            {
+                // Close is disabled during a live session. Ended sessions,
+                // retained traces and launch settings belong to this tab.
+                self.live_debugger = Default::default();
+                self.debug_follow = Default::default();
+            }
             // This is the one case where the same DesktopApp survives its
             // program. Retire private data even when the next image supplies
             // no symbol table or debug companion to replace it.
@@ -435,7 +443,13 @@ impl DesktopApp {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        if self.dirty() || self.workspace.parked.iter().any(|p| p.program.dirty()) {
+        if self.needs_confirmation(&Intent::Quit)
+            || self
+                .workspace
+                .parked
+                .iter()
+                .any(|p| p.program.needs_confirmation(&Intent::Quit))
+        {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.workspace.discarded.clear();
             self.workspace.reviewing_quit = true;
@@ -445,15 +459,12 @@ impl DesktopApp {
 
     pub(super) fn continue_quit(&mut self, context: &egui::Context) {
         self.workspace.reviewing_quit = true;
-        if self.dirty() {
+        if self.needs_confirmation(&Intent::Quit) {
             self.workspace.discarded.push(self.workspace.active);
         }
-        if let Some(next) = self
-            .workspace
-            .parked
-            .iter()
-            .find(|p| p.program.dirty() && !self.workspace.discarded.contains(&p.id))
-        {
+        if let Some(next) = self.workspace.parked.iter().find(|p| {
+            !self.workspace.discarded.contains(&p.id) && p.program.needs_confirmation(&Intent::Quit)
+        }) {
             // A canceled Quit must leave even previously discarded programs
             // available. No program is actually closed until the final answer.
             let id = next.id;

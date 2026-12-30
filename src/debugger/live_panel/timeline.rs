@@ -41,20 +41,24 @@ pub(crate) enum FileResult {
         path: PathBuf,
         compare: bool,
     },
-    Exported(PathBuf),
+    Exported {
+        path: PathBuf,
+        snapshot: std::sync::Weak<Trace>,
+    },
 }
 
 struct Track {
     trace: Arc<Trace>,
     session: Option<u64>,
     binary: Option<BinaryProtection>,
+    // Imported file or last export of precisely this immutable recording.
     path: Option<PathBuf>,
 }
 
 impl Track {
     fn label(&self) -> String {
         if let Some(name) = self.path.as_ref().and_then(|p| p.file_name()) {
-            name.to_string_lossy().into_owned()
+            theme::display_label(&name.to_string_lossy())
         } else {
             format!("PID {}", self.trace.header.pid)
         }
@@ -109,6 +113,24 @@ impl Timeline {
         self.verified.busy()
     }
 
+    pub(super) fn needs_export(&self, latest: Option<&Arc<Trace>>) -> bool {
+        // A final stop can arrive after the previous toolbar frame. Treat a
+        // newer live snapshot as unexported until the timeline observes it.
+        let mut pending = latest.is_some();
+        for track in self.current.iter().chain(&self.other) {
+            if track.session.is_none() {
+                continue;
+            }
+            if track.path.is_none() {
+                return true;
+            }
+            if latest.is_some_and(|trace| Arc::ptr_eq(trace, &track.trace)) {
+                pending = false;
+            }
+        }
+        pending
+    }
+
     pub(crate) fn recorded_inputs(&self) -> impl Iterator<Item = &BinaryProtection> {
         self.current
             .iter()
@@ -131,6 +153,7 @@ impl Timeline {
             {
                 if !Arc::ptr_eq(&current.trace, trace) {
                     current.trace = trace.clone();
+                    current.path = None;
                     self.selected = trace.stops.len() - 1;
                     self.reveal = true;
                     self.verified.invalidate();
@@ -210,8 +233,20 @@ impl Timeline {
                     self.enter();
                 }
             }
-            Ok(Some(FileResult::Exported(path))) => {
-                self.notice = Some((theme::EDGE_TRUE, format!("Exported {}", path.display())));
+            Ok(Some(FileResult::Exported { path, snapshot })) => {
+                let name = theme::display_label(&path.to_string_lossy());
+                // A successful export can still be a prefix of a newer live
+                // recording. Never clear a close warning for that newer stop.
+                if let Some(exported) = snapshot.upgrade()
+                    && let Some(track) = self
+                        .current
+                        .iter_mut()
+                        .chain(&mut self.other)
+                        .find(|t| t.session.is_some() && Arc::ptr_eq(&t.trace, &exported))
+                {
+                    track.path = Some(path);
+                }
+                self.notice = Some((theme::EDGE_TRUE, format!("Exported {name}")));
             }
             Ok(None) => {}
             Err(message) => self.notice = Some((theme::ERROR, message)),
