@@ -32,8 +32,19 @@ TOOLS = ("rust", "ghidra")
 def stage_input(args, folder):
     if args.input is None:
         require(not args.addresses and not args.kind, "--addresses and --kind require --input")
+        require(not args.eight_functions or args.case in ("expanded", "large"),
+                "--eight-functions requires --case expanded or --case large")
         binary, symbols = desktop.fixtures.build(folder, args.case, freestanding=True)
-        return binary, [symbols["main"], symbols["branch_loop"]], "pe" if windows else "elf"
+        names = ["main", "branch_loop"]
+        if args.eight_functions:
+            # Span the generated function inventory without assuming that
+            # the linker puts adjacent entries at a fixed stride or base.
+            names.extend(f"extra_{i:04}" for i in (0, 1, 255, 512, 768, 1023))
+        entries = [symbols[name] for name in names]
+        require(len(set(entries)) == len(names) and all(0 < n < 2**63 for n in entries),
+                "missing or aliased benchmark symbols")
+        return binary, entries, "pe" if windows else "elf"
+    require(not args.eight_functions, "choose explicit --addresses with --input")
     require(args.kind and args.addresses and len(args.addresses) <= 200,
             "trusted input requires --kind and --addresses")
     entries = [int(s, 16) for s in args.addresses.split(",")]
@@ -311,6 +322,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--case", choices=desktop.LARGE_CASES, default="sample")
     group.add_argument("--input", type=Path, help="trusted local x86-64 binary (analysis only)")
+    parser.add_argument("--eight-functions", action="store_true",
+                        help="include six more generated functions with --case expanded or large")
     parser.add_argument("--kind", choices=("elf", "pe"))
     parser.add_argument("--addresses", help="1–8 comma-separated hexadecimal function starts")
     args = parser.parse_args()

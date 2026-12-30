@@ -205,7 +205,7 @@ selection or annotation state.
 The four-millisecond cutoff controls whether the extra work can start.
 It does not bound total frame duration.
 
-Windows workers flush a trace checkpoint after publishing each reply.
+Windows workers flush a trace checkpoint after each terminal reply.
 The runner requires a complete, healthy initial Open through publication
 for each worker. Normal shutdown can truncate records after that checkpoint.
 Linux desktop workers keep their cleared environment and isolated filesystem.

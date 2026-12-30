@@ -120,8 +120,9 @@ between reader validation and the start of reply adoption.
 
 ## Reading the renderer
 
-For the first UI pass, listing, first pseudocode and cached navigation,
-`milestones` gives medians at two boundaries. The first is the completed UI
+With renderer scopes enabled, the first UI pass, listing, first pseudocode
+and cached navigation each have two measurement boundaries.
+`milestones` gives medians for both. The first is the completed UI
 pass used by the regression runner. The second includes the remaining time
 through the matching call to swap buffers. The first three start at process
 launch. Cached navigation starts at the request. The initial native window

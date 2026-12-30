@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -92,7 +93,8 @@ class MatchedFunctions(unittest.TestCase):
 
     def test_trusted_input_is_staged_separately_and_requires_bounded_explicit_entries(self):
         self.path.write_bytes(b"trusted local test bytes")
-        args = SimpleNamespace(input=self.path, kind="pe", addresses="0x140001000,140002000")
+        args = SimpleNamespace(input=self.path, kind="pe", addresses="0x140001000,140002000",
+                               eight_functions=False)
         binary, entries, kind = matched.stage_input(args, self.path.parent)
         self.assertEqual((entries, kind), ([0x140001000, 0x140002000], "pe"))
         self.assertEqual(binary.read_bytes(), self.path.read_bytes())
@@ -101,6 +103,28 @@ class MatchedFunctions(unittest.TestCase):
             args.addresses = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 matched.stage_input(args, self.path.parent)
+
+    def test_extra_symbols_require_a_generated_inventory(self):
+        args = SimpleNamespace(input=None, case="sample", kind=None, addresses=None, eight_functions=True)
+        with self.assertRaisesRegex(ValueError, "expanded"):
+            matched.stage_input(args, self.path.parent)
+        args.input, args.kind, args.addresses = self.path, "pe", "1000"
+        with self.assertRaisesRegex(ValueError, "explicit"):
+            matched.stage_input(args, self.path.parent)
+
+    @unittest.skipUnless(os.environ.get("GHIDRA_RUST_TEST_PERF_FIXTURES") == "1",
+                         "opt in to compiling the generated x86-64 fixture")
+    def test_generated_eight_function_case_replays_as_a_trusted_external_input(self):
+        args = SimpleNamespace(input=None, case="expanded", kind=None, addresses=None, eight_functions=True)
+        binary, entries, kind = matched.stage_input(args, self.path.parent)
+        self.assertEqual(len(set(entries)), 8)
+        args.eight_functions = False
+        args.input, args.kind = binary, kind
+        args.addresses = ",".join(f"{a:x}" for a in entries)
+        staged, replay, fmt = matched.stage_input(args, self.path.parent)
+        self.assertEqual((entries, kind), (replay, fmt))
+        self.assertFalse(binary.samefile(staged))
+        self.assertEqual(matched.desktop.digest(staged), matched.desktop.digest(binary))
 
     def test_both_tools_receive_the_same_ordered_entries_without_auto_analysis(self):
         base = self.path.parent

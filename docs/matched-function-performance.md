@@ -51,6 +51,14 @@ no CRT dependencies. The [generator](../scripts/native-fixtures.py) adds
 Linker maps or `nm` supply the exact addresses of `main` and `branch_loop`.
 Generated binaries are never run.
 
+To compare eight functions, use `--case large --eight-functions` or
+`--case expanded --eight-functions` in both the timed and sampled runs.
+The runner resolves `main`, `branch_loop` and the generated functions
+`extra_0000`, `extra_0001`, `extra_0255`, `extra_0512`, `extra_0768` and
+`extra_1023` from compiler output, in that order. Those six functions
+each return a constant. They exercise additional requests in the same
+process without modeling six complex decompilations.
+
 For a larger trusted local input, replace `--case sample` with
 `--input PATH --kind pe --addresses 140001000,140001040` or the equivalent
 for `--kind elf`. Supply 1–8 distinct executable function starts in hex in
@@ -89,8 +97,9 @@ Preserve failures with the corresponding report.
    at the end. The outer process timeout is 360 seconds.
 5. The runner requires a matching input hash, architecture, ordered entries
    and sorted pairs of instruction address and exact bytes. It rejects
-   missing or overlapping instructions, blank C and unstable output from
-   either tool. C output can legitimately differ between tools. Identical
+   duplicate JSON fields, ambiguous replies, missing instructions,
+   overlapping or overflowing instruction spans, blank C and unstable
+   output from either tool. C output can differ between tools. Identical
    instruction coverage does not establish identical control flow or
    equivalent decompilation semantics.
 

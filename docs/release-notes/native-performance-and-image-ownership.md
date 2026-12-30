@@ -32,8 +32,9 @@
   tree during the scripted frame sequence when enough samples are available.
 - Measure worker startup without a display using the same production client
   for two trusted builds. The profiler checks all three analysis replies.
-- Check selected x86-64 function coverage against local Ghidra 12.2 before
-  comparing headless timings. These checks exclude full automatic analysis
-  and desktop rendering.
+- Check instruction addresses and bytes against local Ghidra 12.2 before
+  comparing headless timings for two or eight generated x86-64 functions
+  or up to eight entries in a trusted local input. These checks exclude
+  full automatic analysis and desktop rendering.
 - Reject rooted, drive-relative and parent paths in differential benchmark
   manifests on both Windows and Linux.
