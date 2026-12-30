@@ -168,9 +168,44 @@ Open times overlap other metrics. The three reopen components sum to
 `reopen_ms`. Search timings exclude typing and opening the dialog.
 On a command-line binary launch, worker setup and Open may overlap creation
 of the native window. The dispatch deadline still starts when Open is sent.
+After attaching the window the desktop polls the ordinary worker queue
+once so an already validated reply can begin setting up the listing.
+The first pass can also take a ready small Graph reply after layout and
+start background geometry work while the renderer presents the window.
+This check runs only for the original launch request within 12 ms of
+attachment. A deferred reply keeps its original position and arrival time.
 Project files follow the normal project dialog and verification path.
 
-Windows workers flush a trace checkpoint after publishing each reply.
+When both components of a cached function are available as a different
+function's panes are being drawn, the desktop can ask egui to replace the
+old shapes with a second pass in the same frame. Only the first pass can
+request it, within four milliseconds of starting to draw. Consecutive
+switches, held keys, dialogs, work awaiting a worker and program changes
+skip the request. The interval to the new UI pass can therefore be shorter
+than one display interval. This metric ends when the new selection and
+pseudocode have been drawn, before the buffer swap.
+
+A fast 128-function discovery request can complete within the desktop's
+eight-event poll. The worker sends Seeds, Calls at the start and at each
+quarter of a full batch, Publish with the exact totals, then the result.
+If a walk takes longer, the worker can also send progress at a function
+boundary after 50 ms without a Calls update. The desktop still validates
+every event and compares Publish with the result. Progress never extends
+the request deadline.
+
+While adopting a discovery batch, the desktop can check once more after
+drawing a short, input-free frame. It never waits. A ready result goes through
+normal validation and cache accounting. Symbol and linkage work still go
+first. The program listing can use its turn to request visible bytes or
+function bodies, or hold it until the current rows are ready. If the listing
+declines the turn and the worker remains idle, discovery can send the next
+batch before rendering. The check skips extra layout passes, foreground work,
+dialogs, existing reservations and changes in program, worker, discovery run,
+selection or annotation state.
+The four-millisecond cutoff controls whether the extra work can start.
+It does not bound total frame duration.
+
+Windows workers flush a trace checkpoint after each terminal reply.
 The runner requires a complete, healthy initial Open through publication
 for each worker. Normal shutdown can truncate records after that checkpoint.
 Linux desktop workers keep their cleared environment and isolated filesystem.
@@ -202,7 +237,7 @@ the interval even when UI callbacks are short. Use comparable graphics
 hardware for interactive performance claims.
 
 To separate worker dispatch, reply handling, UI callbacks, drawing and the
-return from a native buffer swap, use the [Linux desktop profiler](desktop-profiling.md).
+return from a native buffer swap, use the [native desktop profiler](desktop-profiling.md).
 The profiler has its own build and report format. Continue to use the
 standard runner above for latency and resource comparisons.
 
@@ -252,6 +287,17 @@ the run.
 | `peak_working_set_kib`, `peak_private_kib` | Highest observed Windows tree working set and private commit |
 | `loaded_private_kib`, `closed_private_kib` | Windows tree private commit at idle start and desktop alone at least 500 ms after close |
 | `idle_cpu_percent` | Tree user and system CPU time divided by elapsed time, as a percentage of one logical CPU |
+
+The same samples can also estimate CPU use inside the 60 active frame
+intervals. `frame_cpu` records the change in total process-tree CPU ticks
+and elapsed nanoseconds between the first and last samples fully inside
+that window. At least three readings over 100 ms or more must have the same
+desktop, initial worker and helper process identities and nondecreasing
+counters. Otherwise the value is null. The comparison shows the number of
+usable runs, median and median absolute deviation in percentage points of
+one logical CPU. Multiple busy threads can exceed 100%. This rate is a
+diagnostic, independent of host load and the idle CPU check. Different
+frame intervals can cover different amounts of background analysis.
 
 The report retains the clock frequency, elapsed nanoseconds and CPU ticks.
 At 100 ticks per second, one tick in five seconds is about 0.2 percentage

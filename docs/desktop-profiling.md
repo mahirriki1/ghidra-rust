@@ -1,4 +1,4 @@
-# Profiling desktop latency on Linux
+# Profiling desktop latency on Windows and Linux
 
 Use the [desktop profiler](../scripts/profile-desktop.py) to locate delays in
 the first listing and in active frames. Use the [desktop regression runner](desktop-performance.md)
@@ -6,16 +6,17 @@ for decisions about regressions. Profiling adds work to each frame.
 
 ## Record a profile
 
-Start with a clean checkout on a quiet Linux x86-64 machine. Follow the
-[desktop prerequisites](desktop-performance.md#record-and-check), including
-the X11 display, bubblewrap and locked Rust toolchain. Keep the window in
-view throughout the run.
+Start with a clean checkout on a quiet x86-64 machine. Follow the
+[desktop prerequisites](desktop-performance.md#record-and-check) for
+native Windows or Linux and keep the window in view throughout the run.
+Use `python` on Windows if needed.
 
 ```sh
 python3 -I -B scripts/profile-desktop.py --repeats 9
 ```
 
-Use one round for a smoke test or up to 20 for measurement. Pass
+Use one round for a smoke test or up to 20 for measurement. Add
+`--large` for the third fixture with 32 MiB of mapped data. Pass
 `--format json` for a machine-readable summary. The command prints the path
 to a new `target/desktop-profile/profile-*.json` with individual timings,
 fixture identities, analysis evidence, build information and the summary.
@@ -29,6 +30,34 @@ thread subscribes to the selected scopes. Use a dedicated `CARGO_TARGET_DIR`
 if overriding the default `target/desktop-profile/build`. Shipped builds
 leave these scopes disabled. Existing latency and resource reports remain
 usable with their original [comparison command](desktop-performance.md#record-and-check).
+
+For startup and application timings without the optional renderer dependencies,
+use the same release features as the desktop regression runner.
+
+```sh
+python3 -I -B scripts/profile-desktop.py --application-only --large --repeats 9
+```
+
+Add `--staged DIRECTORY` to reuse a trusted executable from
+[`--stage-build`](desktop-performance.md#record-and-check) without rebuilding.
+This option checks the staged executable and measurement protocol. It
+reports the staged commit and compiler even when profiling a different
+revision from the one checked out.
+
+This mode sets `application_only` in its report. It verifies the launch
+timeline and splits each interval into discovery installation on the UI
+thread (`discovery`), the rest of the UI callback (`other_ui`) and time
+outside the callback (`outside_ui`). Buffer swaps, rendering, event-loop gaps and
+hidden-window sleeps cannot be identified from these samples. Milestones
+end at the UI callback. The mode omits swap-return times and overlap with
+the first render. Keep the window visible.
+
+The profiler uses the same launcher, clock, fixtures and trace checks as
+the desktop regression runner. Its version 2 reports identify the native
+compiler, display, host CPU usage during each launch, and process IDs for
+the initial and replacement workers. Windows also records the worker's
+own Open time and image ownership. Linux keeps the desktop trace directory
+out of the worker sandbox.
 
 The [workload](desktop-performance.md#workload) runs one warm-up and then
 launches a fresh desktop on each generated fixture per round. It checks the
@@ -46,9 +75,28 @@ completed UI pass with the selected instruction visible. The parts add up
 to `listing_ms` after rounding to microseconds. The summary reports separate
 medians, which generally do not add up to the median total.
 
+`first_ui_us` measures the start of the first application callback to the
+first UI marker. `open_adopted_before_draw` records whether ordinary Open
+adoption completed before that callback started. A preloaded Open can
+already be available when eframe attaches the native window. The
+`open_queued_before_first_us` diagnostic is the portion of `open_wait`
+before the first UI marker, even if the Open was adopted before drawing.
+
+`graph_adopted_during_launch` marks an initial Graph reply accepted after
+layout in the first UI pass. The profiler checks the reader completed
+before the mark and that adoption finished within that pass. Listing indexes
+and geometry are still prepared asynchronously. The summary totals the
+marks in `graphs_adopted_during_launch`.
+
+For a full cache hit, `cached_redraw` marks an extra layout pass granted
+by egui. The profiler checks that the requested and shown function match
+and that a fresh UI callback ran before the cached switch completed. The
+summary counts these cases as `cached_redraws`. A short UI-pass time can
+still precede a much later buffer swap.
+
 | Part | Boundaries |
 | --- | --- |
-| `before_worker` | Process launch through the start of the worker setup job, including native initialization |
+| `before_worker` | Process launch through the start of the worker setup job. Window initialization may continue afterward. |
 | `worker_start` | Protect the file, spawn the worker and establish the client channels |
 | `open_dispatch` | Time from client readiness to submission of Open |
 | `graph_dispatch` | End of Open adoption to the initial Graph request |
@@ -65,12 +113,16 @@ reply reader. A round trip includes time outside the engine.
 The initial frame and the Open request can overlap. `open_during_first_render_us`
 measures the overlap of the Open round trip with the time between the end of
 the first UI pass and its buffer swap return. It is already included in the
-launch timeline.
+launch timeline. With an early Open, a checked worker reply can wait for
+the native window. `open_queued_before_first_us` counts the portion of
+`open_wait` before the first completed UI pass. It cannot exceed the time
+between reader validation and the start of reply adoption.
 
 ## Reading the renderer
 
-For the first UI pass, listing, first pseudocode and cached navigation,
-`milestones` gives medians at two boundaries. The first is the completed UI
+With renderer scopes enabled, the first UI pass, listing, first pseudocode
+and cached navigation each have two measurement boundaries.
+`milestones` gives medians for both. The first is the completed UI
 pass used by the regression runner. The second includes the remaining time
 through the matching call to swap buffers. The first three start at process
 launch. Cached navigation starts at the request. The initial native window
@@ -91,6 +143,25 @@ belongs to the earlier pass and the UI work to the later one.
 | `ui` | Application UI callbacks, including extra layout passes |
 | `other` | Remaining time, including framework work and scenario bookkeeping |
 
+Both modes count attempts to install discovery results and worker
+requests dispatched before rendering, from the first active frame through
+analysis completion. `discovery_install_attempts` includes initial setup
+and retries under cache pressure. `early_dispatches` counts only requests
+sent by the extra nonblocking check after drawing the UI. These can include
+visible listing work. `early_discovery_batches` counts the subset that sent
+another discovery batch. Older executables without that marker report zero.
+Both counters exclude work sent by the scheduler at the start of a pass.
+
+Each run's `discovery_progress_per_request` lists the number of validated
+progress messages per discovery request during analysis. The profiler
+joins reader events by worker and request, excluding the terminal reply.
+The summary totals these as `discovery_progress` and `discovery_requests`.
+Each intermediate message passes through the bounded reply queue.
+Quick batches now report at most four intermediate checkpoints plus phase
+boundaries. A slow batch may produce more updates. Compare final coverage
+and analysis hashes across builds, since the number of progress messages
+can vary even when the same instructions are examined.
+
 The frame summary pools all active intervals across runs. It reports the
 nearest-rank p95 and the share of total interval time for each part.
 `over_budget_share_percent` uses only intervals longer than 1/60 second.
@@ -98,7 +169,7 @@ It is null if none exceeded the budget. The regular runner gates the
 **median of the per-run p95s**, so its value can differ from the pooled p95.
 
 The last column breaks down the single longest interval for each fixture.
-All six times come from that same interval and sum to its duration.
+All components come from that same interval and sum to its duration.
 `slowest_interval` gives its one-based round and interval, whether analysis
 was active at the start, and each component in `parts_ms`. For example, in
 the archived candidate profile at `19d5ba229fba`, expanded round 8,
@@ -107,8 +178,8 @@ callbacks took 19.743 ms. This explains one observed delay. Use the
 [desktop comparison](desktop-performance.md#regression-rules) to check
 whether a slowdown recurs across launches.
 
-For a view limited to automatic analysis, use the first `analysis_frames`
-rows of each run's `frames_us` and `frame_parts_us`. Each of these intervals
+The `during_analysis` summary uses the first `analysis_frames` rows of each
+run's `frames_us` and `frame_parts_us`. Each of these intervals
 started while analysis was running. The count depends on the speed of both
 analysis and rendering. Keep this subset separate from the fixed 60-interval
 regression check.
@@ -352,6 +423,48 @@ showed no tick increase. At 100 ticks per second over five seconds, one
 tick would register about 0.2% of one logical CPU.
 
 ## Compare engine image loading
+
+### Production client on Windows and Linux
+
+The [worker profiler](../scripts/profile-engine.py) can use the
+[worker-profile example](../tests/fixtures/worker_profile.rs) as a fixed
+client of two trusted, instrumented desktop executables. No display is
+needed. Build the example on the same host with the locked toolchain.
+The executables can be the copies from the
+[alternating desktop comparison](desktop-performance.md#alternate-two-local-builds).
+
+```powershell
+cargo +1.98.1 build --release --locked --features performance --example worker-profile --target x86_64-pc-windows-msvc
+$client = 'target/x86_64-pc-windows-msvc/release/examples/worker-profile.exe'
+python -I -B scripts/profile-engine.py target/before/ghidra-rust.exe target/after/ghidra-rust.exe --client $client --large --repeats 9
+```
+
+On Linux omit the target argument and use `target/release/examples/worker-profile`
+and the corresponding desktop executables without the `.exe` suffix.
+Use a private target directory if overriding `CARGO_TARGET_DIR`. Use the same
+client for both builds and keep the full JSON report. Windows requires
+`--client` so the production launcher puts the worker into a private job
+before it runs. Linux retains the normal bubblewrap isolation and reaper.
+
+Every fresh client holds the generated fixture open, requests Open, Graph
+and Decompile at the same exported function, verifies the retained snapshot
+and reaps the worker. The digest covers all three client-decoded replies,
+including the temporary fixture path. Compare within one run. A changed
+reply or unstable image ownership within a build fails the comparison,
+including the warm-up. The report contains each measurement, the median
+and median absolute deviation. It also records host CPU usage over the
+whole driver launch, including verification and shutdown.
+
+- `worker_start` measures the client's input protection, process creation
+  and channel setup. `worker_spawn` is the process creation portion.
+- `open_to_reader`, `graph_to_reader` and `decompile_to_reader` measure
+  dispatch through the end of each reply's validation on the reader thread.
+  They exclude the polling delay before the driver sees the validated reply.
+- On Windows, the worker's own trace also supplies Open, engine setup,
+  scan-copy time and retained image payloads. On Linux, use the separate
+  trace-enabled bubblewrap run below to see those internal phases.
+
+### Trace-enabled Linux worker
 
 Build each revision on the same Linux x86-64 host with the command below.
 Keep the reference executable outside the build directory before building

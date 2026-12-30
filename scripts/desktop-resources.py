@@ -153,6 +153,32 @@ def memory_names(windows):
     return ("working_set", "private") if windows else ("rss", "pss")
 
 
+def frame_cpu(samples, events, origin, pid):
+    """Measure the stable process tree inside the scripted active-frame window."""
+    frames = [r["start_us"] for r in events if r["phase"] == "desktop_active"]
+    if len(frames) < 2:
+        return None
+    workers = [r["value"] for r in events if r["phase"] == "worker_start" and r["start_us"] <= frames[0]]
+    start, stop = (origin + 1000 * t for t in (frames[0], frames[-1]))
+    window = [s for s in samples if s.phase == "active" and start <= s.start < s.end <= stop]
+    # No extra polling. Short runs and process turnover cannot establish
+    # a rate for the same desktop, worker and any sandbox helpers.
+    if len(workers) != 1 or len(window) < 3:
+        return None
+    first, last = window[0], window[-1]
+    elapsed = last.end - first.end
+    processes = {p for p, _ in first.ticks}
+    if (elapsed < 100_000_000 or len(processes) != len(first.ticks)
+            or not {pid, workers[0]} <= processes):
+        return None
+    for a, b in zip(window, window[1:]):
+        if (a.end > b.start or a.ticks.keys() != b.ticks.keys()
+                or any(b.ticks[k] < v for k, v in a.ticks.items())):
+            return None
+    return {"ticks": sum(last.ticks.values()) - sum(first.ticks.values()), "duration_ns": elapsed,
+            "samples": len(window), "processes": len(processes)}
+
+
 def summarize(samples, events, pid, *, windows=False):
     def marker(phase):
         event, = (r for r in events if r["phase"] == phase)
@@ -180,6 +206,7 @@ def summarize(samples, events, pid, *, windows=False):
     resident, other = memory_names(windows)
     return {
         **peaks(samples, resident, other),
+        "frame_cpu": frame_cpu(samples, events, origin, pid),
         f"loaded_{other}_kib": getattr(start, other),
         f"closed_{other}_kib": getattr(released[0], other),
         "idle_processes": len(start.ticks), "idle_ticks": sum(end.ticks.values()) - sum(start.ticks.values()),

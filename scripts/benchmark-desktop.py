@@ -106,24 +106,31 @@ def fixture(directory, name):
                     "marker": symbols["search_wildcard_marker"]}
 
 
+def worker_start(records):
+    launches = [r for r in records if r["phase"] == "worker_start"]
+    spawns = [r for r in records if r["phase"] == "worker_spawn"]
+    require(len(launches) == len(spawns) == 1, "expected one worker launch")
+    launch, spawn = launches[0], spawns[0]
+    require(launch["value"] == spawn["value"] > 0
+            and launch["start_us"] <= spawn["start_us"]
+            and spawn["start_us"] + spawn["elapsed_us"] <= launch["start_us"] + launch["elapsed_us"],
+            "invalid worker spawn or process ID")
+    return launch, spawn
+
+
 def open_costs(records, start, end, *, reopening):
     # A new worker reuses request IDs. Restrict the join to the corresponding
     # launch or reopen interval and require a unique terminal adoption.
     window = [r for r in records if start <= r["start_us"] <= end]
-    launches = [r for r in window if r["phase"] == "worker_start"]
-    spawns = [r for r in window if r["phase"] == "worker_spawn"]
+    launch, spawn = worker_start(window)
     requests = [r for r in window if r["phase"] == "open"]
-    require(len(launches) == len(spawns) == len(requests) == 1, "expected one worker launch and Open")
+    require(len(requests) == 1, "expected one Open")
     request = requests[0]
     replies = [r for r in window if r["phase"] == "gui_reply_adoption"
                and r["request"] == request["request"]]
     require(len(replies) == 1, "missing or ambiguous Open adoption")
     adopted = replies[0]["start_us"] + replies[0]["elapsed_us"]
-    launch, spawn = launches[0], spawns[0]
-    require(launch["value"] == spawn["value"] > 0
-            and launch["start_us"] <= spawn["start_us"]
-            and spawn["start_us"] + spawn["elapsed_us"] <= launch["start_us"] + launch["elapsed_us"]
-            and launch["start_us"] + launch["elapsed_us"] <= request["start_us"] <= replies[0]["start_us"]
+    require(launch["start_us"] + launch["elapsed_us"] <= request["start_us"] <= replies[0]["start_us"]
             and adopted <= end, "invalid Open timing")
     elapsed = (adopted - request["start_us"]) / 1000
     prefix = "reopen" if reopening else "initial"
@@ -138,12 +145,16 @@ def open_costs(records, start, end, *, reopening):
             "reopen_after_open_ms": (end - adopted) / 1000}
 
 
-def measure_trace(records, pid, started_ns, ended_ns):
+def check_trace(records, pid):
     require(records and records[0]["phase"] == "trace_started"
             and records[-1]["phase"] == "trace_health" and records[-1]["value"] == len(records) - 1
             and all(r["pid"] == pid and not r["dropped"] and r.get("panicking") is False
                     and r["phase"] != "trace_limit_reached" for r in records),
-            "incomplete, mixed, panicking or dropped desktop trace")
+            "incomplete, mixed, panicking or dropped client trace")
+
+
+def measure_trace(records, pid, started_ns, ended_ns):
+    check_trace(records, pid)
     expected = ["first", "listing", "code", "cached_begin", "cached_end",
                 "text_begin", "text_end", "memory_begin", "memory_end",
                 "save_begin", "save_end", "project_bytes", "reopen_begin", "reopen_end", "verified"]
@@ -245,7 +256,8 @@ def process_trace(root, pid):
     return trace.read_trace(paths[0])
 
 
-def run_desktop(executable, binary, identity, directory, *, sample_resources=False):
+def run_desktop(executable, binary, identity, directory, *, sample_resources=False, profiler=None):
+    require(not (sample_resources and profiler), "profile and sample memory in separate runs")
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GHIDRA_RUST_")}
@@ -290,6 +302,8 @@ def run_desktop(executable, binary, identity, directory, *, sample_resources=Fal
         require(not partial, "truncated desktop trace")
         result.update(measure_trace(records, child.pid, start, end))
         result["host_busy_percent"] = load
+        if profiler:
+            result.update(profiler(records, result))
         if WINDOWS:
             for phase in ("initial", "reopen"):
                 pid = result[phase + "_worker_pid"]
@@ -347,7 +361,17 @@ def resource_metrics(data, sampler):
     duration = field(data, "idle_ns")
     require(4_999_000_000 <= duration < TIMEOUT * 10**9, "invalid idle window")
     seconds = field(data, "idle_ticks") / sampler["ticks_per_second"]
-    return dict(memory, idle_cpu_percent=100 * seconds * 10**9 / duration)
+    result = dict(memory, idle_cpu_percent=100 * seconds * 10**9 / duration)
+    window = data.get("frame_cpu")
+    if window is not None:
+        elapsed = field(window, "duration_ns")
+        require(100_000_000 <= elapsed < TIMEOUT * 10**9
+                and 2 <= field(window, "processes") <= 64
+                and 3 <= field(window, "samples") <= data["active_samples"],
+                "incomplete active CPU window")
+        used = field(window, "ticks") / sampler["ticks_per_second"]
+        result["frame_cpu_percent"] = 100 * used * 10**9 / elapsed
+    return result
 
 
 def validate_worker(data, size):
@@ -356,6 +380,21 @@ def validate_worker(data, size):
             and field(data, "duplicate_bytes") == size + data["builder_bytes"]
             and field(data, "engine_ms") + field(data, "copy_ms") <= field(data, "open_ms"),
             "invalid worker Open evidence")
+
+
+def validate_evidence(proof, name, identity):
+    field(proof, "main_sha256")
+    field(proof, "analysis_sha256")
+    field(proof, "analysis_partial")
+    require(field(proof, "function") == identity["branch"]
+            and field(proof, "selected") > proof["function"]
+            and field(proof, "functions") > (fixtures.EXTRA_FUNCTIONS if name != "sample" else 0)
+            and field(proof, "name_bytes") > 0
+            and field(proof, "memory_bytes") > fixtures.PAYLOAD[name],
+            "incomplete analysis or search coverage")
+    marker = identity["marker"]
+    require(proof.get("memory_hits") == [[marker + 1, 6], [marker + 8, 6]],
+            "wrong wildcard memory matches")
 
 
 def validate(doc, *, comparison):
@@ -451,19 +490,7 @@ def validate(doc, *, comparison):
             require(sum(intervals[:overlap - 1]) <= elapsed
                     and (overlap == FRAMES or elapsed <= sum(intervals[:overlap])),
                     "inconsistent analysis overlap")
-            proof = row.get("evidence")
-            field(proof, "main_sha256")
-            field(proof, "analysis_sha256")
-            field(proof, "analysis_partial")
-            require(field(proof, "function") == inputs[name]["branch"]
-                    and field(proof, "selected") > proof["function"]
-                    and field(proof, "functions") > (fixtures.EXTRA_FUNCTIONS if name != "sample" else 0)
-                    and field(proof, "name_bytes") > 0
-                    and field(proof, "memory_bytes") > fixtures.PAYLOAD[name],
-                    "incomplete analysis or search coverage")
-            marker = inputs[name]["marker"]
-            require(proof.get("memory_hits") == [[marker + 1, 6], [marker + 8, 6]],
-                    "wrong wildcard memory matches")
+            validate_evidence(row.get("evidence"), name, inputs[name])
         except ValueError as error:
             raise ValueError(f"{name} round {repeat}: {error}") from None
 
@@ -550,10 +577,19 @@ def host():
             "cpu_model": cpu, "compiler": fixtures.compiler()}
 
 
+def require_native_platform():
+    require(sys.maxsize > 2**32 and ((WINDOWS and platform.machine().lower() == "amd64")
+            or (sys.platform == "linux" and platform.machine() == "x86_64")),
+            "requires native Windows x64 or Linux x86-64")
+
+
+def require_native_desktop():
+    require_native_platform()
+    require(WINDOWS or os.environ.get("DISPLAY"), "requires an X11 display on Linux")
+
+
 def record(repeats, sample_resources, cases, pair):
-    require((WINDOWS and platform.machine().lower() == "amd64" and sys.maxsize > 2**32)
-            or (sys.platform == "linux" and platform.machine() == "x86_64" and os.environ.get("DISPLAY")),
-            "requires native Windows x64 or Linux x86-64 with an X11 display")
+    require_native_desktop()
     require((3 if pair else 1) <= repeats <= 20, "use 1–20 repetitions or 3–20 for paired runs")
     builds = list(map(staged, pair)) if pair else [build_info()]
     if pair:
@@ -695,6 +731,13 @@ def summary(doc, baseline=None):
         if "sampler" in doc:
             case["median_sample_ms"] = statistics.median(
                 r["resources"]["collection_ns"] / r["resources"]["samples"] / 1e6 for r in current)
+            for source, group in (("baseline", reference), ("candidate", current)):
+                if source == "baseline" and baseline is None:
+                    continue
+                rates = [r["frame_cpu_percent"] for r in group if "frame_cpu_percent" in r]
+                if rates:
+                    median, mad = gate.median_mad(rates)
+                    case[source + "_frame_cpu"] = {"runs": len(rates), "median": median, "mad": mad}
             if doc["sampler"].get("peak_details"):
                 if baseline is not None:
                     case["baseline_rss_groups"] = resources.rss_groups(reference, windows=windows)
@@ -725,6 +768,9 @@ def table(result):
         if "median_sample_ms" in case:
             print(f"{name}  |  {case['median_sample_ms']:.2f} ms per process-tree sample")
             for source in ("baseline", "candidate"):
+                if cpu := case.get(source + "_frame_cpu"):
+                    print(f"  {source}  |  active tree CPU {cpu['median']:.2f}% of one logical CPU"
+                          f"  |  MAD {cpu['mad']:.2f} points  |  {cpu['runs']}/{result['repeats']} runs")
                 for group in case.get(source + "_rss_groups", []):
                     a, b = resources.memory_names(result["windows"])
                     first, second = ("working set", "private commit") if result["windows"] else ("RSS", "PSS")

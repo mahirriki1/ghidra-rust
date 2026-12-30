@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -92,7 +93,8 @@ class MatchedFunctions(unittest.TestCase):
 
     def test_trusted_input_is_staged_separately_and_requires_bounded_explicit_entries(self):
         self.path.write_bytes(b"trusted local test bytes")
-        args = SimpleNamespace(input=self.path, kind="pe", addresses="0x140001000,140002000")
+        args = SimpleNamespace(input=self.path, kind="pe", addresses="0x140001000,140002000",
+                               eight_functions=False)
         binary, entries, kind = matched.stage_input(args, self.path.parent)
         self.assertEqual((entries, kind), ([0x140001000, 0x140002000], "pe"))
         self.assertEqual(binary.read_bytes(), self.path.read_bytes())
@@ -101,6 +103,28 @@ class MatchedFunctions(unittest.TestCase):
             args.addresses = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 matched.stage_input(args, self.path.parent)
+
+    def test_extra_symbols_require_a_generated_inventory(self):
+        args = SimpleNamespace(input=None, case="sample", kind=None, addresses=None, eight_functions=True)
+        with self.assertRaisesRegex(ValueError, "expanded"):
+            matched.stage_input(args, self.path.parent)
+        args.input, args.kind, args.addresses = self.path, "pe", "1000"
+        with self.assertRaisesRegex(ValueError, "explicit"):
+            matched.stage_input(args, self.path.parent)
+
+    @unittest.skipUnless(os.environ.get("GHIDRA_RUST_TEST_PERF_FIXTURES") == "1",
+                         "opt in to compiling the generated x86-64 fixture")
+    def test_generated_eight_function_case_replays_as_a_trusted_external_input(self):
+        args = SimpleNamespace(input=None, case="expanded", kind=None, addresses=None, eight_functions=True)
+        binary, entries, kind = matched.stage_input(args, self.path.parent)
+        self.assertEqual(len(set(entries)), 8)
+        args.eight_functions = False
+        args.input, args.kind = binary, kind
+        args.addresses = ",".join(f"{a:x}" for a in entries)
+        staged, replay, fmt = matched.stage_input(args, self.path.parent)
+        self.assertEqual((entries, kind), (replay, fmt))
+        self.assertFalse(binary.samefile(staged))
+        self.assertEqual(matched.desktop.digest(staged), matched.desktop.digest(binary))
 
     def test_both_tools_receive_the_same_ordered_entries_without_auto_analysis(self):
         base = self.path.parent
@@ -129,3 +153,30 @@ class MatchedFunctions(unittest.TestCase):
         for pc in (16, 17):
             with self.subTest(pc=pc), self.assertRaisesRegex(ValueError, "overlapping"):
                 matched.evidence(16, [(16, b"\x31\xc0"), (pc, b"\xc3")], "return 0;")
+
+    def test_x86_instruction_must_fit_entirely_in_the_address_space(self):
+        last = 2**64 - 1
+        self.assertEqual(matched.evidence(last, [(last, b"\xc3")], "return;")["instructions"], 1)
+        with self.assertRaisesRegex(ValueError, "invalid x86"):
+            matched.evidence(last, [(last, b"\x31\xc0")], "return 0;")
+
+    def test_reject_ambiguous_api_responses_even_when_the_result_looks_valid(self):
+        self.rust_evidence()
+        valid = self.path.read_bytes()
+        for change in (b'"id": true', b'"id": 1.0', b'"id": 7, "id": 1', b'"error": {}, "id": 1'):
+            self.path.write_bytes(valid.replace(b'"id": 1', change, 1))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                matched.rust_export(self.path, self.sha, [16], "pe")
+        self.java_evidence()
+        self.path.write_bytes(b'{"functions": [],' + self.path.read_bytes()[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            matched.java_export(self.path, self.sha, [16])
+
+    def test_invalid_flags_are_not_evidence_of_a_fresh_computation(self):
+        for container, key in ((self.rust[0], "use_debug_info"), (self.rust[1]["analysis"], "cache_hit"),
+                               (self.rust[1]["analysis"]["view"], "warnings")):
+            previous = container[key]
+            container[key] = None
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.rust_evidence()
+            container[key] = previous

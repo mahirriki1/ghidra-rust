@@ -35,6 +35,8 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 profiling = { version = "1", default-features = false, features = ["profile-with-tracing"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -56,7 +58,7 @@ simd-adler32 = "0.3.10"
 [features]
 capture = ["eframe/__screenshot"]
 performance = ["windows-sys/Win32_System_Performance"]
-# Extra eframe scopes for the opt-in Linux desktop profiler only.
+# Extra eframe scopes for the opt-in native desktop profiler only.
 desktop-profile = ["capture", "performance", "dep:profiling"]
 # Worker fault hooks for integration tests (`--test-debug-fault=`). Never
 # enabled for distributed builds; their workers reject the argument.
@@ -83,6 +85,11 @@ required-features = ["fixture-replay"]
 [[example]]
 name = "updater-test-driver"
 path = "tests/fixtures/updater_driver.rs"
+
+[[example]]
+name = "worker-profile"
+path = "tests/fixtures/worker_profile.rs"
+required-features = ["performance"]
 
 # The fork test must start with one OS thread, without libtest's scheduler.
 [[test]]

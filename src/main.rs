@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(all(
     feature = "desktop-profile",
-    target_os = "linux",
+    any(target_os = "linux", windows),
     target_arch = "x86_64"
 ))]
 mod desktop_profile;
@@ -98,7 +98,7 @@ fn main() -> std::process::ExitCode {
 fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
     #[cfg(all(
         feature = "desktop-profile",
-        target_os = "linux",
+        any(target_os = "linux", windows),
         target_arch = "x86_64"
     ))]
     let _profile = desktop_profile::subscribe();
