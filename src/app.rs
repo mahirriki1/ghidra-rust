@@ -14073,7 +14073,20 @@ mod tests {
             assert!(app.rename_at(0x1004, &name, &context).is_err());
             assert!(!app.dirty());
         }
-        app.rename_at(0x1004, "loop_body", &context).unwrap();
+        // Submit the dialog before invoking history. While it is open the
+        // input field owns Undo, even when validation rejects a name.
+        keyboard_frame(&context, &mut app, vec![]);
+        keyboard_frame(
+            &context,
+            &mut app,
+            vec![egui::Event::Text("loop_body".into())],
+        );
+        keyboard_frame(
+            &context,
+            &mut app,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.browser_dialog.is_none());
         assert_eq!(
             app.session.as_ref().unwrap().annotations[&0x1004].label,
             "loop_body"
@@ -14091,7 +14104,12 @@ mod tests {
         assert_eq!(app.resolve_location("0x1040").unwrap(), 0x1040);
         assert!(app.resolve_location("0x2000").is_err());
         assert!(app.resolve_location("missing").is_err());
-        app.undo(&context);
+        keyboard_frame(&context, &mut app, vec![]);
+        keyboard_frame(
+            &context,
+            &mut app,
+            vec![key_event(egui::Key::Z, egui::Modifiers::CTRL)],
+        );
         assert!(
             !app.session
                 .as_ref()
