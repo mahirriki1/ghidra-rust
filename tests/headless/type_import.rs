@@ -207,8 +207,8 @@ fn capture_project(
     option: &str,
     value: impl AsRef<std::ffi::OsStr>,
 ) -> PathBuf {
-    // The native capture harness exits from the render callback. Isolate its
-    // private extracted images and screenshot for cleanup by the test parent.
+    // Exercise normal viewport shutdown in a private directory. Do not load
+    // a developer's layouts, key bindings, profiles or other fixture modes.
     let saved = scratch.join("desktop.grproj");
     let frame = scratch.join("desktop.ppm");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ghidra-rust"))
@@ -216,6 +216,10 @@ fn capture_project(
         .env("TEMP", scratch)
         .env("TMP", scratch)
         .env("TMPDIR", scratch)
+        .env("LOCALAPPDATA", scratch)
+        .env("APPDATA", scratch)
+        .env("XDG_CONFIG_HOME", scratch)
+        .env("XDG_DATA_HOME", scratch)
         .env("GHIDRA_RUST_CAPTURE_TO", &frame)
         .env("GHIDRA_RUST_CAPTURE_DELAY", "0.25")
         .env("GHIDRA_RUST_CAPTURE_SIZE", "1000x640")
@@ -223,6 +227,9 @@ fn capture_project(
         .env_remove("GHIDRA_RUST_CAPTURE_GOTO")
         .env_remove("GHIDRA_RUST_CAPTURE_PDB_CHECK")
         .env_remove("GHIDRA_RUST_CAPTURE_CACHE_CHECK")
+        .env_remove("GHIDRA_RUST_CAPTURE_LISTING_PROJECT")
+        .env_remove("GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL")
+        .env_remove("GHIDRA_RUST_CAPTURE_DECOMPILER")
         .env_remove("GHIDRA_RUST_CAPTURE_TAB")
         .env_remove("GHIDRA_RUST_CAPTURE_SELECT")
         .env_remove("GHIDRA_RUST_CAPTURE_ANALYZE")
@@ -245,5 +252,15 @@ fn capture_project(
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(frame.metadata().unwrap().len() > 1024);
+    assert!(
+        std::fs::read_dir(scratch).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tmp")
+        }),
+        "a private project image or temporary output survived desktop exit"
+    );
     saved
 }
