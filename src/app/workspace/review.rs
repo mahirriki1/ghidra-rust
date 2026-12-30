@@ -9,7 +9,7 @@ enum Decision {
 }
 
 impl DesktopApp {
-    fn recording_loss(&self, intent: &Intent) -> bool {
+    pub(in crate::app) fn recording_loss(&self, intent: &Intent) -> bool {
         if !matches!(intent, Intent::Close | Intent::Quit | Intent::InstallUpdate) {
             return false;
         }

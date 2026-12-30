@@ -70,7 +70,8 @@ impl DesktopApp {
         // Ordinary screenshots can involve a user's existing project.
         // Preserve its standard unsaved-result review. Scripted cases only
         // use their own disposable project and may have refreshed its cache.
-        if key.fixture == Fixture::Desktop && self.dirty() {
+        // No capture mode has permission to discard debugger recordings.
+        if self.recording_loss(&Intent::Quit) || (key.fixture == Fixture::Desktop && self.dirty()) {
             self.request_intent(Intent::Quit, context);
             return;
         }
@@ -93,6 +94,25 @@ mod tests {
         app.finish_fixture_frame(app.fixture_key(Fixture::Desktop), Ok(()), &ctx);
         assert!(matches!(app.intent, Some(Intent::Quit)));
         assert!(app.info.is_some() && !app.quit_confirmed);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    #[test]
+    fn capturing_a_frame_never_authorizes_discarding_a_recording() {
+        let ctx = egui::Context::default();
+        for fixture in [Fixture::Desktop, Fixture::Listing] {
+            let mut app = keyboard_app();
+            if fixture == Fixture::Listing {
+                app.project_path = Some("scripted.grproj".into());
+                app.result_revision = app.saved_result_revision.wrapping_add(1);
+            }
+            app.live_debugger.history.observe_fixture(1);
+            app.finish_fixture_frame(app.fixture_key(fixture), Ok(()), &ctx);
+            assert!(matches!(app.intent, Some(Intent::Quit)));
+            app.cancel_intent();
+            assert!(app.info.is_some() && !app.quit_confirmed);
+            assert!(app.live_debugger.unexported_recordings());
+        }
     }
 
     #[test]
