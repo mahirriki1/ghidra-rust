@@ -235,8 +235,11 @@ search definitions together in a versioned JSON file.
 The file is limited to 64 KiB. The desktop reads and writes it off the UI
 thread. Configurable shortcuts wait for the startup read. A malformed,
 unreadable or newer file leaves the session on defaults and disables
-changes to those settings. Each desktop instance locks the prior settings
-file during replacement and checks its contents. A busy file or detected
-change prevents saving. Restart after resolving a conflict. Project files do not
-contain these preferences. Tab lists and pins are session-only. Reopen your
-projects explicitly on the next launch.
+changes to those settings. Creating the first file never replaces an existing
+one. Before replacing an existing file, each desktop instance takes a lock
+and rechecks the contents. Linux locks the previous file. Windows creates
+a temporary `desktop.json.lock` beside it and automatically removes that
+marker on close. A file already at the marker path is left untouched and
+prevents replacement. Restart after resolving a conflict. Project files
+do not contain these preferences. Tab lists and pins are session-only.
+Reopen your projects explicitly on the next launch.

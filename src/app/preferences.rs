@@ -119,10 +119,46 @@ fn read_contents(file: &fs::File) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// MoveFileExW cannot replace the existing file while the writer holds
+/// an open handle to it, even with FILE_SHARE_DELETE. Instead, serialize
+/// writers with a fresh, delete-on-close file in the same directory.
+/// Never open or remove someone else's marker.
+#[cfg(windows)]
+fn lock_previous(
+    path: &Path,
+    expected: &[u8],
+    guards: &crate::save_guards::Guards,
+) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let marker = path.with_file_name("desktop.json.lock");
+    crate::windows::validate_local_path(&marker).map_err(|e| e.to_string())?;
+    guards.check(&marker)?;
+    let lease = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(marker)
+        .map_err(|e| format!("Cannot lock desktop preferences: {e}"))?;
+    if read(path)?.as_deref() != Some(expected) {
+        return Err(CHANGED.into());
+    }
+    Ok(lease)
+}
+
 /// Coordinate replacement with other desktop instances. A second writer
 /// might already have opened the old file before we acquired its lock.
 /// Verify the name after locking and compare through the locked handle.
-fn lock_previous(path: &Path, expected: &[u8]) -> Result<fs::File, String> {
+#[cfg(not(windows))]
+fn lock_previous(
+    path: &Path,
+    expected: &[u8],
+    _guards: &crate::save_guards::Guards,
+) -> Result<fs::File, String> {
     use crate::model::FileIdentity;
     let file = crate::session::open_regular_file(path, MAX_BYTES)?;
     file.try_lock()
@@ -197,8 +233,8 @@ impl Snapshot {
             .and_then(|_| temporary.as_file().sync_all())
             .map_err(|e| e.to_string())?;
         if let Some(previous) = &self.previous {
+            let _lease = lock_previous(&destination, previous, guards)?;
             guards.check(&destination)?;
-            let _lease = lock_previous(&destination, previous)?;
             let temp_path = temporary.into_temp_path();
             crate::session::atomic_replace(&temp_path, &destination).map_err(|e| e.to_string())?;
         } else {
@@ -411,17 +447,47 @@ mod tests {
             .unwrap();
         let previous = fs::read(&path).unwrap();
         settings.bindings.set(Action::Save, None).unwrap();
-        let lease = lock_previous(&path, &previous).unwrap();
+        let lease = lock_previous(&path, &previous, &Default::default()).unwrap();
         assert!(settings.clone().save(&Default::default()).is_err());
         drop(lease);
         assert_eq!(fs::read(&path).unwrap(), previous);
         settings.save(&Default::default()).unwrap();
-        assert!(matches!(lock_previous(&path, &previous), Err(e) if e == CHANGED));
+        assert!(
+            matches!(lock_previous(&path, &previous, &Default::default()), Err(e) if e == CHANGED)
+        );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(
             Snapshot::load(path).unwrap().bindings.get(Action::Save),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_marker_never_adopts_an_existing_file_or_a_protected_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("desktop.json");
+        let marker = root.join("desktop.json.lock");
+        let mut settings = Snapshot::load(path.clone())
+            .unwrap()
+            .save(&Default::default())
+            .unwrap();
+        let previous = fs::read(&path).unwrap();
+        settings.bindings.set(Action::Save, None).unwrap();
+        fs::write(&marker, b"retained input").unwrap();
+        assert!(settings.clone().save(&Default::default()).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), b"retained input");
+        let source = BinaryProtection::open(&marker).unwrap();
+        let moved = root.join("retained-input");
+        fs::rename(&marker, &moved).unwrap();
+        let mut capture = crate::save_guards::Capture::default();
+        capture.binary(Some(&source), None);
+        assert!(settings.save(&capture.resolve().unwrap()).is_err());
+        assert!(!marker.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"retained input");
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[test]
