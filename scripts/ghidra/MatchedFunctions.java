@@ -6,6 +6,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.util.headless.HeadlessScript;
@@ -72,6 +73,16 @@ public class MatchedFunctions extends HeadlessScript {
 				Function function = listing.getFunctionAt(address);
 				if (function == null) {
 					function = createFunction(address, null);
+				}
+				else {
+					// PE exports can already have a one-byte placeholder. With
+					// -noanalysis, no analyzer extends it after disassembly.
+					// Follow the same flow rules used for newly created bodies.
+					var body = CreateFunctionCmd.getFunctionBody(currentProgram, address, false, monitor);
+					monitor.checkCancelled();
+					if (!body.equals(function.getBody())) {
+						function.setBody(body);
+					}
 				}
 				if (function == null || function.isExternal()) {
 					throw new IllegalStateException("Cannot define " + address);

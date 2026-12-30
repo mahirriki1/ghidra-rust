@@ -56,6 +56,12 @@ class MatchedFunctions(unittest.TestCase):
             with self.subTest(altered=altered), self.assertRaisesRegex(ValueError, "different instruction"):
                 matched.compare(self.runs())
 
+    def test_imported_entry_without_the_rest_of_the_function_cannot_compare(self):
+        # A PE export's placeholder body can still produce non-empty C.
+        self.ghidra["functions"][0]["instructions"] = [["10", "31c0"]]
+        with self.assertRaisesRegex(ValueError, "different instruction"):
+            matched.compare(self.runs())
+
     def test_cached_failed_unstable_or_incomplete_outputs_cannot_compare(self):
         rows = self.runs()
         other = copy.deepcopy(rows)

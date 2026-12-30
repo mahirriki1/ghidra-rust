@@ -35,10 +35,10 @@ def compiler():
 def windows_fixture(work):
     binary = work / "fixture.exe"
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("CL", "_CL_", "LINK", "_LINK_")}
-    subprocess.run([msvc() / "cl.exe", "/nologo", "/c", "/Od", "/GS-", "/Zl", "fixture.c"],
+    subprocess.run([msvc() / "cl.exe", "/nologo", "/c", "/Od", "/GS-", "/Zl", "/Brepro", "fixture.c"],
                    env=env, cwd=work, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([msvc() / "link.exe", "/nologo", "/nodefaultlib", "/entry:main", "/subsystem:console",
-                    "/incremental:no", "/opt:noref,noicf", "/timestamp:0", "/map:fixture.map",
+                    "/incremental:no", "/opt:noref,noicf", "/Brepro", "/map:fixture.map",
                     "/out:fixture.exe", "fixture.obj"], env=env, cwd=work, check=True)
     # LINK /MAP gives exact VAs without reading a PE in the benchmark driver.
     lines = (work / "fixture.map").read_text(errors="replace").splitlines()

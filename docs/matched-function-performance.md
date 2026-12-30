@@ -81,7 +81,10 @@ Preserve failures with the corresponding report.
 4. The [post-script](../scripts/ghidra/MatchedFunctions.java) checks the
    imported digest, translates ELF image-base changes, follows flow from
    the requested executable entries with code analysis disabled, creates
-   missing functions and enumerates each function body. It uses one
+   missing functions and enumerates each function body. For entries already
+   created by the loader, it recomputes the body from flow without following
+   calls into other functions. PE exports can otherwise retain a single
+   placeholder byte with automatic analysis disabled. It uses one
    `DecompInterface` with a 30-second limit per function and disposes it
    at the end. The outer process timeout is 360 seconds.
 5. The runner requires a matching input hash, architecture, ordered entries
@@ -92,7 +95,8 @@ Preserve failures with the corresponding report.
    equivalent decompilation semantics.
 
 The Ghidra 12.2 source references are `HeadlessAnalyzer.analyzeProgram`,
-`AnalyzeHeadless`, `DisassembleCommand`, `FlatProgramAPI.createFunction`
+`AnalyzeHeadless`, `DisassembleCommand`, `FlatProgramAPI.createFunction`,
+`CreateFunctionCmd.getFunctionBody`
 and `ElfLoader.getElfOriginalImageBase` in `Base-src.zip`, plus
 `DecompInterface` in `Decompiler-src.zip`. With automatic analysis disabled
 the headless path still calls the post-script. No Ghidra files are copied
@@ -122,3 +126,63 @@ commit. Linux reports RSS and PSS. The tree includes the headless host,
 worker or JVM, native decompiler and any observed launcher descendants.
 The observer itself is excluded. Short-lived processes and peaks can be
 missed. Compare memory only on the same OS with the same sampling mode.
+
+## Windows measurements on 29 December 2026
+
+On the same Windows 11 x64 host (10.0.26300, Ryzen 9 8945HS, 16 logical
+CPUs, 15.3 GiB usable RAM, Balanced power plan), the two tools agreed
+on the instruction address and byte pairs for all 18 instructions in
+`main` at `0x140001070` and 31 in `branch_loop` at `0x140001000`.
+Each produced stable, nonempty C within a case, including across timing
+and sampling runs. The C differed between tools. Neither process used a
+desktop renderer.
+
+The [runner](../scripts/benchmark-functions.py) at `4a5ad55` ran the
+commands above for `sample` and `large` under one exclusive host build
+lock, alternating order for three fresh launches per tool and case, then
+three separate launches per tool and case with memory sampling. Background
+desktop work was possible. No concurrent builds were observed. The five
+one-second CPU readings before each group had medians below 9%. CPU below
+is whole-host busy time including the workload, from the timing runs.
+
+| Input | Headless tool | Wall ms, median (MAD) | Range ms | Host CPU range |
+| --- | --- | ---: | ---: | ---: |
+| Sample | Rust | 283 (1.4) | 282–318 | 7.6–10.9% |
+| Sample | Ghidra 12.2 | 12,323 (162) | 12,161–14,327 | 12.8–13.7% |
+| Large | Rust | 321 (6.4) | 301–327 | 7.6–12.7% |
+| Large | Ghidra 12.2 | 13,479 (45) | 13,434–13,689 | 14.2–15.3% |
+
+| Input | Headless tool | Peak working set MiB, median [range] | Peak private commit MiB, median [range] | Samples per launch |
+| --- | --- | ---: | ---: | ---: |
+| Sample | Rust | 74 [71–75] | 58 [52–58] | 8–12 |
+| Sample | Ghidra 12.2 | 479 [450–511] | 519 [497–540] | 410–452 |
+| Large | Rust | 160 [157–168] | 149 [144–156] | 11–12 |
+| Large | Ghidra 12.2 | 493 [488–505] | 516 [494–544] | 450–462 |
+
+Each sampled tree reached three processes. Rust's peaks included three
+processes. The Java tree's working-set peak included three, and its private
+commit peak included one or three. The sampler counted all descendants
+of the host, including the worker or native decompiler, without retaining
+process names. Collection took 14.4–16.1 ms per sample on average per
+launch, in addition to the 10 ms wait. Host CPU during the sampled runs
+ranged from 10.1% to 24.0%. The short Rust runs leave more room for missed
+peaks. The Java measurements include fresh settings and script compilation
+on every run. Their costs were not timed separately. No full-analysis,
+steady-state or UI comparison follows from these figures.
+
+### Reproduction details
+
+- Rust 1.98.1 x64 MSVC, default release at `d55dc21`. Headless executable
+  SHA-256 `cc097085ba65170f2030dd5b4a5d880ac25a54c33e0927971e26ac1d9ad102a1`.
+- Official 12.2 PUBLIC build 20261016, revision
+  `8ca9077040cc43cd790babcfccf19475622a3e9a`, Java 27.0.1.0.3,
+  2,147,483,648-byte maximum heap, `x86:LE:64:default`, Windows compiler
+  specification, no rebase.
+- MSVC 14.51.36231. Sample PE, 2,560 bytes, SHA-256
+  `49a65ee9108554a44ab397fd92c0adff001673377abec7458afbe756ac0e4179`.
+  Large PE, 33,594,880 bytes, SHA-256
+  `fdfc98c60c8d3b149c205202e96c3b8c121207c15d62ddbb7d208acd18a24485`.
+- An earlier smoke run exposed one-instruction Ghidra exports for the
+  imported entry placeholders. The runner rejected the comparison.
+  Only runs after recomputing the bodies and verifying exact coverage
+  contribute to these tables.

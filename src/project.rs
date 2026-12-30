@@ -51,6 +51,7 @@ pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
+const LARGE_EMBEDDED_IMAGE: u64 = 8 * 1024 * 1024;
 /// A full function inventory uses about 1.3 million metadata nodes.
 const MAX_JSON_NODES: usize = 3_000_000;
 const SCHEMA: &str = "CREATE TABLE project_data (key TEXT NOT NULL, value BLOB NOT NULL)";
@@ -639,7 +640,11 @@ impl ProjectData {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(sql_error)?;
-            configure(&db, false)?;
+            // Incremental BLOB saves allocate the row and then fill it. Larger
+            // pages reduce I/O for both passes, but waste space on small files.
+            let page_size =
+                (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
+            configure_with_page_size(&db, false, page_size)?;
             db.execute_batch(
                 "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
             )
@@ -1710,6 +1715,14 @@ fn sql_error(error: rusqlite::Error) -> String {
 }
 
 pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
+    configure_with_page_size(db, read_only, None)
+}
+
+fn configure_with_page_size(
+    db: &Connection,
+    read_only: bool,
+    page_size: Option<u32>,
+) -> Result<(), String> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sql_error)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
@@ -1739,6 +1752,12 @@ pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> 
         Some(move || steps.fetch_add(1, Ordering::Relaxed) > 20_000 || Instant::now() > deadline),
     )
     .map_err(sql_error)?;
+    // Only set this on a fresh temporary file. SQLite converts the negative
+    // cache size from KiB to pages using the page size in effect at that time.
+    if let Some(size) = page_size {
+        db.pragma_update(None, "page_size", size)
+            .map_err(sql_error)?;
+    }
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;").map_err(sql_error)?;
     if read_only {
         db.execute_batch("PRAGMA query_only=ON;")
@@ -2847,7 +2866,9 @@ mod tests {
         let (mut data, original) = sample(directory.path());
         let input = original.path().to_owned();
         drop(original);
-        let mut bytes: Vec<_> = (0..131_089).map(|n| (n % 251) as u8).collect();
+        let mut bytes: Vec<_> = (0..LARGE_EMBEDDED_IMAGE + 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
         fs::write(&input, &bytes).unwrap();
         data.info.source_identity = FileIdentity::from_file(&File::open(&input).unwrap());
         data.info.file_len = bytes.len() as u64;
@@ -2860,8 +2881,8 @@ mod tests {
         let path = directory.path().join("existing.grproj");
         data.save(&path, &protection, true).unwrap();
         let reopened = ProjectData::load(&path).unwrap();
-        assert_eq!(fs::read(reopened.binary.unwrap().path()).unwrap(), bytes);
-        assert_eq!(protection.verified_snapshot().unwrap(), bytes);
+        assert!(fs::read(reopened.binary.unwrap().path()).unwrap() == bytes);
+        assert!(protection.verified_snapshot().unwrap() == bytes);
         protection.verify_current_snapshot().unwrap();
         protection.verify_sha256(&data.info.sha256).unwrap();
         let saved = fs::read(&path).unwrap();
@@ -2874,7 +2895,7 @@ mod tests {
         for embedded in [true, false] {
             let error = data.save(&path, &mismatch, embedded).unwrap_err();
             assert!(error.contains("changed after analysis"), "{error}");
-            assert_eq!(fs::read(&path).unwrap(), saved);
+            assert!(fs::read(&path).unwrap() == saved);
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
         }
         assert!(mismatch.verify_current_snapshot().is_err());
