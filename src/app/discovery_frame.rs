@@ -117,9 +117,13 @@ impl Pass {
             }
             ctx.request_repaint(); // This pass drew the previous evidence.
         }
+        // A successful poll publishes a call index, advancing the result
+        // revision even for an unchanged function inventory. Check against
+        // the published revision while offering subsequent turns.
+        let published = app.result_revision;
         let idle = |app: &DesktopApp| {
             self.started.elapsed() < budget
-                && self.results == app.result_revision
+                && published == app.result_revision
                 && app.worker_idle()
                 && eligible(app)
         };
@@ -272,6 +276,95 @@ mod tests {
         pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
         assert!(app.discovery_job.is_some());
         assert!(app.discovery_saved.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_real_call_index_commit_can_dispatch_the_next_batch_in_the_same_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discovery.elf");
+        let bytes = crate::analysis::tests::elf_fixture();
+        std::fs::write(&path, &bytes).unwrap();
+        let (ctx, mut app) = DesktopApp::preload_binary(path.clone());
+        crate::theme::install(&ctx);
+        app.auto_decompile = false;
+        let deadline = Instant::now() + super::super::DEADLINE;
+        let wait = |app: &DesktopApp| {
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        while app.view().is_none() || !app.worker_idle() || app.symbol_fetch.is_some() {
+            wait(&app);
+            ctx.run_ui(Default::default(), |ui| app.draw(ui))
+                .textures_delta
+                .clear();
+        }
+        let entry = app.info.as_ref().unwrap().entry;
+        assert_eq!(app.view().unwrap().address, entry);
+        app.analyze_prompt = None;
+        app.set_listing_scope(ListingScope::Function);
+        app.start_discovery(&ctx);
+        // The pointer metadata batch first replaces the inventory. Wait
+        // for the entry walk, which will reuse its validated inventory.
+        let first = loop {
+            wait(&app);
+            app.poll_graph_preparation(&ctx);
+            app.poll_worker(&ctx);
+            if let Some(Request::DiscoverBatch {
+                binding,
+                inventory_base: Some(_),
+                seeds,
+                patterns: None,
+            }) = app.pending.as_ref().map(|p| &p.request)
+            {
+                assert_eq!(seeds, &[entry]);
+                break *binding;
+            }
+        };
+        while app.discovery_job.is_none() {
+            wait(&app);
+            app.poll_worker(&ctx);
+        }
+        // Make the real adoption ready deterministically, independent of
+        // thread scheduling and the production draw budget.
+        let job = app.discovery_job.take().unwrap();
+        let update = job.recv_timeout(super::super::DEADLINE).unwrap();
+        assert!(matches!(&update.publication, Ok(Some(p)) if p.functions.is_none()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.discovery_job = Some(rx);
+        while app.results.preparing() {
+            wait(&app);
+            app.poll_worker(&ctx);
+        }
+        let pass = Pass::begin(&app, &ctx).unwrap();
+        tx.send(update).unwrap();
+        let previous = app.result_revision;
+        pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
+        assert_ne!(previous, app.result_revision);
+        let Some(Request::DiscoverBatch {
+            binding,
+            seeds,
+            patterns: Some(_),
+            ..
+        }) = app.pending.as_ref().map(|p| &p.request)
+        else {
+            panic!("Expected another batch after publication: {}", app.status);
+        };
+        assert_eq!(binding.batch, first.batch + 1);
+        assert_eq!(binding.generation, first.generation);
+        assert_eq!(binding.epoch, first.epoch);
+        assert_eq!(binding.revision, first.revision);
+        assert!(seeds.is_empty());
+        assert!(app.queue.is_empty());
+        while app.discovery_running {
+            wait(&app);
+            app.poll_graph_preparation(&ctx);
+            app.poll_worker(&ctx);
+        }
+        assert_eq!(app.discovery.as_ref().unwrap().report.functions_examined, 1);
+        assert_eq!(app.view().unwrap().address, entry);
+        app.client.take().unwrap().stop_and_wait().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[cfg(target_os = "linux")]

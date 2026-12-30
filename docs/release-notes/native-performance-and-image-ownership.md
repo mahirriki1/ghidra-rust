@@ -2,11 +2,16 @@
   window opens. Project prompts and worker deadlines retain their usual behavior.
 - Reuse immutable function instructions and the listing index when leaving a
   displayed graph. Cached rows no longer need a second copy of the instructions.
+- Redraw a fully cached function in the same frame when the previous panes
+  were drawn quickly. Repeated keys and consecutive switches skip the extra pass.
 - Reuse the selection range buffer when stepping through instructions and
   apply highlights directly to visible decompiler text.
 - Check for a ready discovery result once more on short frames without
   input. The next batch can start while the frame renders. Foreground
   requests, program listing turns and cache limits still take priority.
+- Group intermediate discovery progress for quick functions so completed
+  batches spend less time behind progress messages. Slower walks still
+  report progress and each batch publishes exact final counts.
 - Release the worker's original image builder after engine initialization.
   The scan snapshot and engine loader still retain separate copies.
 - Stream retained input bytes through SHA-256 verification when saving a

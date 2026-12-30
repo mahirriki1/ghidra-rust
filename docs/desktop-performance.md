@@ -181,6 +181,14 @@ skip the request. The interval to the new UI pass can therefore be shorter
 than one display interval. This metric ends when the new selection and
 pseudocode have been drawn, before the buffer swap.
 
+A fast 128-function discovery request can complete within the desktop's
+eight-event poll. The worker sends Seeds, Calls at the start and at each
+quarter of a full batch, Publish with the exact totals, then the result.
+If a walk takes longer, the worker can also send progress at a function
+boundary after 50 ms without a Calls update. The desktop still validates
+every event and compares Publish with the result. Progress never extends
+the request deadline.
+
 While adopting a discovery batch, the desktop can check once more after
 drawing a short, input-free frame. It never waits. A ready result goes through
 normal validation and cache accounting. Symbol and linkage work still go

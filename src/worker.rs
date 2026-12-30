@@ -1,10 +1,41 @@
 //! Newline-delimited JSON protocol. Never write diagnostic text to stdout.
 use crate::analysis::LoadedProgram;
-use crate::model::{Request, Response, WorkerRequest, WorkerResponse};
+use crate::model::{
+    AnalysisProgress, AnalysisStage, MAX_ANALYSIS_FUNCTIONS, Request, Response, WorkerRequest,
+    WorkerResponse,
+};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::time::{Duration, Instant};
 
 #[cfg(worker_sla)]
 mod languages;
+
+/// The decoder reports every completed function. A fast batch can fill
+/// the bounded reply queue many times before one GUI poll, delaying its
+/// terminal reply. Keep all phase boundaries and four updates per full
+/// fast batch. Slower walks can still report after any completed function.
+#[derive(Default)]
+struct ProgressCadence {
+    last_call: Option<Instant>,
+}
+
+impl ProgressCadence {
+    fn publish(&mut self, progress: &AnalysisProgress, now: Instant) -> bool {
+        const STRIDE: usize = MAX_ANALYSIS_FUNCTIONS.div_ceil(4);
+        if progress.stage != AnalysisStage::Calls {
+            return true;
+        }
+        if !progress.functions_examined.is_multiple_of(STRIDE)
+            && self
+                .last_call
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(50))
+        {
+            return false;
+        }
+        self.last_call = Some(now);
+        true
+    }
+}
 
 /// The worker's role, chosen by its host on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +259,7 @@ fn protocol<R: Read>(
             Request::SyncSignatures { .. } | Request::SyncTypes { .. }
         );
         let render_once = matches!(request.request, Request::RenderDebugOnce { .. });
+        let mut cadence = ProgressCadence::default();
         let _trace_context = crate::performance::context(request_id);
         let execution = crate::performance::span(crate::performance::operation(&request.request));
         let result =
@@ -292,6 +324,9 @@ fn protocol<R: Read>(
                     .as_mut()
                     .ok_or_else(|| "Open a binary first.".to_string())?
                     .handle_with_progress(request, &mut |progress| {
+                        if !cadence.publish(&progress, Instant::now()) {
+                            return Ok(());
+                        }
                         send(
                             &mut output,
                             WorkerResponse {
@@ -567,6 +602,63 @@ mod tests {
                 truncated: true,
             }),
         }));
+    }
+
+    #[test]
+    fn fast_discovery_progress_fits_one_poll_with_its_terminal_reply() {
+        let now = Instant::now();
+        let mut cadence = ProgressCadence::default();
+        let mut events = Vec::new();
+        let mut emit = |stage, functions_examined| {
+            let progress = AnalysisProgress {
+                stage,
+                functions_examined,
+                decode_attempts: functions_examined * 2,
+            };
+            if cadence.publish(&progress, now) {
+                progress
+                    .validate_event(events.len() + 1, events.last())
+                    .unwrap();
+                events.push(progress);
+            }
+        };
+        emit(AnalysisStage::Seeds, 0);
+        for count in 0..=MAX_ANALYSIS_FUNCTIONS {
+            emit(AnalysisStage::Calls, count);
+        }
+        emit(AnalysisStage::Publish, MAX_ANALYSIS_FUNCTIONS);
+        assert!(events.len() < 8);
+        assert_eq!(events[1].stage, AnalysisStage::Calls);
+        assert!(events.iter().any(|p| p.stage == AnalysisStage::Calls
+            && p.functions_examined > 0
+            && p.functions_examined < MAX_ANALYSIS_FUNCTIONS));
+        CallAnalysis {
+            functions_examined: MAX_ANALYSIS_FUNCTIONS,
+            decode_attempts: 2 * MAX_ANALYSIS_FUNCTIONS,
+            ..Default::default()
+        }
+        .validate_final(events.last())
+        .unwrap();
+    }
+
+    #[test]
+    fn slow_discovery_reports_between_checkpoints_and_keeps_exact_publish_totals() {
+        let mut cadence = ProgressCadence::default();
+        let now = Instant::now();
+        let mut progress = AnalysisProgress {
+            stage: AnalysisStage::Calls,
+            functions_examined: 0,
+            decode_attempts: 0,
+        };
+        assert!(cadence.publish(&progress, now));
+        progress.functions_examined = 1;
+        progress.decode_attempts = 800;
+        assert!(cadence.publish(&progress, now + Duration::from_millis(60)));
+        progress.functions_examined = 2;
+        progress.decode_attempts += 3;
+        assert!(!cadence.publish(&progress, now + Duration::from_millis(61)));
+        progress.stage = AnalysisStage::Publish;
+        assert!(cadence.publish(&progress, now + Duration::from_millis(62)));
     }
 
     #[test]

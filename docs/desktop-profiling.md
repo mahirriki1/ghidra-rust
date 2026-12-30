@@ -145,6 +145,14 @@ visible listing work. `early_discovery_batches` counts the subset that sent
 another discovery batch. Older executables without that marker report zero.
 Both counters exclude work sent by the scheduler at the start of a pass.
 
+When a batch spans many frames, compare the count of `reply_reader_validation`
+events with the count of `request_send` events in the desktop trace. Each
+intermediate progress message also passes through the bounded reply queue.
+Quick batches now report at most four intermediate checkpoints plus phase
+boundaries. A slow batch may produce more updates. Compare final coverage
+and analysis hashes across builds, since the number of progress messages
+can vary even when the same instructions are examined.
+
 The frame summary pools all active intervals across runs. It reports the
 nearest-rank p95 and the share of total interval time for each part.
 `over_budget_share_percent` uses only intervals longer than 1/60 second.
