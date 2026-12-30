@@ -129,6 +129,13 @@ class DesktopProfileTests(unittest.TestCase):
         rows.append(dict(phase="gui_discovery_install_filter", start_us=7300, elapsed_us=20))
         result = profiler.profile(rows, measured)
         self.assertEqual((result["early_dispatches"], result["discovery_install_attempts"]), (1, 1))
+        self.assertEqual(result["early_discovery_batches"], 0)
+        rows.append(dict(phase="gui_discovery_early_batch", start_us=5186, elapsed_us=0))
+        result = profiler.profile(rows, measured)
+        self.assertEqual(result["early_discovery_batches"], 1)
+        rows.append(dict(phase="gui_discovery_early_batch", start_us=5187, elapsed_us=0))
+        with self.assertRaises(ValueError):
+            profiler.profile(rows, measured)
 
     def test_application_profile_keeps_unobserved_render_work_separate(self):
         rows, measured = scenario()

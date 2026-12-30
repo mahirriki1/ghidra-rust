@@ -170,13 +170,15 @@ On a command-line binary launch, worker setup and Open may overlap creation
 of the native window. The dispatch deadline still starts when Open is sent.
 Project files follow the normal project dialog and verification path.
 
-When a discovery reply schedules a background result at the start of a
-short, input-free frame, the desktop checks once after drawing whether
-the result is ready. It never waits. A ready result goes through normal
-validation and cache accounting. The same scheduler can send the next
-maintenance request before rendering. The check skips extra layout passes,
-foreground work, dialogs and changes in program, worker, discovery run,
-selection or annotation state. A reserved listing turn still takes priority.
+While adopting a discovery batch, the desktop can check once more after
+drawing a short, input-free frame. It never waits. A ready result goes through
+normal validation and cache accounting. Symbol and linkage work still go
+first. The program listing can use its turn to request visible bytes or
+function bodies, or hold it until the current rows are ready. If the listing
+declines the turn and the worker remains idle, discovery can send the next
+batch before rendering. The check skips extra layout passes, foreground work,
+dialogs, existing reservations and changes in program, worker, discovery run,
+selection or annotation state.
 The four-millisecond cutoff controls whether the extra work can start.
 It does not bound total frame duration.
 

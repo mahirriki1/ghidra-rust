@@ -172,10 +172,13 @@ def profile(records, measured, *, application_only=False):
     require(frames and frames[-1] <= finished, "missing or late active frames")
     discovery = [r for r in records if frames[0] <= r["start_us"] < finished]
     early = sum(r["phase"] == "gui_discovery_early_dispatch" for r in discovery)
+    batches = sum(r["phase"] == "gui_discovery_early_batch" for r in discovery)
     attempts = sum(r["phase"] == "gui_discovery_install_filter" for r in discovery)
     require(early <= attempts, "maintenance dispatch without a discovery installation")
+    require(batches <= early, "early batch without a matching dispatch")
     result = {"listing_parts_us": parts, "open_queued_before_first_us": queued,
-              "discovery_install_attempts": attempts, "early_dispatches": early}
+              "discovery_install_attempts": attempts, "early_dispatches": early,
+              "early_discovery_batches": batches}
     if application_only:
         return {**result, **application_frames(records, measured)}
     render = rendering(records, measured)
@@ -223,6 +226,7 @@ def summarize(rows, *, application_only=False):
               "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
               "discovery_install_attempts": sum(r["discovery_install_attempts"] for r in rows),
               "early_dispatches": sum(r["early_dispatches"] for r in rows),
+              "early_discovery_batches": sum(r["early_discovery_batches"] for r in rows),
               "during_analysis": frame_distribution(overlap, labels), **frame_distribution(samples, labels)}
     if not application_only:
         result["open_during_first_render_ms"] = median_ms(r["open_during_first_render_us"] for r in rows)
@@ -329,7 +333,8 @@ def table(report):
             print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
         print(f'  Open queued before first UI {case["open_queued_before_first_ms"]:10.3f} ms within open_wait')
         print(f'  Discovery installation attempts {case["discovery_install_attempts"]}'
-              f'  |  maintenance requests before rendering {case["early_dispatches"]}')
+              f'  |  requests before rendering {case["early_dispatches"]}'
+              f'  |  of which discovery batches {case["early_discovery_batches"]}')
         analysis = case["during_analysis"]
         print(f'  During analysis  |  {analysis["frames"]} intervals  |  p95 {analysis["interval_p95_ms"]:.3f} ms'
               f'  |  {analysis["over_budget"]} over 16.67 ms')

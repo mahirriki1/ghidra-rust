@@ -123,12 +123,14 @@ belongs to the earlier pass and the UI work to the later one.
 | `ui` | Application UI callbacks, including extra layout passes |
 | `other` | Remaining time, including framework work and scenario bookkeeping |
 
-Both modes count attempts to install discovery results and maintenance
+Both modes count attempts to install discovery results and worker
 requests dispatched before rendering, from the first active frame through
 analysis completion. `discovery_install_attempts` includes initial setup
 and retries under cache pressure. `early_dispatches` counts only requests
-sent by the extra nonblocking check after drawing the UI. It excludes
-work sent by the ordinary scheduler at the start of a pass.
+sent by the extra nonblocking check after drawing the UI. These can include
+visible listing work. `early_discovery_batches` counts the subset that sent
+another discovery batch. Older executables without that marker report zero.
+Both counters exclude work sent by the scheduler at the start of a pass.
 
 The frame summary pools all active intervals across runs. It reports the
 nearest-rank p95 and the share of total interval time for each part.

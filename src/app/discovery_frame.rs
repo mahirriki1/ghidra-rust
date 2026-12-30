@@ -1,6 +1,6 @@
 //! A discovery reply can start an adoption job at the start of a UI pass.
-//! If it finishes while we draw, give the next batch the time spent presenting
-//! this frame. The normal start-of-pass poll remains authoritative.
+//! If the job finishes during this pass and the listing declines its turn,
+//! give the next batch the time spent presenting this frame.
 
 use super::{DesktopApp, Request, RequestOrigin, egui};
 use std::sync::Arc;
@@ -15,6 +15,7 @@ pub(super) struct Pass {
     epoch: u64,
     origin: RequestOrigin,
     results: u64,
+    adopting: bool,
     started: Instant,
 }
 
@@ -29,7 +30,6 @@ fn eligible(app: &DesktopApp) -> bool {
         && app.queue.is_empty()
         && app.discovery_bytes.is_none()
         && app.deferred_discovery.is_none()
-        && !app.listing_turn_outstanding()
         && !app.managed_preempts_maintenance()
         && !app.searches.memory_searching()
         && !app.results.preparing()
@@ -37,17 +37,25 @@ fn eligible(app: &DesktopApp) -> bool {
 
 impl Pass {
     pub(super) fn begin(app: &DesktopApp, ctx: &egui::Context) -> Option<Self> {
-        let pending = app.pending.as_ref()?;
-        let Request::DiscoverBatch { binding, .. } = &pending.request else {
+        let adopting = app.discovery_job.is_some();
+        if let Some(pending) = &app.pending {
+            let Request::DiscoverBatch { binding, .. } = &pending.request else {
+                return None;
+            };
+            if adopting
+                || binding.generation != app.generation
+                || binding.epoch != app.worker_epoch
+                || binding.revision != app.revision
+                || pending.selection != app.selection_generation
+            {
+                return None;
+            }
+        } else if !adopting {
             return None;
-        };
+        }
         let activity = app.discovery_activity.as_ref()?;
         if activity.generation != app.generation
-            || binding.generation != app.generation
-            || binding.epoch != app.worker_epoch
-            || binding.revision != app.revision
-            || pending.selection != app.selection_generation
-            || app.discovery_job.is_some()
+            || app.listing_turn_outstanding()
             || !eligible(app)
             || ctx.current_pass_index() != 0
             || ctx.input(|i| {
@@ -71,6 +79,7 @@ impl Pass {
             epoch: app.worker_epoch,
             origin: app.request_origin(),
             results: app.result_revision,
+            adopting,
             started: Instant::now(),
         })
     }
@@ -80,7 +89,7 @@ impl Pass {
     }
 
     fn finish_with_budget(self, app: &mut DesktopApp, ctx: &egui::Context, budget: Duration) {
-        if app.discovery_job.is_none()
+        if (!self.adopting && app.discovery_job.is_none())
             || app.pending.is_some()
             || self.started.elapsed() >= budget
             || !app
@@ -99,17 +108,38 @@ impl Pass {
             return;
         }
 
-        // Exactly one nonblocking receive. Keep the existing publication
-        // checks, memory deferral, cancellation and listing turn rules.
-        app.poll_discovery(ctx);
-        if app.discovery_job.is_some() || app.deferred_discovery.is_some() {
+        // The normal poll may already have adopted the job. Otherwise
+        // try once without waiting, keeping its validation and deferrals.
+        if app.discovery_job.is_some() {
+            app.poll_discovery(ctx);
+            if app.discovery_job.is_some() || app.deferred_discovery.is_some() {
+                return;
+            }
+            ctx.request_repaint(); // This pass drew the previous evidence.
+        }
+        let idle = |app: &DesktopApp| {
+            self.started.elapsed() < budget
+                && self.results == app.result_revision
+                && app.worker_idle()
+                && eligible(app)
+        };
+        if !idle(app) {
             return;
         }
-        ctx.request_repaint(); // This pass drew the previous evidence.
-        if self.started.elapsed() < budget && app.worker_idle() && eligible(app) {
-            app.pump_worker_turns(ctx);
-            if app.pending.is_some() {
-                crate::performance::event("gui_discovery_early_dispatch", 1);
+        // Follow poll_worker ordering. A newly granted turn holds discovery
+        // behind symbol and linkage work, then behind visible listing work.
+        // Only the listing can release the turn (including an empty view).
+        app.pump_worker_turns(ctx);
+        if app.listing_turn_outstanding() && idle(app) {
+            app.dispatch_listing();
+            if !app.listing_turn_outstanding() && idle(app) {
+                app.pump_discovery(ctx);
+            }
+        }
+        if let Some(pending) = &app.pending {
+            crate::performance::event("gui_discovery_early_dispatch", 1);
+            if matches!(pending.request, Request::DiscoverBatch { .. }) {
+                crate::performance::event("gui_discovery_early_batch", 1);
             }
         }
     }
@@ -169,6 +199,19 @@ mod tests {
         assert!(app.discovery_saved.is_some());
         assert!(app.listing_turn_outstanding());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn a_reserved_turn_never_belongs_to_a_new_pass() {
+        let ctx = egui::Context::default();
+        let mut app = pending();
+        app.program.scope = ListingScope::Program;
+        app.grant_listing_turn();
+        assert!(Pass::begin(&app, &ctx).is_none());
+        ready(&mut app);
+        assert!(Pass::begin(&app, &ctx).is_none());
+        assert!(app.listing_turn_outstanding());
+        assert!(app.discovery_job.is_some());
     }
 
     #[test]
@@ -243,6 +286,55 @@ mod tests {
         assert!(matches!(&app.pending.as_ref().unwrap().request,
                          Request::DiscoverBatch { seeds, .. } if seeds == &[0x1040]));
         assert!(app.queue.is_empty());
+        app.client.take().unwrap().stop_and_wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drawn_empty_listing_releases_the_next_batch_in_the_same_pass() {
+        for regular_poll in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut app = pending();
+            app.program.scope = ListingScope::Program;
+            app.info.as_mut().unwrap().sections.clear();
+            app.client = Some(crate::client::WorkerClient::with_events(Vec::new()));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                app.program_listing_pane(ui, &ctx);
+            });
+            output.textures_delta.clear();
+            if regular_poll {
+                ready(&mut app);
+            }
+            let pass = Pass::begin(&app, &ctx).unwrap();
+            if regular_poll {
+                app.poll_discovery(&ctx);
+                app.dispatch_listing();
+            } else {
+                ready(&mut app);
+            }
+            pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
+            assert!(!app.listing_turn_outstanding());
+            assert!(matches!(&app.pending.as_ref().unwrap().request,
+                             Request::DiscoverBatch { seeds, .. } if seeds == &[0x1040]));
+            assert!(app.queue.is_empty());
+            app.client.take().unwrap().stop_and_wait().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listing_keeps_the_turn_until_its_rows_use_the_current_context() {
+        let ctx = egui::Context::default();
+        let mut app = pending();
+        app.program.scope = ListingScope::Program;
+        app.client = Some(crate::client::WorkerClient::with_events(Vec::new()));
+        let pass = Pass::begin(&app, &ctx).unwrap();
+        ready(&mut app);
+        pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
+        assert!(app.discovery_saved.is_some());
+        assert!(app.listing_turn_outstanding());
+        assert!(app.pending.is_none());
         app.client.take().unwrap().stop_and_wait().unwrap();
     }
 }
