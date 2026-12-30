@@ -328,7 +328,6 @@ mod tests {
         assert!(app.discovery_saved.is_none());
     }
 
-    #[cfg(target_os = "linux")]
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_real_call_index_commit_can_dispatch_the_next_batch_in_the_same_pass() {
