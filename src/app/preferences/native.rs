@@ -6,13 +6,15 @@ use egui::{Event, Key, Modifiers};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 mod architectures;
+mod docking;
 use architectures::Mixed;
+use docking::Arrange;
 
 const TAIL: &[u8] = b"second test build";
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    SaveLayout,
+    Arrange(Arrange),
     LoadExtension,
     OpenLeft,
     SelectLeft,
@@ -64,14 +66,21 @@ struct Run {
     result: Option<mpsc::SyncSender<Result<(), String>>>,
 }
 
-fn layouts() -> docks::Layouts {
-    serde_json::from_str(r#"{
-        "active":{"sidebar":"hidden","tree_below":true,"decompiler":"bottom","code_height":0.42},
-        "saved":[{"name":"Review","layout":{"sidebar":"hidden","tree_below":true,"decompiler":"bottom","code_height":0.42}}]
-    }"#).unwrap()
-}
-
 impl Run {
+    fn new(app: DesktopApp, root: PathBuf, sender: mpsc::SyncSender<Result<(), String>>) -> Self {
+        Self {
+            app,
+            root,
+            result: Some(sender),
+            step: Step::Arrange(Arrange::First),
+            entry: 0,
+            hash: String::new(),
+            events: Vec::new(),
+            new_frame: false,
+            deadline: Instant::now() + Duration::from_secs(180),
+        }
+    }
+
     fn tap(&mut self, key: Key, modifiers: Modifiers) {
         let press = key_event(key, modifiers);
         let mut release = press.clone();
@@ -195,16 +204,13 @@ impl Run {
         if ctx.memory(|m| m.top_modal_layer().is_some())
             && !self.app.commands.open()
             && self.app.intent.is_none()
-            && !matches!(self.step, LoadExtension | Compare)
+            && !matches!(self.step, Arrange(_) | LoadExtension | Compare)
         {
             return Ok(());
         }
 
         self.step = match self.step {
-            SaveLayout => {
-                self.app.save_layouts(layouts(), ctx);
-                LoadExtension
-            }
+            Arrange(stage) => self.arrange(stage, ctx)?,
             LoadExtension => {
                 if !self.app.extensions.open {
                     self.app.choose_extension(ctx);
@@ -264,7 +270,7 @@ impl Run {
                 if matches!(self.step, CheckLinks) {
                     self.check_mapping_and_pin()?;
                     self.edit("left comment");
-                    self.tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+                    self.tap(Key::K, Modifiers::CTRL);
                     MarkerPalette
                 } else {
                     if self.app.can_unpin_decompiler() {
@@ -316,7 +322,7 @@ impl Run {
                 {
                     return Err("Did not find both wildcard markers at the expected spacing".into());
                 }
-                self.tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+                self.tap(Key::K, Modifiers::CTRL);
                 Palette
             }
             Filter => {
@@ -600,17 +606,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
             theme::install(&cc.egui_ctx);
             let mut app = DesktopApp::empty(None);
             app.finish_preferences(Ok(preferences), Change::Loaded);
-            Ok(Box::new(Run {
-                app,
-                root: location,
-                result: Some(sender),
-                step: Step::SaveLayout,
-                entry: 0,
-                hash: String::new(),
-                events: Vec::new(),
-                new_frame: false,
-                deadline: Instant::now() + Duration::from_secs(180),
-            }))
+            Ok(Box::new(Run::new(app, location, sender)))
         }),
     )
     .unwrap();
@@ -619,7 +615,8 @@ fn native_windows_palette_selection_projects_and_layouts() {
         .expect("Native viewport closed before completion")
         .unwrap();
     let restored = Snapshot::load(settings).unwrap();
-    assert_eq!(restored.layouts, layouts());
+    docking::check_saved(&restored.layouts);
+    assert_eq!(restored.bindings.label(commands::Action::Palette), "Ctrl+K");
     assert_eq!(restored.extensions.actions().count(), 3);
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
     assert_eq!(fs::read(root.join("left-alias.grproj")).unwrap(), raw);

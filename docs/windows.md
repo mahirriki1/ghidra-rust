@@ -27,9 +27,11 @@ cargo test --locked --lib --features test-hooks native_windows_palette_selection
 
 If the test executable is in a custom location, set
 `GHIDRA_RUST_TEST_WORKER` to the matching built application first.
-The ignored check opens its own Glow viewport, drives egui keyboard events,
-selects temporary files through a test-only chooser hook, and uses real
-analysis workers and save jobs. The check exercises two-way selection,
+The ignored check opens its own Glow viewport and sends pointer and keyboard
+events to its own egui controls. It drags the Decompiler title below the
+listing, saves a preset, and rebinds the command palette to `Ctrl+K` in a
+private settings file. It selects temporary files through a test-only
+chooser hook and uses real analysis workers and save jobs. It checks two-way selection,
 program isolation, an unsaved-close cancellation, and a rejected save over a
 hard link to the other open input. It checks embedded and external projects,
 a reviewed extension search, image, section and open-function comparison,
