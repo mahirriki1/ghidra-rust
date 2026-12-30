@@ -124,9 +124,13 @@ impl Pass {
             }
             ctx.request_repaint(); // This pass drew the previous evidence.
         }
+        // Publishing a new call index advances result_revision even with
+        // an unchanged function inventory. The pre-poll check above rejects
+        // unrelated changes. Keep this publication stable through dispatch.
+        let published = app.result_revision;
         let idle = |app: &DesktopApp| {
             self.started.elapsed() < budget
-                && self.results == app.result_revision
+                && published == app.result_revision
                 && app.worker_idle()
                 && eligible(app)
         };

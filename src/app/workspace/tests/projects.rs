@@ -250,13 +250,18 @@ fn idle_frame_publishes_a_real_reply_and_continues_a_single_discovery() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     tx.send(update).unwrap();
     app.discovery_job = Some(rx);
+    let before = app.result_revision;
     pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
+    assert!(app.result_revision != before && app.call_index.is_some());
     let Some(Request::DiscoverBatch { binding, seeds, .. }) =
         app.pending.as_ref().map(|p| &p.request)
     else {
         panic!(
-            "Expected the next bounded batch after a ready reply: {}",
-            app.status
+            "Expected a bounded batch after a ready reply. {} (listing turn {}, idle {}, preparing {})",
+            app.status,
+            app.listing_turn_outstanding(),
+            app.worker_idle(),
+            app.results.preparing()
         );
     };
     assert_eq!(binding.batch, first.batch + 1);
