@@ -138,12 +138,12 @@ class DesktopProfileTests(unittest.TestCase):
     def test_early_graph_requires_a_ready_reply_in_the_launch_callback(self):
         rows, measured = scenario()
         self.assertFalse(profiler.profile(rows, measured)["graph_adopted_during_launch"])
-        marker = dict(phase="gui_launch_graph_early", start_us=1390, elapsed_us=0)
+        marker = dict(phase="gui_launch_graph_early", start_us=1390, elapsed_us=0, request=0, value=0)
         rows.append(marker)
         with self.assertRaisesRegex(ValueError, "early graph"):
             profiler.profile(rows, measured, application_only=True)
         next(r for r in rows if r["phase"] == "desktop_first")["start_us"] = 1500
-        rows.append(dict(phase="gui_frame_cpu", start_us=1230, elapsed_us=240))
+        rows.append(dict(phase="gui_frame_cpu", start_us=1230, elapsed_us=240, request=0, value=0))
         self.assertTrue(profiler.profile(rows, measured, application_only=True)["graph_adopted_during_launch"])
         marker["start_us"] = 1301
         with self.assertRaisesRegex(ValueError, "early graph"):
@@ -184,9 +184,9 @@ class DesktopProfileTests(unittest.TestCase):
 
     def test_discovery_traffic_separates_progress_from_the_terminal_result(self):
         rows, measured = scenario()
-        rows.append(dict(phase="discover", start_us=4120, elapsed_us=0, request=3))
+        rows.append(dict(phase="discover", start_us=4220, elapsed_us=0, request=3))
         replies = [dict(phase="reply_reader_validation", start_us=t, elapsed_us=1, request=3, peer=7)
-                   for t in (4160, 4180, 4190, 4200)]
+                   for t in (4260, 4280, 4290, 4300)]
         rows.extend(replies)
         terminal = dict(phase="gui_reply_adoption", start_us=5142, elapsed_us=1, request=3)
         rows.append(terminal)
@@ -196,7 +196,7 @@ class DesktopProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different worker"):
             profiler.profile(rows, measured)
         replies[0]["peer"] = 7
-        terminal["start_us"] = 4170
+        terminal["start_us"] = 4270
         with self.assertRaisesRegex(ValueError, "out-of-order"):
             profiler.profile(rows, measured)
         rows.pop()

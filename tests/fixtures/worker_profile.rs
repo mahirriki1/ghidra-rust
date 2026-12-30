@@ -1,7 +1,7 @@
 //! Opt-in cold worker probe. Always use the production client to install
 //! process limits, protect the fixture and validate the reply stream.
 use ghidra_rust::client::{WorkerClient, WorkerEvent};
-use ghidra_rust::model::{Request, Response};
+use ghidra_rust::model::{Request, Response, WORKER_REQUEST_TIMEOUT};
 use ghidra_rust::performance;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -12,7 +12,7 @@ fn exchange(
     request: Request,
     hash: &mut Sha256,
 ) -> Result<Response, String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + WORKER_REQUEST_TIMEOUT;
     let id = worker.send(request)?;
     while Instant::now() < deadline {
         match worker.poll() {
