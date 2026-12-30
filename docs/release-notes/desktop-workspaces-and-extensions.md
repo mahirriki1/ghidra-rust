@@ -30,6 +30,9 @@
   identity and image to be verified. A restart preserves the retry budget.
   A short idle frame can publish one ready batch before presentation. The
   desktop checks the active run, selection and revision again before use.
+- Pick up a ready command-line binary reply when the renderer starts.
+  A complete cached function can redraw in the same frame without
+  repeating the navigation action. Switching tabs retires that redraw.
 - Pin up to eight functions per program in the decompiler. Revisiting a pin
   follows its entry through normal navigation and can recompute evicted data.
   Decompiler evidence and expansion commands use the header controls.

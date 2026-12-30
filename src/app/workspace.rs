@@ -267,6 +267,7 @@ impl DesktopApp {
     fn exchange(&mut self, mut slot: Parked, close: bool, context: &egui::Context) {
         debug_assert!(slot.program.workspace.parked.is_empty());
         debug_assert!(slot.program.client.is_none());
+        self.forget_drawn_panes();
         let incoming = slot.resume.take();
         let outgoing = self
             .workspace
@@ -395,6 +396,7 @@ impl DesktopApp {
         if let Some(slot) = self.workspace.parked.last() {
             self.switch_to(slot.id, true, context);
         } else {
+            self.forget_drawn_panes();
             self.clear_binary();
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             {

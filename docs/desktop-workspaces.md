@@ -114,6 +114,11 @@ buffers, background threads, the active worker, optional debug-info worker
 and coverage worker consume additional memory. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
+On a complete cache hit, a short frame can redraw the selected function
+before showing the window. This uses the same navigation history and
+instruction selection. The redraw is limited to the program that drew the
+panes and is canceled when switching programs or restarting the worker.
+
 Within one tab, navigating while a worker is busy can replace the worker.
 An active discovery run retains its cursor and retry count across that restart.
 It waits for the same open file and image to be verified. Cancellation, an

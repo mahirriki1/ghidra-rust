@@ -100,6 +100,7 @@ use crate::listing_edits::HISTORY_LIMIT;
 /// Per-frame work for the function filter, keeping typing responsive.
 const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 
+mod cache_redraw;
 mod commands;
 mod constant_display;
 mod context_menu;
@@ -945,6 +946,7 @@ pub struct DesktopApp {
     embed_binary: bool,
     generation: u64,
     selection_generation: u64,
+    cache_redraw: cache_redraw::State,
     revision: u64,
     saved_revision: u64,
     result_revision: u64,
@@ -1176,6 +1178,9 @@ impl DesktopApp {
                 Some(ctx),
                 Box::new(move |cc| {
                     app.attach(cc);
+                    // Start preparing an already available Open reply without
+                    // waiting on startup or on the desktop preferences reader.
+                    app.poll_worker(&cc.egui_ctx);
                     Ok(app)
                 }),
             );
@@ -1235,6 +1240,7 @@ impl DesktopApp {
             embed_binary: true,
             generation: 0,
             selection_generation: 0,
+            cache_redraw: Default::default(),
             revision: 0,
             saved_revision: 0,
             result_revision: 0,
@@ -2659,6 +2665,9 @@ impl DesktopApp {
         // even when a cache hit sends nothing. A full hit never sends or
         // restarts a worker, even while another request is finishing.
         self.retire_function_work();
+        if requests.is_empty() && matches!(intent, ScheduledAction::Ordinary) {
+            self.redraw_cached_function(context);
+        }
         for request in requests {
             self.status = format!("Loading function {address:#x}…");
             self.request_action(
@@ -10858,6 +10867,7 @@ impl DesktopApp {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        let redraw_deadline = Instant::now() + cache_redraw::DRAW_BUDGET;
         let context = ui.ctx().clone();
         self.poll_preferences();
         if let Some(path) = self.initial_path.take() {
@@ -10896,6 +10906,7 @@ impl DesktopApp {
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
+        self.mark_function_panes(&context, redraw_deadline);
         self.desktop_panes(ui);
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
@@ -19836,7 +19847,7 @@ mod tests {
             }
         }
     }
-    fn retained_app() -> DesktopApp {
+    pub(super) fn retained_app() -> DesktopApp {
         let mut app = semantic_app();
         let view = app.view().unwrap().clone();
         let text = app.decompiled().to_owned();

@@ -35,6 +35,39 @@ fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<Event>) {
     );
 }
 
+#[test]
+fn leaving_a_program_retires_its_cached_redraw_even_on_a_same_pass_return() {
+    let ctx = egui::Context::default();
+    let cached = || {
+        let mut program = crate::app::tests::retained_app();
+        program.tab = Tab::Listing;
+        program.navigate_location(0x1004, Some(0x1000), true, &ctx);
+        program.navigate(0x1040, true, &ctx);
+        program
+    };
+    let mut app = cached();
+    app.workspace.parked.push(Parked::new(1, cached()));
+    let before = app.history_index;
+    let mut passes = 0;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        passes += 1;
+        app.mark_function_panes(ui.ctx(), Instant::now() + Duration::from_secs(5));
+        app.activate_program(1, ui.ctx());
+        app.history_step(false, ui.ctx());
+        assert_eq!(app.workspace.active, 1);
+        assert_eq!(app.selected, Some(0x1004));
+        app.activate_program(0, ui.ctx());
+        assert_eq!(app.selected, Some(0x1040));
+        app.history_step(false, ui.ctx());
+    });
+    output.textures_delta.clear();
+    assert_eq!(passes, 1);
+    assert_eq!(app.workspace.active, 0);
+    assert_eq!(app.selected, Some(0x1004));
+    assert_eq!(app.history_index, before - 1);
+    assert_eq!(app.workspace.parked[0].program.history_index, before - 1);
+}
+
 fn key(key: Key) -> Vec<Event> {
     let down = key_event(key, Modifiers::CTRL);
     let mut up = down.clone();
