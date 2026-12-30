@@ -4,6 +4,7 @@ use super::*;
 use images::{Image, Report};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod declarations;
 mod images;
 mod observed;
 mod panel;
@@ -69,8 +70,15 @@ pub(super) struct Comparison {
 #[derive(Clone, Copy)]
 enum Destination {
     Function(u64),
-    Instruction { function: u64, pc: u64 },
+    Instruction {
+        function: u64,
+        pc: u64,
+    },
     Byte(u64),
+    Declaration {
+        kind: crate::linkage_ui::Table,
+        row: usize,
+    },
 }
 
 impl Comparison {
@@ -178,6 +186,7 @@ impl Comparison {
         }
         if let Stage::Ready(report) = &mut self.stage {
             report.observed.expire(app, self.ids);
+            report.declarations.expire(app, self.ids);
         }
     }
 
@@ -201,22 +210,44 @@ impl Comparison {
             .program_by_id(id)
             .and_then(|app| app.info.as_ref())
             .ok_or("Program closed")?;
-        let target = match to {
-            Destination::Byte(offset) => match address_at(&info.sections, info.file_len, offset) {
-                FileAddress::One(address) if address != 0 => address,
-                FileAddress::One(_) => return Err("Zero is not a navigable data address".into()),
-                FileAddress::Several { .. } => {
-                    return Err("This offset has multiple loaded addresses".into());
-                }
-                FileAddress::Unmapped(reason) => return Err(reason.reason().into()),
-            },
+        // Validate the endpoint while both displayed programs are still
+        // untouched. A stale report must never activate another tab.
+        let activate = |app: &mut DesktopApp| {
+            if id != app.workspace.active {
+                app.switch_to(id, false, ctx);
+            }
+        };
+        match to {
+            Destination::Declaration { kind, row } => {
+                let (item, place) = report
+                    .declarations
+                    .resolve(app, self.ids, side, kind, row)?;
+                activate(app);
+                app.open_linkage_place(item, place, ctx);
+            }
+            Destination::Byte(offset) => {
+                let target = match address_at(&info.sections, info.file_len, offset) {
+                    FileAddress::One(address) if address != 0 => address,
+                    FileAddress::One(_) => {
+                        return Err("Zero is not a navigable data address".into());
+                    }
+                    FileAddress::Several { .. } => {
+                        return Err("This offset has multiple loaded addresses".into());
+                    }
+                    FileAddress::Unmapped(reason) => return Err(reason.reason().into()),
+                };
+                activate(app);
+                app.navigate_data(target, 1, ctx);
+            }
             Destination::Function(address) => {
                 if function_at(&info.functions, address).is_none()
                     || !crate::call_analysis::code_address(info, address)
                 {
                     return Err("Function entry is no longer executable".into());
                 }
-                address
+                activate(app);
+                app.tab = Tab::Listing;
+                app.navigate(address, true, ctx);
             }
             Destination::Instruction { function, pc } => {
                 if !report.observed.current(app, self.ids)
@@ -228,24 +259,12 @@ impl Comparison {
                 {
                     return Err("This instruction is no longer in the compared function".into());
                 }
-                pc
-            }
-        };
-        if id != app.workspace.active {
-            app.switch_to(id, false, ctx);
-        }
-        match to {
-            Destination::Byte(_) => app.navigate_data(target, 1, ctx),
-            Destination::Function(_) => {
+                activate(app);
                 app.tab = Tab::Listing;
-                app.navigate(target, true, ctx);
-            }
-            Destination::Instruction { function, .. } => {
-                app.tab = Tab::Listing;
-                app.record_location(target, function);
-                app.select_instruction(target);
-                app.pending_listing_scroll = app.listing().position(target);
-                app.program.reveal = Some(program_listing::Reveal::Address(target));
+                app.record_location(pc, function);
+                app.select_instruction(pc);
+                app.pending_listing_scroll = app.listing().position(pc);
+                app.program.reveal = Some(program_listing::Reveal::Address(pc));
             }
         }
         Ok(())

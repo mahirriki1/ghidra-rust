@@ -1,4 +1,5 @@
 use super::*;
+use crate::linkage_ui::Table as Declarations;
 use images::NameFilter;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -6,6 +7,8 @@ enum Page {
     #[default]
     Offsets,
     Sections,
+    Imports,
+    Exports,
     Names,
     Prefixes,
     Instructions,
@@ -18,6 +21,8 @@ pub(super) struct Table {
     names: NameFilter,
     moved_only: bool,
     changed_sections: bool,
+    declaration_prefix: String,
+    changed_declarations: bool,
     row: usize,
     reveal: bool,
 }
@@ -38,6 +43,8 @@ impl Table {
             let before = self.page;
             ui.selectable_value(&mut self.page, Page::Offsets, "File offsets");
             ui.selectable_value(&mut self.page, Page::Sections, "Sections");
+            ui.selectable_value(&mut self.page, Page::Imports, "Imports");
+            ui.selectable_value(&mut self.page, Page::Exports, "Exports");
             ui.selectable_value(&mut self.page, Page::Names, "Function names");
             ui.selectable_value(&mut self.page, Page::Prefixes, "Entry bytes");
             ui.selectable_value(&mut self.page, Page::Instructions, "Open functions");
@@ -62,7 +69,46 @@ impl Table {
         let prefixes = &report.prefixes;
         let mut name_rows = &[][..];
         let sections = &report.sections;
-        let count = if self.page == Page::Sections {
+        let declarations = match self.page {
+            Page::Imports => Some(Declarations::Imports),
+            Page::Exports => Some(Declarations::Exports),
+            _ => None,
+        };
+        let declarations = match declarations
+            .map(|kind| report.declarations.view(kind))
+            .transpose()
+        {
+            Ok(view) => view,
+            Err(reason) => {
+                ui.label(reason);
+                return None;
+            }
+        };
+        let count = if let Some(view) = &declarations {
+            ui.weak("Exact declared names or ordinals, versions and import owners. Attributes and locations are compared separately.");
+            ui.horizontal_wrapped(|ui| {
+                let changed = ui
+                    .checkbox(&mut self.changed_declarations, "Differences only")
+                    .changed();
+                let filter = ui.add(
+                    TextEdit::singleline(&mut self.declaration_prefix)
+                        .char_limit(crate::model::MAX_SYMBOL_RAW_BYTES)
+                        .desired_width(210.)
+                        .hint_text("Declared name starts with…"),
+                );
+                if changed || filter.changed() {
+                    self.row = 0;
+                    self.reveal = true;
+                }
+                name_rows = view.matching(self.changed_declarations, &self.declaration_prefix);
+                ui.weak(format!(
+                    "{} matching · {} ambiguous declarations excluded",
+                    name_rows.len(),
+                    view.ambiguous()
+                ));
+            });
+            name_rows.len()
+        } else if self.page == Page::Sections {
             if let Some(reason) = sections.omitted {
                 ui.label(reason);
                 return None;
@@ -181,6 +227,7 @@ impl Table {
                     "No differences among comparable sections."
                 }
                 Page::Sections => "No uniquely named file-backed sections.",
+                Page::Imports | Page::Exports => "No matching declarations",
                 Page::Names => "No matching names",
                 Page::Offsets => "The binary images are identical.",
             });
@@ -200,7 +247,21 @@ impl Table {
             }
         }
         let width = ui.available_width();
-        let columns = if self.page == Page::Sections {
+        let columns = if self.page == Page::Imports {
+            [
+                ("Declared import", 0.),
+                ("Library or scope", width * 0.34),
+                ("Version", width * 0.57),
+                ("Observation", width * 0.72),
+            ]
+        } else if self.page == Page::Exports {
+            [
+                ("Declared export", 0.),
+                ("Version", width * 0.34),
+                ("Target kind", width * 0.49),
+                ("Observation", width * 0.72),
+            ]
+        } else if self.page == Page::Sections {
             [
                 ("Section", 0.),
                 ("Left address / bytes", width * 0.23),
@@ -247,7 +308,9 @@ impl Table {
                 0.,
                 std::mem::take(&mut self.reveal).then_some(self.row),
                 |ui, row, rect| {
-                    let cells = if self.page == Page::Sections {
+                    let cells = if let Some(view) = &declarations {
+                        view.cells(name_rows[row])
+                    } else if self.page == Page::Sections {
                         let pair = &sections.rows[row];
                         let site = |s: &sections::Site| format!("{:#x} / {}", s.address, s.len);
                         [
@@ -340,6 +403,20 @@ impl Table {
             self.row = row;
         }
         for (side, label) in ["Go to left", "Go to right"].into_iter().enumerate() {
+            if let Some(view) = &declarations {
+                let (detail, endpoint) = view.detail(name_rows[self.row], side);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(endpoint.is_some(), egui::Button::new(label))
+                        .clicked()
+                    {
+                        jump = endpoint.map(|target| (side, target));
+                    }
+                    ui.add(egui::Label::new(RichText::new(&detail).monospace()).truncate())
+                        .on_hover_text(&detail);
+                });
+                continue;
+            }
             if self.page == Page::Sections {
                 let site = sections.rows[self.row].sides[side].as_ref();
                 ui.horizontal_wrapped(|ui| {

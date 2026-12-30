@@ -264,7 +264,7 @@ impl Run {
                 }
             }
             CheckLinks | EditRight => {
-                if !self.entry_ready() {
+                if !self.entry_ready() || self.app.linkage.prepared().is_none() {
                     return Ok(());
                 }
                 if matches!(self.step, CheckLinks) {

@@ -47,6 +47,10 @@
 - Compare file-backed contents of uniquely named sections even after a linker
   changes their position. See changes to addresses, file offsets, virtual sizes
   and executable flags separately. Ambiguous names and zero-fill are excluded.
+- Compare import and export declarations by exact name, version and
+  declared import owner. Ordinal-only records pair by ordinal. See changed
+  attributes separately from moved locations and follow verified code or
+  data addresses. Partial tables and ambiguous pairs are excluded.
 - Compare two open functions by observed instruction offsets from their
   entries, including code beyond the entry previews. Each side is limited
   to 4,096 instructions from a current worker graph. The comparison checks

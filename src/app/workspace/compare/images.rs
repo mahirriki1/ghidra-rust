@@ -1,7 +1,7 @@
 //! Compare the exact two images already admitted by the worker. No container
 //! parsing, path reopen, whole-image copy or guessed function boundary.
 use super::super::*;
-use super::{observed, sections};
+use super::{declarations, observed, sections};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,6 +23,7 @@ pub(super) struct Delta {
 #[derive(Default)]
 pub(super) struct Report {
     pub sections: sections::Report,
+    pub declarations: declarations::Report,
     pub observed: observed::Report,
     pub changed: u64,
     pub runs: u64,
@@ -170,6 +171,7 @@ struct Inventory {
 
 pub(super) struct Image {
     sections: sections::Capture,
+    declarations: Option<declarations::Capture>,
     observed: observed::Capture,
     protection: BinaryProtection,
     // Dropped after the retained handle, including on error or cancellation.
@@ -220,6 +222,7 @@ impl Image {
         };
         Ok(Self {
             sections: Default::default(),
+            declarations: declarations::Capture::new(app),
             observed: observed::Capture::new(app, info),
             protection: protection.clone(),
             _extraction: app.project_binary.clone(),
@@ -506,6 +509,7 @@ pub(super) fn compare(
     left.finish()?;
     right.finish()?;
     report.sections = sections::compare(left.sections, right.sections);
+    report.declarations = declarations::compare([left.declarations, right.declarations], cancel)?;
     report.observed = observed::compare(left.observed, right.observed, cancel)?;
     match (left.inventory, right.inventory) {
         (Ok(a), Ok(b)) => {

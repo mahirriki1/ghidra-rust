@@ -3,6 +3,9 @@ use crate::app::tests::keyboard_app;
 use sha2::{Digest, Sha256};
 use std::fs;
 
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+mod declared;
+
 #[cfg(any(windows, target_os = "linux"))]
 impl DesktopApp {
     #[cfg(target_arch = "x86_64")]
@@ -148,6 +151,16 @@ impl DesktopApp {
             })
         {
             return Err("Comparison did not isolate the second build's appended bytes".into());
+        }
+        use crate::linkage_ui::Table as Declarations;
+        let exports = report.declarations.view(Declarations::Exports)?;
+        let imports = report.declarations.view(Declarations::Imports)?;
+        if imports.matching(false, "").is_empty()
+            || !imports.matching(true, "").is_empty()
+            || !exports.matching(true, "").is_empty()
+            || exports.matching(false, "branch_loop").len() != 1
+        {
+            return Err("An appended tail must preserve the fixture's declarations".into());
         }
         if report.sections.changed != 0
             || !report.sections.rows.iter().any(|pair| pair.name == ".text")

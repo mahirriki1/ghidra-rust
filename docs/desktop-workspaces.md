@@ -189,7 +189,26 @@ deleted files can no longer be protected.
    A shifted block, changed relocation or incomplete walk can produce
    differences. No unobserved instructions are inferred. Changing either
    displayed graph invalidates this table.
-8. Select a result and choose **Go to left** or **Go to right**. Function
+8. **Imports** and **Exports** compare the two worker declaration tables.
+   Wait for both programs' Imports and Exports panes to load before comparing.
+   A partial or unavailable table disables both views. Narrow the results by
+   case-sensitive raw name prefix or **Differences only**.
+
+   - Pairing uses the exact declared name and version. Imports must also
+     agree on the declared library or lookup scope. An ordinal substitutes
+     only for an absent name. Different versions or owners appear on separate
+     rows. A duplicate key on either side excludes the entire key.
+   - **Attributes** include the ordinal of a named declaration, normal or
+     delay loading, weak imports, export target kinds and forwarder text.
+     **Locations** compare the recorded stub and slot addresses, including
+     additional import locations, or the export address. Relocation can
+     change a location without changing the declaration's behavior.
+   - Navigation uses the same verified destinations as the Symbol Tree.
+     For imports, a primary stub takes precedence over a slot. Data stays
+     data. A resolver entry goes to the resolver. Forwarders and unresolved
+     declarations have no destination. No library is opened or resolved.
+     A refreshed declaration table requires a new comparison.
+9. Select a result and choose **Go to left** or **Go to right**. Function
    entries open in Listing. Byte differences select the first byte in Hex
    only when its offset has exactly one navigable loaded address. Missing
    bytes, headers, unmapped gaps and ambiguous mappings do not create links.
