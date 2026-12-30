@@ -219,42 +219,67 @@ fn idle_frame_publishes_a_real_reply_and_continues_a_single_discovery() {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     app.start_discovery(&ctx);
-    let first = loop {
-        frame(&mut app, &ctx, vec![]);
+    let next = |app: &mut DesktopApp| loop {
+        frame(app, &ctx, vec![]);
         if let Some(Request::DiscoverBatch {
-            binding, patterns, ..
+            binding,
+            patterns,
+            seeds,
+            ..
         }) = app.pending.as_ref().map(|p| &p.request)
         {
-            assert!(matches!(patterns, Some(DiscoveryCursor::Pointers(_))));
-            break *binding;
+            break (*binding, *patterns, seeds.len());
         }
         assert!(Instant::now() < deadline, "{}", app.status);
         std::thread::sleep(Duration::from_millis(2));
     };
-    let mut begin = None;
-    crate::app::tests::test_ui(&ctx, Default::default(), |ui| {
-        if begin.is_none() {
-            begin = Pass::begin(&app, ui.ctx());
+    let publish = |app: &mut DesktopApp| {
+        let mut begin = None;
+        crate::app::tests::test_ui(&ctx, Default::default(), |ui| {
+            if begin.is_none() {
+                begin = Pass::begin(app, ui.ctx());
+            }
+        });
+        let pass = begin.expect("a pending ordinary batch");
+        while app.discovery_job.is_none() {
+            app.poll_worker(&ctx);
+            assert!(Instant::now() < deadline, "{}", app.status);
+            std::thread::sleep(Duration::from_millis(2));
         }
-    });
-    let pass = begin.expect("a pending ordinary metadata batch");
-    while app.discovery_job.is_none() {
-        app.poll_worker(&ctx);
-        assert!(Instant::now() < deadline, "{}", app.status);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    // Keep the genuine worker reply and adoption, but arrange for the
-    // receive to be ready. Exercise scheduling independently of wall-clock timing.
-    let job = app.discovery_job.take().unwrap();
-    let update = job.recv_timeout(Duration::from_secs(10)).unwrap();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    tx.send(update).unwrap();
-    app.discovery_job = Some(rx);
-    let before = app.result_revision;
-    pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
-    assert!(app.result_revision != before && app.call_index.is_some());
-    let Some(Request::DiscoverBatch { binding, seeds, .. }) =
-        app.pending.as_ref().map(|p| &p.request)
+        // Keep the genuine worker reply and adoption, but arrange for the
+        // receive to be ready. Exercise scheduling independently of wall-clock timing.
+        let job = app.discovery_job.take().unwrap();
+        let update = job.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(update).unwrap();
+        app.discovery_job = Some(rx);
+        let before = app.result_revision;
+        pass.finish_with_budget(app, &ctx, Duration::MAX);
+        assert!(app.result_revision != before && app.call_index.is_some());
+    };
+
+    // The first complete inventory changes the result context. Its listing
+    // must get current rows before another batch can take the worker.
+    let (metadata, cursor, count) = next(&mut app);
+    assert!(matches!(cursor, Some(DiscoveryCursor::Pointers(_))));
+    assert_eq!(count, 0);
+    publish(&mut app);
+    assert!(app.pending.is_none() && app.results.preparing());
+    assert!(app.listing_turn_outstanding());
+
+    // Walking our known seeds preserves the inventory. A ready publication
+    // may now hand the idle worker to the next scan in this same pass.
+    let (walk, cursor, count) = next(&mut app);
+    assert_eq!(walk.batch, metadata.batch + 1);
+    assert!(cursor.is_none());
+    assert_eq!(count, 2);
+    publish(&mut app);
+    let Some(Request::DiscoverBatch {
+        binding,
+        patterns,
+        seeds,
+        ..
+    }) = app.pending.as_ref().map(|p| &p.request)
     else {
         panic!(
             "Expected a bounded batch after a ready reply. {} (listing turn {}, idle {}, preparing {})",
@@ -264,11 +289,11 @@ fn idle_frame_publishes_a_real_reply_and_continues_a_single_discovery() {
             app.results.preparing()
         );
     };
-    assert_eq!(binding.batch, first.batch + 1);
-    assert_eq!(binding.epoch, first.epoch);
-    assert_eq!(binding.generation, first.generation);
-    assert_eq!(binding.revision, first.revision);
-    assert_eq!(seeds.len(), 2);
+    assert_eq!(binding.batch, walk.batch + 1);
+    assert_eq!(binding.epoch, metadata.epoch);
+    assert_eq!(binding.generation, metadata.generation);
+    assert_eq!(binding.revision, metadata.revision);
+    assert!(seeds.is_empty() && patterns.is_some());
     settle(&mut app, &ctx);
     let discovery = app.discovery.as_ref().unwrap();
     assert_eq!(discovery.remaining(), 0);
