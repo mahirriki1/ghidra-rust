@@ -56,6 +56,7 @@ if ((run_tests)); then
     cargo test --release --locked --test worker_process
     cargo test --release --locked --test linux_worker
     cargo test --release --locked --test aarch64
+    cargo test --release --locked --test riscv
     cargo test --release --locked --test headless
 fi
 # The final distributable build (no test hooks) names the exact pair to

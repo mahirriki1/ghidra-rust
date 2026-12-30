@@ -320,7 +320,9 @@ regressions. The inputs use identical entry addresses and call targets.
 The RV32 compressed call at offset 6 returns to offset 8. Its RV64
 counterpart occupies four bytes and returns to offset 10. Both target
 the halfword-aligned entry at offset 22. Tests exercise the symbol-bearing
-and stripped variants without running either binary.
+and stripped variants without running either binary. The Windows and Linux
+build scripts include these generated cases in both debug and release test
+runs. No RISC-V compiler or emulator is needed for these cases.
 
 ```sh
 cargo test --locked --test riscv

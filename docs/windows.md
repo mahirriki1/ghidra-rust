@@ -232,6 +232,9 @@ in debug and release, and the DWARF tests check the fixture's named
 declarations in both. Release tests also run the desktop executable in worker
 mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
+The local release checks also use the optimized worker for the generated
+[RV32 and RV64 ELF cases](../tests/fixtures/README.md#risc-v-compressed-instructions).
+The separate compiler-generated RISC-V checks are opt-in.
 
 The [debug record fixtures](../tests/fixtures/README.md#debug-records)
 exercise a local MSVC PDB, a PE DLL with DWARF, Clang/LLD x86 and ARM64

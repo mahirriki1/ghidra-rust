@@ -209,6 +209,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Windows release decompiler fixtures failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test aarch64
         if ($LASTEXITCODE -ne 0) { throw 'AArch64 release worker/project test failed.' }
+        & cargo test --release --locked --target $target --features test-hooks --test riscv
+        if ($LASTEXITCODE -ne 0) { throw 'RISC-V release worker/project test failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test headless
         if ($LASTEXITCODE -ne 0) { throw 'Release headless API tests failed.' }
         & cargo test --release --locked --target $target --features test-hooks --test headless_queries
