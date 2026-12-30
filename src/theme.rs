@@ -463,8 +463,35 @@ pub fn dock_header_actions<A: Copy>(
     saved: Option<(&str, &str)>,
     actions: &[DockAction<'_, A>],
 ) -> Option<A> {
+    pane_header(ui, title, saved, actions, None)
+}
+
+/// Only the registered pane titles are drag sources. Program tabs and
+/// pinned pseudocode use the same strip without opting in to docking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DockPane {
+    Sidebar,
+    Decompiler,
+}
+
+pub(crate) fn pane_header<A: Copy>(
+    ui: &mut Ui,
+    title: &str,
+    saved: Option<(&str, &str)>,
+    actions: &[DockAction<'_, A>],
+    pane: Option<DockPane>,
+) -> Option<A> {
     let mut current = false;
-    dock_strip(ui, &mut current, &[(false, title)], saved, actions, |_| {}).action
+    dock_strip(
+        ui,
+        &mut current,
+        &[(false, title)],
+        saved,
+        actions,
+        pane,
+        |_| {},
+    )
+    .action
 }
 
 /// A dock title strip whose entries are editor-style tabs; the selected tab
@@ -479,7 +506,18 @@ pub fn dock_tabs<T: PartialEq + Copy>(
     saved: Option<(&str, &str)>,
     passive: impl FnOnce(&mut Ui),
 ) -> bool {
-    dock_strip::<T, ()>(ui, current, tabs, saved, &[], passive).changed
+    pane_tabs(ui, current, tabs, saved, None, passive)
+}
+
+pub(crate) fn pane_tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    tabs: &[(T, &str)],
+    saved: Option<(&str, &str)>,
+    pane: Option<DockPane>,
+    passive: impl FnOnce(&mut Ui),
+) -> bool {
+    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, passive).changed
 }
 
 /// A header control declared up front, so a narrow strip can move it into
@@ -655,6 +693,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
     tabs: &[(T, &str)],
     saved: Option<(&str, &str)>,
     actions: &[DockAction<'_, A>],
+    pane: Option<DockPane>,
     passive: impl FnOnce(&mut Ui),
 ) -> DockResponse<A> {
     let mut response = DockResponse {
@@ -829,13 +868,26 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
         );
         x = tab.right() + measure.tab_gap;
         let interact = tab.intersect(tab_clip);
-        let tab_response = ui
-            .interact(
-                interact,
-                base.with(("dock-tab", index)),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::Default);
+        let sense = if pane.is_some() {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        };
+        let tab_response = ui.interact(interact, base.with(("dock-tab", index)), sense);
+        let tab_response = if let Some(pane) = pane {
+            if tab_response.drag_started_by(egui::PointerButton::Primary) {
+                egui::DragAndDrop::set_payload(ui.ctx(), pane);
+            }
+            let hint = match pane {
+                DockPane::Sidebar => "Drag to move the sidebar left or right",
+                DockPane::Decompiler => "Drag to dock the decompiler left, right or below",
+            };
+            tab_response
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text(hint)
+        } else {
+            tab_response.on_hover_cursor(egui::CursorIcon::Default)
+        };
         let tab_response = if galley.elided || !full {
             tab_response.on_hover_text(*label)
         } else {

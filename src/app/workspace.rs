@@ -284,6 +284,9 @@ impl DesktopApp {
         // Egui's text undo, scroll and selection state can use the same IDs
         // for unrelated programs. Exchange it too, without cloning user text.
         context.stop_dragging();
+        if egui::DragAndDrop::has_payload_of_type::<theme::DockPane>(context) {
+            egui::DragAndDrop::clear_payload(context);
+        }
         context.memory_mut(|m| {
             m.stop_text_input();
             swap(&mut m.data, &mut slot.widgets);

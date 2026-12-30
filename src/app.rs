@@ -7571,7 +7571,8 @@ impl DesktopApp {
         }
         let mut dock = self.function_dock;
         let worker = self.client.is_some();
-        let changed = theme::dock_tabs(
+        let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Sidebar);
+        let changed = theme::pane_tabs(
             ui,
             &mut dock,
             &FUNCTION_DOCK_TABS,
@@ -7579,6 +7580,7 @@ impl DesktopApp {
                 "Saved analysis",
                 "Saved functions; run Discover to recompute.",
             )),
+            pane,
             |ui| match table {
                 Some(table) => self.linkage.flat_header(ui, table, worker),
                 None => {
@@ -8227,12 +8229,14 @@ impl DesktopApp {
                 kind: theme::DockActionKind::Warnings(warnings),
             });
         }
-        let action = theme::dock_header_actions(
+        let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Decompiler);
+        let action = theme::pane_header(
             ui,
             "Decompiler",
             self.saved_analysis
                 .then_some(("Saved analysis", "Saved pseudocode; Refresh to recompute.")),
             &actions,
+            pane,
         );
         match action {
             Some(Action::Copy) => {

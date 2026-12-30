@@ -4,9 +4,11 @@
   in View and see the current bindings in Help, the palette and menus.
 - Escape dismisses the initial analysis prompt without launching scans.
   A backdrop click or held key leaves the prompt open.
-- Move or hide the sidebar and decompiler, resize splitters, switch the tree
-  order and save up to 12 named layouts. The classic dark arrangement remains
-  the default. Preferences and extensions stay outside analyst projects.
+- Drag a tree or function-list tab to move the sidebar. Drag the Decompiler
+  title to either side or below the listing. Use Desktop layouts to move or
+  hide panes, switch the tree order and save up to 12 named layouts. Drag
+  splitters to resize. The classic dark arrangement remains the default.
+  Preferences and extensions stay outside analyst projects.
 - Keep up to four binaries or projects open. Ctrl+PageUp and Ctrl+PageDown
   switch programs with separate history, annotations, undo, redo and cached results.
   Ctrl+W closes the current program. Quitting reviews each dirty program.

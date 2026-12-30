@@ -3,6 +3,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod drag;
+
 const MAX_LAYOUTS: usize = 12;
 const MAX_NAME: usize = 40;
 
@@ -321,6 +323,7 @@ impl DesktopApp {
     }
 
     pub(super) fn desktop_panes(&mut self, ui: &mut egui::Ui) {
+        let bounds = ui.available_rect_before_wrap();
         let width = ui.available_width();
         let (sidebar_range, code_range) = dock_ranges(width);
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -379,6 +382,7 @@ impl DesktopApp {
         egui::CentralPanel::default()
             .frame(theme::view_frame())
             .show(ui, |ui| self.main_panel(ui));
+        self.pane_targets(ui.ctx(), bounds);
     }
 
     fn decompiler_dock(&mut self, ui: &mut egui::Ui, range: egui::Rangef, width: f32) {
@@ -442,7 +446,8 @@ impl DesktopApp {
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
-                theme::dock_tabs(
+                let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Sidebar);
+                theme::pane_tabs(
                     ui,
                     &mut self.program_tree,
                     &[(false, "Symbol Tree"), (true, "Program Trees")],
@@ -450,6 +455,7 @@ impl DesktopApp {
                         "Saved",
                         "Saved tree results; recompute each analysis to verify.",
                     )),
+                    pane,
                     |_| {},
                 );
                 self.symbol_tree(ui);
@@ -532,6 +538,101 @@ mod tests {
         assert!(!app.dirty());
     }
 
+    fn pointer(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn drag_title(app: &mut DesktopApp, ctx: &egui::Context, title: &str, to: Pos2) -> FullOutput {
+        frame(app, ctx, vec![]);
+        let rendered = frame(app, ctx, vec![]);
+        let from = position(&rendered, title) + egui::vec2(6., 6.);
+        frame(app, ctx, vec![Event::PointerMoved(from)]);
+        frame(app, ctx, vec![pointer(from, true)]);
+        frame(app, ctx, vec![Event::PointerMoved(to)])
+    }
+
+    #[test]
+    fn a_title_drop_reorders_real_panes_and_the_editor_can_save_the_arrangement() {
+        use crate::app::tests::{pointer_events, rendered_text};
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        frame(&mut app, &ctx, vec![]);
+        let tabs = frame(&mut app, &ctx, vec![]);
+        let title = position(&tabs, "Program Trees") + egui::vec2(5., 5.);
+        frame(&mut app, &ctx, pointer_events(title));
+        assert!(app.program_tree, "a click still activates the tab");
+
+        let right = pos2(1360., 410.);
+        let overlay = drag_title(&mut app, &ctx, "Functions", right);
+        assert!(!rendered_text(&overlay).iter().any(|s| s == "Dock below"));
+        position(&overlay, "Dock right");
+        assert!(app.navigation_shortcuts_blocked(&ctx));
+        frame(&mut app, &ctx, vec![pointer(right, false)]);
+        assert!(app.program_tree);
+        let below = pos2(650., 830.);
+        let overlay = drag_title(&mut app, &ctx, "Decompiler", below);
+        position(&overlay, "Dock below");
+        frame(&mut app, &ctx, vec![pointer(below, false)]);
+        assert!(!app.dirty());
+        app.edit_layouts();
+        let mut book = app.docks.editor.take().unwrap().draft;
+        book.remember("Triage").unwrap();
+        app.save_layouts(book, &ctx);
+        app.restore_classic_layout(&ctx);
+        frame(&mut app, &ctx, vec![]);
+        app.apply_named_layout("Triage", &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let result = frame(&mut app, &ctx, vec![]);
+        assert!(position(&result, "Functions").x > 1000.);
+        assert!(position(&result, "Decompiler").y > 400.);
+        assert!(position(&result, "Listing").x < 300.);
+
+        let left = pos2(35., 520.);
+        drag_title(&mut app, &ctx, "Decompiler", left);
+        frame(&mut app, &ctx, vec![pointer(left, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let result = frame(&mut app, &ctx, vec![]);
+        assert!(position(&result, "Decompiler").x < position(&result, "Listing").x);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn escape_file_jobs_and_drops_outside_a_target_leave_layout_unchanged() {
+        use crate::app::tests::key_event;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let target = pos2(1350., 450.);
+        drag_title(&mut app, &ctx, "Symbol Tree", target);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![pointer(target, false)]);
+        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+
+        let center = pos2(680., 430.);
+        drag_title(&mut app, &ctx, "Decompiler", center);
+        frame(&mut app, &ctx, vec![pointer(center, false)]);
+        assert_eq!(app.docks.current.decompiler, Decompiler::Right);
+
+        drag_title(&mut app, &ctx, "Symbol Tree", target);
+        let (_sender, receiver) = mpsc::channel();
+        app.file_job = Some(receiver);
+        frame(&mut app, &ctx, vec![pointer(target, false)]);
+        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+        app.file_job = None;
+        assert!(!app.dirty());
+    }
+
     #[test]
     fn restored_dividers_accept_a_real_pointer_drag() {
         let ctx = egui::Context::default();
@@ -544,16 +645,10 @@ mod tests {
         let width = app.docks.current.sidebar_width.unwrap() * 1400.;
         let start = pos2(width - 1., 415.);
         let end = start + egui::vec2(58., 0.);
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: egui::Modifiers::NONE,
-        };
         frame(&mut app, &ctx, vec![Event::PointerMoved(start)]);
-        frame(&mut app, &ctx, vec![button(start, true)]);
+        frame(&mut app, &ctx, vec![pointer(start, true)]);
         frame(&mut app, &ctx, vec![Event::PointerMoved(end)]);
-        frame(&mut app, &ctx, vec![button(end, false)]);
+        frame(&mut app, &ctx, vec![pointer(end, false)]);
         frame(&mut app, &ctx, vec![]);
         let new_width = app.docks.current.sidebar_width.unwrap() * 1400.;
         assert!(

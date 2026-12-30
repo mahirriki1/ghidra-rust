@@ -33,10 +33,15 @@ change key bindings.
 
 The first launch uses the classic dark layout with trees and functions on
 the left, a central listing and analysis tabs, and a full-height decompiler
-on the right. Drag the splitters to resize. **View → Desktop layouts…**
-starts with the current sizes. Place the sidebar on either side, hide it, or
-swap the tree and function list vertically. The decompiler can sit left,
-right, below the central tabs, or stay hidden.
+on the right. Drag the splitters to resize. Drag a tree or function-list tab
+onto **Dock left** or **Dock right** to move the entire sidebar. Drag the
+**Decompiler** title to either side or **Dock below**. A highlighted area
+shows the destination. Escape or release outside a target to cancel.
+A regular click still selects a tab.
+
+**View → Desktop layouts…** opens with the current arrangement. Use the
+dialog to choose the same positions, hide either pane, or swap the order
+of the tree and function list.
 
 - **Apply and save** remembers the active arrangement, including divider
   positions as fractions of the available area. Dragging alone changes the
@@ -51,8 +56,8 @@ right, below the central tabs, or stay hidden.
 - In the palette, type `layout` and part of a saved preset's name. Run
   **Apply layout** to make it the active arrangement across all programs.
 
-The arrangement uses fixed panel positions. There are no separate floating
-windows or draggable panel stacks.
+Pane placement uses fixed docking areas. Individual tabs stay in their
+group. There are no separate floating windows.
 
 ## Open and switch programs
 

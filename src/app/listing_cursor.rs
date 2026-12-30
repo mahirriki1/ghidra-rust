@@ -301,6 +301,7 @@ impl super::DesktopApp {
     /// popups and file operations.
     pub(super) fn navigation_shortcuts_blocked(&self, context: &egui::Context) -> bool {
         self.navigation_commands_blocked()
+            || egui::DragAndDrop::has_payload_of_type::<theme::DockPane>(context)
             || context.egui_wants_keyboard_input()
             || egui::Popup::is_any_open(context)
             || self.menu_owns_input(context)
