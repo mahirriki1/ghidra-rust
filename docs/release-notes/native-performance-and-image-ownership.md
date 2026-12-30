@@ -9,10 +9,16 @@
 - Stream retained input bytes through SHA-256 verification when saving a
   project or checking an annotation export. Embedded saves write the existing
   SQLite record in bounded chunks and discard the temporary file on failure.
+  New projects embedding at least 8 MiB use larger database pages to reduce
+  I/O while keeping the cache budget and full synchronization.
 - Release serialized metadata and annotation buffers earlier on project open.
   Windows also buffers the copy into the private project snapshot.
 - Compare two local desktop builds on Windows or Linux with the same generated
   inputs, optional 32 MiB data, and separate process-tree memory sampling.
+- Profile worker reply waits, drawing, buffer swaps and scheduling during
+  analysis on native Windows and Linux with the opt-in desktop profiler.
+- Measure worker startup without a display using the same production client
+  for two trusted builds. The profiler checks all three analysis replies.
 - Check selected x86-64 function coverage against local Ghidra 12.2 before
   comparing headless timings. These checks exclude full automatic analysis
   and desktop rendering.

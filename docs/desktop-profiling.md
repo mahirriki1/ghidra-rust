@@ -1,4 +1,4 @@
-# Profiling desktop latency on Linux
+# Profiling desktop latency on Windows and Linux
 
 Use the [desktop profiler](../scripts/profile-desktop.py) to locate delays in
 the first listing and in active frames. Use the [desktop regression runner](desktop-performance.md)
@@ -6,16 +6,17 @@ for decisions about regressions. Profiling adds work to each frame.
 
 ## Record a profile
 
-Start with a clean checkout on a quiet Linux x86-64 machine. Follow the
-[desktop prerequisites](desktop-performance.md#record-and-check), including
-the X11 display, bubblewrap and locked Rust toolchain. Keep the window in
-view throughout the run.
+Start with a clean checkout on a quiet x86-64 machine. Follow the
+[desktop prerequisites](desktop-performance.md#record-and-check) for
+native Windows or Linux and keep the window in view throughout the run.
+Use `python` on Windows if needed.
 
 ```sh
 python3 -I -B scripts/profile-desktop.py --repeats 9
 ```
 
-Use one round for a smoke test or up to 20 for measurement. Pass
+Use one round for a smoke test or up to 20 for measurement. Add
+`--large` for the third fixture with 32 MiB of mapped data. Pass
 `--format json` for a machine-readable summary. The command prints the path
 to a new `target/desktop-profile/profile-*.json` with individual timings,
 fixture identities, analysis evidence, build information and the summary.
@@ -29,6 +30,13 @@ thread subscribes to the selected scopes. Use a dedicated `CARGO_TARGET_DIR`
 if overriding the default `target/desktop-profile/build`. Shipped builds
 leave these scopes disabled. Existing latency and resource reports remain
 usable with their original [comparison command](desktop-performance.md#record-and-check).
+
+The profiler uses the same launcher, clock, fixtures and trace checks as
+the desktop regression runner. Its version 2 reports identify the native
+compiler, display, host CPU usage during each launch, and process IDs for
+the initial and replacement workers. Windows also records the worker's
+own Open time and image ownership. Linux keeps the desktop trace directory
+out of the worker sandbox.
 
 The [workload](desktop-performance.md#workload) runs one warm-up and then
 launches a fresh desktop on each generated fixture per round. It checks the
@@ -48,7 +56,7 @@ medians, which generally do not add up to the median total.
 
 | Part | Boundaries |
 | --- | --- |
-| `before_worker` | Process launch through the start of the worker setup job, including native initialization |
+| `before_worker` | Process launch through the start of the worker setup job. Window initialization may continue afterward. |
 | `worker_start` | Protect the file, spawn the worker and establish the client channels |
 | `open_dispatch` | Time from client readiness to submission of Open |
 | `graph_dispatch` | End of Open adoption to the initial Graph request |
@@ -65,7 +73,10 @@ reply reader. A round trip includes time outside the engine.
 The initial frame and the Open request can overlap. `open_during_first_render_us`
 measures the overlap of the Open round trip with the time between the end of
 the first UI pass and its buffer swap return. It is already included in the
-launch timeline.
+launch timeline. With an early Open, a checked worker reply can wait for
+the native window. `open_queued_before_first_us` counts the portion of
+`open_wait` before the first completed UI pass. It cannot exceed the time
+between reader validation and the start of reply adoption.
 
 ## Reading the renderer
 
@@ -107,8 +118,8 @@ callbacks took 19.743 ms. This explains one observed delay. Use the
 [desktop comparison](desktop-performance.md#regression-rules) to check
 whether a slowdown recurs across launches.
 
-For a view limited to automatic analysis, use the first `analysis_frames`
-rows of each run's `frames_us` and `frame_parts_us`. Each of these intervals
+The `during_analysis` summary uses the first `analysis_frames` rows of each
+run's `frames_us` and `frame_parts_us`. Each of these intervals
 started while analysis was running. The count depends on the speed of both
 analysis and rendering. Keep this subset separate from the fixed 60-interval
 regression check.
@@ -352,6 +363,48 @@ showed no tick increase. At 100 ticks per second over five seconds, one
 tick would register about 0.2% of one logical CPU.
 
 ## Compare engine image loading
+
+### Production client on Windows and Linux
+
+The [worker profiler](../scripts/profile-engine.py) can use the
+[worker-profile example](../tests/fixtures/worker_profile.rs) as a fixed
+client of two trusted, instrumented desktop executables. No display is
+needed. Build the example on the same host with the locked toolchain.
+The executables can be the copies from the
+[alternating desktop comparison](desktop-performance.md#alternate-two-local-builds).
+
+```powershell
+cargo +1.98.1 build --release --locked --features performance --example worker-profile --target x86_64-pc-windows-msvc
+$client = 'target/x86_64-pc-windows-msvc/release/examples/worker-profile.exe'
+python -I -B scripts/profile-engine.py target/before/ghidra-rust.exe target/after/ghidra-rust.exe --client $client --large --repeats 9
+```
+
+On Linux omit the target argument and use `target/release/examples/worker-profile`
+and the corresponding desktop executables without the `.exe` suffix.
+Use a private target directory if overriding `CARGO_TARGET_DIR`. Use the same
+client for both builds and keep the full JSON report. Windows requires
+`--client` so the production launcher puts the worker into a private job
+before it runs. Linux retains the normal bubblewrap isolation and reaper.
+
+Every fresh client holds the generated fixture open, requests Open, Graph
+and Decompile at the same exported function, verifies the retained snapshot
+and reaps the worker. The digest covers all three client-decoded replies,
+including the temporary fixture path. Compare within one run. A changed
+reply or unstable image ownership within a build fails the comparison,
+including the warm-up. The report contains each measurement, the median
+and median absolute deviation. It also records host CPU usage over the
+whole driver launch, including verification and shutdown.
+
+- `worker_start` measures the client's input protection, process creation
+  and channel setup. `worker_spawn` is the process creation portion.
+- `open_to_reader`, `graph_to_reader` and `decompile_to_reader` measure
+  dispatch through the end of each reply's validation on the reader thread.
+  They exclude the polling delay before the driver sees the validated reply.
+- On Windows, the worker's own trace also supplies Open, engine setup,
+  scan-copy time and retained image payloads. On Linux, use the separate
+  trace-enabled bubblewrap run below to see those internal phases.
+
+### Trace-enabled Linux worker
 
 Build each revision on the same Linux x86-64 host with the command below.
 Keep the reference executable outside the build directory before building

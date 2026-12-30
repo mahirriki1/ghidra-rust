@@ -12,6 +12,41 @@ spec.loader.exec_module(engine)
 
 
 class EngineProfile(unittest.TestCase):
+    def production_trace(self):
+        records = []
+
+        def emit(phase, start, elapsed=0, request=0, peer=0, value=0):
+            records.append(dict(phase=phase, start_us=start, elapsed_us=elapsed,
+                                request=request, peer=peer, value=value, pid=19,
+                                panicking=False, dropped=0))
+
+        emit("trace_started", 0)
+        emit("worker_spawn", 10, 20, value=37)
+        emit("worker_start", 5, 35, value=37)
+        for n, name in enumerate(("open", "graph", "decompile"), 1):
+            start = n * 1000
+            emit(name, start, request=n)
+            emit("request_send", start, 3, request=n)
+            emit("reply_reader_validation", start + 100 * n, 7, request=n, peer=37)
+        emit("trace_health", 4000, value=len(records))
+        return records
+
+    def test_client_trace_includes_process_creation_and_stops_at_the_reader(self):
+        pid, times = engine.client_times(self.production_trace(), 19)
+        self.assertEqual(pid, 37)
+        self.assertEqual(times, dict(worker_start=0.035, worker_spawn=0.020,
+                                     open_to_reader=0.107, graph_to_reader=0.207, decompile_to_reader=0.307))
+
+    def test_incomplete_worker_mixed_identity_and_overlapping_requests_fail(self):
+        for phase, key, value in (("worker_spawn", "value", 12), ("trace_health", "value", 3),
+                                  ("graph", "start_us", 1010), ("reply_reader_validation", "peer", 18),
+                                  ("request_send", "request", 2), ("decompile", "pid", 37),
+                                  ("reply_reader_validation", "dropped", 1), ("open", "phase", "other")):
+            rows = self.production_trace()
+            next(row for row in rows if row["phase"] == phase)[key] = value
+            with self.subTest(phase=phase, key=key), self.assertRaises(ValueError):
+                engine.client_times(rows, 19)
+
     def compare(self, measurements):
         with patch.object(engine.desktop, "fixture", return_value=(None, {"branch": 10, "input_sha256": "hash"})), \
              patch.object(engine.desktop, "digest", return_value="hash"), \

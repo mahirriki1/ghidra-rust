@@ -202,7 +202,7 @@ the interval even when UI callbacks are short. Use comparable graphics
 hardware for interactive performance claims.
 
 To separate worker dispatch, reply handling, UI callbacks, drawing and the
-return from a native buffer swap, use the [Linux desktop profiler](desktop-profiling.md).
+return from a native buffer swap, use the [native desktop profiler](desktop-profiling.md).
 The profiler has its own build and report format. Continue to use the
 standard runner above for latency and resource comparisons.
 

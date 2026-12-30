@@ -59,6 +59,7 @@ class DesktopProfileTests(unittest.TestCase):
         rows, measured = scenario()
         result = profiler.profile(rows, measured)
         self.assertEqual(result["open_during_first_render_us"], 600)
+        self.assertEqual(result["open_queued_before_first_us"], 0)
         parts = result["listing_parts_us"]
         self.assertEqual(parts, {
             "before_worker": 600, "worker_start": 10, "open_dispatch": 40,
@@ -69,6 +70,19 @@ class DesktopProfileTests(unittest.TestCase):
         self.assertEqual(sum(parts.values()), 2700)
         next(r for r in rows if r["phase"] == "open")["start_us"] = 950
         self.assertEqual(profiler.profile(rows, measured)["open_during_first_render_us"], 0)
+
+    def test_worker_reply_can_be_ready_before_the_window_exists(self):
+        rows, measured = scenario()
+        # Shift only the first submitted frame. Open finishes on the reader
+        # at 1050, gets adopted at 1100, and the UI pass completes at 1150.
+        for row in rows[2:]:
+            row["start_us"] += 950
+            if row["phase"] == "render_frame":
+                break
+        result = profiler.profile(rows, measured)
+        self.assertEqual(result["open_queued_before_first_us"], 50)
+        self.assertEqual(result["open_during_first_render_us"], 0)
+        self.assertEqual(sum(result["listing_parts_us"].values()), 2700)
 
     def test_interval_includes_previous_swap_and_next_pair_of_passes(self):
         rows, measured = scenario()
@@ -84,6 +98,10 @@ class DesktopProfileTests(unittest.TestCase):
                  "frame_parts_us": [result["frame_parts_us"][0], [10, 100, 19400, 100, 30, 360]]}
         summary = profiler.summarize([{**measured, **result}, other])
         self.assertEqual(summary["over_budget"], 1)
+        active = summary["during_analysis"]
+        self.assertEqual((active["frames"], active["over_budget"]), (2, 0))
+        self.assertEqual(active["interval_p95_ms"], 1)
+        self.assertAlmostEqual(active["frame_parts"]["swap"]["share_percent"], 30)
         self.assertAlmostEqual(summary["frame_parts"]["swap"]["over_budget_share_percent"], 97)
         slow = summary["slowest_interval"]
         self.assertEqual((slow["repeat"], slow["interval"], slow["during_analysis"]), (2, 2, False))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attribute native Linux listing latency and active frame intervals on the desktop fixtures."""
+"""Attribute Windows and Linux listing latency and active frame intervals on the desktop fixtures."""
 
 import argparse
 import hashlib
@@ -7,13 +7,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import platform
-import signal
 import statistics
 import subprocess
 import sys
 import tempfile
-import time
 
 
 # Use the exact workload and evidence checks of the latency gate. Keep the
@@ -144,7 +141,12 @@ def profile(records, measured):
     listing = single(records, "desktop_listing")["start_us"]
     sent = single([r for r in records if r["start_us"] <= listing], "open")["start_us"]
     overlap = max(0, min(first_swap, sent + parts["open_round_trip"]) - max(first, sent))
-    return {"listing_parts_us": parts, "open_during_first_render_us": overlap, **render}
+    # Launch can overlap window creation. A validated reply can sit in the
+    # queue before the first UI pass has a chance to adopt it.
+    ready = sent + parts["open_round_trip"] + parts["open_reader"]
+    queued = min(parts["open_wait"], max(0, first - ready))
+    return {"listing_parts_us": parts, "open_during_first_render_us": overlap,
+            "open_queued_before_first_us": queued, **render}
 
 
 def build():
@@ -158,33 +160,6 @@ def build():
             and sorted(artifacts[0]["features"]) == ["capture", "desktop-profile", "performance"],
             "expected a release desktop-profile build")
     return Path(artifacts[0]["executable"])
-
-
-def run(executable, binary, identity, directory):
-    with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GHIDRA_RUST_")
-               and k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
-        env.update(GHIDRA_RUST_BENCH_DESKTOP=identity["input_sha256"], GHIDRA_RUST_PERF_DIR=tmp,
-                   XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, TMPDIR=tmp, XDG_CACHE_HOME=str(directory / "cache"))
-        start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-        with subprocess.Popen([executable, binary], cwd=tmp, env=env, start_new_session=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
-            try:
-                out, err = child.communicate(timeout=desktop.TIMEOUT)
-            except BaseException:
-                if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.communicate()
-                raise
-        stop = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-        require(child.returncode == 0, f"desktop exited {child.returncode}: {err[-2000:].decode(errors='replace')}")
-        files = list(Path(tmp).glob("trace-*.jsonl"))
-        require(len(files) == 1, "expected exactly one desktop trace")
-        records, partial = desktop.trace.read_trace(files[0])
-        require(not partial and desktop.digest(binary) == identity["input_sha256"],
-                "truncated trace or changed fixture")
-        measured = desktop.measure_trace(records, child.pid, start, stop)
-        return {**json.loads(out), **measured, **profile(records, measured)}
 
 
 def summarize(rows):
@@ -206,71 +181,72 @@ def summarize(rows):
     run = next(r for r in rows if r["repeat"] == slow["repeat"])
     breakdown = run["frame_parts_us"][slow["interval"] - 1]
     slow["parts_ms"] = {name: us / 1000 for name, us in zip(FRAME_PARTS, breakdown)}
+    overlap = [s for r in rows for s in r["frame_parts_us"][:r["analysis_frames"]]]
+    return {"listing_parts_ms": parts, "milestones": milestones, "slowest_interval": slow,
+            "open_during_first_render_ms": median_ms(r["open_during_first_render_us"] for r in rows),
+            "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
+            "during_analysis": frame_distribution(overlap), **frame_distribution(samples)}
+
+
+def frame_distribution(samples):
+    require(samples, "missing profiled frame intervals")
     over = [s for s in samples if 60 * sum(s) > 1_000_000]
     totals = [sum(s) for s in samples]
     components = {}
     for i, name in enumerate(FRAME_PARTS):
         durations = [s[i] for s in samples]
         components[name] = {
-            "median_ms": median_ms(durations), "p95_ms": desktop.p95_ms(durations),
+            "median_ms": statistics.median(durations) / 1000, "p95_ms": desktop.p95_ms(durations),
             "share_percent": 100 * sum(durations) / sum(totals),
             "over_budget_share_percent": 100 * sum(s[i] for s in over) / sum(map(sum, over)) if over else None,
         }
-    return {"listing_parts_ms": parts, "milestones": milestones, "frames": len(samples),
-            "slowest_interval": slow,
-            "open_during_first_render_ms": median_ms(r["open_during_first_render_us"] for r in rows),
-            "over_budget": len(over), "interval_p95_ms": desktop.p95_ms(totals), "frame_parts": components}
+    return {"frames": len(samples), "over_budget": len(over), "interval_p95_ms": desktop.p95_ms(totals),
+            "frame_parts": components}
 
 
-def record(repeats):
-    require(sys.platform == "linux" and platform.machine() == "x86_64" and os.environ.get("DISPLAY"),
-            "profiling requires Linux x86-64 with an X11 display")
+def record(repeats, cases=desktop.CASES):
+    desktop.require_native_desktop()
     require(1 <= repeats <= 20, "use 1–20 repetitions")
     exe = build()
     directory = ROOT / "target/desktop-profile"
     directory.mkdir(parents=True, exist_ok=True)
     report = {
-        "document_type": "linux_desktop_profile", "schema_version": 1, "repeats": repeats,
+        "document_type": "windows_desktop_profile" if desktop.WINDOWS else "linux_desktop_profile",
+        "schema_version": 2, "repeats": repeats, **desktop.host(),
         "git_commit": desktop.command("git", "rev-parse", "HEAD"),
         "worktree_dirty": bool(desktop.command("git", "status", "--porcelain")),
         "executable_sha256": desktop.digest(exe),
-        "harness_sha256": hashlib.sha256("".join(desktop.digest(p) for p in (
-            Path(__file__), Path(desktop.__file__), ROOT / "src/app/desktop_benchmark.rs",
-            ROOT / "src/desktop_profile.rs")).encode()).hexdigest(),
+        "harness_sha256": hashlib.sha256("".join((
+            desktop.protocol_hash(), desktop.digest(Path(__file__)),
+            desktop.digest(ROOT / "src/desktop_profile.rs"))).encode()).hexdigest(),
         "graphics_settings": {k: os.environ[k] for k in (
             "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS", "GALLIUM_DRIVER", "vblank_mode") if k in os.environ},
-        "kernel": platform.release(), "gcc": desktop.command("gcc", "--version"),
         "rustc": desktop.command("rustc", "+1.98.1", "-vV"),
-        "cpu_model": next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                          if line.startswith("model name")),
         "frame_parts": FRAME_PARTS, "runs": [],
     }
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         folder = Path(tmp)
-        fixtures = {name: desktop.fixture(folder, name) for name in desktop.CASES}
+        fixtures = {name: desktop.fixture(folder, name) for name in cases}
         report["inputs"] = {name: identity for name, (_, identity) in fixtures.items()}
         proofs = {}
         for repeat in range(repeats + 1):
             for name, (binary, identity) in fixtures.items():
-                if not repeat and name != desktop.CASES[0]:
+                if not repeat and name != cases[0]:
                     continue
                 print(f"{name} {repeat}/{repeats}" if repeat else "Warming up desktop", file=sys.stderr)
-                row = run(exe, binary, identity, folder)
+                row = desktop.run_desktop(exe, binary, identity, folder, profiler=profile)
                 for key in ("display", "engine_fingerprint", "logical_cpus_available"):
                     value = row.pop(key)
                     require(report.setdefault(key, value) == value, f"{key} changed during profiling")
                 proof = row["evidence"]
-                marker = identity["marker"]
-                require(proof["function"] == identity["branch"] and proof["selected"] > proof["function"]
-                        and proof["functions"] > (1024 if name == "expanded" else 0)
-                        and proof["name_bytes"] > 0 and proof["memory_bytes"] > (2097152 if name == "expanded" else 0)
-                        and proof["memory_hits"] == [[marker + 1, 6], [marker + 8, 6]]
-                        and proofs.setdefault(name, proof) == proof, f"{name}: incorrect or changed results")
+                desktop.validate_evidence(proof, name, identity)
+                require(row["cached_main"] == identity["main"] and proofs.setdefault(name, proof) == proof,
+                        f"{name}: incorrect or changed results")
                 if repeat:
                     report["runs"].append(dict(row, fixture=name, repeat=repeat))
     require(desktop.digest(exe) == report["executable_sha256"], "executable changed during profiling")
     report["summary"] = {name: summarize([r for r in report["runs"] if r["fixture"] == name])
-                         for name in desktop.CASES}
+                         for name in cases}
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="profile-", suffix=".json",
                                      encoding="utf-8", delete=False) as file:
         json.dump(report, file, allow_nan=False)
@@ -290,6 +266,10 @@ def table(report):
         for key, value in case["listing_parts_ms"].items():
             print(f"  {key:28} {value:9.3f}")
         print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
+        print(f'  Open queued before first UI {case["open_queued_before_first_ms"]:10.3f} ms within open_wait')
+        analysis = case["during_analysis"]
+        print(f'  During analysis  |  {analysis["frames"]} intervals  |  p95 {analysis["interval_p95_ms"]:.3f} ms'
+              f'  |  {analysis["over_budget"]} over 16.67 ms')
         print(f'  {case["frames"]} intervals  |  p95 {case["interval_p95_ms"]:.3f} ms'
               f'  |  {case["over_budget"]} over 16.67 ms')
         slow = case["slowest_interval"]
@@ -305,10 +285,11 @@ def table(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3, help="rounds per fixture, 9+ recommended")
+    parser.add_argument("--large", action="store_true", help="also profile a 32 MiB mapped payload")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     args = parser.parse_args()
     try:
-        report = record(args.repeats)
+        report = record(args.repeats, desktop.LARGE_CASES if args.large else desktop.CASES)
     except (ValueError, OSError, subprocess.SubprocessError, RecursionError, OverflowError, KeyError) as error:
         print(f"Cannot profile desktop: {error}", file=sys.stderr)
         return 2
