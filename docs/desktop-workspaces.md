@@ -114,6 +114,11 @@ buffers, background threads, the active worker, optional debug-info worker
 and coverage worker consume additional memory. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
+When starting with a binary on the command line, the first frame can start
+preparing a small entry graph if the matching reply is already available.
+A worker restart, program switch, outstanding edit or quit review cancels
+this early check. Other replies keep their original place and arrival time.
+
 On a complete cache hit, a short frame can redraw the selected function
 before showing the window. This uses the same navigation history and
 instruction selection. The redraw is limited to the program that drew the
@@ -128,7 +133,9 @@ refresh belongs only to the worker and selection that started it.
 On a short idle frame, the desktop can publish one ready discovery batch
 before presenting the frame. The program listing still gets its turn to request
 visible rows first. A program switch, input event, dialog, quit review or
-listing refresh keeps discovery on its usual polling schedule.
+listing refresh keeps discovery on its usual polling schedule. Fast discovery
+batches group intermediate call progress updates. Each phase and the final
+counts still reach the desktop.
 
 Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
 cancels queued startup and waits for the file job to finish before allowing

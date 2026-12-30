@@ -108,6 +108,7 @@ mod docks;
 mod extensions;
 #[cfg(feature = "capture")]
 mod fixture_capture;
+mod launch_graph;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -947,6 +948,7 @@ pub struct DesktopApp {
     generation: u64,
     selection_generation: u64,
     cache_redraw: cache_redraw::State,
+    launch_graph: Option<launch_graph::Ticket>,
     revision: u64,
     saved_revision: u64,
     result_revision: u64,
@@ -1181,6 +1183,7 @@ impl DesktopApp {
                     // Start preparing an already available Open reply without
                     // waiting on startup or on the desktop preferences reader.
                     app.poll_worker(&cc.egui_ctx);
+                    app.launch_graph = launch_graph::Ticket::new(&app, &cc.egui_ctx);
                     Ok(app)
                 }),
             );
@@ -1241,6 +1244,7 @@ impl DesktopApp {
             generation: 0,
             selection_generation: 0,
             cache_redraw: Default::default(),
+            launch_graph: None,
             revision: 0,
             saved_revision: 0,
             result_revision: 0,
@@ -1697,6 +1701,7 @@ impl DesktopApp {
     /// Restarting to verify a retained snapshot may carry a deferred byte origin over
     /// the disposable worker boundary. Explicit stops use `stop_worker` above.
     fn stop_worker_inner(&mut self) {
+        self.launch_graph = None;
         self.workspace.workers.cancel_start();
         self.listing_edit.stopped();
         // Reply ids restart with the next worker; nothing optional survives.
@@ -10978,6 +10983,9 @@ impl eframe::App for DesktopApp {
         let frame = crate::performance::span("gui_frame_cpu");
         let discovery = discovery_frame::Pass::begin(self, ui.ctx());
         self.draw(ui);
+        if let Some(ticket) = self.launch_graph.take() {
+            ticket.finish(self, ui.ctx());
+        }
         if let Some(pass) = discovery {
             pass.finish(self, ui.ctx());
         }
