@@ -4,6 +4,7 @@ use super::{ImagePc, RecordedStop, Trace, TraceFormat};
 use crate::{
     client::WorkerClient,
     headless::{CancellationToken, Options, exchange_until},
+    listing_edits::Definitions,
     model::{
         BinaryInfo, EdgeKind, FunctionView, ListingBinding, MAX_ANALYSIS_FUNCTIONS,
         MAX_FUNCTION_NAME_BYTES, MAX_LISTING_FUNCTIONS, Request, Response, SectionInfo,
@@ -11,6 +12,8 @@ use crate::{
     },
     project::{EmbeddedBinary, validate_info, validate_view},
     session::BinaryProtection,
+    type_replay::Replay,
+    type_store::history::ProjectTypes,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,6 +90,49 @@ pub fn analyze_pair_with_executable(
     cancel: &CancellationToken,
     executable: &Path,
 ) -> Result<(Coverage, Option<Coverage>), String> {
+    verify(
+        trace,
+        baseline,
+        source,
+        lease,
+        cancel,
+        executable,
+        &Listing::default(),
+    )
+}
+
+/// Desktop checks replay the committed project, never a saved graph or
+/// instructions from the trace. Standalone callers use the loader's listing.
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub(crate) definitions: Definitions,
+    types: Option<Replay>,
+}
+
+impl Listing {
+    pub(crate) fn snapshot(definitions: &Definitions, types: &ProjectTypes, image: &str) -> Self {
+        // Keep only the immutable replay bytes needed for formatted data.
+        // The verification job has no use for type edit history or sources.
+        Self {
+            definitions: definitions.clone(),
+            types: if definitions.formats().is_empty() {
+                None
+            } else {
+                Replay::new(types, image, &[])
+            },
+        }
+    }
+}
+
+pub(crate) fn verify(
+    trace: &Trace,
+    baseline: Option<&Trace>,
+    source: &BinaryProtection,
+    lease: Option<EmbeddedBinary>,
+    cancel: &CancellationToken,
+    executable: &Path,
+    listing: &Listing,
+) -> Result<(Coverage, Option<Coverage>), String> {
     let deadline = Instant::now() + WORKER_REQUEST_TIMEOUT;
     if baseline.is_some_and(|other| !trace.header.same_image(&other.header)) {
         return Err("Coverage comparison requires recordings of the same binary".into());
@@ -109,7 +155,15 @@ pub fn analyze_pair_with_executable(
     if let Some(lease) = lease {
         worker.retain_source(Arc::new(lease));
     }
-    let result = collect(trace, baseline, source, &mut worker, cancel, deadline);
+    let result = collect(
+        trace,
+        baseline,
+        source,
+        &mut worker,
+        cancel,
+        deadline,
+        listing,
+    );
     worker.stop_and_wait()?;
     result
 }
@@ -128,6 +182,7 @@ fn collect(
     worker: &mut WorkerClient,
     cancel: &CancellationToken,
     deadline: Instant,
+    listing: &Listing,
 ) -> Result<(Coverage, Option<Coverage>), String> {
     let opened = worker.protection();
     if !source.same_source(&opened) {
@@ -142,7 +197,7 @@ fn collect(
         check_active(cancel, deadline)?;
         exchange_until(worker, message, deadline, &options).map_err(|e| e.message)
     };
-    let Response::Opened { info, .. } = request(Request::Open {
+    let Response::Opened { mut info, .. } = request(Request::Open {
         path: opened
             .path()
             .to_str()
@@ -170,6 +225,28 @@ fn collect(
     {
         return Err("Coverage requires the exact recorded x86-64 image".into());
     }
+    let definitions = &listing.definitions;
+    let decoded = if let Some(sync) = definitions.sync_request(&info.sha256) {
+        let decoded = definitions.accept(&info, request(sync)?)?;
+        // Use the same projected entry set as the new worker. This excludes
+        // removed functions and admits manually created ones.
+        definitions.project_inventory(&mut info.functions, &[])?;
+        if !definitions.formats().is_empty() {
+            let mut replay = listing
+                .types
+                .clone()
+                .ok_or("Missing storage types for the formatted listing")?;
+            loop {
+                let reply = request(replay.request())?;
+                if replay.accept(reply)?.is_some() {
+                    break;
+                }
+            }
+        }
+        decoded.instructions
+    } else {
+        Vec::new()
+    };
     // Compare against the independently verified retained bytes, even if a
     // worker returned plausible metadata. Drop the copy before fetching CFGs.
     let (mut evidence, candidates) = {
@@ -178,7 +255,7 @@ fn collect(
         if snapshot.len() as u64 != info.file_len {
             return Err("Coverage worker reported a different image length".into());
         }
-        Evidence::plan(trace, baseline, &info, &snapshot)
+        Evidence::plan(trace, baseline, &info, &snapshot, definitions)
     };
     let mut next = 0;
     while next < candidates.len() {
@@ -205,6 +282,7 @@ fn collect(
             }
             if let Some(view) = outcome.view {
                 validate_view(&view, &ranges, &info)?;
+                definitions.validate_live_view(&view, &decoded)?;
                 evidence.observe(&view);
             } else {
                 evidence.limited = true;
@@ -330,6 +408,7 @@ impl<'a> Evidence<'a> {
         baseline: Option<&'a Trace>,
         info: &BinaryInfo,
         file: &[u8],
+        definitions: &Definitions,
     ) -> (Self, Vec<u64>) {
         let spans = FileSpans::new(info);
         let map = |trace: &'a Trace| Samples {
@@ -362,15 +441,22 @@ impl<'a> Evidence<'a> {
                 }
                 // Displacement and preceding symbol are only candidates for asking
                 // the worker. Neither assigns ownership or creates an instruction.
+                // A disconnected manual body can be far from its entry, with
+                // other symbols between them. Still require the exact worker PC.
+                let owner = definitions.instruction_owner(pc);
                 let symbol = session.trace.stops[i]
                     .function_delta
                     .and_then(|d| pc.checked_sub(d))
-                    .and_then(|a| function_at(&info.functions, a));
+                    .filter(|&a| function_at(&info.functions, a).is_some());
                 let n = info.functions.partition_point(|f| f.address <= pc);
-                for candidate in [symbol, info.functions[..n].last()].into_iter().flatten() {
+                let preceding = info.functions[..n].last().map(|f| f.address);
+                for candidate in [owner, symbol, preceding].into_iter().flatten() {
+                    if !definitions.allows_pc(candidate, pc) {
+                        continue;
+                    }
                     if entries.len() < MAX_ANALYSIS_FUNCTIONS {
-                        entries.insert(candidate.address);
-                    } else if !entries.contains(&candidate.address) {
+                        entries.insert(candidate);
+                    } else if !entries.contains(&candidate) {
                         limited = true;
                     }
                 }
@@ -553,9 +639,120 @@ mod tests {
         t.validate().unwrap();
         let ranges = validate_info(info, MAX_FUNCTION_NAME_BYTES, true).unwrap();
         validate_view(view, &ranges, info).unwrap();
-        let (mut e, _) = Evidence::plan(t, None, info, file);
+        let (mut e, _) = Evidence::plan(t, None, info, file, &Definitions::default());
         e.observe(view);
         e.count(&e.current)
+    }
+
+    #[test]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+    fn fresh_verification_replays_edited_blocks_and_formatted_data_for_both_traces() {
+        use crate::listing_edits::{
+            Change, Selection, Span,
+            data::{ByteOrder, Format, Formatted},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.elf");
+        let (bytes, base) = crate::architecture::fixtures::linked_elf(
+            &[0xe8, 1, 0, 0, 0, 0xc3, 0xb8, 42, 0, 0, 0, 0xc3, 0, 0, 0, 0],
+            object::elf::EM_X86_64,
+            0,
+            &[("caller", 0), ("answer", 6)],
+            true,
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = base + 6;
+        let mut image = crate::analysis::LoadedProgram::open(path.to_str().unwrap()).unwrap();
+        let source = BinaryProtection::open(&path)
+            .unwrap()
+            .bind_snapshot(&image.info)
+            .unwrap();
+        let Response::Graph { view } = image.handle(Request::Graph { address: entry }).unwrap()
+        else {
+            panic!("expected answer graph");
+        };
+        let block = &view.blocks[0];
+        let sample = |ins: &Instruction| {
+            let mut trace = super::super::sample_trace();
+            trace.header.image_size = image.info.file_len;
+            trace.header.sha256.clone_from(&image.info.sha256);
+            trace.stops.truncate(1);
+            let stop = Arc::make_mut(&mut trace.stops[0]);
+            stop.rip = ins.address;
+            stop.image = Some(ImagePc::ElfOffset(0x100 + ins.address - base));
+            stop.function_delta = Some(ins.address - entry);
+            stop.bytes.clone_from(&ins.bytes);
+            trace
+        };
+        let first = &block.instructions[0];
+        let baseline = sample(first);
+        let trace = sample(&block.instructions[1]);
+        let worker = crate::app::test_worker().unwrap();
+        let check = |listing: &Listing| {
+            let (hits, old) = verify(
+                &trace,
+                Some(&baseline),
+                &source,
+                None,
+                &CancellationToken::default(),
+                &worker,
+                listing,
+            )
+            .unwrap();
+            let old = old.unwrap();
+            assert_eq!(old.locations, [Some((entry, entry))]);
+            assert_eq!(old.blocks.get(&(entry, entry)), Some(&1));
+            hits
+        };
+        let unedited = check(&Listing::default());
+        assert_eq!(unedited.locations, [Some((entry, entry + 5))]);
+        assert_eq!(unedited.blocks.get(&(entry, entry)), Some(&1));
+        // The block key survives while its sampled return instruction does not.
+        let change = Change::Function {
+            entry,
+            create: false,
+            selection: Selection::One { address: entry },
+        };
+        let resized = Definitions::default()
+            .prepare(
+                image.info.clone(),
+                ProjectTypes::default(),
+                change,
+                std::slice::from_ref(first),
+                std::iter::once(&view),
+                None,
+            )
+            .unwrap();
+        let mut info = image.info.clone();
+        info.functions = resized.functions;
+        let edited = resized
+            .definitions
+            .prepare(
+                info,
+                resized.types,
+                Change::Formatted(Formatted {
+                    span: Span::new(base + 12, 4).unwrap(),
+                    format: Format::Pointer {
+                        width: 4,
+                        order: ByteOrder::Little,
+                    },
+                }),
+                &[],
+                std::iter::empty(),
+                None,
+            )
+            .unwrap();
+        drop(image);
+        let hits = check(&Listing::snapshot(
+            &edited.definitions,
+            &edited.types,
+            &trace.header.sha256,
+        ));
+        assert_eq!(hits.locations, [None]);
+        assert!(
+            hits.blocks.is_empty() && hits.functions.is_empty() && hits.instructions.is_empty()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
@@ -611,7 +808,8 @@ mod tests {
             stop.rip += 0x100000;
             stop.stepped_from_previous = false;
         }
-        let (mut evidence, entries) = Evidence::plan(&trace, Some(&other), &info, &file);
+        let (mut evidence, entries) =
+            Evidence::plan(&trace, Some(&other), &info, &file, &Definitions::default());
         assert_eq!(entries, [ENTRY]);
         evidence.observe(&view);
         assert_eq!(
@@ -655,7 +853,8 @@ mod tests {
         other.stops = vec![sample(MAX_ANALYSIS_FUNCTIONS, 1)];
         trace.validate().unwrap();
         other.validate().unwrap();
-        let (evidence, entries) = Evidence::plan(&trace, Some(&other), &info, &file);
+        let (evidence, entries) =
+            Evidence::plan(&trace, Some(&other), &info, &file, &Definitions::default());
         assert_eq!(entries.len(), MAX_ANALYSIS_FUNCTIONS);
         assert!(entries.contains(&ENTRY));
         assert!(entries.contains(&(ENTRY + MAX_ANALYSIS_FUNCTIONS as u64)));
@@ -698,7 +897,7 @@ mod tests {
             address: ENTRY + 3,
             name: "other".into(),
         });
-        let (mut evidence, _) = Evidence::plan(&t, None, &info, &file);
+        let (mut evidence, _) = Evidence::plan(&t, None, &info, &file, &Definitions::default());
         evidence.observe(&view);
         evidence.observe(&FunctionView {
             address: ENTRY + 3,

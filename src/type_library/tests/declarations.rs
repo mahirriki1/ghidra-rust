@@ -180,6 +180,74 @@ fn enum_arithmetic_obeys_integer_width_suffixes_and_precedence() {
 }
 
 #[test]
+fn abstract_function_parameters_adjust_to_pointers_without_stealing_grouped_names() {
+    let declarations = "
+        typedef int Word;
+        typedef void Accept(int (Word));
+        typedef void Explicit(int (*)(Word));
+        typedef void Register(int ());
+        typedef void Empty(int (*)(void));
+        typedef void Complex(int *(const Word *, unsigned long));
+        typedef void ExplicitComplex(int *(*)(const Word *, unsigned long));
+        int helper(void);
+        struct Tag;
+        typedef void Numbers(int (value), int (helper), int (Tag));
+        typedef void Hidden(int Word, void (*callback)(int (Word)));
+        typedef void Scalar(int Word, void (*callback)(int Word));
+        typedef void Visible(void (*callback)(int Word), int (Word));
+        typedef void Pointer(void (*callback)(int Word), int (*)(Word));
+    ";
+    for abi in [Abi::X64Gcc, Abi::X64Windows, Abi::X86Windows] {
+        for parser in [parse_headers, parse_preprocessed_headers] {
+            let catalog =
+                parser(&[header(declarations)], abi, &ProjectTypes::default(), ROOT).unwrap();
+            let store = catalog.store();
+            let params = |name| {
+                let Kind::FunctionDef(shape) = &record(store, name).kind else {
+                    panic!("expected a function definition");
+                };
+                &shape.params
+            };
+            for (abstract_name, explicit) in [
+                ("Accept", "Explicit"),
+                ("Register", "Empty"),
+                ("Complex", "ExplicitComplex"),
+            ] {
+                let args = params(abstract_name);
+                assert_eq!(args, params(explicit), "{abi:?} {abstract_name}");
+                assert_eq!(args.len(), 1);
+                assert!(args[0].name.is_empty());
+                assert!(
+                    matches!(&args[0].ty, Ty::Pointer { to, .. } if matches!(**to, Ty::Function(_)))
+                );
+            }
+            let numbers = params("Numbers");
+            assert_eq!(numbers.len(), 3);
+            for (param, name) in numbers.iter().zip(["value", "helper", "Tag"]) {
+                assert_eq!(param.name, name);
+                assert_eq!(param.ty, Ty::builtin(B::Int));
+            }
+            // A parameter hides a typedef only until its prototype ends.
+            assert_eq!(params("Hidden"), params("Scalar"));
+            assert_eq!(params("Visible"), params("Pointer"));
+        }
+    }
+}
+
+#[test]
+fn abstract_callback_parameters_resolve_project_typedefs() {
+    let types = installed(&ProjectTypes::default(), "typedef unsigned long Word;");
+    let c = parse(
+        &types,
+        "typedef void (*Accept)(int (Word)); typedef void (*Explicit)(int (*)(Word));",
+    );
+    assert_eq!(
+        callback(c.store(), "Accept"),
+        callback(c.store(), "Explicit")
+    );
+}
+
+#[test]
 fn attributes_alignment_width_and_conventions_use_the_binary_abi() {
     let c = read(
         "
@@ -496,6 +564,11 @@ fn directive_state_is_local_and_diagnostics_stay_bounded_across_a_batch() {
 #[test]
 fn aggregate_byte_token_depth_and_file_budgets_are_enforced() {
     for text in [
+        format!(
+            "typedef void Call({}void{});",
+            "int (".repeat(500),
+            ")".repeat(500)
+        ),
         format!("typedef int {}X;", "*".repeat(500)),
         format!("typedef int {}X{};", "(".repeat(500), ")".repeat(500)),
         format!("enum E {{ N = {}0 }};", "~".repeat(500)),

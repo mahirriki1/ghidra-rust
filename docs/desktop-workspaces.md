@@ -34,6 +34,10 @@ keys. Restoring it requires both to be available. The type manager follows
 the same settings for its own eligible steps. A listing edit dialog or
 pending listing change blocks workspace navigation.
 
+Function renames, including Undo and Redo, update the project's function list
+immediately. You can save or switch programs while the worker refreshes the
+pseudocode.
+
 Text editors keep their own shortcuts. Desktop commands ignore repeating
 key presses and yield to dialogs, open popups and file jobs. Listing
 movement, debugger stepping and other local controls stay with their views.

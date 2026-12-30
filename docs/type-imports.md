@@ -246,8 +246,10 @@ original build settings cannot be inferred from text alone.
   MSVC targets.
 - Prototypes become named function types. They do not apply signatures
   to program functions. Function pointers and supported calling conventions
-  are checked against the ABI. Empty parameter lists mean `(void)`. The
-  review reports omitted qualifiers such as `const` and `volatile`.
+  are checked against the ABI. An unnamed function parameter such as
+  `int (Word)` with a visible typedef `Word` becomes a pointer of type
+  `int (*)(Word)`. Empty parameter lists mean `(void)`. The review reports
+  omitted qualifiers such as `const` and `volatile`.
 - In default mode, macros, conditionals beyond an outer guard and line
   continuations require simplification. In both modes C++ constructs,
   initializers, function bodies, variable-length arrays, casts

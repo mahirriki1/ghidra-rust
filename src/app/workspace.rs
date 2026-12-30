@@ -254,9 +254,18 @@ impl DesktopApp {
         {
             return Some(Request::Graph { address: entry });
         }
-        if self.view().is_some_and(|view| view.address == entry) && self.code.is_none()
-            && (self.preparing_baseline.is_some() || requests.any(|request|
-                matches!(request, Request::Decompile { address } if *address == entry)))
+        if self.view().is_some_and(|view| view.address == entry)
+            && self.code.is_none()
+            && (self.preparing_baseline.is_some()
+                || requests.any(|request| match request {
+                    Request::Decompile { address } => *address == entry,
+                    // A rename clears the old pseudocode before the worker
+                    // acknowledges it and requests the replacement.
+                    Request::Rename { .. } => {
+                        self.data_location.is_none() && self.wants_decompilation(entry)
+                    }
+                    _ => false,
+                }))
         {
             return Some(Request::Decompile { address: entry });
         }

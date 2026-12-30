@@ -25,6 +25,13 @@ pub(crate) struct Binding {
     pub session: u64,
 }
 
+pub(crate) struct Program<'a> {
+    pub source: Option<&'a BinaryProtection>,
+    pub lease: Option<&'a EmbeddedBinary>,
+    pub definitions: &'a crate::listing_edits::Definitions,
+    pub types: &'a crate::type_store::history::ProjectTypes,
+}
+
 pub(crate) enum FileAction {
     Open,
     Compare,
@@ -138,12 +145,16 @@ impl Timeline {
             .filter_map(|track| track.binary.as_ref())
     }
 
-    pub(crate) fn verified_for(&self, generation: u64) -> bool {
-        self.verified.matches(generation)
+    pub(crate) fn verified_for(&self, generation: u64, listing: &str) -> bool {
+        self.verified.matches(generation, listing)
     }
 
-    pub(crate) fn recorded_blocks(&self, generation: u64) -> Option<crate::graph::BlockCounts> {
-        self.verified.recorded_blocks(generation)
+    pub(crate) fn recorded_blocks(
+        &self,
+        generation: u64,
+        listing: &str,
+    ) -> Option<crate::graph::BlockCounts> {
+        self.verified.recorded_blocks(generation, listing)
     }
 
     pub(super) fn observe(&mut self, epoch: u64, recording: &Recording) {
@@ -379,21 +390,16 @@ impl Timeline {
             .filter(|t| t.trace.header.same_image(&primary.trace.header))
     }
 
-    pub(crate) fn tick(
-        &mut self,
-        ctx: &egui::Context,
-        binding: Binding,
-        source: Option<&BinaryProtection>,
-        lease: Option<&EmbeddedBinary>,
-    ) {
-        self.verified.poll(ctx, binding);
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, binding: Binding, program: Program<'_>) {
+        self.verified
+            .poll(ctx, binding, program.definitions.digest());
         if self.open
             && self.verified.requested
             && let Some(track) = &self.current
         {
             let other = self.compatible().map(|t| t.trace.clone());
             self.verified
-                .start(ctx, binding, track.trace.clone(), other, source, lease);
+                .start(ctx, binding, track.trace.clone(), other, program);
         }
     }
 

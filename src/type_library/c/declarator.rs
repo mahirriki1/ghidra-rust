@@ -162,7 +162,8 @@ impl Parser<'_> {
                 if !alias {
                     self.warn("Function prototypes become named function types only. No functions or addresses are assigned.");
                 }
-                self.reserve(&name, Kind::FunctionDef(*shape), site)?;
+                let id = self.reserve(&name, Kind::FunctionDef(*shape), site)?;
+                self.definition_mut(id).prototype = !alias;
             } else if alias {
                 self.alias(&name, ty, align, site)?;
             } else {
@@ -280,6 +281,46 @@ impl Parser<'_> {
         Ok(Some(value))
     }
 
+    /// At the start of a parameter declarator, `int (T)` declares an unnamed
+    /// function when T is a type. An ordinary identifier names a grouped
+    /// scalar instead. Leave a function's '(' for the suffix parser below.
+    fn starts_abstract_function(&self) -> bool {
+        let Some(next) = self.tokens.get(self.index + 1) else {
+            return false;
+        };
+        let word = next.text;
+        if word == ")" {
+            return true;
+        }
+        if !identifier(word) || convention(word).is_some() || self.parameter_hides_type(word) {
+            return false;
+        }
+        if let Some(&id) = self.names.get(word) {
+            return !self.definition(id).prototype;
+        }
+        crate::semantic::is_c_keyword(word)
+            || matches!(
+                word,
+                "size_t"
+                    | "ptrdiff_t"
+                    | "__int8"
+                    | "__int16"
+                    | "__int32"
+                    | "__int64"
+                    | "__const"
+                    | "__const__"
+                    | "__restrict"
+                    | "__restrict__"
+                    | "__attribute__"
+                    | "__attribute"
+                    | "__declspec"
+                    | "_Alignas"
+                    | "alignas"
+            )
+            || BuiltinId::from_name(word).is_some()
+            || self.existing.contains_key(word)
+    }
+
     fn declarator(&mut self, depth: usize, abstract_ok: bool) -> Result<Declarator, String> {
         self.check_depth(depth)?;
         let mut prefix = self.calling_convention()?;
@@ -296,7 +337,9 @@ impl Parser<'_> {
                 return Err(self.error("Duplicate calling convention"));
             }
         }
-        let mut decl = if self.eat("(") {
+        let mut decl = if abstract_ok && self.peek() == "(" && self.starts_abstract_function() {
+            Declarator::default()
+        } else if self.eat("(") {
             let nested = self.declarator(depth + 1, abstract_ok)?;
             self.expect(")")?;
             nested
@@ -334,7 +377,9 @@ impl Parser<'_> {
                 };
                 decl.layers.push(Layer::Array(count));
             } else if self.eat("(") {
+                let outer = self.parameter_names.len();
                 let (params, varargs) = self.parameters(depth + 1)?;
+                self.parameter_names.truncate(outer);
                 decl.layers.push(Layer::Function(params, varargs));
             } else {
                 break;
@@ -374,6 +419,9 @@ impl Parser<'_> {
             let (name, ty) = decl.build(spec.ty).map_err(|e| self.error(&e))?;
             let ty = self.adjust(ty)?;
             check_ty(&ty, false).map_err(|e| self.error(&e))?;
+            if !name.is_empty() {
+                self.parameter_names.push(name.clone());
+            }
             params.push(Param { name, ty });
             if !self.eat(",") {
                 self.expect(")")?;

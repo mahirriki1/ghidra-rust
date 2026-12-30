@@ -129,6 +129,7 @@ pub(super) fn parse(
         index: 0,
         definitions: Vec::new(),
         names: BTreeMap::new(),
+        parameter_names: Vec::new(),
         tags: BTreeMap::new(),
         project,
         destination,
@@ -155,6 +156,9 @@ pub(super) fn parse(
 struct Definition {
     record: TypeRecord,
     site: Site,
+    // A prototype creates a reusable function record, but its C identifier
+    // is an ordinary function name, not a typedef-name.
+    prototype: bool,
     defining: bool,
     // Only a tag reference, not a stand-alone declaration or a definition.
     implicit: bool,
@@ -172,6 +176,9 @@ struct Parser<'a> {
     // A C tag is independent of an ordinary typedef of the same spelling.
     // Only an explicit "typedef struct T T" joins the two identities.
     names: BTreeMap<String, TypeId>,
+    // Each active prototype has at most MAX_FUNCTION_PARAMETERS names.
+    // Earlier parameters hide typedefs through nested parameter lists.
+    parameter_names: Vec<String>,
     tags: BTreeMap<String, TypeId>,
     project: &'a ProjectTypes,
     destination: CategoryId,
@@ -278,6 +285,7 @@ impl<'a> Parser<'a> {
         self.definitions.push(Definition {
             record,
             site,
+            prototype: false,
             implicit: false,
             defining: false,
             anonymous: name.is_empty(),
@@ -320,9 +328,19 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parameter_hides_type(&self, name: &str) -> bool {
+        self.parameter_names.iter().rev().any(|p| p == name)
+    }
+
     fn named_type(&mut self) -> Result<Ty, String> {
         let token = self.token();
         let name = self.name()?;
+        if self.parameter_hides_type(name) {
+            return Err(self.at(
+                token.site,
+                &format!("{name} names a parameter in this scope"),
+            ));
+        }
         if let Some(&id) = self.names.get(name) {
             return Ok(Ty::user(id));
         }

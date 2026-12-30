@@ -165,6 +165,8 @@ fn real_desktop_replay_refreshes_manual_code_and_undo_restores_the_selected_call
         std::process::Command::new("gcc")
             .args([
                 "-O0",
+                "-ffreestanding",
+                "-fno-stack-protector",
                 "-fno-pie",
                 "-no-pie",
                 "-nostdlib",

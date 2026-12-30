@@ -71,6 +71,9 @@ A separate worker analyzes the open binary. Verification checks the binary
 identity and hash, the main-image mapping, file-backed executable bytes
 and exact instruction boundaries in fresh function graphs. It does not
 execute the program. A saved project graph cannot supply this evidence.
+For an edited listing, the worker first replays the committed definitions.
+Changing a function body or another listing definition clears verified counts
+and static jumps. Verify again to match both recordings to the new boundaries.
 
 | View | What is counted |
 | --- | --- |

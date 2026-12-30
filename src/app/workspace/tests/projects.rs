@@ -192,6 +192,97 @@ fn settle(app: &mut DesktopApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn undo_function_rename_survives_immediate_save_and_program_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("answer.elf");
+    let project = dir.path().join("answer.grproj");
+    let (bytes, entry) = crate::architecture::fixtures::linked_elf(
+        &[0xb8, 42, 0, 0, 0, 0xc3],
+        object::elf::EM_X86_64,
+        0,
+        &[("answer", 0)],
+        true,
+    );
+    fs::write(&binary, &bytes).unwrap();
+    Analyzer::open(
+        Input::Binary(binary.clone()),
+        &test_worker().unwrap(),
+        Options {
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .execute(Command::SaveProject { embed_binary: true })
+    .unwrap();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = DesktopApp::empty(None);
+    app.open_program(binary.clone(), false, &ctx);
+    settle(&mut app, &ctx);
+    app.open_program(project.clone(), true, &ctx);
+    settle(&mut app, &ctx);
+    assert_eq!(app.project_path.as_ref(), Some(&project));
+    app.rename_at(entry, "renamed_temporarily", &ctx).unwrap();
+    settle(&mut app, &ctx);
+    for switch in [false, true] {
+        assert!(app.decompiled().contains("renamed_temporarily"));
+        // A skipped save after Undo must not pass by reading the initial file.
+        app.save_project(false, &ctx);
+        settle(&mut app, &ctx);
+        let previous = ProjectData::load(&project).unwrap().data;
+        assert_eq!(
+            function_at(&previous.info.functions, entry).unwrap().name,
+            "renamed_temporarily"
+        );
+        frame(&mut app, &ctx, key(Key::Z));
+        // Do not poll between Undo and saving or retiring the worker.
+        if switch {
+            app.cycle_program(false, &ctx);
+            assert!(app.project_path.is_none());
+            app.cycle_program(true, &ctx);
+            settle(&mut app, &ctx);
+            assert_eq!(app.project_path.as_ref(), Some(&project));
+        }
+        app.save_project(false, &ctx);
+        settle(&mut app, &ctx);
+        assert_eq!(app.saved_revision, app.revision);
+        let saved = ProjectData::load(&project).unwrap().data;
+        assert!(!saved.session.annotations.contains_key(&entry));
+        assert_eq!(
+            function_at(&saved.info.functions, entry).unwrap().name,
+            "answer"
+        );
+        assert!(
+            !saved
+                .decompiled
+                .as_deref()
+                .unwrap_or_default()
+                .contains("renamed_temporarily")
+        );
+        assert_eq!(app.function_names(entry).unwrap().0, "answer");
+        assert!(app.decompiled().contains("answer"), "{}", app.status);
+        frame(&mut app, &ctx, key(Key::Y));
+        settle(&mut app, &ctx);
+    }
+    assert!(app.decompiled().contains("renamed_temporarily"));
+    // Undo and Redo before another poll leave the final input digest
+    // unchanged. Returning to this tab still needs the interrupted view.
+    app.undo(&ctx);
+    app.redo(&ctx);
+    app.cycle_program(false, &ctx);
+    app.cycle_program(true, &ctx);
+    settle(&mut app, &ctx);
+    assert!(
+        app.decompiled().contains("renamed_temporarily"),
+        "{}",
+        app.status
+    );
+    assert_eq!(fs::read(binary).unwrap(), bytes);
+    app.finish_program_workers();
+}
+
+#[test]
 fn idle_frame_publishes_a_real_reply_and_continues_a_single_discovery() {
     use crate::app::discovery_frame::Pass;
     use crate::model::DiscoveryCursor;

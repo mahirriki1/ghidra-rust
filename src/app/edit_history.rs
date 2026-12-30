@@ -272,8 +272,8 @@ impl DesktopApp {
         self.editor_address = None;
         self.annotation_edited();
         if rename {
-            self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-            self.result_revision = self.result_revision.wrapping_add(1);
+            self.commit_function_name(address, &name);
+            self.clear_decompilation();
             self.request(Request::Rename { address, name }, context);
         }
         self.program_evidence_annotation(address);

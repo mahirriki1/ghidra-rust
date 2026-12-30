@@ -2,7 +2,7 @@
 //! source guards and navigation history. Trace contents supply no paths.
 use super::*;
 use crate::debugger::{
-    live_panel::timeline::{Binding, FileAction, FileResult},
+    live_panel::timeline::{Binding, FileAction, FileResult, Program},
     trace::store,
 };
 
@@ -23,8 +23,12 @@ impl DesktopApp {
         history.tick(
             ctx,
             binding,
-            self.binary_protection.as_ref(),
-            self.project_binary.as_ref(),
+            Program {
+                source: self.binary_protection.as_ref(),
+                lease: self.project_binary.as_ref(),
+                definitions: &self.definitions,
+                types: &self.types,
+            },
         );
         let action = history.file.take();
         let jump = history.jump.take();
@@ -33,7 +37,7 @@ impl DesktopApp {
         }
         if let Some((owner, pc)) = jump
             && history.open
-            && history.verified_for(binding.generation)
+            && history.verified_for(binding.generation, self.definitions.digest())
         {
             self.navigate_to(owner, Some(pc), true, ctx);
             ctx.request_repaint();

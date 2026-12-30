@@ -925,6 +925,8 @@ pub struct DesktopApp {
     opening: Option<Opening>,
     queue: VecDeque<Queued>,
     applied_names: BTreeMap<u64, String>,
+    /// Inventory entries edited while a discovery batch was in flight.
+    discovery_renames: std::collections::BTreeSet<u64>,
     reset_names: std::collections::BTreeSet<u64>,
     info: Option<BinaryInfo>,
     binary_path: Option<PathBuf>,
@@ -1223,6 +1225,7 @@ impl DesktopApp {
             opening: None,
             queue: VecDeque::new(),
             applied_names: BTreeMap::new(),
+            discovery_renames: Default::default(),
             reset_names: std::collections::BTreeSet::new(),
             info: None,
             binary_path: None,
@@ -1575,6 +1578,7 @@ impl DesktopApp {
         self.browser_dialog = None;
         self.focus_comment = false;
         self.reset_names.clear();
+        self.discovery_renames.clear();
         self.result_scope = None;
         self.results.close();
         self.decision_book = Default::default();
@@ -2317,6 +2321,19 @@ impl DesktopApp {
             _ => None,
         };
         if let Some(address) = address {
+            // Finishing an input digest can request a fresh view ahead of a
+            // queued rename. Apply it first, including an undo with no label
+            // left in the session, or a callee renamed in a caller's view.
+            if let Some(index) = self
+                .queue
+                .iter()
+                .position(|q| matches!(q.request, Request::Rename { .. }))
+            {
+                let rename = self.queue.remove(index).expect("queued rename");
+                self.queue.push_front(queued);
+                self.send_action(rename, self.request_origin());
+                return;
+            }
             let name = self
                 .session
                 .as_ref()
@@ -3226,7 +3243,17 @@ impl DesktopApp {
                 self.set_call_index(Some(publication.index));
                 let changed = publication.functions.is_some();
                 if let Some(info) = &mut self.info {
-                    if let Some(functions) = publication.functions {
+                    if let Some(mut functions) = publication.functions {
+                        // Discovery can finish after an undo, even after the worker
+                        // was retired. Keep the newer name when its label is gone.
+                        for &address in &self.discovery_renames {
+                            if let Some(current) = function_at(&info.functions, address)
+                                && let Ok(i) =
+                                    functions.binary_search_by_key(&address, |f| f.address)
+                            {
+                                functions[i].name.clone_from(&current.name);
+                            }
+                        }
                         info.functions = functions;
                     }
                     if info.functions_truncated != publication.truncated {
@@ -3236,12 +3263,15 @@ impl DesktopApp {
                 }
                 // A batch committed after its worker stopped is not a base for
                 // the replacement worker.
-                if publication.inventory.epoch() == self.worker_epoch {
+                if self.discovery_renames.is_empty()
+                    && publication.inventory.epoch() == self.worker_epoch
+                {
                     self.worker_inventory = Some(publication.inventory);
                     self.inventory_synced = true;
                 } else {
                     self.inventory_synced = false;
                 }
+                self.discovery_renames.clear();
                 self.cached_functions &= self
                     .discovery
                     .as_ref()
@@ -3320,6 +3350,7 @@ impl DesktopApp {
             return;
         };
         if let Some(mut request) = state.begin(self.generation, self.worker_epoch, self.revision) {
+            self.discovery_renames.clear();
             if let Request::DiscoverBatch { inventory_base, .. } = &mut request {
                 *inventory_base = base;
             }
@@ -4703,8 +4734,11 @@ impl DesktopApp {
                 self.applied_names.insert(address, name.clone());
                 // The worker may also have re-admitted entries; resend in full.
                 self.inventory_synced = false;
-                let mut changed = true;
-                if let Some(info) = &mut self.info
+                // An older acknowledgement still describes the worker, but
+                // must never roll back a newer edit in the project.
+                let mut changed = false;
+                if pending.revision == self.revision
+                    && let Some(info) = &mut self.info
                     && let Ok(index) = info
                         .functions
                         .binary_search_by_key(&address, |function| function.address)
@@ -5060,6 +5094,31 @@ impl DesktopApp {
         }
     }
 
+    /// The project owns the effective name. A worker can be stopped at any
+    /// point after this edit, including before its Rename request is sent.
+    fn commit_function_name(&mut self, address: u64, name: &str) {
+        if let Some(info) = &mut self.info
+            && let Ok(index) = info.functions.binary_search_by_key(&address, |f| f.address)
+        {
+            info.functions[index].name = name.to_owned();
+        }
+        self.inventory_synced = false;
+        if self.discovery_job.is_some()
+            || self.deferred_discovery.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.request, Request::DiscoverBatch { .. }))
+        {
+            self.discovery_renames.insert(address);
+        }
+        self.queue
+            .retain(|q| !matches!(q.request, Request::Rename { address: a, .. } if a == address));
+        self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
+        self.result_revision = self.result_revision.wrapping_add(1);
+        self.rebuild_filter();
+    }
+
     fn edit_annotation(&mut self, address: u64, annotation: Annotation) {
         let Some(session) = &mut self.session else {
             return;
@@ -5072,25 +5131,16 @@ impl DesktopApp {
             .get(&address)
             .map(|a| a.label.as_str())
             .unwrap_or("");
-        let name_changed = old_label != annotation.label
-            && self
-                .info
-                .as_ref()
-                .is_some_and(|info| function_at(&info.functions, address).is_some());
-        let before = session.annotations.insert(address, annotation);
-        if name_changed {
-            self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-            self.result_revision = self.result_revision.wrapping_add(1);
-        }
         let function_name = self
             .info
             .as_ref()
-            .and_then(|info| {
-                info.functions
-                    .iter()
-                    .find(|function| function.address == address)
-            })
+            .and_then(|info| function_at(&info.functions, address))
             .map(|function| function.name.clone());
+        let rename = (!annotation.label.is_empty()
+            && old_label != annotation.label
+            && function_name.is_some())
+        .then(|| annotation.label.clone());
+        let before = session.annotations.insert(address, annotation);
         self.record_edit(Edit {
             address,
             before,
@@ -5098,6 +5148,9 @@ impl DesktopApp {
             ..Default::default()
         });
         self.annotation_edited();
+        if let Some(name) = rename {
+            self.commit_function_name(address, &name);
+        }
         self.program_evidence_annotation(address);
     }
 
@@ -6780,15 +6833,13 @@ impl DesktopApp {
         if note.label == name {
             return Ok(());
         }
-        let function = self.info.as_ref().is_some_and(|info| {
-            info.functions
-                .iter()
-                .any(|function| function.address == address)
-        });
+        let function = self
+            .info
+            .as_ref()
+            .is_some_and(|info| function_at(&info.functions, address).is_some());
         note.label = name.into();
         self.edit_annotation(address, note);
         self.editor_address = None;
-        self.rebuild_filter();
         if function {
             self.clear_decompilation();
             self.pending_listing_scroll = None;
@@ -10087,7 +10138,9 @@ impl DesktopApp {
                             let counts = if self.cached_graph {
                                 None
                             } else {
-                                self.live_debugger.history.recorded_blocks(self.generation)
+                                self.live_debugger
+                                    .history
+                                    .recorded_blocks(self.generation, self.definitions.digest())
                             };
                             canvas.set_recorded_stops(counts);
                         } else {
@@ -12869,6 +12922,77 @@ mod tests {
         );
         assert!(app.status.contains("Unexpected worker response"));
         assert_eq!(app.info.as_ref().unwrap().functions[0].name, "entry");
+    }
+
+    #[test]
+    fn late_worker_inventory_and_rename_replies_cannot_reverse_undo() {
+        let ctx = egui::Context::default();
+        let address = 0x1000;
+        let name = String::from("temporary");
+        for discovery in [false, true] {
+            let mut app = keyboard_app();
+            app.rename_at(address, &name, &ctx).unwrap();
+            let pending = run_pending(
+                &app,
+                Request::Rename {
+                    address,
+                    name: name.clone(),
+                },
+                Instant::now(),
+            );
+            if discovery {
+                let info = app.info.as_ref().unwrap();
+                let functions = info.functions.clone();
+                let (inventory, _) = crate::discovery::WorkerInventory::adopt(
+                    info,
+                    None,
+                    None,
+                    app.worker_epoch,
+                    InventoryChange::Replace {
+                        revision: 1,
+                        functions: functions.clone(),
+                    },
+                    false,
+                )
+                .unwrap();
+                let state = crate::discovery::Discovery::new(
+                    None,
+                    functions.iter().map(|f| f.address),
+                    false,
+                );
+                let saved = Arc::new(state.save());
+                app.deferred_discovery = Some(DiscoveryUpdate {
+                    budget_exhausted: false,
+                    partial_index: None,
+                    generation: app.generation,
+                    state,
+                    saved: saved.clone(),
+                    publication: Ok(Some(DiscoveryPublication {
+                        functions: Some(functions),
+                        inventory,
+                        truncated: false,
+                        index: Arc::new(crate::call_analysis::CallIndex::from_snapshot(saved)),
+                    })),
+                });
+            }
+            app.undo(&ctx);
+            if discovery {
+                app.stop_worker();
+                app.poll_discovery(&ctx);
+                assert_eq!(app.status, "Discovery batch committed");
+            } else {
+                app.receive(
+                    pending,
+                    Response::Renamed {
+                        address,
+                        name: name.clone(),
+                    },
+                    &ctx,
+                );
+            }
+            assert_eq!(app.function_names(address).unwrap().0, "entry");
+            assert_eq!(app.inventory_base(), None);
+        }
     }
 
     #[test]
@@ -23050,7 +23174,7 @@ mod tests {
         assert!(app.results.current(graph.result.as_ref()));
     }
 
-    fn receive_worker_start(app: &mut DesktopApp, context: &egui::Context) {
+    fn take_worker_start(app: &mut DesktopApp) -> FileEvent {
         let event = app
             .file_job
             .take()
@@ -23068,6 +23192,11 @@ mod tests {
                 }
             );
         };
+        event
+    }
+
+    fn receive_worker_start(app: &mut DesktopApp, context: &egui::Context) {
+        let event = take_worker_start(app);
         app.apply_file_event(event, context);
     }
 
@@ -23519,9 +23648,12 @@ mod tests {
         settle(&mut app);
         let mark = stop(&mut app, Some(decompiler_refresh));
         assert!(app.pending.is_none() && app.file_job.is_some());
+        // Hold a successful startup until after Cancel. Cancelling before
+        // launch can legitimately prevent the process from starting at all.
+        let late = take_worker_start(&mut app);
         app.cancel_analysis();
         assert!(!app.recovery_waiting() && app.opening.is_none());
-        receive_worker_start(&mut app, &context);
+        app.apply_file_event(late, &context);
         assert!(app.client.is_none() && app.pending.is_none());
         assert!(!app.analysis_cancellable());
         assert_eq!(sends(&app, mark), (Vec::new(), 0));
