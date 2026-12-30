@@ -21,8 +21,8 @@ desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
 require = desktop.require
 ROOT = desktop.ROOT
-FRAME_PARTS = ("tessellate", "paint", "swap", "between_frames", "ui", "pacing", "other")
-APP_PARTS = ("ui", "pacing", "other")
+FRAME_PARTS = ("tessellate", "paint", "swap", "between_frames", "ui", "other")
+APP_PARTS = ("discovery", "other_ui", "outside_ui")
 
 
 def end(r):
@@ -85,8 +85,7 @@ def rendering(records, measured):
     require(frames, "missing Glow frame spans (use --features desktop-profile)")
     ordered(*frames)
     positions = {f["start_us"]: i for i, f in enumerate(frames)}
-    phases = {"render_tessellate", "render_paint", "render_swap", "render_hidden", "gui_frame_cpu",
-              "render_pace"}
+    phases = {"render_tessellate", "render_paint", "render_swap", "render_hidden", "gui_frame_cpu"}
     parts = sorted((r for r in records if r["phase"] in phases), key=lambda r: r["start_us"])
     ordered(*parts)
 
@@ -98,16 +97,12 @@ def rendering(records, measured):
                 "window hidden or minimized during profiling")
         ui = [p for p in work if p["phase"] == "gui_frame_cpu"]
         require(ui and end(ui[-1]) <= marker["start_us"], "missing or late UI pass")
-        pace = [p for p in work if p["phase"] == "render_pace"]
-        require(len(pace) <= 1 and (not pace or end(pace[0]) <= ui[0]["start_us"]),
-                "invalid pacing interval")
         tessellate = single(work, "render_tessellate")
         paint = single(work, "render_paint")
         swap = single(work, "render_swap")
         ordered(marker, tessellate, paint, swap)
         require(end(swap) <= end(frame), "swap extends beyond Glow frame")
-        return frame, sum(p["elapsed_us"] for p in ui), tessellate, paint, swap, (
-            pace[0]["elapsed_us"] if pace else 0)
+        return frame, sum(p["elapsed_us"] for p in ui), tessellate, paint, swap
 
     # The interval runs from one completed UI pass to the next. It includes
     # the previous pass's render work and the next pass's UI callbacks.
@@ -116,13 +111,13 @@ def rendering(records, measured):
     steps = [submission(r) for r in active]
     samples = []
     for a, b, (interval, ui) in zip(steps, steps[1:], measured["frames_us"]):
-        frame, _, tessellate, paint, swap, _ = a
-        following, callbacks, _, _, _, pacing = b
+        frame, _, tessellate, paint, swap = a
+        following, callbacks = b[:2]
         require(positions[following["start_us"]] == positions[frame["start_us"]] + 1,
                 "missing or skipped native frame")
         require(callbacks == ui, "UI time belongs to a different frame")
         gap = following["start_us"] - end(frame)
-        times = [tessellate["elapsed_us"], paint["elapsed_us"], swap["elapsed_us"], gap, ui, pacing]
+        times = [tessellate["elapsed_us"], paint["elapsed_us"], swap["elapsed_us"], gap, ui]
         times.append(interval - sum(times))
         require(min(times) >= 0, "frame breakdown does not reconcile")
         samples.append(times)
@@ -132,7 +127,7 @@ def rendering(records, measured):
     milestone_parts = {}
     for name in ("first", "listing", "code", "cached_end"):
         marker = single(records, "desktop_" + name)
-        _, _, tessellate, paint, swap, _ = submission(marker)
+        _, _, tessellate, paint, swap = submission(marker)
         tails[name] = end(swap) - marker["start_us"]
         milestone_parts[name] = {
             "tessellate": tessellate["elapsed_us"], "paint": paint["elapsed_us"], "swap": swap["elapsed_us"],
@@ -144,20 +139,22 @@ def application_frames(records, measured):
     """Use only application scopes. Never infer a swap time from the gaps."""
     active = [r for r in records if r["phase"] == "desktop_active"]
     require(len(active) == len(measured["frames_us"]) + 1, "unmatched active frame count")
-    parts = sorted((r for r in records if r["phase"] in ("gui_frame_cpu", "render_pace")),
+    parts = sorted((r for r in records if r["phase"] in ("gui_frame_cpu", "gui_discovery_install_filter")),
                    key=lambda r: r["start_us"])
     samples = []
     for a, b, (elapsed, cpu) in zip(active, active[1:], measured["frames_us"]):
         work = [r for r in parts if a["start_us"] <= r["start_us"] < b["start_us"]]
-        ordered(a, *work, b)
         callbacks = [r for r in work if r["phase"] == "gui_frame_cpu"]
-        waits = [r for r in work if r["phase"] == "render_pace"]
+        installs = [r for r in work if r["phase"] == "gui_discovery_install_filter"]
+        ordered(a, *callbacks, b)
+        ordered(a, *installs, b)
         require(elapsed == b["start_us"] - a["start_us"] and callbacks
                 and sum(r["elapsed_us"] for r in callbacks) == cpu,
                 "active interval and UI callback times disagree")
-        require(not waits or (len(waits) == 1 and work[0] is waits[0]), "invalid pacing interval")
-        pacing = waits[0]["elapsed_us"] if waits else 0
-        samples.append([cpu, pacing, elapsed - cpu - pacing])
+        require(all(any(ui["start_us"] <= r["start_us"] and end(r) <= end(ui) for ui in callbacks)
+                    for r in installs), "discovery publication outside a UI callback")
+        publication = sum(r["elapsed_us"] for r in installs)
+        samples.append([publication, cpu - publication, elapsed - cpu])
     return {"frame_parts_us": samples}
 
 
@@ -170,7 +167,15 @@ def profile(records, measured, *, application_only=False):
     # queue before the first UI pass has a chance to adopt it.
     ready = sent + parts["open_round_trip"] + parts["open_reader"]
     queued = min(parts["open_wait"], max(0, first - ready))
-    result = {"listing_parts_us": parts, "open_queued_before_first_us": queued}
+    frames = [r["start_us"] for r in records if r["phase"] == "desktop_active"]
+    finished = single(records, "desktop_text_begin")["start_us"]
+    require(frames and frames[-1] <= finished, "missing or late active frames")
+    discovery = [r for r in records if frames[0] <= r["start_us"] < finished]
+    early = sum(r["phase"] == "gui_discovery_early_dispatch" for r in discovery)
+    attempts = sum(r["phase"] == "gui_discovery_install_filter" for r in discovery)
+    require(early <= attempts, "maintenance dispatch without a discovery installation")
+    result = {"listing_parts_us": parts, "open_queued_before_first_us": queued,
+              "discovery_install_attempts": attempts, "early_dispatches": early}
     if application_only:
         return {**result, **application_frames(records, measured)}
     render = rendering(records, measured)
@@ -216,6 +221,8 @@ def summarize(rows, *, application_only=False):
     overlap = [s for r in rows for s in r["frame_parts_us"][:r["analysis_frames"]]]
     result = {"listing_parts_ms": parts, "milestones": milestones, "slowest_interval": slow,
               "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
+              "discovery_install_attempts": sum(r["discovery_install_attempts"] for r in rows),
+              "early_dispatches": sum(r["early_dispatches"] for r in rows),
               "during_analysis": frame_distribution(overlap, labels), **frame_distribution(samples, labels)}
     if not application_only:
         result["open_during_first_render_ms"] = median_ms(r["open_during_first_render_us"] for r in rows)
@@ -238,24 +245,38 @@ def frame_distribution(samples, labels):
             "frame_parts": components}
 
 
-def record(repeats, cases=desktop.CASES, *, application_only=False):
+def profile_build(application_only, staged):
+    if staged is not None:
+        require(application_only, "a staged benchmark build requires --application-only")
+        return desktop.staged(staged)
+    if application_only:
+        return desktop.build_info()
+    exe = build()
+    return exe, {
+        "git_commit": desktop.command("git", "rev-parse", "HEAD"),
+        "worktree_dirty": bool(desktop.command("git", "status", "--porcelain")),
+        "executable_sha256": desktop.digest(exe),
+        "rustc": desktop.command("rustc", "+1.98.1", "-vV"),
+    }
+
+
+def record(repeats, cases=desktop.CASES, *, application_only=False, staged=None):
     desktop.require_native_desktop()
     require(1 <= repeats <= 20, "use 1–20 repetitions")
-    exe = desktop.build()[0] if application_only else build()
+    exe, meta = profile_build(application_only, staged)
     directory = ROOT / "target/desktop-profile"
     directory.mkdir(parents=True, exist_ok=True)
     report = {
         "document_type": "windows_desktop_profile" if desktop.WINDOWS else "linux_desktop_profile",
         "schema_version": 2, "repeats": repeats, **desktop.host(),
-        "git_commit": desktop.command("git", "rev-parse", "HEAD"),
-        "worktree_dirty": bool(desktop.command("git", "status", "--porcelain")),
-        "executable_sha256": desktop.digest(exe),
+        "git_commit": meta["git_commit"], "worktree_dirty": meta["worktree_dirty"],
+        "executable_sha256": meta["executable_sha256"], "staged": staged is not None,
         "harness_sha256": hashlib.sha256("".join((
             desktop.protocol_hash(), desktop.digest(Path(__file__)),
             desktop.digest(ROOT / "src/desktop_profile.rs"))).encode()).hexdigest(),
         "graphics_settings": {k: os.environ[k] for k in (
             "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS", "GALLIUM_DRIVER", "vblank_mode") if k in os.environ},
-        "rustc": desktop.command("rustc", "+1.98.1", "-vV"),
+        "rustc": meta["rustc"],
         "application_only": application_only,
         "frame_parts": APP_PARTS if application_only else FRAME_PARTS, "runs": [],
     }
@@ -307,6 +328,8 @@ def table(report):
         if "open_during_first_render_ms" in case:
             print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
         print(f'  Open queued before first UI {case["open_queued_before_first_ms"]:10.3f} ms within open_wait')
+        print(f'  Discovery installation attempts {case["discovery_install_attempts"]}'
+              f'  |  maintenance requests before rendering {case["early_dispatches"]}')
         analysis = case["during_analysis"]
         print(f'  During analysis  |  {analysis["frames"]} intervals  |  p95 {analysis["interval_p95_ms"]:.3f} ms'
               f'  |  {analysis["over_budget"]} over 16.67 ms')
@@ -328,11 +351,12 @@ def main():
     parser.add_argument("--large", action="store_true", help="also profile a 32 MiB mapped payload")
     parser.add_argument("--application-only", action="store_true",
                         help="use the ordinary benchmark features without renderer tracing")
+    parser.add_argument("--staged", type=Path, help="profile a trusted --stage-build directory with --application-only")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     args = parser.parse_args()
     try:
         report = record(args.repeats, desktop.LARGE_CASES if args.large else desktop.CASES,
-                        application_only=args.application_only)
+                        application_only=args.application_only, staged=args.staged)
     except (ValueError, OSError, subprocess.SubprocessError, RecursionError, OverflowError, KeyError) as error:
         print(f"Cannot profile desktop: {error}", file=sys.stderr)
         return 2

@@ -4,6 +4,9 @@
   displayed graph. Cached rows no longer need a second copy of the instructions.
 - Reuse the selection range buffer when stepping through instructions and
   apply highlights directly to visible decompiler text.
+- Check for a ready discovery result once more on short frames without
+  input. The next batch can start while the frame renders. Foreground
+  requests, program listing turns and cache limits still take priority.
 - Release the worker's original image builder after engine initialization.
   The scan snapshot and engine loader still retain separate copies.
 - Stream retained input bytes through SHA-256 verification when saving a

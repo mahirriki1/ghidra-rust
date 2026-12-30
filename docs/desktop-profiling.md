@@ -38,9 +38,16 @@ use the same release features as the desktop regression runner.
 python3 -I -B scripts/profile-desktop.py --application-only --large --repeats 9
 ```
 
+Add `--staged DIRECTORY` to reuse a trusted executable from
+[`--stage-build`](desktop-performance.md#record-and-check) without rebuilding.
+This option checks the staged executable and measurement protocol. It
+reports the staged commit and compiler even when profiling a different
+revision from the one checked out.
+
 This mode sets `application_only` in its report. It verifies the launch
-timeline, measures the UI callbacks and explicit pacing, and groups all
-unattributed time as `other`. Buffer swaps, rendering, event-loop gaps and
+timeline and splits each interval into discovery installation on the UI
+thread (`discovery`), the rest of the UI callback (`other_ui`) and time
+outside the callback (`outside_ui`). Buffer swaps, rendering, event-loop gaps and
 hidden-window sleeps cannot be identified from these samples. Milestones
 end at the UI callback. The mode omits swap-return times and overlap with
 the first render. Keep the window visible.
@@ -114,8 +121,14 @@ belongs to the earlier pass and the UI work to the later one.
 | `swap` | Native pre-present notification and buffer swap |
 | `between_frames` | Time between consecutive native frame handlers, including event-loop scheduling |
 | `ui` | Application UI callbacks, including extra layout passes |
-| `pacing` | Explicit Windows input wait before the later frame's first UI callback, zero when unused |
 | `other` | Remaining time, including framework work and scenario bookkeeping |
+
+Both modes count attempts to install discovery results and maintenance
+requests dispatched before rendering, from the first active frame through
+analysis completion. `discovery_install_attempts` includes initial setup
+and retries under cache pressure. `early_dispatches` counts only requests
+sent by the extra nonblocking check after drawing the UI. It excludes
+work sent by the ordinary scheduler at the start of a pass.
 
 The frame summary pools all active intervals across runs. It reports the
 nearest-rank p95 and the share of total interval time for each part.

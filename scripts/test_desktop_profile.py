@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location("profiler", Path(__file__).with_name("profile-desktop.py"))
@@ -45,6 +46,7 @@ def scenario():
     submission(4100, "active")
     submission(5100, "active", ui=32, swap=400)
     submission(6100, "active")
+    emit("desktop_text_begin", 7200)
     # A new worker reuses the Open ID after the measured launch.
     emit("worker_start", 8000, 10, value=9)
     emit("open", 8100, request=1)
@@ -55,6 +57,15 @@ def scenario():
 
 
 class DesktopProfileTests(unittest.TestCase):
+    def test_staged_profile_binds_the_checked_build_without_recompiling(self):
+        with patch.object(profiler.desktop, "staged", return_value=("binary", {"git_commit": "before"})) as read:
+            with self.assertRaisesRegex(ValueError, "application-only"):
+                profiler.profile_build(False, Path("stage"))
+            read.assert_not_called()
+            _, meta = profiler.profile_build(True, Path("stage"))
+            read.assert_called_once_with(Path("stage"))
+            self.assertEqual(meta["git_commit"], "before")
+
     def test_worker_can_send_open_before_the_first_pass_and_reuse_ids_on_reopen(self):
         rows, measured = scenario()
         result = profiler.profile(rows, measured)
@@ -87,15 +98,15 @@ class DesktopProfileTests(unittest.TestCase):
     def test_interval_includes_previous_swap_and_next_pair_of_passes(self):
         rows, measured = scenario()
         result = profiler.profile(rows, measured)
-        self.assertEqual(result["frame_parts_us"], [[10, 100, 300, 100, 40, 0, 450],
-                                                     [10, 100, 400, 100, 30, 0, 360]])
+        self.assertEqual(result["frame_parts_us"], [[10, 100, 300, 100, 40, 450],
+                                                     [10, 100, 400, 100, 30, 360]])
         self.assertEqual(result["to_swap_return_us"]["listing"], 600)
         summary = profiler.summarize([{**measured, **result}])
         self.assertAlmostEqual(summary["milestones"]["cached_end"]["swap_return_ms"], 1.6)
         self.assertEqual(summary["frame_parts"]["swap"]["share_percent"], 35)
         self.assertIsNone(summary["frame_parts"]["swap"]["over_budget_share_percent"])
         other = {**measured, **result, "repeat": 2, "frames_us": [[1000, 40], [20000, 30]],
-                 "frame_parts_us": [result["frame_parts_us"][0], [10, 100, 19400, 100, 30, 0, 360]]}
+                 "frame_parts_us": [result["frame_parts_us"][0], [10, 100, 19400, 100, 30, 360]]}
         summary = profiler.summarize([{**measured, **result}, other])
         self.assertEqual(summary["over_budget"], 1)
         active = summary["during_analysis"]
@@ -109,31 +120,31 @@ class DesktopProfileTests(unittest.TestCase):
         self.assertEqual(slow["parts_ms"]["ui"], slow["ui_ms"])
         self.assertAlmostEqual(sum(slow["parts_ms"].values()), slow["interval_ms"])
 
-    def test_next_frame_pacing_is_counted_once_and_before_the_first_pass(self):
+    def test_early_dispatch_requires_an_installation_during_analysis(self):
         rows, measured = scenario()
-        rows.append(dict(phase="render_pace", start_us=5110, elapsed_us=20))
-        samples = profiler.profile(rows, measured)["frame_parts_us"]
-        self.assertEqual(samples[0], [10, 100, 300, 100, 40, 20, 430])
-        self.assertEqual(samples[1][-2], 0)
-        for t in (5130, 5195):
-            with self.assertRaises(ValueError):
-                profiler.profile(rows + [dict(phase="render_pace", start_us=t, elapsed_us=2)], measured)
+        rows.append(dict(phase="gui_discovery_early_dispatch", start_us=5185, elapsed_us=0))
+        with self.assertRaises(ValueError):
+            profiler.profile(rows, measured)
+        rows.append(dict(phase="gui_discovery_install_filter", start_us=5160, elapsed_us=20))
+        rows.append(dict(phase="gui_discovery_install_filter", start_us=7300, elapsed_us=20))
+        result = profiler.profile(rows, measured)
+        self.assertEqual((result["early_dispatches"], result["discovery_install_attempts"]), (1, 1))
 
     def test_application_profile_keeps_unobserved_render_work_separate(self):
         rows, measured = scenario()
         rows = [r for r in rows if not r["phase"].startswith("render_")]
-        rows.append(dict(phase="render_pace", start_us=5110, elapsed_us=20))
+        rows.append(dict(phase="gui_discovery_install_filter", start_us=5160, elapsed_us=20))
         result = profiler.profile(rows, measured, application_only=True)
-        self.assertEqual(result["frame_parts_us"], [[40, 20, 940], [30, 0, 970]])
+        self.assertEqual(result["frame_parts_us"], [[20, 20, 960], [0, 30, 970]])
         summary = profiler.summarize([{**measured, **result}], application_only=True)
-        self.assertEqual(summary["during_analysis"]["frame_parts"]["pacing"]["share_percent"], 2)
+        self.assertEqual(summary["during_analysis"]["frame_parts"]["discovery"]["share_percent"], 2)
         self.assertEqual(summary["milestones"]["first"], {"ui_ms": 0.7})
         self.assertNotIn("open_during_first_render_ms", summary)
         with self.assertRaises(ValueError):
             profiler.profile(rows, measured)
-        for t in (5130, 5141, 5199):
+        for t in (5130, 5141, 5165, 5199):
             with self.subTest(t=t), self.assertRaises(ValueError):
-                more = rows + [dict(phase="render_pace", start_us=t, elapsed_us=10)]
+                more = rows + [dict(phase="gui_discovery_install_filter", start_us=t, elapsed_us=10)]
                 profiler.profile(more, measured, application_only=True)
         measured["frames_us"][0][1] += 1
         with self.assertRaises(ValueError):

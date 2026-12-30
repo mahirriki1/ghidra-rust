@@ -170,6 +170,16 @@ On a command-line binary launch, worker setup and Open may overlap creation
 of the native window. The dispatch deadline still starts when Open is sent.
 Project files follow the normal project dialog and verification path.
 
+When a discovery reply schedules a background result at the start of a
+short, input-free frame, the desktop checks once after drawing whether
+the result is ready. It never waits. A ready result goes through normal
+validation and cache accounting. The same scheduler can send the next
+maintenance request before rendering. The check skips extra layout passes,
+foreground work, dialogs and changes in program, worker, discovery run,
+selection or annotation state. A reserved listing turn still takes priority.
+The four-millisecond cutoff controls whether the extra work can start.
+It does not bound total frame duration.
+
 Windows workers flush a trace checkpoint after publishing each reply.
 The runner requires a complete, healthy initial Open through publication
 for each worker. Normal shutdown can truncate records after that checkpoint.
