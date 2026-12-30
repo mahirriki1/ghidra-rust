@@ -518,12 +518,36 @@ fn real_dwarf5_elf_rejects_dynamic_offsets_and_loses_only_the_bad_unit() {
     assert_eq!(shape.params.len(), 1);
     assert_eq!(shape.params[0].ty, shape.ret);
     assert!(!shape.varargs);
+    for (name, width, sign, number) in [
+        ("SignedByte", 1, true, -1),
+        ("UnsignedByte", 1, false, 255),
+        ("ShortPositive", 4, true, 255),
+        ("SignedMinusOne", 8, true, -1),
+        ("UnsignedMax", 8, false, u64::MAX as i64),
+    ] {
+        let Kind::Enum {
+            size,
+            signed,
+            values,
+        } = &row(&catalog, name).kind
+        else {
+            panic!("Expected enum {name}");
+        };
+        assert_eq!(
+            (*size, *signed, values[0].value),
+            (width, sign, number),
+            "{name}"
+        );
+    }
     for name in [
         "VarArgs",
         "Unspecified",
         "InvalidAlignment",
         "InsideAttribute",
         "WrongBase",
+        "ConflictingSign",
+        "NegativeUnsigned",
+        "SignedOverflow",
         "Indirect",
         "ExtraOp",
         "Swapped",

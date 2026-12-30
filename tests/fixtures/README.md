@@ -94,9 +94,11 @@ script supplies the following paths to [debug_records.rs](../debug_records.rs).
 | `GHIDRA_RUST_TEST_RECORDS_ELF` | Clang DWARF 5 x86-64 ELF |
 | `GHIDRA_RUST_TEST_X64_MACHO` | Linked x86-64 Mach-O image, with the original object at `<image>.o` |
 
-The compile-only [Windows context checks](windows_context.cpp) use
-`sizeof`, `alignof` and `offsetof` with the installed Windows SDK.
-In an x64 MSVC developer prompt run
+The compile-only [Windows layout checks](windows_context.cpp) use
+`sizeof`, `alignof` and `offsetof` with the installed Windows SDK for
+register contexts, exception and memory records and PE headers. The
+Windows build script runs the x64 MSVC check when tests are enabled.
+To run it separately in an x64 MSVC developer prompt, use
 `cl /nologo /std:c++17 /Zs tests\fixtures\windows_context.cpp`.
 Clang can also check the i686, x86_64 and aarch64 Windows targets with
 `--target=<arch>-pc-windows-msvc -std=c++17 -fsyntax-only`.
@@ -125,7 +127,16 @@ copied types and their source hashes should remain. Run `cargo test
 exercise damaged companions and stale requests.
 [Import workflow and limits](../../docs/type-imports.md)
 
-For a repeatable desktop check, build with `cargo build --locked --features
+For a repeatable native desktop check, set `GHIDRA_RUST_TEST_RECORDS`
+and `GHIDRA_RUST_TEST_RECORDS_PDB` to the original MSVC DLL and its
+matching PDB. The test checks the saved source history and input hashes,
+then removes the temporary project and screenshot.
+
+```sh
+cargo test --locked --features capture --test headless type_import::desktop_imports_selected_pdb -- --ignored --nocapture
+```
+
+To retain the screenshot, build with `cargo build --locked --features
 capture`. Run the application with the original MSVC DLL as its argument
 and these variables set to absolute paths in a disposable directory.
 

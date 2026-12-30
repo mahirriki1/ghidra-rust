@@ -262,6 +262,11 @@ one. Follow the opaque `next` as `cursor` with the same version, `source`
 and `selected` until `next` is null. Both queries accept a `limit` from 1
 to 1,024. The default is 1,024.
 
+Enum definitions use `size` in bytes and a `signed` flag. Each enumerator
+uses the project's signed 64-bit `value` field. For an unsigned eight-byte
+enum, interpret the bit pattern as unsigned. For example, `-1` represents
+`18446744073709551615` for that base.
+
 To apply a selection, the host must start the process with
 `--allow-debug-type-imports`. Check that `hello.api_versions.maximum` is
 at least 2. Start a v2 preview. Inspect every page, then use the final

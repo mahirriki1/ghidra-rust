@@ -238,11 +238,11 @@ The separate compiler-generated RISC-V checks are opt-in.
 
 The [debug record fixtures](../tests/fixtures/README.md#debug-records)
 exercise a local MSVC PDB, a PE DLL with DWARF, Clang/LLD x86 and ARM64
-PE/PDB pairs, and cross-linked ELF and Mach-O images. These tests parse
-the files in a native x64 worker. They never run the cross-compiled images.
-Clang compiles freestanding C++ declarations. The Rust
-toolchain's `rust-lld.exe` links the non-Windows images. These checks run
-the Windows analysis worker and never execute the fixture images.
+PE/PDB pairs, and cross-linked ELF and Mach-O images. Clang compiles
+freestanding C++ declarations. The Rust toolchain's `rust-lld.exe` links
+the non-Windows images. The native x64 worker reads the files without
+executing them. A separate MSVC syntax check compares register contexts,
+debug events, memory records and PE layouts with the installed x64 SDK.
 Use **Analysis → Load PDB…** with the matching DLL and PDB to
 [review the types](analysis.md#local-pdb-files) in the desktop.
 

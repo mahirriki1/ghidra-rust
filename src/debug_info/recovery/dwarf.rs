@@ -7,12 +7,23 @@ use crate::type_store::{
     BuiltinId as B, EnumValue, MAX_ENUM_VALUES, MAX_FIELDS, MAX_FUNCTION_PARAMETERS, MAX_TY_DEPTH,
 };
 use gimli::Reader;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 type Die<'a> = g::DebuggingInformationEntry<R<'a>>;
 type Unit<'a> = units::CheckedUnit<'a>;
 const MAX_NAME: usize = 256;
 const TRUNCATED: &str = "The DWARF type budget was reached. Remaining declarations were skipped.";
+
+// An enum may precede its base type. Keep numeric forms until both the
+// declaration and any alias chain have supplied consistent signedness.
+struct PendingEnum<'a> {
+    base: Option<Id>,
+    signed: Option<bool>,
+    values: Vec<(String, g::AttributeValue<R<'a>>)>,
+}
 
 pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), String> {
     let bytes = index.image.as_deref().ok_or("No DWARF snapshot")?;
@@ -30,6 +41,7 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
     let mut budget = encodings::Budget::lazy();
     let mut aliases = BTreeMap::new();
     let mut enums = BTreeMap::new();
+    let mut signed_bases = BTreeSet::new();
     let mut decoded = 0;
     'units: for (&offset, validated) in &index.validated {
         let Ok(header) = dwarf
@@ -160,23 +172,21 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                         r.problem = Some("unsupported record alignment, byte order or stride");
                     }
                     if tag == Tag::Enum {
-                        let signed = match die.attr_value(g::DW_AT_encoding) {
-                            Some(g::AttributeValue::Encoding(
-                                g::DW_ATE_signed | g::DW_ATE_signed_char,
-                            )) => Some(true),
-                            Some(g::AttributeValue::Encoding(
-                                g::DW_ATE_unsigned | g::DW_ATE_unsigned_char,
-                            )) => Some(false),
-                            _ => None,
-                        };
+                        let signed = integer_sign(&die);
                         let underlying = target();
                         if (die.attr_value(g::DW_AT_type).is_some() && underlying.is_none())
                             || (die.attr_value(g::DW_AT_encoding).is_some() && signed.is_none())
                         {
                             r.problem = Some("invalid enum base reference or encoding");
                         }
-                        enums.insert(key, (underlying, signed));
-                        r.enumeration = Some((false, Vec::new()));
+                        enums.insert(
+                            key,
+                            PendingEnum {
+                                base: underlying,
+                                signed,
+                                values: vec![],
+                            },
+                        );
                     }
                     graph.records.insert(key, r);
                     None
@@ -213,17 +223,13 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                         return Err(TRUNCATED.into());
                     }
                     if let Some(r) = graph.records.get_mut(&parent)
-                        && let Some((_, values)) = &mut r.enumeration
+                        && let Some(pending) = enums.get_mut(&parent)
                     {
-                        let value = die.attr_value(g::DW_AT_const_value).and_then(|v| {
-                            v.udata_value()
-                                .map(|n| n as i64)
-                                .or_else(|| v.sdata_value())
-                        });
-                        if let (Some(name), Some(value)) = (name(), value)
-                            && values.len() < MAX_ENUM_VALUES
+                        if let (Some(name), Some(value)) =
+                            (name(), die.attr_value(g::DW_AT_const_value))
+                            && pending.values.len() < MAX_ENUM_VALUES
                         {
-                            values.push(EnumValue { name, value });
+                            pending.values.push((name, value));
                         } else {
                             r.problem = Some("invalid or excessive enumerators");
                         }
@@ -231,7 +237,13 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                     None
                 }
                 g::DW_TAG_base_type => {
-                    scalar(&die, size(), name().as_deref(), graph.abi).map(Node::Scalar)
+                    // The display type `char` alone does not say whether the
+                    // producer used signed or unsigned plain characters.
+                    let base = scalar(&die, size(), name().as_deref(), graph.abi);
+                    if base.is_some() && integer_sign(&die) == Some(true) {
+                        signed_bases.insert(key);
+                    }
+                    base.map(Node::Scalar)
                 }
                 g::DW_TAG_subroutine_type => callback(&unit, &die, graph.abi, target()),
                 g::DW_TAG_formal_parameter | g::DW_TAG_unspecified_parameters => {
@@ -325,11 +337,11 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
             r.name = alias;
         }
     }
-    for (key, (target, declared)) in enums {
+    for (key, pending) in enums {
         let Some(record) = graph.records.get_mut(&key) else {
             continue;
         };
-        let underlying = target.and_then(|mut key| {
+        let underlying = pending.base.and_then(|mut key| {
             for _ in 0..=MAX_TY_DEPTH {
                 match graph.nodes.get(&key)? {
                     Node::Alias(next) => key = *next,
@@ -337,35 +349,64 @@ pub(super) fn collect(index: &DebugIndex, graph: &mut Graph) -> Result<(), Strin
                         if b.size(graph.abi.organization()) != record.size {
                             return None;
                         }
-                        return Some(matches!(
-                            b,
-                            B::Int8
-                                | B::Int16
-                                | B::Int32
-                                | B::Int64
-                                | B::SChar
-                                | B::Int
-                                | B::Long
-                                | B::LongLong
-                                | B::Short
-                        ));
+                        return Some(signed_bases.contains(&key));
                     }
                     _ => return None,
                 }
             }
             None
         });
-        if (target.is_none() || underlying.is_some())
-            && let Some(signed) = declared.or(underlying)
+        if (pending.base.is_none() || underlying.is_some())
+            && let Some(signed) = pending.signed.or(underlying)
             && underlying.is_none_or(|n| n == signed)
-            && let Some((sign, _)) = &mut record.enumeration
+            && let Some(size) = record.size
         {
-            *sign = signed;
+            let values = pending
+                .values
+                .into_iter()
+                .map(|(name, raw)| {
+                    let value = enum_value(raw, signed, size)?;
+                    Some(EnumValue { name, value })
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(values) = values {
+                record.enumeration = Some((signed, values));
+            } else {
+                record.problem = Some("invalid enum value encoding");
+            }
         } else {
             record.problem = Some("unknown or inconsistent enum underlying type");
         }
     }
     Ok(())
+}
+
+fn integer_sign(die: &Die<'_>) -> Option<bool> {
+    match die.attr_value(g::DW_AT_encoding)? {
+        g::AttributeValue::Encoding(g::DW_ATE_signed | g::DW_ATE_signed_char) => Some(true),
+        g::AttributeValue::Encoding(g::DW_ATE_unsigned | g::DW_ATE_unsigned_char) => Some(false),
+        _ => None,
+    }
+}
+
+fn enum_value(raw: g::AttributeValue<R<'_>>, signed: bool, size: u32) -> Option<i64> {
+    // The project stores the bit pattern of unsigned 64-bit enumerators.
+    // Signed/unsigned LEB128 forms have explicit signs. A fixed form can
+    // hold the full underlying representation or a shorter positive value.
+    if !signed {
+        return raw.udata_value().map(|n| n as i64);
+    }
+    let width = match raw {
+        g::AttributeValue::Data1(_) => 1,
+        g::AttributeValue::Data2(_) => 2,
+        g::AttributeValue::Data4(_) => 4,
+        _ => return raw.sdata_value(),
+    };
+    if width < size {
+        i64::try_from(raw.udata_value()?).ok()
+    } else {
+        raw.sdata_value()
+    }
 }
 
 fn callback(

@@ -1318,12 +1318,19 @@ fn local_debug_review_of_partial_embedded_types_is_session_bound_and_reopens_ext
     let query = json!({"kind":"debug_types","source":"embedded"});
     let preview = review.ok(query.clone());
     assert!(preview["token"].is_null());
-    let id = &preview["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"] == "Shelf")
-        .unwrap()["incoming"];
+    let row = |name: &str| {
+        preview["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+    };
+    let unsigned = &row("UnsignedMax")["definition"]["enum"];
+    assert_eq!(unsigned["size"], 8);
+    assert_eq!(unsigned["signed"], false);
+    assert_eq!(unsigned["values"][0]["value"], -1);
+    let id = &row("Shelf")["incoming"];
     let selection = json!({"kind":"debug_types","source":"embedded","selected":[id]});
     review.schema = Schema::v2();
     let token = review.ok(selection.clone())["token"].clone();

@@ -121,7 +121,9 @@ and a batch digest covering the ABI and every ordered input name and text.
 Reviewable records include structures, classes represented as structures,
 unions and enums. Supported fields include scalars, pointers, arrays with
 constant bounds, nested records, bitfields with known storage and
-nonvirtual base subobjects with fixed offsets. Function pointers can
+nonvirtual base subobjects with fixed offsets. DWARF enum recovery checks
+the encoding against the referenced integer base, including signed and
+unsigned forms of plain `char`. Function pointers can
 preserve a fixed C or C++ callback signature with unnamed parameters.
 Variadic, unspecified and member function pointers are unsupported.
 Recursive pointers use local type IDs. A forward declaration resolves only
