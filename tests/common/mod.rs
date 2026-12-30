@@ -124,7 +124,7 @@ pub fn rv32_elf(symbols: bool) -> (Vec<u8>, u64) {
     (b, base.into())
 }
 
-fn linked_elf(
+pub(crate) fn linked_elf(
     text: &[u8],
     machine: u16,
     flags: u32,

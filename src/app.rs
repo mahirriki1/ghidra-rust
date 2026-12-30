@@ -115,6 +115,7 @@ mod debug_follow;
 mod debug_trace;
 mod decompiler_evidence;
 mod decompiler_tabs;
+mod discovery_frame;
 mod edit_history;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
@@ -700,8 +701,9 @@ struct AnalysisPlan {
 
 /// Transient presentation survives while background adoption owns `Discovery`.
 /// It is never loaded from projects or recreated by a late reply after Cancel.
-#[derive(Clone, Copy)]
 struct DiscoveryActivity {
+    /// Unique even for two live applications with identical binary and counters.
+    run: Arc<()>,
     generation: u64,
     started: Instant,
     known: Option<crate::discovery::FunctionProgress>,
@@ -3022,6 +3024,7 @@ impl DesktopApp {
                 .filter(|plan| plan.generation == self.generation)
                 .map_or(now, |plan| plan.started);
             self.discovery_activity = Some(DiscoveryActivity {
+                run: Arc::new(()),
                 generation: self.generation,
                 started,
                 known: self.discovery.as_ref().map(|state| state.progress()),
@@ -10962,7 +10965,11 @@ impl eframe::App for DesktopApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame = crate::performance::span("gui_frame_cpu");
+        let discovery = discovery_frame::Pass::begin(self, ui.ctx());
         self.draw(ui);
+        if let Some(pass) = discovery {
+            pass.finish(self, ui.ctx());
+        }
         crate::performance::navigation_frame(
             self.selection_generation,
             self.view().is_some() && matches!(self.tab, Tab::Graph | Tab::Listing),

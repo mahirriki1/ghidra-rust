@@ -36,7 +36,7 @@ pub(super) struct Workspace {
     fallback: Option<u64>,
     /// Decisions are scoped to a single Quit attempt. Cancel forgets them.
     discarded: Vec<u64>,
-    reviewing_quit: bool,
+    pub(super) reviewing_quit: bool,
     resume: Option<Request>,
 }
 

@@ -120,6 +120,11 @@ It waits for the same open file and image to be verified. Cancellation, an
 identity mismatch or a tab switch stops the run. An edit-specific reference
 refresh belongs only to the worker and selection that started it.
 
+On a short idle frame, the desktop can publish one ready discovery batch
+before presenting the frame. The program listing still gets its turn to request
+visible rows first. A program switch, input event, dialog, quit review or
+listing refresh keeps discovery on its usual polling schedule.
+
 Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
 cancels queued startup and waits for the file job to finish before allowing
 another file operation. If startup was already underway, it stops the late worker. Wait for a file operation, project restoration

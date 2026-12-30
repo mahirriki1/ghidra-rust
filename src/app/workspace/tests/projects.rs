@@ -192,6 +192,88 @@ fn settle(app: &mut DesktopApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn idle_frame_publishes_a_real_reply_and_continues_a_single_discovery() {
+    use crate::app::discovery_frame::Pass;
+    use crate::model::DiscoveryCursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    // A linked x64 ELF has a metadata batch before the walk. The caller
+    // and its constant-returning callee are both in the initial inventory.
+    let (bytes, entry) = crate::architecture::fixtures::linked_elf(
+        &[0xe8, 1, 0, 0, 0, 0xc3, 0xb8, 42, 0, 0, 0, 0xc3],
+        object::elf::EM_X86_64,
+        0,
+        &[("caller", 0), ("answer", 6)],
+        true,
+    );
+    let path = dir.path().join("two-functions.elf");
+    fs::write(&path, &bytes).unwrap();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = DesktopApp::empty(None);
+    app.auto_decompile = false;
+    app.open_program(path.clone(), false, &ctx);
+    settle(&mut app, &ctx);
+    assert_eq!(app.view().unwrap().address, entry);
+    assert_eq!(app.info.as_ref().unwrap().functions.len(), 2);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    app.start_discovery(&ctx);
+    let first = loop {
+        frame(&mut app, &ctx, vec![]);
+        if let Some(Request::DiscoverBatch {
+            binding, patterns, ..
+        }) = app.pending.as_ref().map(|p| &p.request)
+        {
+            assert!(matches!(patterns, Some(DiscoveryCursor::Pointers(_))));
+            break *binding;
+        }
+        assert!(Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let mut begin = None;
+    crate::app::tests::test_ui(&ctx, Default::default(), |ui| {
+        if begin.is_none() {
+            begin = Pass::begin(&app, ui.ctx());
+        }
+    });
+    let pass = begin.expect("a pending ordinary metadata batch");
+    while app.discovery_job.is_none() {
+        app.poll_worker(&ctx);
+        assert!(Instant::now() < deadline, "{}", app.status);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Keep the genuine worker reply and adoption, but arrange for the
+    // receive to be ready. Exercise scheduling independently of wall-clock timing.
+    let job = app.discovery_job.take().unwrap();
+    let update = job.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tx.send(update).unwrap();
+    app.discovery_job = Some(rx);
+    pass.finish_with_budget(&mut app, &ctx, Duration::MAX);
+    let Some(Request::DiscoverBatch { binding, seeds, .. }) =
+        app.pending.as_ref().map(|p| &p.request)
+    else {
+        panic!(
+            "Expected the next bounded batch after a ready reply: {}",
+            app.status
+        );
+    };
+    assert_eq!(binding.batch, first.batch + 1);
+    assert_eq!(binding.epoch, first.epoch);
+    assert_eq!(binding.generation, first.generation);
+    assert_eq!(binding.revision, first.revision);
+    assert_eq!(seeds.len(), 2);
+    settle(&mut app, &ctx);
+    let discovery = app.discovery.as_ref().unwrap();
+    assert_eq!(discovery.remaining(), 0);
+    assert_eq!(discovery.report.functions_examined, 2);
+    assert_eq!(app.view().unwrap().address, entry);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    app.finish_program_workers();
+}
+
+#[test]
 fn discovery_survives_worker_replacement_only_for_the_same_live_input() {
     #[derive(Debug, Clone, Copy)]
     enum Restart {
