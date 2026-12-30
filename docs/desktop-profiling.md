@@ -75,6 +75,19 @@ completed UI pass with the selected instruction visible. The parts add up
 to `listing_ms` after rounding to microseconds. The summary reports separate
 medians, which generally do not add up to the median total.
 
+`first_ui_us` measures the start of the first application callback to the
+first UI marker. `open_adopted_before_draw` records whether ordinary Open
+adoption completed before that callback started. A preloaded Open can
+already be available when eframe attaches the native window. The
+`open_queued_before_first_us` diagnostic is the portion of `open_wait`
+before the first UI marker, even if the Open was adopted before drawing.
+
+For a full cache hit, `cached_redraw` marks an extra layout pass granted
+by egui. The profiler checks that the requested and shown function match
+and that a fresh UI callback ran before the cached switch completed. The
+summary counts these cases as `cached_redraws`. A short UI-pass time can
+still precede a much later buffer swap.
+
 | Part | Boundaries |
 | --- | --- |
 | `before_worker` | Process launch through the start of the worker setup job. Window initialization may continue afterward. |

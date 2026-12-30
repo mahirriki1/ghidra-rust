@@ -161,12 +161,26 @@ def application_frames(records, measured):
 def profile(records, measured, *, application_only=False):
     parts = listing_parts(records, measured)
     first = single(records, "desktop_first")["start_us"]
+    initial_ui = [r for r in records if r["phase"] == "gui_frame_cpu" and r["start_us"] <= first]
+    require(initial_ui and all(end(r) <= first for r in initial_ui), "missing or incomplete initial UI")
+    first_draw = min(r["start_us"] for r in initial_ui)
     listing = single(records, "desktop_listing")["start_us"]
     sent = single([r for r in records if r["start_us"] <= listing], "open")["start_us"]
     # Launch can overlap window creation. A validated reply can sit in the
     # queue before the first UI pass has a chance to adopt it.
     ready = sent + parts["open_round_trip"] + parts["open_reader"]
     queued = min(parts["open_wait"], max(0, first - ready))
+    adopted = ready + parts["open_wait"] + parts["open_adopt"]
+    cached = single(records, "desktop_cached_end")
+    redraws = [r for r in records if r["phase"] == "gui_cached_redraw" and r["start_us"] <= cached["start_us"]]
+    if redraws:
+        begin = single(records, "desktop_cached_begin")
+        redraw = single(redraws, "gui_cached_redraw")
+        require(begin["value"] == redraw["value"] == cached["value"], "cached redraw address changed")
+        callbacks = [r for r in records if r["phase"] == "gui_frame_cpu"
+                     and redraw["start_us"] <= r["start_us"] <= cached["start_us"]]
+        require(callbacks, "cached redraw lacks a new UI pass")
+        ordered(begin, redraw, *sorted(callbacks, key=lambda r: r["start_us"]), cached)
     frames = [r["start_us"] for r in records if r["phase"] == "desktop_active"]
     finished = single(records, "desktop_text_begin")["start_us"]
     require(frames and frames[-1] <= finished, "missing or late active frames")
@@ -177,6 +191,8 @@ def profile(records, measured, *, application_only=False):
     require(early <= attempts, "maintenance dispatch without a discovery installation")
     require(batches <= early, "early batch without a matching dispatch")
     result = {"listing_parts_us": parts, "open_queued_before_first_us": queued,
+              "first_ui_us": first - first_draw, "open_adopted_before_draw": adopted <= first_draw,
+              "cached_redraw": bool(redraws),
               "discovery_install_attempts": attempts, "early_dispatches": early,
               "early_discovery_batches": batches}
     if application_only:
@@ -223,6 +239,9 @@ def summarize(rows, *, application_only=False):
     slow["parts_ms"] = {name: us / 1000 for name, us in zip(labels, breakdown)}
     overlap = [s for r in rows for s in r["frame_parts_us"][:r["analysis_frames"]]]
     result = {"listing_parts_ms": parts, "milestones": milestones, "slowest_interval": slow,
+              "first_ui_ms": median_ms(r["first_ui_us"] for r in rows),
+              "open_adopted_before_draw": sum(r["open_adopted_before_draw"] for r in rows),
+              "cached_redraws": sum(r["cached_redraw"] for r in rows),
               "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
               "discovery_install_attempts": sum(r["discovery_install_attempts"] for r in rows),
               "early_dispatches": sum(r["early_dispatches"] for r in rows),
@@ -332,6 +351,9 @@ def table(report):
         if "open_during_first_render_ms" in case:
             print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
         print(f'  Open queued before first UI {case["open_queued_before_first_ms"]:10.3f} ms within open_wait')
+        print(f'  First callback start to marker {case["first_ui_ms"]:10.3f} ms'
+              f'  |  Open adopted before drawing {case["open_adopted_before_draw"]} times')
+        print(f'  Cached switches granted an extra layout pass {case["cached_redraws"]}')
         print(f'  Discovery installation attempts {case["discovery_install_attempts"]}'
               f'  |  requests before rendering {case["early_dispatches"]}'
               f'  |  of which discovery batches {case["early_discovery_batches"]}')

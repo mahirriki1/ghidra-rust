@@ -70,6 +70,8 @@ class DesktopProfileTests(unittest.TestCase):
         rows, measured = scenario()
         result = profiler.profile(rows, measured)
         self.assertEqual(result["open_during_first_render_us"], 600)
+        self.assertFalse(result["open_adopted_before_draw"])
+        self.assertEqual(result["first_ui_us"], 60)
         self.assertEqual(result["open_queued_before_first_us"], 0)
         parts = result["listing_parts_us"]
         self.assertEqual(parts, {
@@ -119,6 +121,35 @@ class DesktopProfileTests(unittest.TestCase):
         self.assertEqual(slow["parts_ms"]["swap"], 19.4)
         self.assertEqual(slow["parts_ms"]["ui"], slow["ui_ms"])
         self.assertAlmostEqual(sum(slow["parts_ms"].values()), slow["interval_ms"])
+
+    def test_adoption_before_drawing_requires_a_complete_first_callback(self):
+        rows, measured = scenario()
+        for r in rows:
+            if r["phase"] in ("desktop_first", "gui_frame_cpu") and r["start_us"] <= 200:
+                r["start_us"] += 1100
+        result = profiler.profile(rows, measured, application_only=True)
+        self.assertTrue(result["open_adopted_before_draw"])
+        self.assertEqual(result["open_queued_before_first_us"], 50)
+        first = next(r for r in rows if r["phase"] == "gui_frame_cpu")
+        first["elapsed_us"] = 200
+        with self.assertRaisesRegex(ValueError, "initial UI"):
+            profiler.profile(rows, measured, application_only=True)
+
+    def test_cached_redraw_needs_the_same_function_and_a_following_callback(self):
+        rows, measured = scenario()
+        finish = next(r for r in rows if r["phase"] == "desktop_cached_end")
+        finish["value"] = 0x1000
+        rows.append(dict(phase="desktop_cached_begin", start_us=3050, elapsed_us=0, value=0x1000))
+        self.assertFalse(profiler.profile(rows, measured)["cached_redraw"])
+        redraw = dict(phase="gui_cached_redraw", start_us=3100, elapsed_us=0, value=0x1000)
+        rows.append(redraw)
+        self.assertTrue(profiler.profile(rows, measured)["cached_redraw"])
+        redraw["value"] = 0x1040
+        with self.assertRaisesRegex(ValueError, "address changed"):
+            profiler.profile(rows, measured)
+        redraw.update(value=0x1000, start_us=3190)
+        with self.assertRaisesRegex(ValueError, "lacks a new UI pass"):
+            profiler.profile(rows, measured)
 
     def test_early_dispatch_requires_an_installation_during_analysis(self):
         rows, measured = scenario()
