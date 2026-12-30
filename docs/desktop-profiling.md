@@ -31,6 +31,20 @@ if overriding the default `target/desktop-profile/build`. Shipped builds
 leave these scopes disabled. Existing latency and resource reports remain
 usable with their original [comparison command](desktop-performance.md#record-and-check).
 
+For startup and application timings without the optional renderer dependencies,
+use the same release features as the desktop regression runner.
+
+```sh
+python3 -I -B scripts/profile-desktop.py --application-only --large --repeats 9
+```
+
+This mode sets `application_only` in its report. It verifies the launch
+timeline, measures the UI callbacks and explicit pacing, and groups all
+unattributed time as `other`. Buffer swaps, rendering, event-loop gaps and
+hidden-window sleeps cannot be identified from these samples. Milestones
+end at the UI callback. The mode omits swap-return times and overlap with
+the first render. Keep the window visible.
+
 The profiler uses the same launcher, clock, fixtures and trace checks as
 the desktop regression runner. Its version 2 reports identify the native
 compiler, display, host CPU usage during each launch, and process IDs for
@@ -100,6 +114,7 @@ belongs to the earlier pass and the UI work to the later one.
 | `swap` | Native pre-present notification and buffer swap |
 | `between_frames` | Time between consecutive native frame handlers, including event-loop scheduling |
 | `ui` | Application UI callbacks, including extra layout passes |
+| `pacing` | Explicit Windows input wait before the later frame's first UI callback, zero when unused |
 | `other` | Remaining time, including framework work and scenario bookkeeping |
 
 The frame summary pools all active intervals across runs. It reports the
@@ -109,7 +124,7 @@ It is null if none exceeded the budget. The regular runner gates the
 **median of the per-run p95s**, so its value can differ from the pooled p95.
 
 The last column breaks down the single longest interval for each fixture.
-All six times come from that same interval and sum to its duration.
+All components come from that same interval and sum to its duration.
 `slowest_interval` gives its one-based round and interval, whether analysis
 was active at the start, and each component in `parts_ms`. For example, in
 the archived candidate profile at `19d5ba229fba`, expanded round 8,

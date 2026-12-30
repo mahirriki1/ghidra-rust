@@ -259,6 +259,27 @@ class DesktopResourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             desktop.resource_metrics(dict(samples, working_set_at_peak_private_kib=101), sampler)
 
+    def test_active_cpu_skips_short_windows_and_reused_pids(self):
+        events = [{"phase": "worker_start", "start_us": 10, "value": 21},
+                  {"phase": "desktop_active", "start_us": 100_000},
+                  {"phase": "desktop_active", "start_us": 400_000},
+                  {"phase": "worker_start", "start_us": 500_000, "value": 25}]
+
+        def sample(ms, a, b, worker=(21, 12)):
+            return resources.Sample("active", ms * 10**6, (ms + 10) * 10**6,
+                                    {(17, 10): a, worker: b}, 12000, 2000)
+
+        # Neither sample crossing an edge may contribute to the rate.
+        rows = [sample(1095, 0, 0), sample(1120, 20, 40), sample(1180, 22, 43),
+                sample(1240, 27, 49), sample(1395, 120, 200)]
+        self.assertEqual(resources.frame_cpu(rows, events, 10**9, 17),
+                         {"ticks": 16, "duration_ns": 120_000_000, "samples": 3, "processes": 2})
+        self.assertIsNone(resources.frame_cpu(rows[2:], events, 10**9, 17))
+        self.assertIsNone(resources.frame_cpu(rows, events, 10**9, 99))
+        for middle in (sample(1180, 21, 42, (21, 13)), sample(1180, 21, 39)):
+            rows[2] = middle
+            self.assertIsNone(resources.frame_cpu(rows, events, 10**9, 17))
+
     def test_idle_must_be_between_verification_and_close_with_same_worker(self):
         # The first event's wall-clock anchor is 1 s after trace origin.
         events = [{"phase": "desktop_first", "value": 2 * 10**9, "start_us": 10**6},
@@ -283,6 +304,13 @@ class DesktopResourceTests(unittest.TestCase):
                          (2, 4000, 13000))
         self.assertAlmostEqual(desktop.resource_metrics(data, {"ticks_per_second": 100})["idle_cpu_percent"],
                                3 / 5.01)
+        self.assertIsNone(data["frame_cpu"])
+        window = {"ticks": 16, "duration_ns": 120_000_000, "samples": 3, "processes": 2}
+        augmented = dict(data, frame_cpu=window, samples=6, active_samples=3)
+        rate = desktop.resource_metrics(augmented, {"ticks_per_second": 100})["frame_cpu_percent"]
+        self.assertAlmostEqual(rate, 100 * 16 / 12)
+        with self.assertRaises(ValueError):
+            desktop.resource_metrics(dict(data, frame_cpu=window), {"ticks_per_second": 100})
         for index, change in [
                 (2, snap("start", 3200, opened)), (3, snap("end", 10200, opened)),
                 (3, snap("end", 9010, opened)), (3, snap("end", 9020, {(17, 10): 236, (21, 99): 123})),

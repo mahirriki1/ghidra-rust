@@ -361,7 +361,17 @@ def resource_metrics(data, sampler):
     duration = field(data, "idle_ns")
     require(4_999_000_000 <= duration < TIMEOUT * 10**9, "invalid idle window")
     seconds = field(data, "idle_ticks") / sampler["ticks_per_second"]
-    return dict(memory, idle_cpu_percent=100 * seconds * 10**9 / duration)
+    result = dict(memory, idle_cpu_percent=100 * seconds * 10**9 / duration)
+    window = data.get("frame_cpu")
+    if window is not None:
+        elapsed = field(window, "duration_ns")
+        require(100_000_000 <= elapsed < TIMEOUT * 10**9
+                and 2 <= field(window, "processes") <= 64
+                and 3 <= field(window, "samples") <= data["active_samples"],
+                "incomplete active CPU window")
+        used = field(window, "ticks") / sampler["ticks_per_second"]
+        result["frame_cpu_percent"] = 100 * used * 10**9 / elapsed
+    return result
 
 
 def validate_worker(data, size):
@@ -721,6 +731,13 @@ def summary(doc, baseline=None):
         if "sampler" in doc:
             case["median_sample_ms"] = statistics.median(
                 r["resources"]["collection_ns"] / r["resources"]["samples"] / 1e6 for r in current)
+            for source, group in (("baseline", reference), ("candidate", current)):
+                if source == "baseline" and baseline is None:
+                    continue
+                rates = [r["frame_cpu_percent"] for r in group if "frame_cpu_percent" in r]
+                if rates:
+                    median, mad = gate.median_mad(rates)
+                    case[source + "_frame_cpu"] = {"runs": len(rates), "median": median, "mad": mad}
             if doc["sampler"].get("peak_details"):
                 if baseline is not None:
                     case["baseline_rss_groups"] = resources.rss_groups(reference, windows=windows)
@@ -751,6 +768,9 @@ def table(result):
         if "median_sample_ms" in case:
             print(f"{name}  |  {case['median_sample_ms']:.2f} ms per process-tree sample")
             for source in ("baseline", "candidate"):
+                if cpu := case.get(source + "_frame_cpu"):
+                    print(f"  {source}  |  active tree CPU {cpu['median']:.2f}% of one logical CPU"
+                          f"  |  MAD {cpu['mad']:.2f} points  |  {cpu['runs']}/{result['repeats']} runs")
                 for group in case.get(source + "_rss_groups", []):
                     a, b = resources.memory_names(result["windows"])
                     first, second = ("working set", "private commit") if result["windows"] else ("RSS", "PSS")

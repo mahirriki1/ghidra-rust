@@ -2,6 +2,7 @@
 """Attribute Windows and Linux listing latency and active frame intervals on the desktop fixtures."""
 
 import argparse
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -20,7 +21,8 @@ desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
 require = desktop.require
 ROOT = desktop.ROOT
-FRAME_PARTS = ("tessellate", "paint", "swap", "between_frames", "ui", "other")
+FRAME_PARTS = ("tessellate", "paint", "swap", "between_frames", "ui", "pacing", "other")
+APP_PARTS = ("ui", "pacing", "other")
 
 
 def end(r):
@@ -83,7 +85,8 @@ def rendering(records, measured):
     require(frames, "missing Glow frame spans (use --features desktop-profile)")
     ordered(*frames)
     positions = {f["start_us"]: i for i, f in enumerate(frames)}
-    phases = {"render_tessellate", "render_paint", "render_swap", "render_hidden", "gui_frame_cpu"}
+    phases = {"render_tessellate", "render_paint", "render_swap", "render_hidden", "gui_frame_cpu",
+              "render_pace"}
     parts = sorted((r for r in records if r["phase"] in phases), key=lambda r: r["start_us"])
     ordered(*parts)
 
@@ -95,12 +98,16 @@ def rendering(records, measured):
                 "window hidden or minimized during profiling")
         ui = [p for p in work if p["phase"] == "gui_frame_cpu"]
         require(ui and end(ui[-1]) <= marker["start_us"], "missing or late UI pass")
+        pace = [p for p in work if p["phase"] == "render_pace"]
+        require(len(pace) <= 1 and (not pace or end(pace[0]) <= ui[0]["start_us"]),
+                "invalid pacing interval")
         tessellate = single(work, "render_tessellate")
         paint = single(work, "render_paint")
         swap = single(work, "render_swap")
         ordered(marker, tessellate, paint, swap)
         require(end(swap) <= end(frame), "swap extends beyond Glow frame")
-        return frame, sum(p["elapsed_us"] for p in ui), tessellate, paint, swap
+        return frame, sum(p["elapsed_us"] for p in ui), tessellate, paint, swap, (
+            pace[0]["elapsed_us"] if pace else 0)
 
     # The interval runs from one completed UI pass to the next. It includes
     # the previous pass's render work and the next pass's UI callbacks.
@@ -109,13 +116,13 @@ def rendering(records, measured):
     steps = [submission(r) for r in active]
     samples = []
     for a, b, (interval, ui) in zip(steps, steps[1:], measured["frames_us"]):
-        frame, _, tessellate, paint, swap = a
-        following, callbacks = b[:2]
+        frame, _, tessellate, paint, swap, _ = a
+        following, callbacks, _, _, _, pacing = b
         require(positions[following["start_us"]] == positions[frame["start_us"]] + 1,
                 "missing or skipped native frame")
         require(callbacks == ui, "UI time belongs to a different frame")
         gap = following["start_us"] - end(frame)
-        times = [tessellate["elapsed_us"], paint["elapsed_us"], swap["elapsed_us"], gap, ui]
+        times = [tessellate["elapsed_us"], paint["elapsed_us"], swap["elapsed_us"], gap, ui, pacing]
         times.append(interval - sum(times))
         require(min(times) >= 0, "frame breakdown does not reconcile")
         samples.append(times)
@@ -125,7 +132,7 @@ def rendering(records, measured):
     milestone_parts = {}
     for name in ("first", "listing", "code", "cached_end"):
         marker = single(records, "desktop_" + name)
-        _, _, tessellate, paint, swap = submission(marker)
+        _, _, tessellate, paint, swap, _ = submission(marker)
         tails[name] = end(swap) - marker["start_us"]
         milestone_parts[name] = {
             "tessellate": tessellate["elapsed_us"], "paint": paint["elapsed_us"], "swap": swap["elapsed_us"],
@@ -133,20 +140,43 @@ def rendering(records, measured):
     return {"to_swap_return_us": tails, "milestone_parts_us": milestone_parts, "frame_parts_us": samples}
 
 
-def profile(records, measured):
+def application_frames(records, measured):
+    """Use only application scopes. Never infer a swap time from the gaps."""
+    active = [r for r in records if r["phase"] == "desktop_active"]
+    require(len(active) == len(measured["frames_us"]) + 1, "unmatched active frame count")
+    parts = sorted((r for r in records if r["phase"] in ("gui_frame_cpu", "render_pace")),
+                   key=lambda r: r["start_us"])
+    samples = []
+    for a, b, (elapsed, cpu) in zip(active, active[1:], measured["frames_us"]):
+        work = [r for r in parts if a["start_us"] <= r["start_us"] < b["start_us"]]
+        ordered(a, *work, b)
+        callbacks = [r for r in work if r["phase"] == "gui_frame_cpu"]
+        waits = [r for r in work if r["phase"] == "render_pace"]
+        require(elapsed == b["start_us"] - a["start_us"] and callbacks
+                and sum(r["elapsed_us"] for r in callbacks) == cpu,
+                "active interval and UI callback times disagree")
+        require(not waits or (len(waits) == 1 and work[0] is waits[0]), "invalid pacing interval")
+        pacing = waits[0]["elapsed_us"] if waits else 0
+        samples.append([cpu, pacing, elapsed - cpu - pacing])
+    return {"frame_parts_us": samples}
+
+
+def profile(records, measured, *, application_only=False):
     parts = listing_parts(records, measured)
-    render = rendering(records, measured)
     first = single(records, "desktop_first")["start_us"]
-    first_swap = first + render["to_swap_return_us"]["first"]
     listing = single(records, "desktop_listing")["start_us"]
     sent = single([r for r in records if r["start_us"] <= listing], "open")["start_us"]
-    overlap = max(0, min(first_swap, sent + parts["open_round_trip"]) - max(first, sent))
     # Launch can overlap window creation. A validated reply can sit in the
     # queue before the first UI pass has a chance to adopt it.
     ready = sent + parts["open_round_trip"] + parts["open_reader"]
     queued = min(parts["open_wait"], max(0, first - ready))
-    return {"listing_parts_us": parts, "open_during_first_render_us": overlap,
-            "open_queued_before_first_us": queued, **render}
+    result = {"listing_parts_us": parts, "open_queued_before_first_us": queued}
+    if application_only:
+        return {**result, **application_frames(records, measured)}
+    render = rendering(records, measured)
+    first_swap = first + render["to_swap_return_us"]["first"]
+    overlap = max(0, min(first_swap, sent + parts["open_round_trip"]) - max(first, sent))
+    return {**result, "open_during_first_render_us": overlap, **render}
 
 
 def build():
@@ -162,7 +192,7 @@ def build():
     return Path(artifacts[0]["executable"])
 
 
-def summarize(rows):
+def summarize(rows, *, application_only=False):
     """Independent medians for launch milestones, pooled samples for frame composition."""
     def median_ms(values):
         return statistics.median(values) / 1000
@@ -172,28 +202,32 @@ def summarize(rows):
     milestones = {}
     for marker, metric in (("first", "startup_ms"), ("listing", "listing_ms"),
                            ("code", "first_code_ms"), ("cached_end", "cached_ms")):
-        milestones[marker] = {
-            "ui_ms": statistics.median(r[metric] for r in rows),
-            "swap_return_ms": statistics.median(r[metric] + r["to_swap_return_us"][marker] / 1000 for r in rows),
-        }
+        milestones[marker] = {"ui_ms": statistics.median(r[metric] for r in rows)}
+        if not application_only:
+            milestones[marker]["swap_return_ms"] = statistics.median(
+                r[metric] + r["to_swap_return_us"][marker] / 1000 for r in rows)
+    labels = APP_PARTS if application_only else FRAME_PARTS
     samples = [s for r in rows for s in r["frame_parts_us"]]
     slow = desktop.slowest_interval(rows)
     run = next(r for r in rows if r["repeat"] == slow["repeat"])
     breakdown = run["frame_parts_us"][slow["interval"] - 1]
-    slow["parts_ms"] = {name: us / 1000 for name, us in zip(FRAME_PARTS, breakdown)}
+    require(all(len(s) == len(labels) for s in samples), "incorrect profile scope count")
+    slow["parts_ms"] = {name: us / 1000 for name, us in zip(labels, breakdown)}
     overlap = [s for r in rows for s in r["frame_parts_us"][:r["analysis_frames"]]]
-    return {"listing_parts_ms": parts, "milestones": milestones, "slowest_interval": slow,
-            "open_during_first_render_ms": median_ms(r["open_during_first_render_us"] for r in rows),
-            "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
-            "during_analysis": frame_distribution(overlap), **frame_distribution(samples)}
+    result = {"listing_parts_ms": parts, "milestones": milestones, "slowest_interval": slow,
+              "open_queued_before_first_ms": median_ms(r["open_queued_before_first_us"] for r in rows),
+              "during_analysis": frame_distribution(overlap, labels), **frame_distribution(samples, labels)}
+    if not application_only:
+        result["open_during_first_render_ms"] = median_ms(r["open_during_first_render_us"] for r in rows)
+    return result
 
 
-def frame_distribution(samples):
+def frame_distribution(samples, labels):
     require(samples, "missing profiled frame intervals")
     over = [s for s in samples if 60 * sum(s) > 1_000_000]
     totals = [sum(s) for s in samples]
     components = {}
-    for i, name in enumerate(FRAME_PARTS):
+    for i, name in enumerate(labels):
         durations = [s[i] for s in samples]
         components[name] = {
             "median_ms": statistics.median(durations) / 1000, "p95_ms": desktop.p95_ms(durations),
@@ -204,10 +238,10 @@ def frame_distribution(samples):
             "frame_parts": components}
 
 
-def record(repeats, cases=desktop.CASES):
+def record(repeats, cases=desktop.CASES, *, application_only=False):
     desktop.require_native_desktop()
     require(1 <= repeats <= 20, "use 1–20 repetitions")
-    exe = build()
+    exe = desktop.build()[0] if application_only else build()
     directory = ROOT / "target/desktop-profile"
     directory.mkdir(parents=True, exist_ok=True)
     report = {
@@ -222,19 +256,21 @@ def record(repeats, cases=desktop.CASES):
         "graphics_settings": {k: os.environ[k] for k in (
             "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS", "GALLIUM_DRIVER", "vblank_mode") if k in os.environ},
         "rustc": desktop.command("rustc", "+1.98.1", "-vV"),
-        "frame_parts": FRAME_PARTS, "runs": [],
+        "application_only": application_only,
+        "frame_parts": APP_PARTS if application_only else FRAME_PARTS, "runs": [],
     }
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         folder = Path(tmp)
         fixtures = {name: desktop.fixture(folder, name) for name in cases}
         report["inputs"] = {name: identity for name, (_, identity) in fixtures.items()}
         proofs = {}
+        observer = partial(profile, application_only=application_only)
         for repeat in range(repeats + 1):
             for name, (binary, identity) in fixtures.items():
                 if not repeat and name != cases[0]:
                     continue
                 print(f"{name} {repeat}/{repeats}" if repeat else "Warming up desktop", file=sys.stderr)
-                row = desktop.run_desktop(exe, binary, identity, folder, profiler=profile)
+                row = desktop.run_desktop(exe, binary, identity, folder, profiler=observer)
                 for key in ("display", "engine_fingerprint", "logical_cpus_available"):
                     value = row.pop(key)
                     require(report.setdefault(key, value) == value, f"{key} changed during profiling")
@@ -245,7 +281,8 @@ def record(repeats, cases=desktop.CASES):
                 if repeat:
                     report["runs"].append(dict(row, fixture=name, repeat=repeat))
     require(desktop.digest(exe) == report["executable_sha256"], "executable changed during profiling")
-    report["summary"] = {name: summarize([r for r in report["runs"] if r["fixture"] == name])
+    report["summary"] = {name: summarize([r for r in report["runs"] if r["fixture"] == name],
+                                         application_only=application_only)
                          for name in cases}
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="profile-", suffix=".json",
                                      encoding="utf-8", delete=False) as file:
@@ -259,13 +296,16 @@ def table(report):
     unit = "round" if report["repeats"] == 1 else "rounds"
     print(f'{report["display"]["renderer"]}  |  {report["repeats"]} {unit} per fixture  |  diagnostic only')
     for name, case in report["summary"].items():
-        print(f"{name}  |  medians in ms          UI pass    swap return")
+        extra = "" if report["application_only"] else "    swap return"
+        print(f"{name}  |  medians in ms          UI pass{extra}")
         for key, m in case["milestones"].items():
-            print(f'  {key:28} {m["ui_ms"]:9.3f}   {m["swap_return_ms"]:12.3f}')
+            swap = f'   {m["swap_return_ms"]:12.3f}' if "swap_return_ms" in m else ""
+            print(f'  {key:28} {m["ui_ms"]:9.3f}{swap}')
         print("  Launch to listing (independent medians in ms)")
         for key, value in case["listing_parts_ms"].items():
             print(f"  {key:28} {value:9.3f}")
-        print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
+        if "open_during_first_render_ms" in case:
+            print(f'  Open during first render     {case["open_during_first_render_ms"]:9.3f} ms of overlap')
         print(f'  Open queued before first UI {case["open_queued_before_first_ms"]:10.3f} ms within open_wait')
         analysis = case["during_analysis"]
         print(f'  During analysis  |  {analysis["frames"]} intervals  |  p95 {analysis["interval_p95_ms"]:.3f} ms'
@@ -286,10 +326,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3, help="rounds per fixture, 9+ recommended")
     parser.add_argument("--large", action="store_true", help="also profile a 32 MiB mapped payload")
+    parser.add_argument("--application-only", action="store_true",
+                        help="use the ordinary benchmark features without renderer tracing")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     args = parser.parse_args()
     try:
-        report = record(args.repeats, desktop.LARGE_CASES if args.large else desktop.CASES)
+        report = record(args.repeats, desktop.LARGE_CASES if args.large else desktop.CASES,
+                        application_only=args.application_only)
     except (ValueError, OSError, subprocess.SubprocessError, RecursionError, OverflowError, KeyError) as error:
         print(f"Cannot profile desktop: {error}", file=sys.stderr)
         return 2

@@ -253,6 +253,17 @@ the run.
 | `loaded_private_kib`, `closed_private_kib` | Windows tree private commit at idle start and desktop alone at least 500 ms after close |
 | `idle_cpu_percent` | Tree user and system CPU time divided by elapsed time, as a percentage of one logical CPU |
 
+The same samples can also estimate CPU use inside the 60 active frame
+intervals. `frame_cpu` records the change in total process-tree CPU ticks
+and elapsed nanoseconds between the first and last samples fully inside
+that window. At least three readings over 100 ms or more must have the same
+desktop, initial worker and helper process identities and nondecreasing
+counters. Otherwise the value is null. The comparison shows the number of
+usable runs, median and median absolute deviation in percentage points of
+one logical CPU. Multiple busy threads can exceed 100%. This rate is a
+diagnostic, independent of host load and the idle CPU check. Different
+frame intervals can cover different amounts of background analysis.
+
 The report retains the clock frequency, elapsed nanoseconds and CPU ticks.
 At 100 ticks per second, one tick in five seconds is about 0.2 percentage
 points. A reading of zero means no observed tick increase. Closing the

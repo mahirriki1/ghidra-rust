@@ -17,6 +17,9 @@
   inputs, optional 32 MiB data, and separate process-tree memory sampling.
 - Profile worker reply waits, drawing, buffer swaps and scheduling during
   analysis on native Windows and Linux with the opt-in desktop profiler.
+  Select `--application-only` for launch and UI timings without renderer
+  tracing. The resource runner also estimates CPU use for a stable worker
+  tree during the scripted frame sequence when enough samples are available.
 - Measure worker startup without a display using the same production client
   for two trusted builds. The profiler checks all three analysis replies.
 - Check selected x86-64 function coverage against local Ghidra 12.2 before
