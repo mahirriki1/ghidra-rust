@@ -45,10 +45,11 @@
   entries, including code beyond the entry previews. Each side is limited
   to 4,096 instructions from a current worker graph. The comparison checks
   their bytes against the retained file and can select a differing instruction.
-- Inspect experimental little-endian RV64 LP64D ELF images with the RVC flag.
-  Manual disassembly checks 16-bit and 32-bit instruction spans on this target.
-  Other RISC-V ABIs, type or signature editing and DWARF recovery remain
-  unsupported for this target.
+- Inspect experimental little-endian RV32 ILP32D and RV64 LP64D ELF images
+  with the RVC flag. The worker selects a separate decoder for each width and
+  checks 16-bit and 32-bit instruction spans. RV32 sections cannot wrap past
+  the 32-bit address limit. Other RISC-V ABIs, type or signature editing and
+  DWARF recovery remain unsupported on these targets.
 - The opt-in fixture-replay example records a fixed local Windows x64
   arithmetic routine and checks its 13 modeled transitions against a complete
   stepped trace. Inspect a specific loop iteration with `replay --at`. A

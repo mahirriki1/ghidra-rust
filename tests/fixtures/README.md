@@ -312,39 +312,45 @@ cargo test --locked --test aarch64
 See the input ABI limits before interpreting results.
 [Architecture coverage](../../docs/architectures.md)
 
-## RV64 LP64D with RVC
+## RISC-V compressed instructions
 
-[rv64gc.S](rv64gc.S) supplies original fixed instruction words for the
-little-endian RISC-V ELF64 regression. The generated input has a 32-bit
-call at byte offset 6 and its target at offset 22. Both require halfword
-alignment. The symbol-bearing and stripped variants are never executed.
+[rv32gc.S](rv32gc.S) and [rv64gc.S](rv64gc.S) supply original fixed
+instruction words for little-endian RV32 ILP32D and RV64 LP64D ELF
+regressions. The inputs use identical entry addresses and call targets.
+The RV32 compressed call at offset 6 returns to offset 8. Its RV64
+counterpart occupies four bytes and returns to offset 10. Both target
+the halfword-aligned entry at offset 22. Tests exercise the symbol-bearing
+and stripped variants without running either binary.
 
 ```sh
-cargo test --locked --test riscv64
+cargo test --locked --test riscv
 ```
 
-The optional compiler check uses [rv64_calls.c](rv64_calls.c). A single
+The optional compiler checks use [riscv_calls.c](riscv_calls.c). A single
 explicit compressed no-op ensures mixed-width code even when the compiler
-chooses only 32-bit encodings. The check verifies linked entry and call sites,
-instruction bytes in executable sections, and the engine's pseudocode
-addresses. The test accepts a path to
-this fixture via `GHIDRA_RUST_TEST_RV64_ELF`. Keep the symbols and build
-without a C runtime. For example, in Windows PowerShell with Clang and the
-pinned Rust MSVC toolchain, use Clang's bitcode output and Rust's linker.
+chooses only 32-bit encodings. The checks verify linked entry and call sites,
+instruction bytes in executable sections and the engine's pseudocode
+addresses. Keep the symbols and build without a C runtime. This example
+uses Clang's bitcode output and Rust's linker in Windows PowerShell with
+the pinned Rust MSVC toolchain.
 
 ```powershell
 $out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))
 $linker = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
-$env:GHIDRA_RUST_TEST_RV64_ELF = Join-Path $out.FullName 'rv64_calls.elf'
-$bitcode = Join-Path $out.FullName 'rv64_calls.bc'
-clang --no-default-config --target=riscv64-unknown-linux-gnu -march=rv64gc -mabi=lp64d -ffreestanding -fno-stack-protector -fno-pic -O1 -emit-llvm -c tests/fixtures/rv64_calls.c -o $bitcode
-if ($LASTEXITCODE) { throw 'Clang could not produce RV64 bitcode' }
-& $linker -flavor gnu -m elf64lriscv -e reading_total --lto-O1 -o $env:GHIDRA_RUST_TEST_RV64_ELF $bitcode
-if ($LASTEXITCODE) { throw 'RV64 link failed' }
-cargo test --locked --test riscv64 compiler_generated_rv64 -- --ignored --test-threads=1
+foreach ($width in 32, 64) {
+    $abi = if ($width -eq 32) { 'ilp32d' } else { 'lp64d' }
+    $bitcode = Join-Path $out.FullName "rv$width.bc"
+    $elf = Join-Path $out.FullName "rv$width.elf"
+    clang --no-default-config "--target=riscv$width-unknown-linux-gnu" "-march=rv${width}gc" "-mabi=$abi" -ffreestanding -fno-stack-protector -fno-pic -O1 -emit-llvm -c tests/fixtures/riscv_calls.c -o $bitcode
+    if ($LASTEXITCODE) { throw "Clang could not produce RV$width bitcode" }
+    & $linker -flavor gnu -m "elf${width}lriscv" -e reading_total --lto-O1 -o $elf $bitcode
+    if ($LASTEXITCODE) { throw "RV$width link failed" }
+    Set-Item -Path "Env:GHIDRA_RUST_TEST_RV${width}_ELF" -Value $elf
+}
+cargo test --locked --test riscv compiler_generated_rv -- --ignored --test-threads=1
 ```
 
-Remove the two generated files and the temporary directory when done.
+Remove the generated files and the temporary directory after the checks.
 
 ## Type layout oracle
 

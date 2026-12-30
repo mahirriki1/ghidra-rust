@@ -82,7 +82,7 @@ Opening a file for static analysis never executes it.
 
 | Input | Supported architectures |
 | --- | --- |
-| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, experimental RV64 LP64D with RVC |
+| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, experimental RV32 ILP32D and RV64 LP64D with RVC |
 | PE | x86, x86-64, Windows ARM64 PE32+ |
 | Mach-O | Thin x86, x86-64, and baseline Apple Silicon arm64 |
 
