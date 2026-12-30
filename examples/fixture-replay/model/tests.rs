@@ -92,6 +92,30 @@ fn portable_captures_allow_relocation_but_reject_a_different_image_or_site() {
 }
 
 #[test]
+fn revisiting_a_branch_uses_the_requested_iteration_and_checks_the_whole_run() {
+    let mut trace = observation(0x401000);
+    Arc::make_mut(&mut trace.stops[2]).instruction = "untrusted display text".into();
+    for (stop, counter, next_pc, description) in [
+        (12, 0, 6, "jne loop (fall through)"),
+        (3, 3, 0, "jne loop (taken)"),
+        (9, 1, 0, "jne loop (taken)"),
+    ] {
+        let (before, after) = transition(&trace, stop).unwrap();
+        assert_eq!((before.pc, before.counter), (4, counter));
+        assert_eq!(before.operation(), description);
+        assert_eq!(after.unwrap().pc, next_pc);
+    }
+    let (last, end) = transition(&trace, STOPS).unwrap();
+    assert_eq!(last.sum, 42);
+    assert_eq!(end, None);
+    for invalid in [0, STOPS + 1, usize::MAX] {
+        assert!(transition(&trace, invalid).is_err());
+    }
+    trace.stops.pop();
+    assert!(transition(&trace, 1).is_err());
+}
+
+#[test]
 fn reject_discontinuous_changed_and_incomplete_observations() {
     let original = observation(0x401000);
     for fault in 0..6 {

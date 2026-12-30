@@ -36,6 +36,18 @@ and OS interactions are outside the model. The tool rejects a missing step,
 wrong branch, changed supported register, missing mapping, or extra stop.
 It never fills in missing observations.
 
+To inspect a single transition, select its stop number. The checker still
+validates the entire recording. The result shows the fixed operation, the
+registers before it, and the next modeled state when one exists. Stop 12
+falls through the loop condition. Stop 3 revisits the same PC with a
+nonzero counter and takes the branch. The displayed instructions come
+from the fixed model, even if the trace's display text changes.
+
+```powershell
+& $tool replay first.grtrace --at 12
+& $tool replay first.grtrace --at 3
+```
+
 `rerun` checks the recording, file size and SHA-256 against the local build
 before launching the built-in fixture under the debugger. It then compares
 the two validated runs, including the code location relative to the image
@@ -44,15 +56,27 @@ differ. The example cannot restore an arbitrary process or rewind live state.
 
 ## Compare across authorized machines offline
 
-Use the same trusted build on each Windows x64 machine. Record a separate
-`.grtrace` on each machine, then transfer the files through your normal
-private offline workflow. The tool itself opens no listener or connection.
-On one host, run the following command.
+Use the same trusted build on each authorized Windows x64 machine. Record
+`first.grtrace` on the first machine and copy only that recording to the
+second machine through your usual private offline workflow. On the second
+machine, run the following command explicitly.
+
+```powershell
+& $tool rerun first.grtrace --save second.grtrace
+```
+
+The command checks the original, reruns the built-in routine locally
+and writes a new file only after all states agree. It exports only
+the second machine's trimmed observations. It never takes a launch path
+from the incoming recording. Copy `second.grtrace` back offline and compare
+on the first machine. Two independently recorded files from the same build
+also work.
 
 ```powershell
 & $tool compare first.grtrace second.grtrace
 ```
 
+The example opens no listener or connection.
 The offline `replay` and `compare` code uses the normal x64 Windows or
 Linux trace reader. Only Windows x64 has the native fixture recorder and
 `rerun` command. An independently rebuilt binary may have a different hash.

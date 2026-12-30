@@ -31,6 +31,18 @@ fn run() -> Result<(), String> {
             }
             println!("The arithmetic model reproduced all 13 transitions and reached eax=42 at ret.");
         }
+        [mode, path, flag, index] if mode == "replay" && flag == "--at" => {
+            let index = index.to_str().and_then(|s| s.parse().ok())
+                .ok_or("Choose a decimal stop number from 1 to 14")?;
+            let trace = store::load(Path::new(path))?;
+            let (before, after) = model::transition(&trace, index)?;
+            println!("Stop {index}  +{:02x}  eax={}  ecx={}  {}", before.pc, before.sum, before.counter, before.operation());
+            if let Some(next) = after {
+                println!("Next    +{:02x}  eax={}  ecx={}", next.pc, next.sum, next.counter);
+            } else {
+                println!("End of the model. The return instruction was not replayed.");
+            }
+        }
         [mode, first, second] if mode == "compare" => {
             let a = store::load(Path::new(first))?;
             let b = store::load(Path::new(second))?;
@@ -38,14 +50,25 @@ fn run() -> Result<(), String> {
             println!("Both captures agree at all 14 arithmetic states.");
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
-        [mode, path] if mode == "rerun" => {
+        [mode, path, rest @ ..] if mode == "rerun" => {
+            let output = match rest {
+                [] => None,
+                [flag, new] if flag == "--save" => Some(Path::new(new)),
+                _ => return Err("Usage: fixture-replay rerun FILE [--save NEW_FILE]".into()),
+            };
             let trace = store::load(Path::new(path))?;
             model::check(&trace)?;
-            let (observed, _) = native::capture(Some(&trace.header))?;
+            let (observed, guard) = native::capture(Some(&trace.header))?;
             model::compare(&trace, &observed)?;
+            if let Some(destination) = output {
+                // Return only fresh, locally redacted stops. Never copy fields
+                // from the supplied recording into an outgoing file.
+                store::save(destination, &observed, true, &[guard])?;
+                println!("Saved the verified local recording.");
+            }
             println!("The local fixture reproduced all 14 states under the Windows debugger.");
         }
-        _ => return Err("Usage: fixture-replay replay FILE | compare FIRST SECOND | record NEW_FILE (Windows) | rerun FILE (Windows)".into()),
+        _ => return Err("Usage: fixture-replay replay FILE [--at STOP] | compare FIRST SECOND | record NEW_FILE (Windows) | rerun FILE [--save NEW_FILE] (Windows)".into()),
     }
     Ok(())
 }

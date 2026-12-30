@@ -21,15 +21,22 @@ impl State {
         counter: 4,
     };
 
-    fn instruction(self) -> &'static [u8] {
+    // Only print trusted fixture semantics. A recording's disassembly text
+    // is display data and cannot name an operation or select a branch.
+    fn instruction(self) -> (&'static [u8], &'static str) {
         match self.pc {
-            0 => &[0x01, 0xc8],       // add eax, ecx
-            2 => &[0xff, 0xc9],       // dec ecx
-            4 => &[0x75, 0xfa],       // jne back to add
-            6 => &[0x83, 0xc0, 0x19], // add eax, 25
-            9 => &[0xc3],             // ret, outside the modeled transitions
+            0 => (&[0x01, 0xc8], "add eax, ecx"),
+            2 => (&[0xff, 0xc9], "dec ecx"),
+            4 if self.counter == 0 => (&[0x75, 0xfa], "jne loop (fall through)"),
+            4 => (&[0x75, 0xfa], "jne loop (taken)"),
+            6 => (&[0x83, 0xc0, 0x19], "add eax, 25"),
+            9 => (&[0xc3], "ret"),
             _ => unreachable!("fixed fixture program counter"),
         }
+    }
+
+    pub(super) fn operation(self) -> &'static str {
+        self.instruction().1
     }
 
     fn advance(&mut self) {
@@ -83,7 +90,7 @@ pub(super) fn check(trace: &Trace) -> Result<[State; STOPS], String> {
                 .checked_add(expected.pc as i64)
                 .map(ImagePc::PeEntryDelta)
                 != stop.image
-            || stop.bytes != expected.instruction()
+            || stop.bytes != expected.instruction().0
             || register(stop, "rip") != Some(stop.rip)
             || register(stop, "rax") != Some(u64::from(expected.sum))
             || register(stop, "rcx") != Some(u64::from(expected.counter))
@@ -102,6 +109,16 @@ pub(super) fn check(trace: &Trace) -> Result<[State; STOPS], String> {
         }
     }
     Ok(states)
+}
+
+/// Index by stop number, since successive iterations revisit the same PC.
+/// Checking the entire run prevents a valid prefix masking an invalid tail.
+pub(super) fn transition(trace: &Trace, stop: usize) -> Result<(State, Option<State>), String> {
+    if !(1..=STOPS).contains(&stop) {
+        return Err(format!("Choose a stop from 1 to {STOPS}"));
+    }
+    let states = check(trace)?;
+    Ok((states[stop - 1], states.get(stop).copied()))
 }
 
 pub(super) fn compare(a: &Trace, b: &Trace) -> Result<(), String> {

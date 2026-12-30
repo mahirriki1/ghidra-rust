@@ -51,8 +51,11 @@
   unsupported for this target.
 - The opt-in fixture-replay example records a fixed local Windows x64
   arithmetic routine and checks its 13 modeled transitions against a complete
-  stepped trace. It provides offline comparison and local fixture re-execution.
-  Normal debugger timelines remain sampled histories without process rewind.
+  stepped trace. Inspect a specific loop iteration with `replay --at`. A
+  second authorized installation can use `rerun --save` to return a fresh
+  matching recording through an offline transfer. The example has no network
+  transport. Normal debugger timelines remain sampled histories without
+  process rewind.
 - Developer captures now require a fresh screenshot path. The desktop
   checks open inputs, waits for the worker to exit and reports write
   failures through the process exit status. A stale capture cannot close
