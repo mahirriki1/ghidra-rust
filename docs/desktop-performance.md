@@ -5,6 +5,10 @@ application from process launch through a verified project reopen. The
 [worker baseline](analysis-regressions.md) measures analysis requests and
 process-tree memory separately.
 
+The [Windows results from 30 December 2026](native-performance-results.md)
+include the initial Open regression, paired desktop timings, worker image
+ownership and the effect of a power change on the sampling conditions.
+
 ## Record and check
 
 Use a quiet x86-64 host with OpenGL, Python 3 and Rust 1.98.1 via rustup.
