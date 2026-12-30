@@ -25,6 +25,7 @@ SCRIPT = ROOT / "scripts/ghidra/MatchedFunctions.java"
 PERIOD = 0.01
 MAX_IMAGE = 128 << 20
 MAX_REPLY = 32 << 20
+MAX_INSTRUCTIONS = 2048
 TOOLS = ("rust", "ghidra")
 
 
@@ -146,11 +147,12 @@ def measure(run, cmd, env, stdin, sample):
 def evidence(address, pairs, text):
     require(isinstance(text, str) and text.strip() and len(text.encode()) <= 2 << 20,
             "missing or oversized decompilation")
-    require(0 < len(pairs) <= 2048, "missing or excessive instructions")
+    require(0 < len(pairs) <= MAX_INSTRUCTIONS, "missing or excessive instructions")
     lines = []
     previous_end = 0
     for pc, data in sorted(pairs):
-        require(type(pc) is int and previous_end <= pc < 2**64 and 1 <= len(data) <= 15,
+        require(type(pc) is int and previous_end <= pc and 1 <= len(data) <= 15
+                and pc + len(data) <= 2**64,
                 "overlapping, repeated or invalid x86 instruction")
         previous_end = pc + len(data)
         lines.append(f"{pc:x}:{data.hex()}\n")
@@ -160,31 +162,42 @@ def evidence(address, pairs, text):
             "c_sha256": hashlib.sha256(text.encode()).hexdigest(), "c_bytes": len(text.encode())}
 
 
+def export_object(data):
+    gate = desktop.gate
+    doc = json.loads(data.decode("utf-8"), object_pairs_hook=gate.unique_object,
+                     parse_float=gate.finite_float, parse_constant=gate.finite_float)
+    require(isinstance(doc, dict), "expected a JSON object")
+    return doc
+
+
 def rust_export(path, sha, entries, kind):
     with path.open("rb") as stream:
         def reply(i, kind):
             line = stream.readline(MAX_REPLY + 2)
             require(line.endswith(b"\n") and len(line) <= MAX_REPLY + 1, "missing or oversized API reply")
-            row = json.loads(line)
-            require(row["api_version"] == 1 and row["id"] == i and "result" in row
+            row = export_object(line)
+            require(type(row["api_version"]) is int and row["api_version"] == 1
+                    and type(row["id"]) is int and row["id"] == i and "error" not in row and "result" in row
                     and row["result"]["kind"] == kind, f"failed API request {i}")
             return row["result"]
 
         opened = reply(1, "info")
         info = opened["info"]
-        require(not opened["use_debug_info"] and info["sha256"] == sha and info["architecture"] == "x86-64"
+        require(opened["use_debug_info"] is False and info["sha256"] == sha and info["architecture"] == "x86-64"
                 and info["format"].lower() == kind, "unexpected Rust input or analysis settings")
         del opened, info
         results = []
         for i, address in enumerate(entries, 2):
             analysis = reply(i, "function")["analysis"]
             view = analysis["view"]
-            require(view["address"] == address and not view["warnings"] and not analysis["cache_hit"]
+            require(type(view["address"]) is int and view["address"] == address
+                    and view["warnings"] == [] and analysis["cache_hit"] is False
                     and analysis["graph_origin"] == analysis["decompiled_origin"] == "computed",
                     "missing, warned or cached function")
             pairs = []
             for block in view["blocks"]:
                 for r in block["instructions"]:
+                    require(len(pairs) < MAX_INSTRUCTIONS, "excessive instructions")
                     require(isinstance(r["bytes"], list) and 1 <= len(r["bytes"]) <= 15
                             and all(type(b) is int and 0 <= b <= 255 for b in r["bytes"]), "invalid instruction")
                     pairs.append((r["address"], bytes(r["bytes"])))
@@ -194,14 +207,17 @@ def rust_export(path, sha, entries, kind):
 
 
 def java_export(path, sha, entries):
-    require(path.stat().st_size <= MAX_REPLY, "oversized Ghidra export")
-    doc = json.loads(path.read_bytes())
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_REPLY + 1)
+    require(len(raw) <= MAX_REPLY, "oversized Ghidra export")
+    doc = export_object(raw)
     functions = doc.pop("functions")
     require(doc["sha256"].lower() == sha and doc["version"] == "12.2" and doc["language"] == "x86:LE:64:default"
             and len(functions) == len(entries), "unexpected Ghidra input, language, version or target count")
     results = []
     for address, row in zip(entries, functions):
         require(address == int(row["address"], 16), "wrong Ghidra function entry")
+        require(0 < len(row["instructions"]) <= MAX_INSTRUCTIONS, "missing or excessive instructions")
         pairs = [(int(a, 16), bytes.fromhex(b)) for a, b in row["instructions"]]
         results.append(evidence(address, pairs, row["text"]))
     return results, doc
