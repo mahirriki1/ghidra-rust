@@ -71,6 +71,10 @@ impl Preferences {
         self.current.as_ref().map(|s| &s.extensions)
     }
 
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
     pub fn ready(&self) -> bool {
         self.current.is_some()
     }
@@ -101,16 +105,37 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(e) => return Err(e.to_string()),
         Ok(_) => {}
     }
+    read_contents(&crate::session::open_regular_file(path, MAX_BYTES)?).map(Some)
+}
+
+fn read_contents(file: &fs::File) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    crate::session::open_regular_file(path, MAX_BYTES)?
-        .take(MAX_BYTES + 1)
+    file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("Desktop preferences exceed 64 KiB".into());
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
+
+/// Coordinate replacement with other desktop instances. A second writer
+/// might already have opened the old file before we acquired its lock.
+/// Verify the name after locking and compare through the locked handle.
+fn lock_previous(path: &Path, expected: &[u8]) -> Result<fs::File, String> {
+    use crate::model::FileIdentity;
+    let file = crate::session::open_regular_file(path, MAX_BYTES)?;
+    file.try_lock()
+        .map_err(|e| format!("Cannot lock desktop preferences: {e}"))?;
+    let identity = FileIdentity::from_file(&file).ok_or("Cannot identify desktop preferences")?;
+    let named = crate::session::open_regular_file(path, MAX_BYTES)?;
+    if FileIdentity::from_file(&named) != Some(identity) || read_contents(&file)? != expected {
+        return Err(CHANGED.into());
+    }
+    Ok(file)
+}
+
+const CHANGED: &str = "Desktop preferences changed on disk. Restart before saving.";
 
 impl Snapshot {
     fn load(path: PathBuf) -> Job {
@@ -160,7 +185,7 @@ impl Snapshot {
         let destination = dir.join(path.file_name().ok_or("Missing preferences name")?);
         let check = || -> Result<(), String> {
             if read(&destination)? != self.previous {
-                return Err("Desktop preferences changed on disk. Restart before saving.".into());
+                return Err(CHANGED.into());
             }
             guards.check(&destination)?;
             Ok(())
@@ -171,11 +196,13 @@ impl Snapshot {
             .write_all(&contents)
             .and_then(|_| temporary.as_file().sync_all())
             .map_err(|e| e.to_string())?;
-        check()?;
-        if self.previous.is_some() {
+        if let Some(previous) = &self.previous {
+            guards.check(&destination)?;
+            let _lease = lock_previous(&destination, previous)?;
             let temp_path = temporary.into_temp_path();
             crate::session::atomic_replace(&temp_path, &destination).map_err(|e| e.to_string())?;
         } else {
+            check()?;
             temporary
                 .persist_noclobber(&destination)
                 .map_err(|e| e.to_string())?;
@@ -350,6 +377,51 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), valid);
         assert_eq!(fs::read(&alias).unwrap(), valid);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pending_startup_read_cannot_use_a_shortcut_that_was_disabled() {
+        use crate::app::tests::{key_event, keyboard_app};
+        let mut app = keyboard_app();
+        let control_s = key_event(egui::Key::S, egui::Modifiers::CTRL);
+        assert_eq!(app.shortcut(&control_s), Some(Action::Save));
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.preferences.current = None;
+        app.preferences.loading = Some(rx);
+        app.poll_preferences();
+        assert_eq!(app.shortcut(&control_s), None);
+        let mut settings = Box::<Snapshot>::default();
+        settings.bindings.set(Action::Save, None).unwrap();
+        tx.send(Ok(settings)).unwrap();
+        app.poll_preferences();
+        assert_eq!(app.shortcut(&control_s), None);
+        assert_eq!(
+            app.shortcut(&key_event(egui::Key::G, egui::Modifiers::NONE)),
+            Some(Action::GoTo)
+        );
+    }
+
+    #[test]
+    fn a_busy_settings_file_prevents_lost_updates_without_leaving_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut settings = Snapshot::load(path.clone())
+            .unwrap()
+            .save(&Default::default())
+            .unwrap();
+        let previous = fs::read(&path).unwrap();
+        settings.bindings.set(Action::Save, None).unwrap();
+        let lease = lock_previous(&path, &previous).unwrap();
+        assert!(settings.clone().save(&Default::default()).is_err());
+        drop(lease);
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        settings.save(&Default::default()).unwrap();
+        assert!(matches!(lock_previous(&path, &previous), Err(e) if e == CHANGED));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(
+            Snapshot::load(path).unwrap().bindings.get(Action::Save),
+            None
+        );
     }
 
     #[test]

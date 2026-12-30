@@ -11,7 +11,9 @@
   title to either side or below the listing. Use Desktop layouts to move or
   hide panes, switch the tree order and save up to 12 named layouts. Drag
   splitters to resize. The classic dark arrangement remains the default.
-  Preferences and extensions stay outside analyst projects.
+  Preferences and extensions stay outside analyst projects. Shortcuts
+  wait for settings to load. Conflicting settings saves from two desktop
+  instances leave the earlier changes intact.
 - Keep up to four binaries or projects open. Ctrl+PageUp and Ctrl+PageDown
   switch programs with separate history, annotations, undo, redo and cached results.
   Ctrl+W closes the current program. Quitting reviews each dirty program.

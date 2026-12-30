@@ -355,6 +355,10 @@ impl DesktopApp {
     }
 
     pub(super) fn shortcut(&self, event: &egui::Event) -> Option<Action> {
+        // A slow startup read must not run a disabled or rebound default.
+        if self.preferences.loading() {
+            return None;
+        }
         // With a program open, dispatch the binding even if its selection
         // expired. run_action reports the reason instead of silently eating
         // T after a decompiler refresh. Focus and modal guards run first.

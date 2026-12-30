@@ -233,8 +233,10 @@ search definitions together in a versioned JSON file.
   `$HOME/.config/ghidra-rust/desktop.json` when no absolute XDG path is available.
 
 The file is limited to 64 KiB. The desktop reads and writes it off the UI
-thread. A malformed, unreadable or newer file leaves the session on defaults
-and disables changes to those settings. Concurrent external changes cause a
-save to fail. Restart after resolving the conflict. Project files do not
+thread. Configurable shortcuts wait for the startup read. A malformed,
+unreadable or newer file leaves the session on defaults and disables
+changes to those settings. Each desktop instance locks the prior settings
+file during replacement and checks its contents. A busy file or detected
+change prevents saving. Restart after resolving a conflict. Project files do not
 contain these preferences. Tab lists and pins are session-only. Reopen your
 projects explicitly on the next launch.
