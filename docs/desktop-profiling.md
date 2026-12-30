@@ -82,6 +82,12 @@ already be available when eframe attaches the native window. The
 `open_queued_before_first_us` diagnostic is the portion of `open_wait`
 before the first UI marker, even if the Open was adopted before drawing.
 
+`graph_adopted_during_launch` marks an initial Graph reply accepted after
+layout in the first UI pass. The profiler checks the reader completed
+before the mark and that adoption finished within that pass. Listing indexes
+and geometry are still prepared asynchronously. The summary totals the
+marks in `graphs_adopted_during_launch`.
+
 For a full cache hit, `cached_redraw` marks an extra layout pass granted
 by egui. The profiler checks that the requested and shown function match
 and that a fresh UI callback ran before the cached switch completed. The
@@ -145,9 +151,11 @@ visible listing work. `early_discovery_batches` counts the subset that sent
 another discovery batch. Older executables without that marker report zero.
 Both counters exclude work sent by the scheduler at the start of a pass.
 
-When a batch spans many frames, compare the count of `reply_reader_validation`
-events with the count of `request_send` events in the desktop trace. Each
-intermediate progress message also passes through the bounded reply queue.
+Each run's `discovery_progress_per_request` lists the number of validated
+progress messages per discovery request during analysis. The profiler
+joins reader events by worker and request, excluding the terminal reply.
+The summary totals these as `discovery_progress` and `discovery_requests`.
+Each intermediate message passes through the bounded reply queue.
 Quick batches now report at most four intermediate checkpoints plus phase
 boundaries. A slow batch may produce more updates. Compare final coverage
 and analysis hashes across builds, since the number of progress messages

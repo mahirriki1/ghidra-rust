@@ -251,6 +251,8 @@ pub struct WorkerClient {
     peer_slot: managed_decompile::PeerSlot,
     pub(crate) managed_program: Option<String>,
     pub(crate) managed_revision: u64,
+    /// One host-cache hit or the front event deferred by a conditional poll.
+    /// Either blocks insertion of another host result.
     cached_reply: Option<TimedEvent>,
     binary_path: PathBuf,
     companion_path: Option<PathBuf>,
@@ -864,6 +866,9 @@ impl WorkerClient {
         &mut self,
         response: crate::model::Response,
     ) -> Result<u64, String> {
+        if self.cached_reply.is_some() {
+            return Err("A worker event is already pending".into());
+        }
         self.next_id = self
             .next_id
             .checked_add(1)
@@ -886,6 +891,23 @@ impl WorkerClient {
 
     pub fn poll(&mut self) -> Option<WorkerEvent> {
         self.poll_timed().map(|(_, event)| event)
+    }
+
+    /// Look at most one event ahead. Preserve the original arrival time
+    /// and ordering of everything declined, including transport failures.
+    pub(crate) fn poll_reply_if(
+        &mut self,
+        accept: impl FnOnce(std::time::Instant, &WorkerResponse) -> bool,
+    ) -> Option<Box<WorkerResponse>> {
+        let (ready, event) = self.poll_timed()?;
+        match event {
+            WorkerEvent::Reply(reply) if accept(ready, &reply) => Some(reply),
+            other => {
+                self.cached_reply = Some((ready, other));
+                self.context.request_repaint();
+                None
+            }
+        }
     }
 
     pub(crate) fn poll_timed(&mut self) -> Option<TimedEvent> {
@@ -1381,6 +1403,39 @@ impl WorkerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conditional_poll_preserves_the_front_event_and_its_deadline() {
+        let response = || crate::model::Response::Error {
+            message: "test".into(),
+        };
+        let arrived = std::time::Instant::now();
+        let mut client = WorkerClient::with_events(vec![
+            (
+                arrived,
+                WorkerEvent::Reply(Box::new(WorkerResponse {
+                    id: 1,
+                    response: response(),
+                })),
+            ),
+            (arrived, WorkerEvent::Failed("stopped".into())),
+        ]);
+        assert!(client.poll_reply_if(|_, reply| reply.id == 2).is_none());
+        assert!(!client.can_queue_verified_result());
+        assert!(client.queue_verified_result(response()).is_err());
+        let Some((time, WorkerEvent::Reply(reply))) = client.poll_timed() else {
+            panic!("lost the deferred reply")
+        };
+        assert_eq!((time, reply.id), (arrived, 1));
+        assert!(client.poll_reply_if(|_, _| true).is_none());
+        assert!(
+            matches!(client.poll_timed(), Some((time, WorkerEvent::Failed(error)))
+            if time == arrived && error == "stopped")
+        );
+        assert!(client.poll().is_none());
+        client.stop_and_wait().unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     fn open_pidfd(pid: i32) -> std::io::Result<std::os::fd::OwnedFd> {

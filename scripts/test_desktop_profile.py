@@ -135,6 +135,20 @@ class DesktopProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "initial UI"):
             profiler.profile(rows, measured, application_only=True)
 
+    def test_early_graph_requires_a_ready_reply_in_the_launch_callback(self):
+        rows, measured = scenario()
+        self.assertFalse(profiler.profile(rows, measured)["graph_adopted_during_launch"])
+        marker = dict(phase="gui_launch_graph_early", start_us=1390, elapsed_us=0)
+        rows.append(marker)
+        with self.assertRaisesRegex(ValueError, "early graph"):
+            profiler.profile(rows, measured, application_only=True)
+        next(r for r in rows if r["phase"] == "desktop_first")["start_us"] = 1500
+        rows.append(dict(phase="gui_frame_cpu", start_us=1230, elapsed_us=240))
+        self.assertTrue(profiler.profile(rows, measured, application_only=True)["graph_adopted_during_launch"])
+        marker["start_us"] = 1301
+        with self.assertRaisesRegex(ValueError, "early graph"):
+            profiler.profile(rows, measured, application_only=True)
+
     def test_cached_redraw_needs_the_same_function_and_a_following_callback(self):
         rows, measured = scenario()
         finish = next(r for r in rows if r["phase"] == "desktop_cached_end")
@@ -166,6 +180,27 @@ class DesktopProfileTests(unittest.TestCase):
         self.assertEqual(result["early_discovery_batches"], 1)
         rows.append(dict(phase="gui_discovery_early_batch", start_us=5187, elapsed_us=0))
         with self.assertRaises(ValueError):
+            profiler.profile(rows, measured)
+
+    def test_discovery_traffic_separates_progress_from_the_terminal_result(self):
+        rows, measured = scenario()
+        rows.append(dict(phase="discover", start_us=4120, elapsed_us=0, request=3))
+        replies = [dict(phase="reply_reader_validation", start_us=t, elapsed_us=1, request=3, peer=7)
+                   for t in (4160, 4180, 4190, 4200)]
+        rows.extend(replies)
+        terminal = dict(phase="gui_reply_adoption", start_us=5142, elapsed_us=1, request=3)
+        rows.append(terminal)
+        result = profiler.profile(rows, measured, application_only=True)
+        self.assertEqual(result["discovery_progress_per_request"], [3])
+        replies[0]["peer"] = 9
+        with self.assertRaisesRegex(ValueError, "different worker"):
+            profiler.profile(rows, measured)
+        replies[0]["peer"] = 7
+        terminal["start_us"] = 4170
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            profiler.profile(rows, measured)
+        rows.pop()
+        with self.assertRaisesRegex(ValueError, "gui_reply_adoption"):
             profiler.profile(rows, measured)
 
     def test_application_profile_keeps_unobserved_render_work_separate(self):

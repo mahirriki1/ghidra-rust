@@ -170,6 +170,10 @@ On a command-line binary launch, worker setup and Open may overlap creation
 of the native window. The dispatch deadline still starts when Open is sent.
 After attaching the window the desktop polls the ordinary worker queue
 once so an already validated reply can begin setting up the listing.
+The first pass can also take a ready small Graph reply after layout and
+start background geometry work while the renderer presents the window.
+This check runs only for the original launch request within 12 ms of
+attachment. A deferred reply keeps its original position and arrival time.
 Project files follow the normal project dialog and verification path.
 
 When both components of a cached function are available as a different

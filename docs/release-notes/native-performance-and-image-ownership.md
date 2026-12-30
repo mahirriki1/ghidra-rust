@@ -1,5 +1,7 @@
 - Launch the analysis worker for a command-line binary while the native
   window opens. Project prompts and worker deadlines retain their usual behavior.
+- Start preparing the initial listing during the first frame when a small
+  graph is already ready. Larger graphs stay queued for normal processing.
 - Reuse immutable function instructions and the listing index when leaving a
   displayed graph. Cached rows no longer need a second copy of the instructions.
 - Redraw a fully cached function in the same frame when the previous panes

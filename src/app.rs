@@ -110,6 +110,7 @@ mod debug_trace;
 mod discovery_frame;
 #[path = "app/graph_preparation.rs"]
 mod graph_preparation;
+mod launch_graph;
 mod listing_cursor;
 mod listing_destinations;
 mod managed_upgrade;
@@ -966,6 +967,7 @@ pub struct DesktopApp {
     generation: u64,
     selection_generation: u64,
     cache_redraw: cache_redraw::State,
+    launch_graph: Option<launch_graph::Ticket>,
     revision: u64,
     saved_revision: u64,
     result_revision: u64,
@@ -1193,6 +1195,7 @@ impl DesktopApp {
                     // exists. Let ordinary adoption start preparing the
                     // result context before drawing, without waiting for it.
                     app.poll_worker(&cc.egui_ctx);
+                    app.launch_graph = launch_graph::Ticket::new(&app, &cc.egui_ctx);
                     Ok(app)
                 }),
             );
@@ -1245,6 +1248,7 @@ impl DesktopApp {
             generation: 0,
             selection_generation: 0,
             cache_redraw: Default::default(),
+            launch_graph: None,
             revision: 0,
             saved_revision: 0,
             result_revision: 0,
@@ -10950,6 +10954,9 @@ impl eframe::App for DesktopApp {
         let frame = crate::performance::span("gui_frame_cpu");
         let discovery = discovery_frame::Pass::begin(self, ui.ctx());
         self.draw(ui);
+        if let Some(ticket) = self.launch_graph.take() {
+            ticket.finish(self, ui.ctx());
+        }
         if let Some(pass) = discovery {
             pass.finish(self, ui.ctx());
         }
