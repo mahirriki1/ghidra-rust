@@ -4,6 +4,10 @@ Use the [desktop profiler](../scripts/profile-desktop.py) to locate delays in
 the first listing and in active frames. Use the [desktop regression runner](desktop-performance.md)
 for decisions about regressions. Profiling adds work to each frame.
 
+See the [Windows diagnostics](native-performance-results.md#separate-diagnostics)
+for an application-only profile and a separate worker comparison, including
+the difference in frame cadence between sessions.
+
 ## Record a profile
 
 Start with a clean checkout on a quiet x86-64 machine. Follow the
