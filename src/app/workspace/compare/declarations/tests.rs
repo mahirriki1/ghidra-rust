@@ -61,6 +61,7 @@ fn declarations(revised: bool) -> Arc<Linkage> {
         raw: Some(name.to_owned()),
         display: None,
         ordinal: Some(id + 1),
+        version: None,
         target,
     };
     let mut exports = [
@@ -82,7 +83,9 @@ fn declarations(revised: bool) -> Arc<Linkage> {
             },
         ),
         export(3, "absent\u{202e}txt", ExportTarget::Unresolved),
+        export(4, "Layer", ExportTarget::Code { address: 0x1040 }),
     ];
+    exports[4].version = Some(if revised { "V2" } else { "V1" }.to_owned());
     if revised {
         exports[0].ordinal = Some(19);
     }
@@ -165,7 +168,14 @@ fn export_ordinals_and_target_kinds_are_visible_and_forwarders_are_not_followed(
     let b = declarations(true);
     let report = pair(&a, &b);
     let exports = report.view(Table::Exports).unwrap();
-    assert_eq!(exports.matching(true, "").len(), 3);
+    assert_eq!(exports.matching(true, "").len(), 5);
+    let layers = exports.matching(true, "Layer");
+    assert_eq!(layers.len(), 2);
+    for (&row, (version, side)) in layers.iter().zip([("V1", 0), ("V2", 1)]) {
+        assert_eq!(exports.cells(row)[1], version);
+        assert_eq!(exports.endpoint(row, side).unwrap().1, Place::Code(0x1040));
+        assert!(exports.endpoint(row, 1 - side).is_none());
+    }
     let draw = exports.matching(true, "D")[0];
     assert_eq!(exports.cells(draw)[2], "Resolver → Data");
     assert_eq!(exports.endpoint(draw, 0).unwrap().1, Place::Code(0x1100));
