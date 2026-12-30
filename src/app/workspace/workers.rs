@@ -96,6 +96,7 @@ impl DesktopApp {
     pub(in crate::app) fn finish_program_workers(&mut self) {
         self.cancel_upgrade();
         self.retire_program_worker();
+        self.workspace.comparison.shutdown();
         if let Err(error) = wait(self.workspace.workers.closing.as_ref()) {
             eprintln!("{error}");
         }

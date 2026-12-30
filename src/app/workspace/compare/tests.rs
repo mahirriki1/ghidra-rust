@@ -5,6 +5,42 @@ use std::fs;
 
 #[cfg(any(windows, target_os = "linux"))]
 impl DesktopApp {
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::app::workspace) fn check_comparison_shutdown(&mut self, ctx: &egui::Context) {
+        let slot = &self.workspace.parked[0];
+        let id = slot.id;
+        let private = slot
+            .program
+            .project_binary
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_owned();
+        assert!(private.is_file());
+        let mut dialog = Comparison {
+            ids: [self.workspace.active, id],
+            ..Default::default()
+        };
+        dialog.start(self).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while matches!(dialog.stage, Stage::Capturing(_)) {
+            assert!(Instant::now() < deadline);
+            dialog.advance(self, ctx);
+        }
+        assert!(matches!(dialog.stage, Stage::Reading(_)));
+        // Dismissing the dialog requests cancellation. Quit before another
+        // frame can poll the reader. The extraction must already be gone
+        // on return from on_exit, even while the desktop is still alive.
+        dialog.clear();
+        self.workspace.comparison = dialog;
+        self.activate_program(id, ctx);
+        assert_eq!(self.workspace.active, id);
+        self.close_program(ctx);
+        self.finish_program_workers();
+        assert!(!self.workspace.comparison.busy());
+        assert!(!private.exists());
+    }
+
     /// Both tabs have just reloaded a previously interrupted graph through
     /// their own worker. The two images differ by a single immediate bit.
     pub(in crate::app::workspace) fn check_reloaded_difference(

@@ -108,6 +108,16 @@ impl Comparison {
         self.message = None;
     }
 
+    /// Only called from application shutdown, after the last UI pass.
+    /// A canceled reader may own the last lease on a closed tab's
+    /// extracted image. compare() drops both images before sending.
+    pub(super) fn shutdown(&mut self) {
+        self.clear();
+        if let Stage::Reading(job) = std::mem::take(&mut self.stage) {
+            let _ = job.result.recv();
+        }
+    }
+
     fn advance(&mut self, app: &DesktopApp, ctx: &egui::Context) {
         if self.bound.is_some() && self.bound != self.versions(app) {
             self.clear();

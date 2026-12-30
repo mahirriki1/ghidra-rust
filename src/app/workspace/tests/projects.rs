@@ -438,6 +438,7 @@ fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_his
     assert!(!app.dirty(), "{}", app.status);
     right.check(Some(&left));
     assert_eq!(fs::read(&left.path).unwrap(), saved_left);
+    app.check_comparison_shutdown(&ctx);
     assert_eq!(fs::read(&binary).unwrap(), bytes);
 }
 
