@@ -4670,16 +4670,23 @@ impl DesktopApp {
                 self.applied_names.insert(address, name.clone());
                 // The worker may also have re-admitted entries; resend in full.
                 self.inventory_synced = false;
+                let mut changed = true;
                 if let Some(info) = &mut self.info
                     && let Ok(index) = info
                         .functions
                         .binary_search_by_key(&address, |function| function.address)
                 {
                     let function = &mut info.functions[index];
+                    changed = function.name != name;
                     function.name = name;
                 }
-                self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-                self.rebuild_filter();
+                // Replaying an existing label on a fresh worker does not
+                // change the project inventory. Advancing its revision here
+                // would cancel the reference pass for the new function.
+                if changed {
+                    self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
+                    self.rebuild_filter();
+                }
                 self.status = "Function renamed".into();
                 // Data navigation superseded the displayed function: it is
                 // re-resolved when shown again, not reopened over the data.
