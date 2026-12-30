@@ -16,6 +16,18 @@ binding before moving a key to another command. **Restore defaults** resets
 the whole draft. Use **Apply** to keep changes or **Cancel** to abandon them.
 `F1`, menu hints and the palette show the active keyboard settings.
 
+**Edit → Listing actions** opens the same review dialog as a listing
+context menu. Search for `disassemble`, `define pointer`, `create function`
+or other listing commands in the palette. Each can have its own shortcut.
+Choosing one opens a draft. Review its span and any byte preview before
+confirming. A focused Hex span takes precedence over the listing cursor.
+Function edits require an exact entry or an observed instruction owner.
+
+**Navigation → Follow pointer** follows the selected slot in a defined
+pointer table, including when Hex selects a byte inside that slot. Null
+and unmapped values cannot be followed. A right-click menu keeps the row
+that was clicked. These commands have no default key assignments.
+
 Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` or `Ctrl+Shift+Z`) act on the current
 program's edit history. Rebinding or clearing Redo frees both of its default
 keys. Restoring it requires both to be available. The type manager follows

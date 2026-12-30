@@ -1071,16 +1071,16 @@ impl DesktopApp {
                 if !defined && !typed && executable {
                     edit.push(MenuItem::listing(Action::Disassemble));
                 }
-                if !defined && !typed {
+                if !defined && !typed && crate::project::type_abi(info).is_ok() {
                     edit.push(MenuItem::listing(Action::Data));
                     edit.push(MenuItem::listing(Action::Array));
                     if backed {
                         edit.push(MenuItem::listing(Action::String));
                         edit.push(MenuItem::listing(Action::Pointer));
                     }
-                    if self.definitions.cleared(address).is_some() {
-                        edit.push(MenuItem::listing(Action::AllowAnalysis));
-                    }
+                }
+                if !defined && !typed && self.definitions.cleared(address).is_some() {
+                    edit.push(MenuItem::listing(Action::AllowAnalysis));
                 }
                 if typed || defined || backed {
                     edit.push(MenuItem::listing(Action::Clear));

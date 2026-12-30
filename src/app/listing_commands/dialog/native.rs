@@ -1,6 +1,7 @@
 //! Developer-only native check on the original listing_edits.S fixture.
 
-use super::{Action, BuiltinId, DesktopApp, Tab, Target, egui};
+use super::{Action, BuiltinId, DesktopApp, Target, egui};
+use crate::app::Tab;
 use crate::capture::ListingCheck;
 
 impl DesktopApp {
@@ -48,7 +49,10 @@ impl DesktopApp {
             }
             1 => {
                 assert_eq!(self.hex.focused_span(), Some((first, 6)));
-                self.edit_hex_listing(first, 6);
+                self.run_action(
+                    crate::app::commands::Action::ListingDraft(Action::Disassemble),
+                    ctx,
+                );
             }
             2 | 4 | 6 | 10 | 12 | 14 | 19 | 20 | 22 | 23 | 27 => {
                 let draft = self.listing_edit.draft.as_mut().expect("editor open");

@@ -5,6 +5,7 @@
 mod dialog;
 mod pointers;
 mod refresh;
+mod selection;
 mod verify;
 
 use super::{DesktopApp, Edit, Pending, Tab, crop, program_listing::ListingScope};

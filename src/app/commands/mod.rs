@@ -17,17 +17,17 @@ macro_rules! actions {
     ($($id:ident, $group:literal, $label:literal $(, $shortcut:expr)?;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
         #[serde(rename_all = "snake_case")]
-        pub(super) enum Action { $($id),+ }
+        pub(super) enum Action { $($id,)+ ListingDraft(listing_commands::Action) }
         impl Action {
-            pub(super) const ALL: &'static [Self] = &[$(Self::$id),+];
+            const BASE: &'static [Self] = &[$(Self::$id),+];
             fn label(self) -> &'static str {
-                match self { $(Self::$id => $label),+ }
+                match self { $(Self::$id => $label,)+ Self::ListingDraft(action) => action.label() }
             }
             fn group(self) -> &'static str {
-                match self { $(Self::$id => $group),+ }
+                match self { $(Self::$id => $group,)+ Self::ListingDraft(_) => "Listing" }
             }
             fn default_key(self) -> Option<Chord> {
-                match self { $(Self::$id => actions!(@key $($shortcut)?)),+ }
+                match self { $(Self::$id => actions!(@key $($shortcut)?),)+ Self::ListingDraft(_) => None }
             }
         }
     };
@@ -63,6 +63,7 @@ actions! {
     PreviousFunction, "Navigation", "Previous function", Chord::ctrl(Key::ArrowUp);
     NextFunction, "Navigation", "Next function", Chord::ctrl(Key::ArrowDown);
     Xrefs, "Navigation", "Xrefs to selection", Chord::plain(Key::X);
+    FollowPointer, "Navigation", "Follow pointer";
     SearchMemory, "Search", "Search memory", Chord::plain(Key::S);
     SearchText, "Search", "Search program text", Chord::ctrl(Key::F);
     ToggleGraph, "View", "Toggle Listing / Graph", Chord::plain(Key::Space);
@@ -99,6 +100,20 @@ actions! {
 }
 
 impl Action {
+    pub(super) const COUNT: usize = Self::BASE.len() + listing_commands::Action::ALL.len();
+
+    /// Keep the individual drafts beside Edit listing. The dialog owns their
+    /// labels, ordering and availability, including architecture restrictions.
+    fn all() -> impl Iterator<Item = Self> {
+        Self::BASE.iter().copied().flat_map(|action| {
+            let drafts = match action {
+                Self::EditListing => &listing_commands::Action::ALL[..],
+                _ => &[],
+            };
+            std::iter::once(action).chain(drafts.iter().copied().map(Self::ListingDraft))
+        })
+    }
+
     fn tab(self) -> Option<Tab> {
         match self {
             Self::Listing => Some(Tab::Listing),
@@ -126,9 +141,8 @@ impl Commands {
     }
 
     pub fn help(&self) -> Vec<(String, &'static str)> {
-        Action::ALL
-            .iter()
-            .filter_map(|&action| {
+        Action::all()
+            .filter_map(|action| {
                 self.bindings
                     .get(action)
                     .map(|_| (self.bindings.label(action), action.label()))
@@ -191,8 +205,17 @@ impl DesktopApp {
             }
             Undo => self.can_undo_edit(),
             Redo => self.can_redo_edit(),
-            EditListing => {
-                self.selected.is_some() || self.tab == Tab::Hex && self.hex.focused_span().is_some()
+            EditListing => self.listing_selection().is_some(),
+            ListingDraft(op) => return self.listing_action_available(op),
+            FollowPointer => {
+                if self
+                    .listing_selection()
+                    .and_then(|(pc, _)| self.pointer_destination(pc))
+                    .is_none()
+                {
+                    return Err("Select a defined pointer to a mapped address".into());
+                }
+                true
             }
             Rename | Comment => self.selected.is_some(),
             GoTo | Xrefs => true,
@@ -260,7 +283,13 @@ impl DesktopApp {
             NextProgram | PreviousProgram => self.cycle_program(action == NextProgram, context),
             Undo => self.undo(context),
             Redo => self.redo(context),
-            EditListing => self.edit_listing_selection(),
+            EditListing => self.edit_listing_selection(None),
+            ListingDraft(op) => self.edit_listing_selection(Some(op)),
+            FollowPointer => {
+                if let Some((address, _)) = self.listing_selection() {
+                    self.follow_manual_pointer(address, context);
+                }
+            }
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
             Comment => {
@@ -417,10 +446,14 @@ impl DesktopApp {
         ui.menu_button("Edit", |ui| {
             self.items(ui, &[Undo, Redo]);
             ui.separator();
-            self.items(ui, &[Rename, EditListing, ApplyType, Comment]);
+            self.items(ui, &[Rename, EditListing]);
+            ui.menu_button("Listing actions", |ui| {
+                self.items(ui, &listing_commands::Action::ALL.map(ListingDraft));
+            });
+            self.items(ui, &[ApplyType, Comment]);
         });
         ui.menu_button("Navigation", |ui| {
-            self.items(ui, &[GoTo, Back, Forward, Xrefs]);
+            self.items(ui, &[GoTo, Back, Forward, Xrefs, FollowPointer]);
             ui.separator();
             self.items(ui, &[PreviousFunction, NextFunction]);
             self.items(ui, &[PreviousProgram, NextProgram]);

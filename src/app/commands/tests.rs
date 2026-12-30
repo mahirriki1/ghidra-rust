@@ -48,6 +48,57 @@ fn click(app: &mut DesktopApp, ctx: &egui::Context, label: &str) {
 }
 
 #[test]
+fn listing_drafts_are_keyboard_searchable_and_rebinding_still_requires_confirmation() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    app.selected = Some(0x1080);
+    let revision = app.revision;
+    let command = Action::ListingDraft(listing_commands::Action::Disassemble);
+    let mut keys = app.commands.bindings.clone();
+    keys.set(command, Some(Chord::ctrl(Key::J))).unwrap();
+    assert!(
+        keys.set(Action::FollowPointer, Some(Chord::ctrl(Key::J)))
+            .is_err()
+    );
+    let settings = serde_json::to_vec(&keys.overrides()).unwrap();
+    let saved: Vec<Override> = serde_json::from_slice(&settings).unwrap();
+    app.save_bindings(Bindings::from_overrides(&saved).unwrap(), &ctx);
+    assert!(
+        app.commands
+            .help()
+            .contains(&("Ctrl+J".into(), "Disassemble…"))
+    );
+    let palette = || tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    frame(&mut app, &ctx, palette());
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let rows = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("listing disassemble".into())],
+    );
+    assert!(rows.iter().any(|s| s.ends_with("Disassemble…")), "{rows:?}");
+    frame(&mut app, &ctx, tap(Key::Enter, Modifiers::NONE));
+    assert!(app.listing_edit.active() && !app.commands.open());
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let draft = frame(&mut app, &ctx, palette());
+    assert!(draft.iter().any(|s| s == "Decode one instruction"));
+    assert!(!app.commands.open());
+    frame(&mut app, &ctx, tap(Key::Escape, Modifiers::NONE));
+    assert!(!app.listing_edit.active());
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, tap(Key::J, Modifiers::CTRL));
+    assert!(app.listing_edit.active() && !app.listing_edit.busy());
+    assert_eq!(app.revision, revision);
+    assert_eq!(app.selected, Some(0x1080));
+    assert!(app.undo.is_empty() && app.file_job.is_none());
+}
+
+#[test]
 fn debug_companion_actions_respect_format_worker_and_dialog_state() {
     let mut app = keyboard_app();
     assert!(app.action_available(Action::LoadPdb).is_err());
@@ -114,12 +165,31 @@ fn check_riscv_actions(architecture: &str) {
     assert!(app.action_available(Action::UseDebugInfo).is_ok());
     app.info.as_mut().unwrap().architecture = architecture.into();
     let before = (app.revision, app.worker_epoch, app.use_debug_info);
-    for action in [Action::UseDebugInfo, Action::ApplyType, Action::Types] {
+    use listing_commands::Action as Draft;
+    for action in [
+        Action::UseDebugInfo,
+        Action::ApplyType,
+        Action::Types,
+        Action::ListingDraft(Draft::Data),
+        Action::ListingDraft(Draft::Array),
+        Action::ListingDraft(Draft::Pointer),
+        Action::ListingDraft(Draft::String),
+    ] {
         let message = app.action_available(action).unwrap_err();
         app.run_action(action, &ctx);
         assert_eq!(app.status, message);
     }
-    assert!(app.file_job.is_none() && app.type_manager.is_none());
+    assert!(app.file_job.is_none() && app.type_manager.is_none() && !app.listing_edit.active());
+    assert!(
+        app.action_available(Action::ListingDraft(Draft::Disassemble))
+            .is_ok()
+    );
+    app.selected = Some(0x1001);
+    assert!(
+        app.action_available(Action::ListingDraft(Draft::Disassemble))
+            .is_err()
+    );
+    app.selected = Some(0x1000);
     assert_eq!(before, (app.revision, app.worker_epoch, app.use_debug_info));
     assert!(app.action_available(Action::Rename).is_ok());
 

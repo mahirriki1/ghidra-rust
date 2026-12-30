@@ -1,4 +1,4 @@
-use super::{Change, DesktopApp, Tab};
+use super::{Change, DesktopApp};
 use crate::app::strict_hex;
 use crate::listing_edits::data::{ByteOrder, Encoding, Format, Formatted, Value};
 use crate::listing_edits::{MAX_PARTS, Selection, Span, ranges};
@@ -11,7 +11,8 @@ use eframe::egui;
 mod native;
 mod objects;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::app) enum Action {
     Disassemble,
     Data,
@@ -26,6 +27,26 @@ pub(in crate::app) enum Action {
 }
 
 impl Action {
+    pub(in crate::app) const ALL: [Self; 10] = [
+        Self::Disassemble,
+        Self::Data,
+        Self::String,
+        Self::Pointer,
+        Self::Array,
+        Self::Clear,
+        Self::AllowAnalysis,
+        Self::Create,
+        Self::Body,
+        Self::Remove,
+    ];
+
+    pub(super) fn requires_types(self) -> bool {
+        matches!(
+            self,
+            Self::Data | Self::String | Self::Pointer | Self::Array
+        )
+    }
+
     pub(in crate::app) fn label(self) -> &'static str {
         match self {
             Self::Disassemble => "Disassemble…",
@@ -395,65 +416,28 @@ impl DesktopApp {
     }
 
     pub(in crate::app) fn open_listing_dialog(&mut self, target: Target, action: Action) {
-        if self.navigation_commands_blocked() || self.info.is_none() {
+        let Some(info) = self.info.as_ref() else {
+            return;
+        };
+        if self.navigation_commands_blocked() {
+            return;
+        }
+        if action.requires_types()
+            && let Err(reason) = crate::project::type_abi(info)
+        {
+            self.status = reason;
+            return;
+        }
+        if matches!(action, Action::Body | Action::Remove)
+            && target
+                .owner
+                .and_then(|entry| function_at(&info.functions, entry))
+                .is_none()
+        {
+            self.status = "Select a known function first".into();
             return;
         }
         self.listing_edit.draft = Some(Draft::new(self, target, action));
-    }
-
-    pub(in crate::app) fn edit_listing_selection(&mut self) {
-        if self.tab == Tab::Hex
-            && let Some((address, length)) = self.hex.focused_span()
-        {
-            self.edit_hex_listing(address, length);
-            return;
-        }
-        let Some(pc) = self.selected else { return };
-        let length = self
-            .manual_instruction(pc)
-            .map(|i| i.bytes.len() as u64)
-            .or_else(|| {
-                self.listing()
-                    .iter()
-                    .find(|i| i.address == pc)
-                    .map(|i| i.bytes.len() as u64)
-            });
-        let target = self.listing_target(pc, length);
-        let action = if target.owner.is_some() {
-            Action::Body
-        } else if length.is_some() || self.types.store().memory_at(pc).is_some() {
-            Action::Clear
-        } else if self
-            .info
-            .as_ref()
-            .is_some_and(|i| crate::call_analysis::code_address(i, pc))
-        {
-            Action::Disassemble
-        } else {
-            Action::Data
-        };
-        self.open_listing_dialog(target, action);
-    }
-
-    pub(in crate::app) fn edit_hex_listing(&mut self, address: u64, length: u64) {
-        let target = Target {
-            from_hex: true,
-            ..self.listing_target(address, Some(length))
-        };
-        let action = if self.types.store().memory_at(address).is_some()
-            || self.definitions.unit_at(address).is_some()
-        {
-            Action::Clear
-        } else if self
-            .info
-            .as_ref()
-            .is_some_and(|i| crate::call_analysis::code_address(i, address))
-        {
-            Action::Disassemble
-        } else {
-            Action::Data
-        };
-        self.open_listing_dialog(target, action);
     }
 
     pub(in crate::app) fn listing_dialog(&mut self, context: &egui::Context) {
@@ -491,18 +475,14 @@ impl DesktopApp {
                         egui::ComboBox::from_id_salt("listing-action")
                             .selected_text(action.button())
                             .show_ui(ui, |ui| {
-                                for item in [
-                                    Action::Disassemble,
-                                    Action::Data,
-                                    Action::String,
-                                    Action::Pointer,
-                                    Action::Array,
-                                    Action::Clear,
-                                    Action::AllowAnalysis,
-                                    Action::Create,
-                                    Action::Body,
-                                    Action::Remove,
-                                ] {
+                                let typed = self
+                                    .info
+                                    .as_ref()
+                                    .is_some_and(|i| crate::project::type_abi(i).is_ok());
+                                for item in Action::ALL {
+                                    if item.requires_types() && !typed {
+                                        continue;
+                                    }
                                     if matches!(item, Action::Body | Action::Remove)
                                         && draft.target.owner.is_none()
                                     {
@@ -568,6 +548,32 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_use_the_explicit_hex_span_then_restore_the_selected_listing_entry() {
+        use crate::app::{Tab, commands::Action::ListingDraft};
+        let mut app = crate::app::tests::keyboard_app();
+        let ctx = egui::Context::default();
+        app.tab = Tab::Hex;
+        app.hex
+            .go_to_span(0x1080, 6, &app.info.as_ref().unwrap().sections);
+        assert_eq!(app.selected, Some(0x1000));
+        app.run_action(ListingDraft(Action::Remove), &ctx);
+        assert!(
+            !app.listing_edit.active(),
+            "a nearby function is not an owner"
+        );
+        app.run_action(ListingDraft(Action::Create), &ctx);
+        let draft = app.listing_edit.draft.take().unwrap();
+        assert!(matches!(draft.change().unwrap(),
+            Change::Function { entry: 0x1080, create: true, selection: Selection::Ranges { ranges } }
+                if ranges == [Span {start: 0x1080, end: 0x1086}]));
+        app.tab = Tab::Listing;
+        app.run_action(ListingDraft(Action::Remove), &ctx);
+        let draft = app.listing_edit.draft.take().unwrap();
+        assert!(matches!(draft.change(), Ok(Change::Remove(0x1000))));
+        assert!(app.undo.is_empty() && app.definitions.is_empty());
+    }
 
     #[test]
     fn drafts_use_one_unit_for_a_gap_exact_hex_spans_and_an_immutable_body_entry() {

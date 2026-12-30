@@ -11743,19 +11743,20 @@ impl DesktopApp {
     /// The function whose recovered CFG, genuine semantic mapping or recorded
     /// history observed exactly `pc` as an instruction.
     fn observed_owner(&self, pc: u64) -> Option<u64> {
+        self.owner_with_mapping(pc, || {
+            self.semantic
+                .mappings
+                .iter()
+                .any(|mapping| mapping.addresses.contains(&pc))
+        })
+    }
+
+    fn owner_with_mapping(&self, pc: u64, mapped: impl FnOnce() -> bool) -> Option<u64> {
         if let Some(owner) = self.definitions.instruction_owner(pc) {
             return Some(owner);
         }
         self.view()
-            .filter(|view| {
-                pc == view.address
-                    || self.listing().contains(pc)
-                    || self
-                        .semantic
-                        .mappings
-                        .iter()
-                        .any(|mapping| mapping.addresses.contains(&pc))
-            })
+            .filter(|view| pc == view.address || self.listing().contains(pc) || mapped())
             .map(|view| view.address)
             .or_else(|| self.comment_owners.get(&pc).copied())
             .or_else(|| {

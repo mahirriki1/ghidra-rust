@@ -32,6 +32,47 @@ fn apply_known_change(app: &mut DesktopApp, change: Change) {
 }
 
 #[test]
+fn follow_pointer_uses_the_focused_table_slot_and_rejects_unmapped_values() {
+    use crate::app::commands::Action::FollowPointer;
+    use crate::listing_edits::data::{ByteOrder, Format, Formatted, Replay};
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let table = Formatted {
+        span: Span::new(0x1080, 24).unwrap(),
+        format: Format::Pointer {
+            width: 8,
+            order: ByteOrder::Little,
+        },
+    };
+    apply_known_change(&mut app, Change::Formatted(table));
+    let info = app.info.as_ref().unwrap();
+    let mut image = [0u8; 256];
+    image[0x80..0x88].copy_from_slice(&0x10c0u64.to_le_bytes());
+    image[0x88..0x90].copy_from_slice(&0x10d0u64.to_le_bytes());
+    image[0x90..0x98].copy_from_slice(&0x1100u64.to_le_bytes());
+    let reply = Response::ListingSynced {
+        binary_sha256: info.sha256.clone(),
+        context: app.definitions.digest().into(),
+        instructions: vec![],
+        data: Replay::decode(&[table], info, &image).unwrap(),
+    };
+    app.manual_data = app.definitions.accept(info, reply).unwrap().data;
+    app.tab = Tab::Hex;
+    app.selected = Some(0x1080);
+    app.hex.go_to_span(0x1092, 1, &info.sections);
+    let before = (app.history.len(), app.revision);
+    app.run_action(FollowPointer, &ctx);
+    assert_eq!(app.selected, Some(0x1080));
+    assert!(app.status.contains("mapped address"));
+    assert_eq!((app.history.len(), app.revision), before);
+    app.hex
+        .go_to_span(0x108d, 1, &app.info.as_ref().unwrap().sections);
+    app.run_action(FollowPointer, &ctx);
+    assert_eq!(app.selected, Some(0x10d0), "{}", app.status);
+    assert_eq!(app.revision, before.1);
+}
+
+#[test]
 fn sidecars_preserve_independent_listing_steps_and_retire_conflicting_names() {
     use crate::session::{Annotation, Session};
     let context = egui::Context::default();

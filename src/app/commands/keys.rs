@@ -171,7 +171,7 @@ impl Bindings {
             map.0.push((entry.action, key));
         }
         // Validate the final map, so swapping two bindings is order independent.
-        for &action in Action::ALL {
+        for action in Action::all() {
             if let Some(chord) = map.get(action) {
                 map.check(action, chord)?;
             }
@@ -224,7 +224,7 @@ impl Bindings {
 
     pub fn lookup(&self, event: &Event) -> Option<Action> {
         let key = Chord::pressed(event)?;
-        Action::ALL.iter().copied().find(|&a| self.matches(a, key))
+        Action::all().find(|&a| self.matches(a, key))
     }
 
     fn check(&self, action: Action, primary: Chord) -> Result<(), String> {
@@ -232,11 +232,7 @@ impl Bindings {
             if key.reserved() || Key::from_name(key.key.name()) != Some(key.key) {
                 return Err(format!("{} is reserved or unsupported", key.label()));
             }
-            if let Some(used) = Action::ALL
-                .iter()
-                .copied()
-                .find(|&a| a != action && self.matches(a, key))
-            {
+            if let Some(used) = Action::all().find(|&a| a != action && self.matches(a, key)) {
                 return Err(format!(
                     "{} is assigned to {}. Clear it first.",
                     key.label(),

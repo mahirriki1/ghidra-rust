@@ -13,7 +13,7 @@ mod native;
 
 const MAX_BYTES: u64 = 64 * 1024;
 const VERSION: u16 = 1;
-const MAX_SHORTCUTS: usize = commands::Action::ALL.len();
+const MAX_SHORTCUTS: usize = commands::Action::COUNT;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

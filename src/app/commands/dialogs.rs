@@ -160,9 +160,7 @@ impl DesktopApp {
                 dialog.selected = None;
             }
             let bindings = dialog.edit.as_ref().unwrap_or(&self.commands.bindings);
-            let mut rows: Vec<_> = Action::ALL
-                .iter()
-                .copied()
+            let mut rows: Vec<_> = Action::all()
                 .filter(|&a| editing || a != Action::Palette)
                 .map(|a| Row {
                     target: Target::Desktop(a),

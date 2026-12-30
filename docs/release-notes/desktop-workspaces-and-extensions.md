@@ -2,6 +2,9 @@
   arrow keys and press Enter to run an available action. Switch directly
   to another open program or apply a saved layout by name. Configure shortcuts
   in View and see the current bindings in Help, the palette and menus.
+- Open individual listing drafts from Edit, the command palette or a
+  custom shortcut. A selected Hex span sets the draft bounds. Follow
+  a defined pointer from any byte of its slot when its target is mapped.
 - Escape dismisses the initial analysis prompt without launching scans.
   A backdrop click or held key leaves the prompt open.
 - Drag a tree or function-list tab to move the sidebar. Drag the Decompiler
