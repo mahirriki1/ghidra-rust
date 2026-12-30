@@ -208,7 +208,10 @@ deleted files can no longer be protected.
      data. A resolver entry goes to the resolver. Forwarders and unresolved
      declarations have no destination. No library is opened or resolved.
      A refreshed declaration table requires a new comparison.
-9. Select a result and choose **Go to left** or **Go to right**. Function
+9. Select a result and choose **Go to left** or **Go to right**. Outside a
+   focused control, move with Up, Down, Page Up, Page Down, Home and End.
+   Press Enter to open the left side or Shift+Enter to open the right side.
+   An unavailable destination stays disabled. Function
    entries open in Listing. Byte differences select the first byte in Hex
    only when its offset has exactly one navigable loaded address. Missing
    bytes, headers, unmapped gaps and ambiguous mappings do not create links.

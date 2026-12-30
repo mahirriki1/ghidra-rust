@@ -43,7 +43,9 @@
   4,096 ranges. Entry prefixes cover at most 16 bytes and do not establish
   function equivalence. Compare stripped or renamed builds by unique,
   full 16-byte entry prefixes on the same architecture and filter to moved
-  candidates. Navigation requires a genuine mapped destination.
+  candidates. Navigate filtered rows with arrows, page keys, Home and End.
+  Use Enter to open the left side or Shift+Enter to open the right side.
+  Navigation requires a genuine mapped destination.
 - Compare file-backed contents of uniquely named sections even after a linker
   changes their position. See changes to addresses, file offsets, virtual sizes
   and executable flags separately. Ambiguous names and zero-fill are excluded.

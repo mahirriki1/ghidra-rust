@@ -37,7 +37,59 @@ fn preview(bytes: &[u8]) -> String {
 }
 
 impl Table {
-    fn show(&mut self, ui: &mut egui::Ui, report: &Report) -> Option<(usize, Destination)> {
+    fn accepts_keys(ctx: &egui::Context) -> bool {
+        !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(ctx)
+    }
+
+    fn keyboard(&mut self, ui: &egui::Ui, count: usize, height: f32) -> Option<usize> {
+        use egui::Key::{ArrowDown, ArrowUp, End, Enter, Home, PageDown, PageUp};
+        let page = (height / theme::ROW_HEIGHT).floor().max(1.) as usize;
+        let mut side = None;
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat,
+                    ..
+                } = *event
+                else {
+                    return true;
+                };
+                if key == Enter
+                    && !repeat
+                    && (modifiers == egui::Modifiers::NONE || modifiers == egui::Modifiers::SHIFT)
+                {
+                    side.get_or_insert(usize::from(modifiers.shift));
+                    return false;
+                }
+                // Repetition scrolls within the report. It never follows a link.
+                if modifiers != egui::Modifiers::NONE || side.is_some() {
+                    return true;
+                }
+                self.row = match key {
+                    ArrowUp => self.row.saturating_sub(1),
+                    ArrowDown => (self.row + 1).min(count - 1),
+                    PageUp => self.row.saturating_sub(page),
+                    PageDown => (self.row + page).min(count - 1),
+                    Home => 0,
+                    End => count - 1,
+                    _ => return true,
+                };
+                self.reveal = true;
+                false
+            });
+        });
+        side
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        report: &Report,
+        had_keys: bool,
+    ) -> Option<(usize, Destination)> {
         let mut jump = None;
         ui.horizontal_wrapped(|ui| {
             let before = self.page;
@@ -234,18 +286,13 @@ impl Table {
             return None;
         }
         self.row = self.row.min(count - 1);
-        if !ui.ctx().egui_wants_keyboard_input() {
-            for (key, down) in [(egui::Key::ArrowUp, false), (egui::Key::ArrowDown, true)] {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    self.row = if down {
-                        (self.row + 1).min(count - 1)
-                    } else {
-                        self.row.saturating_sub(1)
-                    };
-                    self.reveal = true;
-                }
-            }
-        }
+        let height = (ui.ctx().content_rect().height() * 0.32).clamp(80., 420.);
+        // A filter or combo may surrender focus on Enter in this frame.
+        let follow = if had_keys && Self::accepts_keys(ui.ctx()) {
+            self.keyboard(ui, count, height)
+        } else {
+            None
+        };
         let width = ui.available_width();
         let columns = if self.page == Page::Imports {
             [
@@ -298,7 +345,6 @@ impl Table {
             ]
         };
         theme::column_header(ui, &columns, 0.);
-        let height = (ui.ctx().content_rect().height() * 0.32).clamp(80., 420.);
         let rows = ui.allocate_ui(egui::vec2(width, height), |ui| {
             theme::rows(
                 ui,
@@ -403,13 +449,18 @@ impl Table {
             self.row = row;
         }
         for (side, label) in ["Go to left", "Go to right"].into_iter().enumerate() {
+            let go = |ui: &mut egui::Ui, enabled: bool| {
+                let key = if side == 0 { "Enter" } else { "Shift+Enter" };
+                let clicked = ui
+                    .add_enabled(enabled, egui::Button::new(label))
+                    .on_hover_text(format!("{label} ({key})"))
+                    .clicked();
+                enabled && (clicked || follow == Some(side))
+            };
             if let Some(view) = &declarations {
                 let (detail, endpoint) = view.detail(name_rows[self.row], side);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(endpoint.is_some(), egui::Button::new(label))
-                        .clicked()
-                    {
+                    if go(ui, endpoint.is_some()) {
                         jump = endpoint.map(|target| (side, target));
                     }
                     ui.add(egui::Label::new(RichText::new(&detail).monospace()).truncate())
@@ -420,9 +471,9 @@ impl Table {
             if self.page == Page::Sections {
                 let site = sections.rows[self.row].sides[side].as_ref();
                 ui.horizontal_wrapped(|ui| {
-                    let go = ui.add_enabled(site.is_some(), egui::Button::new(label));
+                    let open = go(ui, site.is_some());
                     if let Some(site) = site {
-                        if go.clicked() {
+                        if open {
                             jump = Some((side, Destination::Byte(site.offset)));
                         }
                         let kind = if site.executable {
@@ -477,10 +528,7 @@ impl Table {
                 )
             };
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(destination.is_some(), egui::Button::new(label))
-                    .clicked()
-                {
+                if go(ui, destination.is_some()) {
                     jump = destination.map(|target| (side, target));
                 }
                 ui.monospace(preview(bytes));
@@ -494,6 +542,7 @@ impl Comparison {
     pub(super) fn show(&mut self, app: &mut DesktopApp, ctx: &egui::Context) {
         let mut close = false;
         let mut destination = None;
+        let had_keys = Table::accepts_keys(ctx);
         let modal = egui::Modal::new(egui::Id::unique("compare-programs")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 56.).clamp(345., 910.));
             ui.heading("Compare programs");
@@ -556,7 +605,7 @@ impl Comparison {
             }
             if let Stage::Ready(report) = &self.stage {
                 ui.separator();
-                destination = self.table.show(ui, report);
+                destination = self.table.show(ui, report, had_keys);
             }
         });
         if close || modal.should_close() {
@@ -615,7 +664,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    jump = table.show(ui, &report);
+                    jump = table.show(ui, &report, Table::accepts_keys(&ctx));
                 },
             );
             (out, jump)
@@ -645,6 +694,44 @@ mod tests {
         assert!(table.page == Page::Prefixes);
         assert!(click(&mut table, "Moved only").is_none());
         assert!(table.moved_only);
+        let press = |table: &mut Table, key, modifiers, repeat| {
+            let stroke = |pressed, modifiers| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            if repeat {
+                // egui derives repeats from the previous frame's held keys.
+                assert!(
+                    frame(table, vec![stroke(true, Modifiers::CTRL)])
+                        .1
+                        .is_none()
+                );
+            }
+            frame(
+                table,
+                vec![stroke(true, modifiers), stroke(false, modifiers)],
+            )
+            .1
+        };
+        press(&mut table, Key::ArrowDown, Modifiers::ALT, false);
+        assert_eq!(table.row, 0);
+        press(&mut table, Key::PageDown, Modifiers::NONE, false);
+        assert_eq!(table.row, 1);
+        press(&mut table, Key::PageUp, Modifiers::NONE, false);
+        assert_eq!(table.row, 0);
+        press(&mut table, Key::End, Modifiers::NONE, false);
+        assert!(matches!(
+            press(&mut table, Key::Enter, Modifiers::SHIFT, false),
+            Some((1, Destination::Function(0x2100)))
+        ));
+        press(&mut table, Key::Home, Modifiers::NONE, false);
+        assert!(matches!(
+            press(&mut table, Key::Enter, Modifiers::NONE, false),
+            Some((0, Destination::Function(0x1000)))
+        ));
         let arrow = |pressed| Event::Key {
             key: Key::ArrowDown,
             physical_key: None,
@@ -668,6 +755,12 @@ mod tests {
         ));
         assert!(click(&mut table, "Right only").is_none());
         assert!(click(&mut table, "Go to left").is_none());
+        assert!(press(&mut table, Key::Enter, Modifiers::NONE, false).is_none());
+        assert!(press(&mut table, Key::Enter, Modifiers::SHIFT, true).is_none());
+        assert!(press(&mut table, Key::Enter, Modifiers::CTRL, false).is_none());
+        assert!(click(&mut table, "Name starts with…").is_none());
+        assert!(ctx.text_edit_focused());
+        assert!(press(&mut table, Key::Enter, Modifiers::SHIFT, false).is_none());
         assert!(matches!(
             click(&mut table, "Go to right"),
             Some((1, Destination::Function(0x1020)))
