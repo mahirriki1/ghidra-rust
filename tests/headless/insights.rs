@@ -41,6 +41,22 @@ fn instruction_evidence_survives_replay() {
     )
     .unwrap();
     let check = |api: &mut Analyzer, refresh| {
+        let entry = file.symbol_by_name("protected_call").unwrap().address();
+        let handler = analyze(api, entry, refresh);
+        assert!(
+            handler.view.edges.iter().any(|e| e.evidence
+                == Some(ghidra_rust::model::EdgeEvidence::ExceptionLandingPad { call: entry })
+                && e.target == Some(entry + 6)),
+            "{:?}",
+            handler.view
+        );
+        assert!(
+            handler
+                .view
+                .edges
+                .iter()
+                .any(|e| e.evidence.is_none() && e.target == Some(entry + 5))
+        );
         let mut rows = |name| {
             let result = analyze(api, file.symbol_by_name(name).unwrap().address(), refresh);
             assert!(result.view.insights("AArch64").is_empty());
@@ -73,17 +89,21 @@ fn instruction_evidence_survives_replay() {
             ("fill_bytes", "memset", "System V"),
             ("win_copy", "memcpy", "Microsoft x64"),
         ] {
-            assert_eq!(rows(symbol)[0].kind, Kind::Library { name, abi });
+            let evidence = rows(symbol);
+            assert!(
+                matches!(evidence.as_slice(),[row] if row.kind == Kind::Library { name, abi }),
+                "{symbol}: {evidence:?}"
+            );
         }
         assert!(rows("copy_words").is_empty());
         assert!(rows("return_source").is_empty());
         assert_eq!(
             rows("signed_select")[0].kind.to_string(),
-            "EAX = (EDI < signed ESI) ? ECX : EAX"
+            "EAX = (signed(EDI) < signed(ESI)) ? ECX : EAX"
         );
         assert_eq!(
             rows("unsigned_test")[0].kind.to_string(),
-            "AL = (EDI < unsigned ESI)"
+            "AL = (unsigned(EDI) < unsigned(ESI))"
         );
         assert!(rows("changed_flags").is_empty());
         assert!(rows("conditional_load").is_empty());
@@ -111,6 +131,7 @@ fn instruction_evidence_survives_replay() {
         )));
         assert!(rows("overlap").is_empty());
         assert!(rows("changed_base").is_empty());
+        assert!(rows("indexed_conflict").is_empty());
     };
     check(&mut api, true);
     api.execute(ApiCommand::SaveProject { embed_binary: true })

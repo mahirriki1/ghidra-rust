@@ -1,4 +1,4 @@
-# Original, non-executed x86-64 examples for function evidence.
+/* Original, non-executed x86-64 examples for function evidence. */
 .text
 .macro begin name
 .global \name
@@ -44,6 +44,11 @@ mov 4(%rdi),%ecx
 mov 8(%rdi),%edx
 movzwl 9(%rdi),%esi
 finish overlap
+begin indexed_conflict
+movzbl (%rdi),%eax
+mov 4(%rdi),%ecx
+mov (%rdi,%rsi,4),%edx
+finish indexed_conflict
 begin changed_base
 mov (%rdi),%eax
 mov 4(%rdi),%edi
@@ -112,4 +117,22 @@ mov $13,%r11d
 call custom_difference
 add $1,%rax
 finish custom_caller
+/* One cleanup landing pad, no catch filter. The personality address is
+   opaque to the analyzer and is never invoked. */
+begin protected_call
+.cfi_startproc
+.cfi_personality 0x03, prefix_value
+.cfi_lsda 0x03, .Ltable
+call prefix_value
+ret
+.Lcleanup:
+xor %eax,%eax
+ret
+.cfi_endproc
+.size protected_call,.-protected_call
+.section .gcc_except_table,"a",@progbits
+.Ltable:
+.byte 0xff,0xff,0x02,7
+.short 0,5,.Lcleanup-protected_call
+.byte 0
 .section .note.GNU-stack,"",@progbits

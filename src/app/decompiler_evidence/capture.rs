@@ -53,7 +53,14 @@ impl DesktopApp {
                     .iter()
                     .position(|t| t.name == "sample::Meter")
                     .unwrap();
-                assert!(report.slots(index).unwrap().len() >= 2);
+                let batch = report
+                    .tables
+                    .iter()
+                    .position(|t| t.name == "sample::Batch")
+                    .unwrap();
+                let slots = report.slots(index).unwrap();
+                assert_eq!(report.base_method(batch, 0), Some((index, slots[0], false)));
+                assert_eq!(report.base_method(batch, 2), Some((index, slots[2], true)));
                 check.pc = report.tables[index].address.checked_add(8).unwrap();
                 self.decompiler_evidence.selected = Some(index);
                 self.inspect_table_bytes(check.pc, 8, context);
@@ -79,6 +86,11 @@ impl DesktopApp {
                     .find(|f| f.kind.field())
                     .expect("candidate fields")
                     .local;
+                assert_eq!(
+                    self.semantics()
+                        .suggested_name(index, &self.session.as_ref().unwrap().local_renames),
+                    Some("updated_record")
+                );
                 self.select_evidence_local(index);
                 assert!(self.variable_uses.ranges.len() > 1);
                 self.step_variable_use(true);

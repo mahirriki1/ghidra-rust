@@ -142,3 +142,50 @@ fn pointer(data: &[u8], width: u64) -> Option<u64> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn require_an_unambiguous_root_within_the_depth_limit() {
+        let mut report = ClassReport::empty(TableAbi::Itanium);
+        let mut links = BTreeMap::new();
+        for index in 0..=MAX_BASE_DEPTH + 1 {
+            let key = index as u64 + 1;
+            links.insert(
+                index,
+                ClassLink {
+                    key: (key, 0),
+                    base: (index > 0).then_some((key - 1, 0)),
+                },
+            );
+            report.tables.push(VirtualTable {
+                address: 0x1000 + key * 32,
+                rtti: 0x2000 + key * 32,
+                subobject_offset: 0,
+                name: format!("Node{index}"),
+                base_table: None,
+                end: index + 1,
+            });
+            report.methods.push(0x3000 + key);
+        }
+        let mut complete = report.clone();
+        link_roots(&mut complete, links.clone());
+        assert_eq!(
+            complete.tables[MAX_BASE_DEPTH].base_table,
+            Some(MAX_BASE_DEPTH - 1)
+        );
+        assert_eq!(complete.tables[MAX_BASE_DEPTH + 1].base_table, None);
+        let mut cyclic = links.clone();
+        cyclic.get_mut(&0).unwrap().base = Some((3, 0));
+        let mut duplicate = links.clone();
+        duplicate.get_mut(&(MAX_BASE_DEPTH + 1)).unwrap().key = (1, 0);
+        links.remove(&0);
+        for malformed in [cyclic, duplicate, links] {
+            let mut result = report.clone();
+            link_roots(&mut result, malformed);
+            assert!(result.tables.iter().all(|t| t.base_table.is_none()));
+        }
+    }
+}

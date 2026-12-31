@@ -163,7 +163,7 @@ impl Fixture {
             engine: SIGNATURE_FINGERPRINT.into(),
             abi: self.abi.language().into(),
             convention,
-            arguments: Default::default(),
+            arguments: ArgumentMode::Standard,
             type_context: String::new(),
             return_type: ty(ret),
             parameters: args

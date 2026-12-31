@@ -13,3 +13,4 @@ Callback volatile current = leaf;
     }
 CALLER(fixed_caller, leaf)
 CALLER(mutable_caller, current)
+__attribute__((noinline)) int smaller(int x, int y) { return x < y ? x : y; }

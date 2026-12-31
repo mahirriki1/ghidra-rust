@@ -261,6 +261,19 @@ fn gcc_optimized_callers_distinguish_mutable_sources() {
     let file = object::File::parse(&*bytes).unwrap();
     let symbol = |name| file.symbol_by_name(name).unwrap().address();
     let mut api = Analyzer::open(Input::Binary(path), executable(), Options::default()).unwrap();
+    let minimum = analyze(&mut api, symbol("smaller"), true);
+    assert!(
+        minimum.view.insights("x86-64").iter().any(|i| matches!(
+            i.kind,
+            ghidra_rust::insights::Kind::Extremum {
+                minimum: true,
+                signed: true,
+                ..
+            }
+        )),
+        "{:?}",
+        minimum.view
+    );
     for (name, expected) in [
         ("fixed_caller", Some(symbol("leaf"))),
         ("mutable_caller", None),

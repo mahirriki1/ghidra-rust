@@ -20,6 +20,13 @@ pub enum Kind {
         name: &'static str,
         abi: &'static str,
     },
+    Extremum {
+        left: Register,
+        right: Register,
+        dest: Register,
+        minimum: bool,
+        signed: bool,
+    },
     Compare {
         left: Register,
         right: Register,
@@ -51,6 +58,18 @@ impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Library { name, abi } => write!(f, "Possible {name} implementation · {abi}"),
+            Self::Extremum {
+                left,
+                right,
+                dest,
+                minimum,
+                signed,
+            } => write!(
+                f,
+                "{dest:?} = {}_{}({left:?}, {right:?})",
+                if *signed { "signed" } else { "unsigned" },
+                if *minimum { "min" } else { "max" }
+            ),
             Self::Compare {
                 left,
                 right,
@@ -58,7 +77,14 @@ impl fmt::Display for Kind {
                 dest,
                 on_true,
             } => {
-                write!(f, "{dest:?} = ({left:?} {op} {right:?})")?;
+                if let Some((symbol, cast)) = op.split_once(' ') {
+                    write!(
+                        f,
+                        "{dest:?} = ({cast}({left:?}) {symbol} {cast}({right:?}))"
+                    )?;
+                } else {
+                    write!(f, "{dest:?} = ({left:?} {op} {right:?})")?;
+                }
                 if let Some(value) = on_true {
                     write!(f, " ? {value:?} : {dest:?}")?;
                 }
@@ -244,6 +270,16 @@ fn load(i: &Instruction) -> Option<(Register, u32, u8)> {
 }
 
 fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
+    // An indexed access through the same base could explain mixed-width
+    // reads as an array viewed through a byte pointer. Suppress the layout
+    // for that register throughout this run, even if the index came first.
+    let mut indexed = [false; 16];
+    for i in run {
+        let base = i.memory_base();
+        if base.is_gpr64() && i.memory_index() != Register::None {
+            indexed[base.number()] = true;
+        }
+    }
     for pair in run.windows(2) {
         if let Some((base, offset, 8)) = load(&pair[0])
             && let Some((via, inner, bytes)) = load(&pair[1])
@@ -266,7 +302,7 @@ fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
         let Some((base, 0, stride)) = load(first) else {
             continue;
         };
-        if first.op0_register().full_register() == base {
+        if indexed[base.number()] || first.op0_register().full_register() == base {
             continue;
         }
         let mut end = u32::from(stride);
@@ -319,11 +355,68 @@ fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
     }
 }
 
-// Only fold adjacent instructions. Comparing printed registers across an
-// intervening operation can silently use a different set of flags.
+// A single flag-preserving register copy may initialize the false arm
+// of a min/max idiom, either before or after the compare. Reject aliases.
+fn extremum(ops: &[Instruction]) -> Option<Insight> {
+    use Mnemonic::*;
+    let [first, second, select] = ops else {
+        return None;
+    };
+    let (cmp, copy) = if first.mnemonic() == Cmp {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    if cmp.mnemonic() != Cmp
+        || copy.mnemonic() != Mov
+        || ops
+            .iter()
+            .any(|i| i.op0_kind() != OpKind::Register || i.op1_kind() != OpKind::Register)
+    {
+        return None;
+    }
+    let (left, right) = (cmp.op0_register(), cmp.op1_register());
+    let dest = select.op0_register();
+    if dest != copy.op0_register()
+        || left == right
+        || [left.full_register(), right.full_register()].contains(&dest.full_register())
+    {
+        return None;
+    }
+    let takes_left = match (select.op1_register(), copy.op1_register()) {
+        (a, b) if a == left && b == right => true,
+        (a, b) if a == right && b == left => false,
+        _ => return None,
+    };
+    let (less, signed) = match select.mnemonic() {
+        Cmovl | Cmovle => (true, true),
+        Cmovg | Cmovge => (false, true),
+        Cmovb | Cmovbe => (true, false),
+        Cmova | Cmovae => (false, false),
+        _ => return None,
+    };
+    Some(Insight {
+        first: first.ip(),
+        last: select.ip(),
+        kind: Kind::Extremum {
+            left,
+            right,
+            dest,
+            minimum: takes_left == less,
+            signed,
+        },
+    })
+}
+
 fn comparisons(run: &[Instruction], out: &mut Vec<Insight>) {
     use Mnemonic::*;
-    for pair in run.windows(2) {
+    for (index, pair) in run.windows(2).enumerate() {
+        if index > 0
+            && let Some(row) = extremum(&run[index - 1..=index + 1])
+        {
+            out.push(row);
+            continue;
+        }
         let (cmp, consume) = (&pair[0], &pair[1]);
         if cmp.mnemonic() != Cmp
             || cmp.op0_kind() != OpKind::Register

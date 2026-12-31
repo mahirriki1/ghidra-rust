@@ -247,7 +247,9 @@ local renames to `SemanticInfo::suggested_name`.
 
 Adjacent register CMP and SETcc or CMOVcc instructions also show a Boolean
 or conditional assignment in Function evidence. Signedness comes from the
-condition code and register names retain operand width. Values on the right
+condition code and register names retain operand width. A register copy
+setting up the other arm of a conditional move can reveal a minimum or
+maximum when both inputs agree with the comparison and remain intact. Values on the right
 are the inputs to the sequence. Memory operands and intervening flag writes
 do not qualify. This supplemental expression leaves printer text and
 semantic token positions unchanged.
