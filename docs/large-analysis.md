@@ -191,8 +191,11 @@ directory, a digest for each compressed record and a binding to its
 exact consecutive inventory entries. The writer syncs an unpublished
 file and publishes it without replacing another page. A batch that
 exceeds the remaining page or directory budget can be retried with
-fewer owners. If one owner cannot fit, the pass stops. Resume verifies
-the compressed bytes of every prior batch before skipping any owners.
+fewer owners. When even one owner cannot fit in the remaining disk
+budget, the pass stops. If an individual record exceeds the 16 MiB
+record limit, the index keeps its graph alone when possible. Missing
+graphs and pseudocode are counted in coverage. Resume verifies the
+compressed bytes of every prior batch before skipping any owners.
 Normal reads validate each requested record again, including instruction
 spans, manual bytes, UTF-8 boundaries and semantic mappings. Checksums
 detect damage. They cannot authenticate saved analysis or guarantee that

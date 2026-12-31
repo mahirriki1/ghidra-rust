@@ -1968,7 +1968,8 @@ struct Capped {
 impl Write for Capped {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.maximum.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::other(
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
                 "Project record exceeds its size limit",
             ));
         }
@@ -1979,14 +1980,19 @@ impl Write for Capped {
         Ok(())
     }
 }
+impl Capped {
+    fn json<T: Serialize>(value: &T, maximum: usize) -> std::io::Result<Vec<u8>> {
+        let mut output = Self {
+            bytes: Vec::new(),
+            maximum,
+        };
+        serde_json::to_writer(&mut output, value)?;
+        Ok(output.bytes)
+    }
+}
+
 fn encode<T: Serialize>(value: &T, maximum: usize) -> Result<Vec<u8>, String> {
-    let mut output = Capped {
-        bytes: Vec::new(),
-        maximum,
-    };
-    serde_json::to_writer(&mut output, value)
-        .map_err(|e| format!("Cannot serialize project: {e}"))?;
-    Ok(output.bytes)
+    Capped::json(value, maximum).map_err(|e| format!("Cannot serialize project: {e}"))
 }
 
 /// Function records include pseudocode, whose string limit is larger than

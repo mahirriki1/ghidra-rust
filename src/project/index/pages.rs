@@ -161,15 +161,15 @@ struct Chunk {
     digest: [u8; 32],
 }
 
-impl Chunk {
-    fn write<T: Serialize>(
-        file: &mut File,
-        record: &T,
-        available: u64,
-        kind: IndexRecord,
-    ) -> Result<Option<Self>, String> {
-        let raw = encode(record, MAX_FUNCTION_RESULTS)?;
-        kind.check(&raw)?;
+struct Packed {
+    raw: u32,
+    bytes: Vec<u8>,
+}
+
+impl Packed {
+    fn new<T: Serialize>(record: &T, kind: IndexRecord) -> std::io::Result<Self> {
+        let raw = Capped::json(record, MAX_FUNCTION_RESULTS)?;
+        kind.check(&raw).map_err(std::io::Error::other)?;
         let mut encoder = ZlibEncoder::new(
             Capped {
                 bytes: Vec::new(),
@@ -177,19 +177,46 @@ impl Chunk {
             },
             Compression::fast(),
         );
-        encoder.write_all(&raw).map_err(io)?;
-        let bytes = encoder.finish().map_err(io)?.bytes;
-        if bytes.len() as u64 > available {
-            return Ok(None);
-        }
-        file.write_all(&bytes).map_err(io)?;
-        Ok(Some(Self {
+        encoder.write_all(&raw)?;
+        Ok(Self {
             raw: raw.len() as u32,
-            encoded: bytes.len() as u32,
-            digest: Sha256::digest(&bytes).into(),
-        }))
+            bytes: encoder.finish()?.bytes,
+        })
     }
 
+    /// Graph and code arrive in separate, bounded replies. Together they
+    /// can exceed the per-record cap. Keep the verified graph if possible,
+    /// and never treat a write error or malformed record as an omission.
+    fn function(saved: &mut SavedFunction) -> Result<Option<Self>, String> {
+        loop {
+            match Self::new(saved, IndexRecord::Function) {
+                Ok(packed) => return Ok(Some(packed)),
+                Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                    if saved.decompiled.take().is_none() {
+                        return Ok(None);
+                    }
+                    saved.mappings = Vec::new();
+                    saved.semantics = Default::default();
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+    }
+
+    fn write(self, file: &mut File, available: u64) -> Result<Option<Chunk>, String> {
+        if self.bytes.len() as u64 > available {
+            return Ok(None);
+        }
+        file.write_all(&self.bytes).map_err(io)?;
+        Ok(Some(Chunk {
+            raw: self.raw,
+            encoded: self.bytes.len() as u32,
+            digest: Sha256::digest(&self.bytes).into(),
+        }))
+    }
+}
+
+impl Chunk {
     fn checked(&self) -> Result<u64, String> {
         if self.encoded == 0
             || self.raw == 0
@@ -608,8 +635,8 @@ impl ProjectIndex {
             .map_err(io)?;
         let file = staging.as_file_mut();
         let available = (self.budget - self.occupied).min(MAX_PAGE);
-        let Some(references) = Chunk::write(file, evidence, available, IndexRecord::References)?
-        else {
+        let references = Packed::new(evidence, IndexRecord::References).map_err(io)?;
+        let Some(references) = references.write(file, available)? else {
             return Publication::insufficient(outcomes.len());
         };
         let mut table = Table {
@@ -645,14 +672,16 @@ impl ProjectIndex {
                 }
                 rendered.saved
             };
-            if let Some(saved) = result {
+            if let Some(mut saved) = result {
                 self.program.validate(address, &saved)?;
-                row.code = saved.decompiled.is_some();
-                row.filter = search::Filter::for_function(&saved);
-                let left = available.saturating_sub(file.stream_position().map_err(io)?);
-                row.result = Chunk::write(file, &saved, left, IndexRecord::Function)?;
-                if row.result.is_none() {
-                    return Publication::insufficient(outcomes.len());
+                if let Some(packed) = Packed::function(&mut saved)? {
+                    row.code = saved.decompiled.is_some();
+                    row.filter = search::Filter::for_function(&saved);
+                    let left = available.saturating_sub(file.stream_position().map_err(io)?);
+                    row.result = packed.write(file, left)?;
+                    if row.result.is_none() {
+                        return Publication::insufficient(outcomes.len());
+                    }
                 }
             }
             table.rows.push(row);

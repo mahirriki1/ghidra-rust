@@ -443,6 +443,57 @@ fn an_existing_page_alias_to_the_input_is_never_written_or_removed() {
 }
 
 #[test]
+fn oversized_individual_records_report_missing_coverage_without_losing_later_owners() {
+    let owners = [LOW, LOW + 0x1000, HIGH];
+    let f = Fixture::new(&owners);
+    let mut index = f.open(1, true).unwrap();
+    let result = index.append(
+        &f.destination(),
+        &outcomes(&owners),
+        &evidence(&owners),
+        &Default::default(),
+        |pc| {
+            let mut saved = function(pc);
+            if pc != HIGH {
+                // A single control byte expands to six bytes in JSON. The
+                // first owner fits as a graph, the second cannot fit at all.
+                let count = if pc == LOW { 256 } else { 700 };
+                saved.view.blocks[0].instructions = (0..count)
+                    .map(|i| Instruction {
+                        address: pc + i,
+                        bytes: vec![0x90],
+                        mnemonic: "nop".into(),
+                        operands: "\u{1}".repeat(4096),
+                    })
+                    .collect();
+                saved.decompiled =
+                    (pc == LOW).then(|| "\u{1}".repeat(crate::model::MAX_DECOMPILED_BYTES));
+                saved.mappings.clear();
+            }
+            Ok(rendered(saved))
+        },
+    );
+    assert_eq!(result.unwrap(), Publication::Committed);
+    drop(index);
+    let index = f.open(1, true).unwrap();
+    let p = index.progress();
+    assert_eq!((p.restored, p.graphs, p.decompiled, p.failed), (3, 2, 1, 1));
+    let graph = index.load(LOW).unwrap().unwrap();
+    assert!(graph.decompiled.is_none() && graph.mappings.is_empty());
+    assert_eq!(graph.view.blocks[0].instructions.len(), 256);
+    assert!(index.load(owners[1]).unwrap().is_none());
+    assert!(index.load(HIGH).unwrap().unwrap().decompiled.is_some());
+    assert_eq!(
+        index
+            .references(Direction::Incoming, HIGH, None)
+            .unwrap()
+            .rows
+            .len(),
+        9
+    );
+}
+
+#[test]
 fn interrupted_render_retries_a_shorter_batch_before_committing_references() {
     let owners = [LOW, LOW + 16, HIGH];
     for keep_graph in [false, true] {
