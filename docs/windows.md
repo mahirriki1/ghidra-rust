@@ -35,8 +35,14 @@ chooser hook and uses real analysis workers and save jobs. It checks two-way sel
 program isolation, an unsaved-close cancellation, and a rejected save over a
 hard link to the other open input. It checks embedded and external projects,
 a reviewed extension search, image, section and open-function comparison,
-and on-disk desktop settings. It then opens an RV64 ELF and an AArch64
-v9 project with the same image base alongside both PE projects. This
+and on-disk desktop settings. The analyst portion clicks a mapped
+pseudocode glyph, edits comment kinds and markings, renders detached
+Decompiler and Annotations viewports, opens history and saves a named
+syntax palette. It reviews and undoes a structural transfer, imports a
+comment from an original XML fixture, then advances the recovery timer
+and reopens an embedded copy as an unsaved program. The test then opens
+an RV64 ELF and an AArch64 v9 project with the same image base alongside
+both PE projects. This
 exercises the four-program limit, halfword-aligned selection, per-tab pins,
 undo and redo, closing and reopening RV64, and saving an imported typedef,
 prototype and listing definition. The worker analyzes both ELF fixtures as

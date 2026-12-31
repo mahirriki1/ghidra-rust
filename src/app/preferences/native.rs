@@ -5,8 +5,10 @@ use crate::app::tests::key_event;
 use egui::{Event, Key, Modifiers};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+mod analyst;
 mod architectures;
 mod docking;
+use analyst::Workflow;
 use architectures::Mixed;
 use docking::Arrange;
 
@@ -15,6 +17,7 @@ const TAIL: &[u8] = b"second test build";
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Arrange(Arrange),
+    Workflow(Workflow),
     LoadExtension,
     OpenLeft,
     SelectLeft,
@@ -125,7 +128,7 @@ impl Run {
             && self.app.queue.is_empty()
     }
 
-    fn check_mapping_and_pin(&mut self) -> Result<(), String> {
+    fn select_linked_instruction(&mut self) -> Result<u64, String> {
         let pc = self
             .app
             .semantic
@@ -136,13 +139,17 @@ impl Run {
             .copied()
             .ok_or("Missing mapped code")?;
         self.app.select_instruction(pc);
-        let byte = self
-            .app
-            .semantic
-            .ranges
-            .first()
-            .ok_or("No linked source")?
-            .start;
+        if self.app.semantic.ranges.is_empty() {
+            return Err("No linked source".into());
+        }
+        Ok(pc)
+    }
+
+    // The mixed-architecture section also checks both directions of the
+    // mapping. Its halfword-aligned RV64 function has a separate pin.
+    fn check_mapping_and_pin(&mut self) -> Result<(), String> {
+        let pc = self.select_linked_instruction()?;
+        let byte = self.app.semantic.ranges[0].start;
         self.app.select_decompiled_byte(byte);
         if !self.app.semantic.addresses.contains(&pc) {
             return Err("Lost linked instruction".into());
@@ -156,7 +163,19 @@ impl Run {
 
     fn choose(&mut self) -> Result<(), String> {
         use FileDialogKind::*;
+        if matches!(self.step, Step::Workflow(Workflow::Recovered)) {
+            let path = self
+                .app
+                .recovery
+                .fixture_copy()?
+                .ok_or("No recovery fixture")?;
+            self.app
+                .file_dialogs
+                .select_fixture(OpenProject, &path, false)?;
+            return Ok(());
+        }
         let (kind, name) = match self.step {
+            Step::Workflow(Workflow::Review(true)) => (OpenGhidraXml, "export.xml"),
             Step::Mixed(stage) => stage.chooser()?,
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
@@ -206,13 +225,17 @@ impl Run {
         if ctx.memory(|m| m.top_modal_layer().is_some())
             && !self.app.commands.open()
             && self.app.intent.is_none()
-            && !matches!(self.step, Arrange(_) | LoadExtension | Compare)
+            && !matches!(
+                self.step,
+                Arrange(_) | LoadExtension | Compare | Workflow(_)
+            )
         {
             return Ok(());
         }
 
         self.step = match self.step {
             Arrange(stage) => self.arrange(stage, ctx)?,
+            Workflow(stage) => self.workflow(stage, ctx)?,
             LoadExtension => {
                 if !self.app.extensions.open {
                     self.app.choose_extension(ctx);
@@ -270,10 +293,9 @@ impl Run {
                     return Ok(());
                 }
                 if matches!(self.step, CheckLinks) {
-                    self.check_mapping_and_pin()?;
-                    self.edit("left comment");
-                    self.tap(Key::K, Modifiers::CTRL);
-                    MarkerPalette
+                    Workflow(analyst::Workflow::ClickMapped(
+                        self.select_linked_instruction()?,
+                    ))
                 } else {
                     if self.app.can_unpin_decompiler() {
                         return Err("Pin leaked".into());
@@ -407,8 +429,7 @@ impl Run {
                 if !self.app.fixture_comparison_ready(self.entry, TAIL)? {
                     return Ok(());
                 }
-                self.tap(Key::Escape, Modifiers::NONE);
-                SwitchLeft
+                Workflow(analyst::Workflow::Structure)
             }
             SwitchLeft => {
                 self.tap(Key::PageUp, Modifiers::CTRL);
@@ -438,6 +459,7 @@ impl Run {
             }
             ReopenLeft => CheckEmbedded,
             CheckEmbedded => {
+                self.check_markup()?;
                 if self.comment() != Some("left comment")
                     || self.app.project_binary.is_none()
                     || self.app.info.as_ref().is_none_or(|i| i.sha256 != self.hash)
@@ -511,8 +533,7 @@ impl Run {
                 if self.app.program_switchable().is_err() {
                     return Ok(());
                 }
-                self.tap(Key::O, Modifiers::CTRL);
-                Mixed(architectures::Mixed::OpenRv)
+                Workflow(analyst::Workflow::Import)
             }
             Mixed(stage) => self.mixed(stage, ctx)?,
             Done => Done,
@@ -572,6 +593,20 @@ fn native_windows_palette_selection_projects_and_layouts() {
     fs::write(root.join("rv64.elf"), &rv).unwrap();
     DesktopApp::prepare_native_mixed_project(&root);
     let raw = fs::read(fixture).unwrap();
+    // Only the generated fixture is examined here. The desktop continues
+    // to obtain all program metadata from its normal isolated worker.
+    use object::Object;
+    let export = object::File::parse(raw.as_slice())
+        .unwrap()
+        .exports()
+        .unwrap()
+        .into_iter()
+        .find(|export| export.name().ends_with(b"branch_loop"))
+        .unwrap()
+        .address();
+    fs::write(root.join("export.xml"), format!(
+        r#"<PROGRAM NAME="original"><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" ENDIAN="little"/><COMMENTS><COMMENT TYPE="plate" ADDRESS="{export:X}">Recovered from XML</COMMENT></COMMENTS></PROGRAM>"#
+    )).unwrap();
     fs::write(root.join("left.exe"), &raw).unwrap();
     fs::hard_link(root.join("left.exe"), root.join("left-alias.grproj")).unwrap();
     let mut second = raw.clone();
@@ -618,6 +653,8 @@ fn native_windows_palette_selection_projects_and_layouts() {
         .unwrap();
     let restored = Snapshot::load(settings).unwrap();
     docking::check_saved(&restored.layouts);
+    assert_ne!(restored.appearance, Appearance::default());
+    assert!(!restored.themes.is_empty());
     assert_eq!(restored.bindings.label(commands::Action::Palette), "Ctrl+K");
     assert_eq!(restored.extensions.actions().count(), 3);
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);

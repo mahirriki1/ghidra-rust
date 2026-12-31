@@ -26,7 +26,7 @@ pub(super) enum Arrange {
     Verify,
 }
 
-fn label(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
+pub(super) fn label(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
     let mut layers = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
     layers.reverse();
     layers.push(egui::LayerId::background());
