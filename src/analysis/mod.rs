@@ -25,6 +25,7 @@ mod mapped;
 mod native;
 mod patterns;
 mod pointers;
+mod relocatable;
 mod search;
 mod strings;
 
@@ -694,7 +695,7 @@ fn metadata_with_target(
     path: &Path,
     bytes: &[u8],
 ) -> Result<(BinaryInfo, crate::architecture::Target), String> {
-    metadata_with_migration(path, bytes).map(|(info, target, _)| (info, target))
+    metadata_with_migration(path, bytes, &mut None).map(|(info, target, _)| (info, target))
 }
 
 /// Built once per Mach-O parse. Prefix maxima answer containment without
@@ -753,6 +754,7 @@ impl MachoExecutableSegments {
 fn metadata_with_migration(
     path: &Path,
     bytes: &[u8],
+    plan: &mut Option<relocatable::Plan>,
 ) -> Result<
     (
         BinaryInfo,
@@ -762,6 +764,9 @@ fn metadata_with_migration(
     String,
 > {
     let object = object::File::parse(bytes).map_err(|e| format!("Cannot parse executable: {e}"))?;
+    if object.kind() == object::ObjectKind::Relocatable {
+        return relocatable::prepare(path, bytes, &object, plan);
+    }
     let format = match object.format() {
         object::BinaryFormat::Elf => "ELF",
         object::BinaryFormat::Pe => "PE",
@@ -776,7 +781,7 @@ fn metadata_with_migration(
         object.kind(),
         object::ObjectKind::Executable | object::ObjectKind::Dynamic
     ) {
-        return Err("Only linked executables and shared libraries are supported; relocatable object files are not supported yet.".into());
+        return Err("Choose a linked image or a supported relocatable ELF or COFF object.".into());
     }
     let target = crate::architecture::Target::for_image(&object)?;
     let macho = object.format() == object::BinaryFormat::MachO;
@@ -1076,8 +1081,11 @@ impl LoadedProgram {
         }
         reading.finish(bytes.len() as u64);
         let metadata_time = crate::performance::span("open_metadata_hash");
+        let mut object_plan = None;
         let (mut info, target, macho_legacy) = match loader {
-            crate::loader::Loader::Automatic => metadata_with_migration(path, &bytes)?,
+            crate::loader::Loader::Automatic => {
+                metadata_with_migration(path, &bytes, &mut object_plan)?
+            }
             crate::loader::Loader::Raw { .. } => mapped::raw(path, &bytes, loader)?,
         };
         metadata_time.finish(0);
@@ -1110,6 +1118,11 @@ impl LoadedProgram {
             );
         }
         info.source_identity = FileIdentity::from_file(&file);
+        // Hash and bind the original file above. Only the worker's private
+        // analysis bytes receive checked, deterministic object relocations.
+        if let Some(plan) = &object_plan {
+            plan.apply(&mut bytes)?;
+        }
         let snapshot_time = crate::performance::span("open_snapshot_copy");
         let snapshot = Arc::from(bytes.as_slice());
         snapshot_time.finish(bytes.len() as u64);
@@ -1122,7 +1135,7 @@ impl LoadedProgram {
         pe_time.finish(0);
         let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
-        let mut program = if info.format == "Raw" {
+        let mut program = if info.format == "Raw" || object_plan.is_some() {
             mapped::program(bytes, &info, target)?
         } else {
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1165,6 +1178,16 @@ impl LoadedProgram {
         let mut pe_ranges = Vec::new();
         let mut pe_imports = BTreeMap::new();
         let mut pe_names = BTreeMap::new();
+        let mut object_linkage = None;
+        if let Some(plan) = object_plan {
+            for (&address, name) in &plan.names {
+                program
+                    .set_function_name(address, name)
+                    .map_err(engine_error)?;
+            }
+            pe_names = plan.names;
+            object_linkage = Some(plan.linkage);
+        }
         if let Some(pe) = pe {
             let _registration = crate::performance::span("open_pe_register");
             crate::pe_symbols::register(&mut program, &pe, target.pointer_bytes)?;
@@ -1250,9 +1273,7 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let mut pdb_rejection = None;
-        let read_debug = debug_options.enabled
-            && info.loader.automatic()
-            && crate::architecture::supports_debug_info(target.name);
+        let read_debug = debug_options.enabled && crate::architecture::debug_supported(&info);
         let debug = if read_debug {
             if info.format == "PE"
                 && allow_pdb
@@ -1335,7 +1356,7 @@ impl LoadedProgram {
             pointers: None,
             no_return: Arc::new(no_return),
             symbol_names,
-            linkage: None,
+            linkage: object_linkage,
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
@@ -4245,9 +4266,9 @@ fn select_with_definitions(
 /// bounded MSVC backend for `?`-decorated names.
 fn symbol_format(container: &str) -> crate::symbol_names::SymbolFormat {
     match container {
-        "ELF" => crate::symbol_names::SymbolFormat::Elf,
+        "ELF" | "ELF object" => crate::symbol_names::SymbolFormat::Elf,
         "Mach-O" => crate::symbol_names::SymbolFormat::MachO,
-        "PE" => crate::symbol_names::SymbolFormat::Pe,
+        "PE" | "COFF object" => crate::symbol_names::SymbolFormat::Pe,
         _ => crate::symbol_names::SymbolFormat::Other,
     }
 }

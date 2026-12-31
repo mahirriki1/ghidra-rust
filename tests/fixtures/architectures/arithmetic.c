@@ -16,3 +16,12 @@ int total_readings(int value, int cutoff) {
         return cutoff - value;
     return adjust_reading(value) + 11;
 }
+
+#if defined(RELOCATABLE)
+extern int other_reading(int);
+__attribute__((noinline))
+int external_reading(int value) {
+    return other_reading(value) - 4;
+}
+int (*reading_pointer)(int) = adjust_reading;
+#endif

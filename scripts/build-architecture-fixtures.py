@@ -45,6 +45,12 @@ def main():
                 "-e", entry, "--lto-O1", "-Ttext=0x10000",
                 "-o", bc.with_suffix(".elf"), bc)
 
+    for cpu in ["x86_64", "aarch64", "i686"]:
+        for system, extension in [("linux-gnu", "o"), ("pc-windows-msvc", "obj")]:
+            run(*clang, f"--target={cpu}-{system}", "-DRELOCATABLE", "-ffunction-sections",
+                "-fno-asynchronous-unwind-tables", "-c", source,
+                "-o", out / f"rel-{cpu}.{extension}")
+
 
 if __name__ == "__main__":
     main()

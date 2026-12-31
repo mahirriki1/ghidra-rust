@@ -69,8 +69,12 @@ pub(crate) fn arm_instruction(mode: Option<ArmMode>, pc: u64, bytes: &[u8]) -> b
     }
 }
 
+pub(crate) fn is_object(info: &BinaryInfo) -> bool {
+    matches!(info.format.as_str(), "ELF object" | "COFF object")
+}
+
 pub(crate) fn expanded(info: &BinaryInfo) -> bool {
-    is_arm(&info.architecture) || !info.loader.automatic()
+    is_arm(&info.architecture) || !info.loader.automatic() || is_object(info)
 }
 
 /// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
@@ -185,7 +189,7 @@ impl Target {
                 ));
             }
         }
-        let pe = image.format() == BinaryFormat::Pe;
+        let pe = matches!(image.format(), BinaryFormat::Pe | BinaryFormat::Coff);
         let (name, language) = match image.architecture() {
             Architecture::I386 => {
                 let language = if pe {
@@ -203,9 +207,9 @@ impl Target {
                 };
                 ("x86-64", language)
             }
-            Architecture::Aarch64 if image.is_64() => {
+            Architecture::Aarch64 if image.is_64() || image.format() == BinaryFormat::Coff => {
                 let language = match image.format() {
-                    BinaryFormat::Pe => "AARCH64:LE:64:v8A:windows",
+                    BinaryFormat::Pe | BinaryFormat::Coff => "AARCH64:LE:64:v8A:windows",
                     BinaryFormat::MachO => "AARCH64:LE:64:AppleSilicon:default",
                     _ => "AARCH64:LE:64:v8A:default",
                 };
@@ -225,7 +229,7 @@ impl Target {
             language,
             pointer_bytes: pointer_bytes as i32,
             instruction_alignment,
-            format: image.format(),
+            format: if pe { BinaryFormat::Pe } else { image.format() },
         })
     }
 
@@ -253,6 +257,10 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
 }
 
 /// The worker and desktop must agree which targets can use DWARF recovery.
+pub(crate) fn debug_supported(info: &BinaryInfo) -> bool {
+    info.loader.automatic() && !is_object(info) && supports_debug_info(&info.architecture)
+}
+
 pub(crate) fn supports_debug_info(name: &str) -> bool {
     matches!(name, "x86" | "x86-64" | "AArch64")
 }

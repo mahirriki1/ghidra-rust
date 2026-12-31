@@ -354,3 +354,129 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires six Clang ELF and COFF objects"]
+fn local_relocations_resolve_calls_and_pointers_but_never_invent_external_calls() {
+    use ghidra_rust::linkage::{ExportTarget, LinkageRecord};
+    for (name, call, unresolved, width) in [
+        ("rel-x86_64.o", 7, 2, 8),
+        ("rel-x86_64.obj", 10, 5, 8),
+        ("rel-i686.o", 0x12, 0xb, 4),
+        ("rel-i686.obj", 0xd, 5, 4),
+        ("rel-aarch64.o", 0x18, 8, 8),
+        ("rel-aarch64.obj", 0x14, 4, 8),
+    ] {
+        let input = fixture(name);
+        let original = std::fs::read(&input).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("obj.grproj");
+        let mut api = open(
+            Input::Binary(input.clone()),
+            Options {
+                output_project: Some(project.clone()),
+                ..Default::default()
+            },
+        );
+        let image = info(&mut api);
+        let coff = name.ends_with(".obj");
+        assert_eq!(
+            image.format,
+            if coff { "COFF object" } else { "ELF object" }
+        );
+        let function_entry = |name: &str| {
+            image
+                .functions
+                .iter()
+                .find(|f| f.name.ends_with(name))
+                .unwrap_or_else(|| panic!("Missing {name} in {image:#?}"))
+                .address
+        };
+        let leaf = function_entry("adjust_reading");
+        let caller = function_entry("total_readings");
+        let external = function_entry("external_reading");
+        assert_eq!(leaf, if coff { 0x11000 } else { 0x10000 });
+        assert_eq!(caller, leaf + 4096);
+        assert_eq!(external, caller + 4096);
+        let code = function(&mut api, caller);
+        exact_mapping(&code);
+        assert_eq!(code.view.calls.len(), 1, "{name}: {code:#?}");
+        assert_eq!(code.view.calls[0].target, Some(leaf));
+        assert_eq!(code.view.calls[0].address, caller + call);
+        assert!(
+            api.execute(Command::Bytes {
+                address: external + unresolved,
+                length: 1
+            })
+            .is_err()
+        );
+        let Output::Linkage { page, .. } = api
+            .execute(Command::Linkage {
+                cursor: 0,
+                digest: None,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(page.entries.iter().any(|r| matches!(r, LinkageRecord::Import(i) if i.raw.as_deref().is_some_and(|s|s.ends_with("other_reading")) && i.slot.is_none() && i.stub.is_none())));
+        let pointer = page
+            .entries
+            .iter()
+            .find_map(|r| match r {
+                LinkageRecord::Export(e)
+                    if e.raw
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with("reading_pointer")) =>
+                {
+                    match e.target {
+                        ExportTarget::Data { address } => Some(address),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("Exported data pointer");
+        let Output::Bytes { bytes, .. } = api
+            .execute(Command::Bytes {
+                address: pointer,
+                length: width,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(bytes, &leaf.to_le_bytes()[..width]);
+        api.execute(Command::Discover {}).unwrap();
+        round_trip(api, project, caller, coff);
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires Clang COFF object"]
+fn malformed_object_tables_and_targets_fail_in_the_worker() {
+    let bytes = std::fs::read(fixture("rel-x86_64.obj")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.obj");
+    // Section 5 contains the local call. The table pointer is a file offset.
+    let table = 20 + 4 * 40 + 24;
+    let at = u32::from_le_bytes(bytes[table..table + 4].try_into().unwrap()) as usize;
+    for (offset, message) in [
+        (table, "COFF"),
+        (at, "relocation extends"),
+        (at + 4, "symbol index"),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].fill(0xff);
+        std::fs::write(&path, bad).unwrap();
+        let error = Analyzer::open(
+            Input::Binary(path.clone()),
+            Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+            Options::default(),
+        )
+        .err()
+        .expect("malformed object admitted");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}

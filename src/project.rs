@@ -355,8 +355,8 @@ pub(crate) fn validate_macho_legacy(
 
 pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     let format = match info.format.as_str() {
-        "ELF" | "Raw" => object::BinaryFormat::Elf,
-        "PE" => object::BinaryFormat::Pe,
+        "ELF" | "Raw" | "ELF object" => object::BinaryFormat::Elf,
+        "PE" | "COFF object" => object::BinaryFormat::Pe,
         "Mach-O" => object::BinaryFormat::MachO,
         _ => return Err("Unsupported project type layout".into()),
     };
@@ -1436,6 +1436,11 @@ pub(crate) fn validate_info(
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
     info.loader.validate(info)?;
+    if crate::architecture::is_object(info)
+        && !matches!(info.architecture.as_str(), "x86" | "x86-64" | "AArch64")
+    {
+        return Err("Invalid relocatable object architecture".into());
+    }
     if crate::architecture::is_riscv(&info.architecture)
         && !matches!(info.format.as_str(), "ELF" | "Raw")
     {

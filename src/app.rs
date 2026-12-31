@@ -1947,9 +1947,9 @@ impl DesktopApp {
     }
 
     fn debug_info_supported(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| {
-            i.loader.automatic() && crate::architecture::supports_debug_info(&i.architecture)
-        })
+        self.info
+            .as_ref()
+            .is_some_and(|i| crate::architecture::debug_supported(i))
     }
 
     fn debug_actions_enabled(&self) -> bool {
