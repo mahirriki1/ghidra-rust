@@ -259,3 +259,14 @@ argument moves, the byte-string operation, register restoration and the
 return. The shown ABI describes the pattern. A match cannot identify a
 specific library build or distinguish an equivalent handwritten helper.
 No function is renamed.
+
+## Windows import declarations
+
+Hover over an import in the tree or Imports list for a Windows API
+declaration hint. Rust callers can use `Import::windows_prototype` with the
+image format and declared library table. The catalog covers 14 Kernel32
+functions for files, handles, process/thread identity, modules and process
+control plus User32 MessageBoxA/W. Matching requires a named PE slot, exact
+export spelling and the declared DLL. Ordinal-only, unknown-owner and weak
+imports are excluded. The hint describes a declaration, including for a
+delay-loaded slot. It never installs a prototype or resolves a runtime call.

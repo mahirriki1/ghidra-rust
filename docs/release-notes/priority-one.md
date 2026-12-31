@@ -16,3 +16,5 @@
   x86-64 ELF projects refresh flow-dependent results and preserve edits.
 - Identify whole-function byte-copy and fill patterns as possible library
   routines. The evidence names the matching ABI and keeps user names intact.
+- Inspect declaration hints for 16 named Kernel32 and User32 imports in both
+  Imports views and through the Rust API, independent of analyst labels.

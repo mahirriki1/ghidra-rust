@@ -1,5 +1,11 @@
 /* Small, source-controlled analysis fixture. No external application code. */
 #include <stddef.h>
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+__declspec(dllexport) unsigned long fixture_process_id(void) {
+    return GetCurrentProcessId();
+}
+#endif
 #include <stdio.h>
 
 #ifdef _MSC_VER
