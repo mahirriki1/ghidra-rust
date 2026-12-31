@@ -908,7 +908,11 @@ impl ProjectData {
             before_arm64_args || body.engine == ARM64_ARGS_ENGINE_FINGERPRINT;
         let older_flow = version < records::MAPPED_VERSION
             && (before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT);
-        let graph_compatible = body.engine == image_engine(&body.info)? || older_flow;
+        let previous_riscv = crate::architecture::is_riscv(&body.info.architecture)
+            && version < records::MAPPED_VERSION
+            && (body.engine == ENGINE_FINGERPRINT || older_flow);
+        let graph_compatible =
+            body.engine == image_engine(&body.info)? || previous_riscv || older_flow;
         // Changed normal and exceptional reachability also affects discovery,
         // even in functions with no previously recognized terminal calls.
         let stale_elf_flow =
@@ -1008,6 +1012,7 @@ impl ProjectData {
         if let Some(discovery) = discovery
             && compatible
             && !stale_x64
+            && !previous_riscv
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
         {
             discovery.validate(&data.info)?;
@@ -1191,6 +1196,11 @@ impl ProjectData {
 /// Keep their fingerprints unchanged on the inputs they already understand.
 fn image_engine(info: &BinaryInfo) -> Result<String, String> {
     if !crate::architecture::expanded(info) {
+        // Existing RISC-V function caches are unchanged. Discovery must
+        // re-examine register materializations absent from earlier versions.
+        if crate::architecture::is_riscv(&info.architecture) {
+            return Ok(format!("{ENGINE_FINGERPRINT}:riscv-addresses-v1"));
+        }
         return Ok(ENGINE_FINGERPRINT.into());
     }
     let mut digest = Sha256::new();
@@ -3207,6 +3217,30 @@ mod tests {
         assert!(reopened.data.semantics.tokens.is_empty());
         assert!(reopened.data.session.local_renames.is_empty());
         assert!(reopened.binary.is_some());
+    }
+
+    #[test]
+    fn earlier_riscv_projects_refresh_address_evidence_without_losing_manual_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for arch in [crate::architecture::RV32, crate::architecture::RV64] {
+            let (mut data, protection) = sample(dir.path());
+            data.info.architecture = arch.into();
+            data.discovery = Some(Arc::new(discovered(&data)));
+            let path = dir.path().join("legacy-riscv.grproj");
+            data.save(&path, &protection, false).unwrap();
+            let current = ProjectData::load(&path).unwrap();
+            assert!(current.data.discovery.is_some() && current.cache_compatible);
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| v["engine"] = ENGINE_FINGERPRINT.into());
+            drop(db);
+            let older = ProjectData::load(&path).unwrap();
+            assert!(older.data.discovery.is_none() && older.cache_compatible);
+            assert_eq!(older.data.decompiled, data.decompiled);
+            assert_eq!(
+                older.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+        }
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub(super) fn incoming(
                         return None;
                     }
                 }
-                values.end_instruction();
+                values.end_instruction(code);
             }
             Some(())
         },

@@ -496,7 +496,7 @@ impl Walk {
                     && code.address == slot
                     && code.length == 4
                 {
-                    data.inspect(entry, code, &decoded.mnemonic);
+                    data.inspect_mips_slot(entry, &instruction.bytes, code, &decoded.mnemonic);
                 }
                 next_address = after;
                 delay = Some(Instruction {

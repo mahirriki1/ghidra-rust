@@ -306,6 +306,9 @@ On all supported architectures, `Read*` and `Write*` in **Data references**
 indicate a pointer derived from register values set by earlier instructions.
 This covers AArch64 `ADRP; ADD; LDR` and x86 base-plus-index addressing
 when the inputs are known. The full access must fit in one file-backed section.
+An ordinary MIPS jump or branch preserves incoming register constants for
+its delay slot. A linking transfer invalidates them and prevents the slot's
+values from carrying through the call. Slot accesses belong to the slot PC.
 
 Values can cross basic blocks on complete walks. At joins, all incoming
 paths must agree on the register range and value. A loop can keep an invariant
