@@ -102,7 +102,7 @@ fn sparse_firmware_uses_selected_bytes_and_rejects_same_hash_other_map() {
         })
         .is_err()
     );
-    round_trip(api, project.clone(), 0x1000, false);
+    round_trip(api, project.clone(), 0x1000, Some(path.clone()));
     let other = Loader::raw(
         "x86-64",
         "0x1000",
@@ -152,21 +152,23 @@ fn mapped_thumb_uses_a_normalized_entry_and_compiler_bytes() {
     let leaf = function(&mut api, 0x8000);
     exact_mapping(&leaf);
     assert_eq!(leaf.view.blocks[0].instructions[0].bytes, &text[..4]);
-    round_trip(api, project, 0x8000, true);
+    round_trip(api, project, 0x8000, None);
 }
 
-fn round_trip(mut api: Analyzer, project: PathBuf, entry: u64, embedded: bool) {
+// Info intentionally redacts the path and live file identity. A caller
+// reopening an external project must supply its own explicit selection.
+fn round_trip(mut api: Analyzer, project: PathBuf, entry: u64, external_binary: Option<PathBuf>) {
     let before = info(&mut api);
     let cached = function(&mut api, entry);
     api.execute(Command::SaveProject {
-        embed_binary: embedded,
+        embed_binary: external_binary.is_none(),
     })
     .unwrap();
     drop(api);
     let mut reopened = open(
         Input::Project {
             path: project,
-            external_binary: (!embedded).then(|| PathBuf::from(&before.path)),
+            external_binary,
         },
         Options::default(),
     );
@@ -248,6 +250,15 @@ fn arm_thumb_and_interworking() {
         };
         assert_eq!(pcs, [0x10000, 0x10004, last]);
         let code = function(&mut api, entry);
+        if caller == ArmMode::Arm {
+            // The false path of the predicated BX LR reaches the prologue.
+            assert!(
+                code.view.edges.iter().any(|e| e.target == Some(entry + 12)
+                    && e.kind == ghidra_rust::model::EdgeKind::False),
+                "{name}: {:?}",
+                code.view.edges
+            );
+        }
         assert!(
             code.view
                 .calls
@@ -256,7 +267,12 @@ fn arm_thumb_and_interworking() {
             "{name}: {code:#?}"
         );
         api.execute(Command::Discover {}).unwrap();
-        round_trip(api, project, 0x10000, name != "mixed.elf");
+        round_trip(
+            api,
+            project,
+            0x10000,
+            (name == "mixed.elf").then(|| fixture(name)),
+        );
     }
 }
 
@@ -279,7 +295,10 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
                 ..Default::default()
             },
         );
-        let meta = info(&mut api);
+        let mut meta = info(&mut api);
+        let file = std::fs::File::open(&original).unwrap();
+        meta.source_identity = ghidra_rust::model::FileIdentity::from_file(&file);
+        meta.path = original.to_str().unwrap().to_owned();
         let entry = meta
             .functions
             .iter()
@@ -343,7 +362,7 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
         for parameter in ["factor", "reading", "extra"] {
             assert!(result.text.contains(parameter), "{name}: {}", result.text);
         }
-        round_trip(api, restored.clone(), entry, true);
+        round_trip(api, restored.clone(), entry, None);
         assert_eq!(
             ProjectData::load(&restored)
                 .unwrap()
@@ -448,7 +467,7 @@ fn local_relocations_resolve_calls_and_pointers_but_never_invent_external_calls(
         };
         assert_eq!(bytes, &leaf.to_le_bytes()[..width]);
         api.execute(Command::Discover {}).unwrap();
-        round_trip(api, project, caller, coff);
+        round_trip(api, project, caller, (!coff).then(|| input.clone()));
         assert_eq!(std::fs::read(&input).unwrap(), original);
     }
 }
@@ -549,7 +568,7 @@ fn mips_delay_slots(name: &str, architecture: &str, be: bool) {
         );
     }
     api.execute(Command::Discover {}).unwrap();
-    round_trip(api, project, meta.entry, be);
+    round_trip(api, project, meta.entry, (!be).then(|| file.clone()));
     assert_eq!(std::fs::read(&file).unwrap(), original);
 }
 
@@ -626,7 +645,7 @@ fn powerpc(name: &str, architecture: &str, entry: u64, call: u64, after_branch: 
             .all(|i| i.bytes.len() == 4 && i.address % 4 == 0)
     );
     api.execute(Command::Discover {}).unwrap();
-    round_trip(api, project, entry, true);
+    round_trip(api, project, entry, None);
 }
 
 #[test]
@@ -718,7 +737,12 @@ fn universal_slices_share_container_identity_but_never_analysis() {
                 let old: &mut ghidra_rust::project::LoadedProject = old;
                 assert!(old.accept_opened(&meta, None).is_err());
             }
-            round_trip(api, project.clone(), entry, i == 1);
+            round_trip(
+                api,
+                project.clone(),
+                entry,
+                (i == 0).then(|| binary.clone()),
+            );
             prior = Some(ghidra_rust::project::ProjectData::load(&project).unwrap());
         }
         // A change outside the selected slice still changes input identity.
@@ -810,7 +834,7 @@ fn apple_variants_keep_authenticated_returns_and_exact_direct_calls() {
             "{code:#?}"
         );
         api.execute(Command::Discover {}).unwrap();
-        round_trip(api, project, entry, true);
+        round_trip(api, project, entry, None);
     }
 }
 

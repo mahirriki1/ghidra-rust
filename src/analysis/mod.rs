@@ -5102,9 +5102,14 @@ pub(crate) mod tests {
             .offset = 0x1005;
         let mut calls = Vec::new();
         let mut warnings = Vec::new();
-        let (edges, terminal, _) = flow(&code, 0x1005, &mut calls, &mut warnings, &mut |_, _| {
-            Some(NoReturnEvidence::NamedTarget)
-        });
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1005,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| Some(NoReturnEvidence::NamedTarget),
+        );
         assert!(!terminal);
         assert_eq!(edges, [(Some(0x1005), EdgeKind::Branch)]);
         assert_eq!(calls[0].no_return, None);
@@ -5128,9 +5133,14 @@ pub(crate) mod tests {
                 space: None,
             });
         calls.clear();
-        let (edges, terminal, _) = flow(&code, 0x1005, &mut calls, &mut warnings, &mut |_, _| {
-            Some(NoReturnEvidence::NamedTarget)
-        });
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1005,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| Some(NoReturnEvidence::NamedTarget),
+        );
         assert!(terminal && calls.is_empty());
         assert_eq!(edges, [(None, EdgeKind::Unknown)]);
     }
@@ -6116,7 +6126,14 @@ pub(crate) mod tests {
         };
         let mut calls = Vec::new();
         let mut warnings = Vec::new();
-        let (edges, terminal, _) = flow(&code, 0x1002, &mut calls, &mut warnings, &mut |_, _| None);
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1002,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| None,
+        );
         assert!(terminal);
         assert_eq!(edges, vec![(None, EdgeKind::Unknown)]);
         assert!(warnings[0].contains("internal p-code branches"));

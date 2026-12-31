@@ -524,6 +524,7 @@ impl Walk {
                     flow(
                         &pcode,
                         next_address,
+                        program.language_id().starts_with("ARM:"),
                         &mut self.calls,
                         warnings,
                         &mut |code, operation| {
@@ -715,10 +716,13 @@ impl Walk {
         let Some(node) = self.nodes.get_mut(&table.branch) else {
             return false;
         };
-        node.next = targets
-            .iter()
-            .map(|&target| (Some(target), EdgeKind::Branch))
-            .collect();
+        // A table replaces only the unresolved path of a predicated jump.
+        node.next.retain(|(target, _)| target.is_some());
+        node.next.extend(
+            targets
+                .iter()
+                .map(|&target| (Some(target), EdgeKind::Branch)),
+        );
         if table.partial || rejected {
             node.next.push((None, EdgeKind::Unknown));
             warning(
@@ -900,6 +904,7 @@ impl Walk {
 pub(super) fn flow(
     code: &InstructionPcode,
     fallthrough: u64,
+    arm: bool,
     calls: &mut Vec<CallSite>,
     warnings: &mut Vec<String>,
     no_return: &mut dyn FnMut(&InstructionPcode, usize) -> Option<NoReturnEvidence>,
@@ -907,6 +912,7 @@ pub(super) fn flow(
     let mut transfer = None;
     let mut indirect = false;
     let mut internal = false;
+    let mut guarded = false;
     let call_start = calls.len();
     let mut call_operation = None;
     for (index, operation) in code.operations.iter().enumerate() {
@@ -915,6 +921,20 @@ pub(super) fn flow(
             .first()
             .filter(|v| v.space == "ram")
             .map(|v| v.offset);
+        // A32 predicates and Thumb IT conditions lower to a skip over
+        // this instruction's remaining p-code. A guarded return is still
+        // reachable on the taken arm, with an ordinary successor on skip.
+        // A constant-space branch is internal p-code, never such a guard.
+        if arm
+            && operation.opcode == OpCode::Cbranch
+            && direct == Some(fallthrough)
+            && transfer.is_none()
+            && call_operation.is_none()
+            && !guarded
+        {
+            guarded = true;
+            continue;
+        }
         match operation.opcode {
             OpCode::Call | OpCode::Callind => {
                 if calls.len() >= MAX_INSTRUCTIONS {
@@ -980,9 +1000,17 @@ pub(super) fn flow(
             ),
         );
         (vec![(None, EdgeKind::Unknown)], true, false)
-    } else if let Some(edges) = transfer {
+    } else if let Some(mut edges) = transfer {
+        if guarded && !edges.iter().any(|(target, _)| *target == Some(fallthrough)) {
+            for (_, kind) in &mut edges {
+                if *kind == EdgeKind::Branch {
+                    *kind = EdgeKind::True;
+                }
+            }
+            edges.push((Some(fallthrough), EdgeKind::False));
+        }
         (edges, true, indirect)
-    } else if let Some(call) = calls.get_mut(call_start)
+    } else if !guarded && let Some(call) = calls.get_mut(call_start)
         && let Some(operation) = call_operation
         // A call to its own fallthrough reads the program counter.
         && call.target != Some(fallthrough)
