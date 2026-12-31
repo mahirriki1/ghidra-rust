@@ -3681,6 +3681,7 @@ impl LoadedProgram {
             &space_name,
             self.target.pointer_bytes as u32,
         )
+        .with_endianness(crate::architecture::big_endian(self.target.name))
         .with_addresses(sinks)
         .with_propagation();
         // The published inventory plus functions this pass names. Borrowed, so a
@@ -4107,7 +4108,12 @@ impl LoadedProgram {
     }
 
     fn strings(&mut self, minimum_length: usize) -> Result<Response, String> {
-        scan_strings(&self.snapshot, &self.info.sections, minimum_length)
+        scan_strings(
+            &self.snapshot,
+            &self.info.sections,
+            minimum_length,
+            crate::architecture::big_endian(self.target.name),
+        )
     }
 
     fn crypto(&mut self) -> Result<Response, String> {
@@ -6405,6 +6411,7 @@ pub(crate) mod tests {
                 executable: false,
             }],
             minimum_length,
+            false,
         )
     }
 

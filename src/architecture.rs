@@ -11,11 +11,13 @@ pub(crate) fn apple_variant(name: &str) -> bool {
     matches!(name, ARM64_V8 | ARM64E)
 }
 
+pub(crate) const PPC32_BE: &str = "PowerPC32 BE (SysV)";
+const PPC32_BE_LANGUAGE: &str = "PowerPC:BE:32:default:default";
 pub(crate) const PPC64_LE: &str = "PowerPC64 LE (ELFv2)";
 const PPC64_LE_LANGUAGE: &str = "PowerPC:LE:64:default:default";
 
 pub(crate) fn is_powerpc(name: &str) -> bool {
-    name == PPC64_LE
+    matches!(name, PPC64_LE | PPC32_BE)
 }
 
 fn powerpc_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
@@ -30,18 +32,25 @@ fn powerpc_target(image: &object::File<'_>) -> Result<(&'static str, &'static st
     ) {
         // ELFv1 symbols can point at descriptors. Do not interpret them
         // as ELFv2 global entry points even if the bytes happen to decode.
+        (Architecture::PowerPc, false, false, 0) => Ok((PPC32_BE, PPC32_BE_LANGUAGE)),
         (Architecture::PowerPc64, true, true, 2) => Ok((PPC64_LE, PPC64_LE_LANGUAGE)),
         _ => Err(format!(
-            "Expected PowerPC64 LE ELFv2, found flags {e_flags:#x}"
+            "Expected PowerPC64 LE ELFv2 or PowerPC32 BE SysV, found flags {e_flags:#x}"
         )),
     }
 }
 
+pub(crate) const MIPS_BE: &str = "MIPS32 BE (O32)";
+const MIPS_BE_LANGUAGE: &str = "MIPS:BE:32:default:default";
 pub(crate) const MIPS_LE: &str = "MIPS32 LE (O32)";
 const MIPS_LE_LANGUAGE: &str = "MIPS:LE:32:default:default";
 
 pub(crate) fn is_mips(name: &str) -> bool {
-    name == MIPS_LE
+    matches!(name, MIPS_LE | MIPS_BE)
+}
+
+pub(crate) fn big_endian(name: &str) -> bool {
+    matches!(name, MIPS_BE | PPC32_BE)
 }
 
 fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
@@ -77,7 +86,11 @@ fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str),
             return Err("Unsupported MIPS32 ISA extension or floating-point ABI".into());
         }
     }
-    Ok((MIPS_LE, MIPS_LE_LANGUAGE))
+    Ok(if image.is_little_endian() {
+        (MIPS_LE, MIPS_LE_LANGUAGE)
+    } else {
+        (MIPS_BE, MIPS_BE_LANGUAGE)
+    })
 }
 
 pub(crate) const ARM: &str = "ARM32";
@@ -198,6 +211,9 @@ pub(crate) fn section_end(name: &str, address: u64, size: u64) -> Result<u64, &'
     if name == RV32 && end > 1 << 32 {
         return Err("RV32 section exceeds the 32-bit address space");
     }
+    if name == PPC32_BE && end > 1 << 32 {
+        return Err("PowerPC32 section exceeds the 32-bit address space");
+    }
     if is_mips(name) && end > 1 << 32 {
         return Err("MIPS section exceeds the 32-bit address space");
     }
@@ -238,6 +254,8 @@ impl Target {
             "armhf" => (ARM_HF, ARM_LANGUAGE),
             "rv32d" => (RV32, RV32_LANGUAGE),
             "rv64d" => (RV64, RV64_LANGUAGE),
+            "mips" => (MIPS_BE, MIPS_BE_LANGUAGE),
+            "ppc" => (PPC32_BE, PPC32_BE_LANGUAGE),
             "mipsel" => (MIPS_LE, MIPS_LE_LANGUAGE),
             "ppc64le" => (PPC64_LE, PPC64_LE_LANGUAGE),
             _ => {
@@ -258,8 +276,13 @@ impl Target {
     }
 
     pub fn for_image(image: &object::File<'_>) -> Result<Self, String> {
-        if !image.is_little_endian() {
-            return Err("Only little-endian executables are supported.".into());
+        if !image.is_little_endian()
+            && !matches!(
+                image.architecture(),
+                Architecture::Mips | Architecture::PowerPc
+            )
+        {
+            return Err("Only little-endian images are supported for this architecture.".into());
         }
         // object 0.37 reports arm64e only for the unadorned value.
         // Read the full subtype to reject unsupported capability bits,
@@ -346,7 +369,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "x86-64" => Some((8, 1)),
         "AArch64" | ARM64_V8 | ARM64E => Some((8, 4)),
         ARM | ARM_HF => Some((4, 2)),
-        MIPS_LE => Some((4, 4)),
+        MIPS_LE | MIPS_BE | PPC32_BE => Some((4, 4)),
         PPC64_LE => Some((8, 4)),
         RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
@@ -569,6 +592,8 @@ mod compiler_models {
         for (key, name, result, left, right) in [
             ("arm", "__stdcall_softfp", "r0", "r0", "r1"),
             ("armhf", "__stdcall", "r0", "r0", "r1"),
+            ("mips", "__stdcall", "v0", "a0", "a1"),
+            ("ppc", "__stdcall", "r3", "r3", "r4"),
             ("mipsel", "__stdcall", "v0", "a0", "a1"),
             ("ppc64le", "__stdcall", "r3", "r3", "r4"),
             ("rv32d", "__stdcall", "a0", "a0", "a1"),

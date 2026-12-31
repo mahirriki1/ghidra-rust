@@ -813,3 +813,78 @@ fn apple_variants_keep_authenticated_returns_and_exact_direct_calls() {
         round_trip(api, project, entry, true);
     }
 }
+
+#[test]
+#[ignore = "requires the original big-endian MIPS32 and PowerPC32 fixtures"]
+fn big_endian_elf_uses_native_slots_and_calls_and_refuses_abi_flags() {
+    mips_delay_slots("mips.elf", "MIPS32 BE (O32)", true);
+    powerpc("ppc.elf", "PowerPC32 BE (SysV)", 0x1000c, 0x10028, 0x10028);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, unsupported, why) in [
+        ("mips.elf", 0x52001005u32, "MIPS32"), // microMIPS
+        ("ppc.elf", 0x80000000, "PowerPC32"),  // embedded ABI
+    ] {
+        let mut bytes = std::fs::read(fixture(name)).unwrap();
+        bytes[36..40].copy_from_slice(&unsupported.to_be_bytes());
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let error = Analyzer::open(
+            Input::Binary(path),
+            Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+            Options::default(),
+        )
+        .err()
+        .expect("unsupported ABI was admitted");
+        assert!(error.to_string().contains(why), "{error}");
+    }
+}
+
+#[test]
+fn big_endian_firmware_strings_keep_unaligned_virtual_addresses() {
+    use ghidra_rust::loader::Loader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sensors.bin");
+    // PowerPC blr, then a packed string at an odd address in a second mapping.
+    let bytes = b"\x4e\x80\x00\x20\xff\x00H\x00a\x00l\x00l\x00\x00";
+    std::fs::write(&path, bytes).unwrap();
+    let loader = Loader::raw(
+        "ppc",
+        "0x1000",
+        "code boot 0 0x1000 4\ndata table 4 0x2000 11",
+    )
+    .unwrap();
+    let mut api = open(
+        Input::Binary(path),
+        Options {
+            loader,
+            ..Default::default()
+        },
+    );
+    let Output::Strings { strings, truncated } =
+        api.execute(Command::Strings { minimum_length: 4 }).unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(!truncated);
+    assert_eq!(strings.len(), 1);
+    let entry = &strings[0];
+    assert_eq!(
+        (
+            entry.address,
+            entry.length,
+            entry.text.as_str(),
+            entry.encoding.as_str()
+        ),
+        (0x2001, Some(8), "Hall", "UTF-16BE")
+    );
+    let Output::Bytes { bytes: read, .. } = api
+        .execute(Command::Bytes {
+            address: entry.address,
+            length: 8,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(read, &bytes[5..13]);
+}

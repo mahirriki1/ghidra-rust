@@ -1128,7 +1128,7 @@ impl StringEntry {
         let preview = self.text.strip_suffix('…').unwrap_or(&self.text);
         let (bytes, unit) = match self.encoding.as_str() {
             "ASCII" if preview.is_ascii() => (preview.len() as u64, 1),
-            "UTF-16LE" => (preview.chars().count() as u64 * 2, 2),
+            "UTF-16LE" | "UTF-16BE" => (preview.chars().count() as u64 * 2, 2),
             _ => return Err("String length has an unsupported preview encoding"),
         };
         let length = u64::from(length);

@@ -19,7 +19,7 @@ impl Image {
     pub(super) fn new(bytes: &[u8], info: &BinaryInfo, pe: Option<&crate::pe::PeMetadata>) -> Self {
         match info.format.as_str() {
             "PE" => pe.and_then(|metadata| Self::pe(bytes, info, metadata)),
-            "ELF" => Self::elf(bytes, info),
+            "ELF" if !crate::architecture::big_endian(&info.architecture) => Self::elf(bytes, info),
             _ => None,
         }
         .unwrap_or_default()

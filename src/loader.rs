@@ -49,7 +49,8 @@ pub struct Region {
 }
 
 pub const RAW_TARGETS: &[&str] = &[
-    "x86", "x86-64", "arm", "armhf", "aarch64", "rv32d", "rv64d", "mipsel", "ppc64le",
+    "x86", "x86-64", "arm", "armhf", "aarch64", "rv32d", "rv64d", "mipsel", "mips", "ppc64le",
+    "ppc",
 ];
 
 fn number(text: &str) -> Result<u64, String> {

@@ -22,6 +22,7 @@ pub(crate) struct DataCollector<'a> {
     sections: &'a [SectionInfo],
     data_space: &'a str,
     pointer_bytes: u32,
+    big_endian: bool,
     references: BTreeSet<DataReference>,
     report: DataAnalysis,
     /// Compact p-code of the current function's admitted instructions, kept
@@ -112,14 +113,22 @@ pub(crate) fn mask(size: u32) -> u64 {
     }
 }
 
-/// Known little-endian values in register or unique storage, keyed by start.
+/// Known register or unique-space values, keyed by their lowest byte address.
 #[derive(Clone, Default)]
 struct Values {
+    big_endian: bool,
     entries: BTreeMap<(bool, u64), (u32, Known)>,
     exhausted: bool,
 }
 
 impl Values {
+    fn new(big_endian: bool) -> Self {
+        Self {
+            big_endian,
+            ..Self::default()
+        }
+    }
+
     fn key(var: Var) -> Option<(bool, u64)> {
         match var.space {
             Space::Register => Some((false, var.offset)),
@@ -147,8 +156,13 @@ impl Values {
         if space != unique {
             return None;
         }
-        let shift = offset - start;
-        (start.checked_add(u64::from(size))? >= end && shift < 8).then(|| Known {
+        let tail = start.checked_add(u64::from(size))?.checked_sub(end)?;
+        let shift = if self.big_endian {
+            tail
+        } else {
+            offset - start
+        };
+        (shift < 8).then(|| Known {
             value: (known.value >> (shift * 8)) & mask(var.size),
             carried: known.carried,
             fresh: known.fresh,
@@ -189,7 +203,7 @@ impl Values {
     /// exactly the same aliases. Never track loaded memory or cross a call.
     fn apply(&mut self, op: &Op) {
         match op.opcode {
-            OpCode::Call | OpCode::Callind => *self = Self::default(),
+            OpCode::Call | OpCode::Callind => *self = Self::new(self.big_endian),
             _ => {
                 if let Some(output) = op.output {
                     self.write(output, evaluate(op, self));
@@ -305,12 +319,18 @@ impl<'a> DataCollector<'a> {
             sections,
             data_space,
             pointer_bytes,
+            big_endian: false,
             references: BTreeSet::new(),
             report: DataAnalysis::default(),
             retained: None,
             retained_operations: 0,
             addresses: None,
         }
+    }
+
+    pub fn with_endianness(mut self, big_endian: bool) -> Self {
+        self.big_endian = big_endian;
+        self
     }
 
     /// Also records address formation into the pointer-width general
@@ -461,7 +481,7 @@ impl<'a> DataCollector<'a> {
                     function,
                     code.address,
                     &local,
-                    &mut Values::default(),
+                    &mut Values::new(self.big_endian),
                     None,
                 );
             }
@@ -516,19 +536,26 @@ impl<'a> DataCollector<'a> {
         let Some(mut retained) = self.retained.take() else {
             return;
         };
-        let mut inputs =
-            flow::incoming(function, blocks, edges, &retained, self.retained_operations)
-                .unwrap_or_else(|| {
-                    self.report.partial = true;
-                    self.address_partial();
-                    BTreeMap::new()
-                });
+        let mut inputs = flow::incoming(
+            function,
+            blocks,
+            edges,
+            &retained,
+            self.retained_operations,
+            self.big_endian,
+        )
+        .unwrap_or_else(|| {
+            self.report.partial = true;
+            self.address_partial();
+            BTreeMap::new()
+        });
         for block in blocks {
             let mut values = inputs.remove(&block.address).unwrap_or_default();
+            values.big_endian = self.big_endian;
             let mut formed = BTreeMap::new();
             for instruction in &block.instructions {
                 let Some(code) = retained.remove(&instruction.address) else {
-                    values = Values::default();
+                    values = Values::new(self.big_endian);
                     self.publish_formed(function, &mut formed);
                     continue;
                 };
@@ -1193,6 +1220,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         name if crate::architecture::is_arm(name) => Ok((2, 4)),
         name if crate::architecture::is_mips(name) => Ok((4, 4)),
         crate::architecture::PPC64_LE => Ok((4, 8)),
+        crate::architecture::PPC32_BE => Ok((4, 4)),
         crate::architecture::RV32 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 4)),
         crate::architecture::RV64 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 8)),
         _ => Err("Unsupported data analysis architecture".into()),
@@ -1499,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn value_tracking_uses_little_endian_aliases_and_checked_widths() {
+    fn value_tracking_uses_native_order_for_register_aliases_and_checked_widths() {
         let register = |offset, size| Var {
             space: Space::Register,
             offset,
@@ -1513,6 +1541,14 @@ mod tests {
                 fresh: true,
             })
         };
+        let mut big = Values::new(true);
+        big.write(register(0x10, 8), known(0x1122_3344_5566_7788));
+        assert_eq!(big.read(register(0x10, 4)).unwrap().value, 0x1122_3344);
+        assert_eq!(big.read(register(0x14, 2)).unwrap().value, 0x5566);
+        assert_eq!(big.read(register(0x17, 1)).unwrap().value, 0x88);
+        assert!(big.read(register(0x11, 8)).is_none());
+        big.write(register(0x14, 4), None);
+        assert!(big.read(register(0x10, 8)).is_none());
         values.write(register(0x10, 8), known(0x1122_3344_5566_7788));
         assert_eq!(values.read(register(0x10, 4)).unwrap().value, 0x5566_7788);
         assert_eq!(values.read(register(0x14, 2)).unwrap().value, 0x3344);

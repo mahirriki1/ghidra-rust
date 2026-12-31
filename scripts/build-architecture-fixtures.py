@@ -72,6 +72,9 @@ def main():
 
     risc = [
         ("ppc64le", "powerpc64le-linux-gnu", "elf64lppc", ["-mabi=elfv2", "-mcpu=power8"]),
+        ("ppc", "powerpc-linux-gnu", "elf32ppc", ["-mcpu=powerpc"]),
+        ("mips", "mips-linux-gnu", "elf32btsmip",
+         ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
         ("mipsel", "mipsel-linux-gnu", "elf32ltsmip",
          ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
     ]

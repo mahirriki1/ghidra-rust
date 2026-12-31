@@ -23,6 +23,10 @@ pub enum MemoryPattern {
         #[serde(deserialize_with = "crate::bounded::string::<_, MAX_SEARCH_PATTERN_BYTES>")]
         text: String,
     },
+    Utf16Be {
+        #[serde(deserialize_with = "crate::bounded::string::<_, MAX_SEARCH_PATTERN_BYTES>")]
+        text: String,
+    },
     Utf16Le {
         #[serde(deserialize_with = "crate::bounded::string::<_, MAX_SEARCH_PATTERN_BYTES>")]
         text: String,
@@ -76,27 +80,32 @@ impl MemorySearchSpec {
                 {
                     return Err("Invalid hex mask".into());
                 }
-                (bytes.clone(), mask.clone(), false)
+                (bytes.clone(), mask.clone(), Units::Byte)
             }
             MemoryPattern::Ascii { text } => {
                 if !text.is_ascii() || text.len() > MAX_SEARCH_PATTERN_BYTES {
                     return Err("Use an ASCII literal of at most 256 bytes".into());
                 }
-                (text.as_bytes().to_vec(), vec![255; text.len()], false)
+                (text.as_bytes().to_vec(), vec![255; text.len()], Units::Byte)
             }
-            MemoryPattern::Utf16Le { text } => {
+            MemoryPattern::Utf16Le { text } | MemoryPattern::Utf16Be { text } => {
                 if text.len() > MAX_SEARCH_PATTERN_BYTES {
                     return Err("Text pattern is too long".into());
                 }
                 let mut bytes = Vec::new();
+                let big = matches!(&self.pattern, MemoryPattern::Utf16Be { .. });
                 for unit in text.encode_utf16() {
                     if bytes.len() + 2 > MAX_SEARCH_PATTERN_BYTES {
                         return Err("Encoded pattern exceeds 256 bytes".into());
                     }
-                    bytes.extend_from_slice(&unit.to_le_bytes());
+                    bytes.extend(if big {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    });
                 }
                 let mask = vec![255; bytes.len()];
-                (bytes, mask, true)
+                (bytes, mask, if big { Units::Big } else { Units::Little })
             }
         };
         if bytes.is_empty() || bytes.len() > MAX_SEARCH_PATTERN_BYTES {
@@ -126,9 +135,18 @@ impl MemorySearchSpec {
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
-            MemoryPattern::Ascii { text } | MemoryPattern::Utf16Le { text } => text.clone(),
+            MemoryPattern::Ascii { text }
+            | MemoryPattern::Utf16Le { text }
+            | MemoryPattern::Utf16Be { text } => text.clone(),
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum Units {
+    Byte,
+    Little,
+    Big,
 }
 
 /// Four-word Shift-And state; work per input byte is independent of pattern length.
@@ -137,16 +155,20 @@ pub struct CompiledPattern {
     bytes: Vec<u8>,
     mask: Vec<u8>,
     folding: bool,
-    utf16: bool,
+    utf16: Units,
 }
 
 impl CompiledPattern {
-    fn build(bytes: Vec<u8>, mask: Vec<u8>, folding: bool, utf16: bool) -> Self {
+    fn build(bytes: Vec<u8>, mask: Vec<u8>, folding: bool, utf16: Units) -> Self {
         let mut table = Box::new([[0u64; 4]; 256]);
         for (position, (&byte, &mask)) in bytes.iter().zip(&mask).enumerate() {
             let alternate = folding
                 && byte.is_ascii_alphabetic()
-                && (!utf16 || (position % 2 == 0 && bytes.get(position + 1) == Some(&0)));
+                && match utf16 {
+                    Units::Byte => true,
+                    Units::Little => position % 2 == 0 && bytes.get(position + 1) == Some(&0),
+                    Units::Big => position % 2 == 1 && bytes[position - 1] == 0,
+                };
             for candidate in 0..=255u8 {
                 if mask == 0 || candidate == byte || (alternate && candidate == (byte ^ 32)) {
                     table[candidate as usize][position / 64] |= 1 << (position % 64);
@@ -187,7 +209,12 @@ pub(crate) fn compile_text_literal(
     if bytes.is_empty() || bytes.len() > MAX_SEARCH_PATTERN_BYTES || bytes.len() != mask.len() {
         return Err("Invalid text literal".into());
     }
-    Ok(CompiledPattern::build(bytes, mask, !match_case, false))
+    Ok(CompiledPattern::build(
+        bytes,
+        mask,
+        !match_case,
+        Units::Byte,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,6 +914,17 @@ mod tests {
         assert!(ascii(&"x".repeat(257), true).compile().is_err());
         assert!(utf16(&"x".repeat(129), true).compile().is_err());
         assert!(MemorySearchSpec::hex(&"41 ".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn big_endian_utf16_folds_only_the_low_byte_of_ascii_units() {
+        let spec = |text: &str| MemorySearchSpec {
+            pattern: MemoryPattern::Utf16Be { text: text.into() },
+            match_case: false,
+        };
+        assert_eq!(offsets(spec("A"), &[1, 0, 65, 0, 97, 65, 0, 65]), [1, 3, 6]);
+        assert_eq!(offsets(spec("\u{141}"), &[1, 0x41, 1, 0x61]), [0]);
+        assert_eq!(offsets(spec("😀"), &[0xd8, 0x3d, 0xde, 0x00]), [0]);
     }
 
     #[test]

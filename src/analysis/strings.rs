@@ -11,12 +11,14 @@ pub(super) fn scan_strings(
     snapshot: &[u8],
     sections: &[SectionInfo],
     minimum_length: usize,
+    big_endian: bool,
 ) -> Result<Response, String> {
     if !(MIN_STRING_LENGTH..=MAX_STRING_MINIMUM).contains(&minimum_length) {
         return Err(format!(
             "Minimum string length must be between {MIN_STRING_LENGTH} and {MAX_STRING_MINIMUM}."
         ));
     }
+    let wide_encoding = if big_endian { "UTF-16BE" } else { "UTF-16LE" };
     let mut strings = Vec::new();
     let mut scanned = 0u64;
     let mut truncated = false;
@@ -60,12 +62,17 @@ pub(super) fn scan_strings(
                     "ASCII",
                     &mut strings,
                 );
-                if let Some(low) = previous {
+                if let Some(prev) = previous {
+                    let (low, high) = if big_endian {
+                        (byte, prev)
+                    } else {
+                        (prev, byte)
+                    };
                     let start = address - 1;
                     wide[(start & 1) as usize].feed(
-                        (byte == 0 && printable(low)).then_some(low as char),
+                        (high == 0 && printable(low)).then_some(low as char),
                         start,
-                        "UTF-16LE",
+                        wide_encoding,
                         &mut strings,
                     );
                 }
@@ -79,7 +86,7 @@ pub(super) fn scan_strings(
         }
         ascii.flush("ASCII", &mut strings);
         for run in &mut wide {
-            run.flush("UTF-16LE", &mut strings);
+            run.flush(wide_encoding, &mut strings);
         }
         scanned += size;
         if strings.len() > MAX_STRING_RESULTS {
@@ -143,7 +150,15 @@ impl StringRun {
             }
             output.push(StringEntry {
                 address: self.start,
-                length: u32::try_from(self.count * if encoding == "UTF-16LE" { 2 } else { 1 }).ok(),
+                length: u32::try_from(
+                    self.count
+                        * if matches!(encoding, "UTF-16LE" | "UTF-16BE") {
+                            2
+                        } else {
+                            1
+                        },
+                )
+                .ok(),
                 text,
                 encoding: encoding.into(),
             });
@@ -159,7 +174,7 @@ mod tests {
 
     #[test]
     fn byte_lengths_survive_preview_truncation_and_utf16() {
-        for (encoding, width) in [("ASCII", 1), ("UTF-16LE", 2)] {
+        for (encoding, width) in [("ASCII", 1), ("UTF-16LE", 2), ("UTF-16BE", 2)] {
             let mut run = StringRun::new(4);
             let mut output = Vec::new();
             for offset in 0..(MAX_STRING_PREVIEW + 17) {

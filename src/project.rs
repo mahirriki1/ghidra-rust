@@ -1458,7 +1458,10 @@ pub(crate) fn validate_info(
         return Err("Apple Silicon subtype requires a Mach-O image".into());
     }
     if crate::architecture::is_powerpc(&info.architecture)
-        && (!matches!(info.format.as_str(), "ELF" | "Raw") || !info.entry.is_multiple_of(4))
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || !info.entry.is_multiple_of(4)
+            || (info.architecture == crate::architecture::PPC32_BE
+                && info.entry > u64::from(u32::MAX)))
     {
         return Err("Invalid PowerPC format or entry address".into());
     }

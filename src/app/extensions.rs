@@ -226,6 +226,7 @@ impl DesktopApp {
                     MemoryPattern::Hex { .. } => MemoryMode::Hex,
                     MemoryPattern::Ascii { .. } => MemoryMode::Ascii,
                     MemoryPattern::Utf16Le { .. } => MemoryMode::Utf16Le,
+                    MemoryPattern::Utf16Be { .. } => MemoryMode::Utf16Be,
                 };
                 self.start_memory_search(spec, mode, context);
             }

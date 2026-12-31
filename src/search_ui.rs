@@ -77,6 +77,10 @@ impl SearchForm {
                 pattern: MemoryPattern::Ascii { text },
                 match_case: self.memory_case,
             },
+            MemoryMode::Utf16Be => MemorySearchSpec {
+                pattern: MemoryPattern::Utf16Be { text },
+                match_case: self.memory_case,
+            },
             MemoryMode::Utf16Le => MemorySearchSpec {
                 pattern: MemoryPattern::Utf16Le { text },
                 match_case: self.memory_case,
@@ -131,7 +135,12 @@ pub(crate) fn show_dialog(
         let (validity, field) = match dialog.kind {
             DialogKind::Memory => {
                 ui.horizontal(|ui| {
-                    for mode in [MemoryMode::Hex, MemoryMode::Ascii, MemoryMode::Utf16Le] {
+                    for mode in [
+                        MemoryMode::Hex,
+                        MemoryMode::Ascii,
+                        MemoryMode::Utf16Le,
+                        MemoryMode::Utf16Be,
+                    ] {
                         ui.selectable_value(&mut form.memory_mode, mode, mode.label());
                     }
                 });

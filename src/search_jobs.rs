@@ -47,6 +47,7 @@ pub(crate) enum MemoryMode {
     Hex,
     Ascii,
     Utf16Le,
+    Utf16Be,
 }
 
 impl MemoryMode {
@@ -55,6 +56,7 @@ impl MemoryMode {
             Self::Hex => "Hex",
             Self::Ascii => "ASCII",
             Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
         }
     }
 }
