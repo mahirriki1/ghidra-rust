@@ -2635,6 +2635,11 @@ impl LoadedProgram {
                 bool,
             )>()))
             .saturating_add(context.len() + 256);
+        // Refuse over-budget entries before duplicating the text, mappings
+        // and semantic graph into the cache. The normal reply still owns them.
+        if bytes > RESULT_CACHE_MAX_ENTRY {
+            return;
+        }
         self.results.insert(CachedResult {
             address,
             renames: renames.to_vec(),

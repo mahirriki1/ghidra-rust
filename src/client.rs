@@ -53,7 +53,7 @@ enum Interruption {
     ReadFailed(String),
 }
 
-/// One read of worker output by [`bounded_line`].
+/// One read of worker output by [`read_frame`].
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
     /// A complete, newline-terminated frame.
@@ -508,14 +508,16 @@ impl WorkerClient {
                 let mut architecture = String::new();
                 let mut binary_sha256 = String::new();
                 let mut image_len = 0;
+                let mut scratch = Vec::new();
                 loop {
-                    let event = match bounded_line(&mut reader, MAX_RESPONSE).and_then(|line| {
+                    let frame = read_frame(&mut reader, MAX_RESPONSE, std::mem::take(&mut scratch));
+                    let event = match frame.and_then(|line| {
                         match line {
                             Frame::Line(line) => {
                                 let _preflight = crate::performance::span("reply_preflight");
-                                let request_id =
+                                let shape =
                                     check_reply_order(&line, &reader_sent, &mut answered)?;
-                                Ok(Some((line, request_id)))
+                                Ok(Some((line, shape)))
                             }
                             Frame::End => Ok(None),
                             Frame::Interrupted(interruption) => {
@@ -525,11 +527,16 @@ impl WorkerClient {
                             }
                         }
                     }) {
-                        Ok(Some((line, request_id))) => {
-                            let _trace_context = crate::performance::context(request_id);
+                        Ok(Some((line, shape))) => {
+                            let _trace_context = crate::performance::context(shape.id);
                             let parsing = crate::performance::span("reply_parse");
-                            let decoded = serde_json::from_slice::<WorkerResponse>(&line);
+                            let decoded = crate::model::wire::decode(&line, &shape.kind);
                             parsing.finish(line.len() as u64);
+                            if line.capacity() <= crate::model::wire::REUSE_LIMIT {
+                                scratch = line;
+                            } else {
+                                drop(line);
+                            }
                             match decoded {
                                 Ok(mut reply) => {
                                     let (signature_context, purpose) =
@@ -1315,7 +1322,11 @@ fn exit_diagnostic(
 /// terminal reply per sent request, in order. Progress replies are small and
 /// must belong to an unanswered request. This bounds how many large replies a
 /// misbehaving worker can queue.
-fn check_reply_order(line: &[u8], sent: &AtomicU64, answered: &mut u64) -> Result<u64, String> {
+fn check_reply_order(
+    line: &[u8],
+    sent: &AtomicU64,
+    answered: &mut u64,
+) -> Result<crate::bounded::ReplyShape, String> {
     let preflight = crate::performance::span("reply_preflight_scan");
     let shape = crate::bounded::check_reply(line)?;
     if shape.id <= *answered || shape.id > sent.load(Ordering::Acquire) {
@@ -1326,13 +1337,18 @@ fn check_reply_order(line: &[u8], sent: &AtomicU64, answered: &mut u64) -> Resul
     if shape.kind != "progress" && shape.kind != "debug_started" {
         *answered = shape.id;
     }
-    Ok(shape.id)
+    Ok(shape)
+}
+
+#[cfg(test)]
+fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String> {
+    read_frame(reader, limit, Vec::new())
 }
 
 /// Reads one frame of at most `limit` bytes. An oversized frame is an
 /// error (a rejected reply); output that ends early is [`Frame::Interrupted`].
-fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String> {
-    let mut line = Vec::new();
+fn read_frame(reader: &mut impl BufRead, limit: usize, mut line: Vec<u8>) -> Result<Frame, String> {
+    line.clear();
     loop {
         let buffer = match reader.fill_buf() {
             Ok(buffer) => buffer,
@@ -1350,7 +1366,7 @@ fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String
                 Frame::Interrupted(Interruption::Truncated)
             });
         }
-        let end = buffer.iter().position(|&byte| byte == b'\n');
+        let end = memchr::memchr(b'\n', buffer);
         let count = end.map_or(buffer.len(), |end| end + 1);
         if count > limit.saturating_sub(line.len()) {
             return Err("Worker response exceeded the 32 MiB limit".into());

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod wire;
+
 /// Parent-enforced deadline for one contained worker request. Progress does not extend it.
 pub const WORKER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

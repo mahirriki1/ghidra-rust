@@ -189,8 +189,10 @@ fn protocol<R: Read>(
     let mut peer = PeerState::default();
     let mut last_id = 0;
     const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+    let mut replies = ResponseBuffer::default();
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let length = (&mut input)
             .take(MAX_REQUEST_BYTES + 1)
             .read_until(b'\n', &mut line)
@@ -200,7 +202,7 @@ fn protocol<R: Read>(
         }
         if length as u64 > MAX_REQUEST_BYTES {
             // Stop rather than interpreting the remaining oversized line as another command.
-            send(
+            replies.send(
                 &mut output,
                 WorkerResponse {
                     id: 0,
@@ -222,7 +224,7 @@ fn protocol<R: Read>(
                     .ok()
                     .and_then(|value| value.get("id").and_then(|id| id.as_u64()))
                     .unwrap_or(0);
-                send(
+                replies.send(
                     &mut output,
                     WorkerResponse {
                         id,
@@ -242,7 +244,7 @@ fn protocol<R: Read>(
         }
         last_id = request.id;
         if let Err(message) = admit(role, &request.request, &mut peer) {
-            send(
+            replies.send(
                 &mut output,
                 WorkerResponse {
                     id: request.id,
@@ -293,49 +295,45 @@ fn protocol<R: Read>(
                         inputs != Inputs::Bound,
                     )?;
                     program.bind_open(request_id);
-                    let debug = program.debug_summary().cloned();
-                    let info = program.info.clone();
-                    let symbols = Some(program.symbol_names().clone());
-                    let macho_legacy = program.macho_legacy.clone();
                     loaded = Some(program);
-                    Ok(Response::Opened {
-                        debug,
-                        info,
-                        symbols,
-                        macho_legacy,
-                    })
+                    // Borrow the installed program after leaving the engine
+                    // panic boundary instead of cloning its complete inventory.
+                    Ok(None)
                 }
                 Request::TryPreparedDebug { job } => {
                     let ticket = job.ticket;
-                    Ok(loaded
-                        .as_mut()
-                        .ok_or_else(|| "Open a binary first.".to_string())?
-                        .try_prepared(
-                            job,
-                            &mut || input_pending(&input, enforce_limits),
-                            &mut |direct| {
-                                send(
-                                    &mut output,
-                                    WorkerResponse {
-                                        id: request_id,
-                                        response: Response::DebugStarted { ticket, direct },
-                                    },
-                                )
-                            },
-                        ))
+                    Ok(Some(
+                        loaded
+                            .as_mut()
+                            .ok_or_else(|| "Open a binary first.".to_string())?
+                            .try_prepared(
+                                job,
+                                &mut || input_pending(&input, enforce_limits),
+                                &mut |direct| {
+                                    replies.send(
+                                        &mut output,
+                                        WorkerResponse {
+                                            id: request_id,
+                                            response: Response::DebugStarted { ticket, direct },
+                                        },
+                                    )
+                                },
+                            ),
+                    ))
                 }
                 Request::RenderDebugOnce { job } => loaded
                     .as_mut()
                     .ok_or_else(|| "Open a binary first.".to_string())?
                     .render_debug_once(job, &mut |ticket, direct| {
-                        send(
+                        replies.send(
                             &mut output,
                             WorkerResponse {
                                 id: request_id,
                                 response: Response::DebugStarted { ticket, direct },
                             },
                         )
-                    }),
+                    })
+                    .map(Some),
                 request => loaded
                     .as_mut()
                     .ok_or_else(|| "Open a binary first.".to_string())?
@@ -343,17 +341,25 @@ fn protocol<R: Read>(
                         if !cadence.publish(&progress, Instant::now()) {
                             return Ok(());
                         }
-                        send(
+                        replies.send(
                             &mut output,
                             WorkerResponse {
                                 id: request_id,
                                 response: Response::Progress { progress },
                             },
                         )
-                    }),
+                    })
+                    .map(Some),
             }));
         let response = match result {
-            Ok(Ok(response)) => response,
+            Ok(Ok(Some(response))) => response,
+            Ok(Ok(None)) => {
+                execution.finish(0);
+                crate::performance::event("request_result_error", 0);
+                replies.send_open(&mut output, request_id, loaded.as_ref().expect("opened"))?;
+                crate::performance::event("request_published", request_id);
+                continue;
+            }
             Ok(Err(message)) => Response::Error { message },
             Err(payload) => {
                 // A panic can leave the embedded engine inconsistent. Require a fresh Open.
@@ -376,7 +382,7 @@ fn protocol<R: Read>(
         let failed = matches!(response, Response::Error { .. });
         execution.finish(0);
         crate::performance::event("request_result_error", u64::from(failed));
-        send(
+        replies.send(
             &mut output,
             WorkerResponse {
                 id: request.id,
@@ -396,68 +402,113 @@ fn protocol<R: Read>(
     Ok(())
 }
 
-fn send(output: &mut impl Write, response: WorkerResponse) -> Result<(), String> {
-    // Encode atomically into a bounded buffer: an oversized response must not
-    // publish a partial JSON line and desynchronize the parent protocol.
-    let encoding = crate::performance::span("reply_encode");
-    let limit = if matches!(response.response, Response::MemorySearch(..)) {
-        crate::model::MAX_MEMORY_SEARCH_REPLY_BYTES - 1
-    } else {
-        MAX_RESPONSE_BYTES
-    };
-    let mut encoded = ResponseBuffer {
-        limit: Some(limit),
-        ..Default::default()
-    };
-    let response_id = response.id;
-    if serde_json::to_writer(&mut encoded, &response).is_err() {
-        encoded.bytes.clear();
-        let response = if let Response::PreparedDecompile {
-            address,
-            text,
-            mappings,
-            semantics,
-            ..
-        } = response.response
-        {
-            Response::Decompiled {
+impl ResponseBuffer {
+    fn send_open(
+        &mut self,
+        output: &mut impl Write,
+        id: u64,
+        program: &LoadedProgram,
+    ) -> Result<(), String> {
+        let encoding = crate::performance::span("reply_encode");
+        self.bytes.clear();
+        self.limit = Some(MAX_RESPONSE_BYTES);
+        let reply = crate::model::wire::opened(
+            id,
+            &program.info,
+            program.debug_summary(),
+            program.macho_legacy.as_ref(),
+            Some(program.symbol_names()),
+        );
+        if serde_json::to_writer(&mut *self, &reply).is_err() {
+            return self.send(output, WorkerResponse {
+                id,
+                response: Response::Error {
+                    message: format!("Analysis response exceeds its {MAX_RESPONSE_BYTES}-byte protocol limit; narrow the requested analysis."),
+                }
+            });
+        }
+        encoding.finish(self.bytes.len() as u64);
+        self.publish(output)
+    }
+
+    fn send(&mut self, output: &mut impl Write, response: WorkerResponse) -> Result<(), String> {
+        // Encode atomically into a bounded buffer: an oversized response must not
+        // publish a partial JSON line and desynchronize the parent protocol.
+        let encoding = crate::performance::span("reply_encode");
+        let limit = if matches!(response.response, Response::MemorySearch(..)) {
+            crate::model::MAX_MEMORY_SEARCH_REPLY_BYTES - 1
+        } else {
+            MAX_RESPONSE_BYTES
+        };
+        self.bytes.clear();
+        self.limit = Some(limit);
+        let response_id = response.id;
+        if serde_json::to_writer(&mut *self, &response).is_err() {
+            self.bytes.clear();
+            let response = if let Response::PreparedDecompile {
                 address,
                 text,
                 mappings,
                 semantics,
-            }
-        } else {
-            Response::Error {
-                message: format!(
-                    "Analysis response exceeds its {limit}-byte protocol limit; narrow the requested analysis."
-                ),
-            }
-        };
-        let fallback = WorkerResponse {
-            id: response_id,
-            response,
-        };
-        if serde_json::to_writer(&mut encoded, &fallback).is_err() {
-            encoded.bytes.clear();
+                ..
+            } = response.response
+            {
+                Response::Decompiled {
+                    address,
+                    text,
+                    mappings,
+                    semantics,
+                }
+            } else {
+                Response::Error {
+                    message: format!(
+                        "Analysis response exceeds its {limit}-byte protocol limit; narrow the requested analysis."
+                    ),
+                }
+            };
             let fallback = WorkerResponse {
                 id: response_id,
-                response: Response::Error {
-                    message: "Analysis response exceeds its protocol limit.".into(),
-                },
+                response,
             };
-            serde_json::to_writer(&mut encoded, &fallback)
-                .map_err(|e| format!("Worker error response encoding failed: {e}"))?;
+            if serde_json::to_writer(&mut *self, &fallback).is_err() {
+                self.bytes.clear();
+                let fallback = WorkerResponse {
+                    id: response_id,
+                    response: Response::Error {
+                        message: "Analysis response exceeds its protocol limit.".into(),
+                    },
+                };
+                serde_json::to_writer(&mut *self, &fallback)
+                    .map_err(|e| format!("Worker error response encoding failed: {e}"))?;
+            }
         }
+        encoding.finish(self.bytes.len() as u64);
+        self.publish(output)
     }
-    encoding.finish(encoded.bytes.len() as u64);
-    let _writing = crate::performance::span("reply_write_flush");
-    output
-        .write_all(&encoded.bytes)
-        .map_err(|e| format!("Worker output failed: {e}"))?;
-    output
-        .write_all(b"\n")
-        .and_then(|_| output.flush())
-        .map_err(|e| format!("Worker output failed: {e}"))
+
+    fn publish(&mut self, output: &mut impl Write) -> Result<(), String> {
+        let _writing = crate::performance::span("reply_write_flush");
+        // Most frames need a single pipe write. Never double a full large
+        // allocation merely to append its delimiter.
+        let combined = self.bytes.len() < self.bytes.capacity();
+        if combined {
+            self.bytes.push(b'\n');
+        }
+        let result = output
+            .write_all(&self.bytes)
+            .and_then(|_| {
+                if combined {
+                    Ok(())
+                } else {
+                    output.write_all(b"\n")
+                }
+            })
+            .and_then(|_| output.flush());
+        if self.bytes.capacity() > crate::model::wire::REUSE_LIMIT {
+            self.bytes = Vec::new();
+        }
+        result.map_err(|e| format!("Worker output failed: {e}"))
+    }
 }
 
 use crate::model::MAX_REPLY_BYTES as MAX_RESPONSE_BYTES;
@@ -768,6 +819,31 @@ mod tests {
     }
 
     #[test]
+    fn reused_reply_storage_never_leaks_previous_frames_or_keeps_large_allocations() {
+        let mut buffer = ResponseBuffer::default();
+        let mut output = Vec::new();
+        for (id, count) in [
+            (1, 4096),
+            (2, 1),
+            (3, crate::model::wire::REUSE_LIMIT + 1),
+            (4, 2),
+        ] {
+            let response = WorkerResponse {
+                id,
+                response: Response::Error {
+                    message: "x".repeat(count),
+                },
+            };
+            let mut expected = serde_json::to_vec(&response).unwrap();
+            expected.push(b'\n');
+            output.clear();
+            buffer.send(&mut output, response).unwrap();
+            assert_eq!(output, expected);
+            assert!(buffer.bytes.capacity() <= crate::model::wire::REUSE_LIMIT);
+        }
+    }
+
+    #[test]
     fn oversized_response_becomes_one_error_line_with_original_id() {
         let response = WorkerResponse {
             id: 42,
@@ -779,7 +855,9 @@ mod tests {
             },
         };
         let mut output = Vec::new();
-        send(&mut output, response).unwrap();
+        ResponseBuffer::default()
+            .send(&mut output, response)
+            .unwrap();
         assert!(output.len() < 1024);
         let decoded: WorkerResponse = serde_json::from_slice(&output).unwrap();
         assert_eq!(decoded.id, 42);
