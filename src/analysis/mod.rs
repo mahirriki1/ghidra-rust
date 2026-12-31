@@ -24,6 +24,7 @@ mod native;
 mod patterns;
 mod pointers;
 mod search;
+mod snapshot;
 mod strings;
 
 use cfg::*;
@@ -1099,12 +1100,14 @@ impl LoadedProgram {
         }
         info.source_identity = FileIdentity::from_file(&file);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
-        let snapshot = Arc::from(bytes.as_slice());
+        let staged = snapshot::Staged::capture(&bytes);
+        #[cfg(feature = "performance")]
+        crate::performance::event("open_snapshot_staged_bytes", staged.staged_bytes() as u64);
         snapshot_time.finish(bytes.len() as u64);
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = crate::pe::parse(&bytes, &info.sections)?;
         pe_time.finish(0);
-        let native = native::Image::new(&snapshot, &info, pe.as_ref());
+        let native = native::Image::new(&bytes, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
         let mut program =
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1125,6 +1128,9 @@ impl LoadedProgram {
             return Err("Engine image initialization is incomplete.".into());
         }
         arch.builder = None;
+        let rebuilding = crate::performance::span("open_snapshot_expand");
+        let snapshot = staged.finish();
+        rebuilding.finish(snapshot.len() as u64);
         // Logical payloads, excluding allocator capacity and temporary copies.
         #[cfg(feature = "performance")]
         {
@@ -6266,6 +6272,25 @@ pub(crate) mod tests {
             }],
             minimum_length,
         )
+    }
+
+    #[test]
+    fn zero_chunks_complete_split_wide_units_without_merging_runs() {
+        let mut bytes = vec![0; 2 * SCAN_CHUNK + 16];
+        let wide = b"a\0b\0c\0d\0e\0f";
+        let begin = SCAN_CHUNK - wide.len();
+        bytes[begin..SCAN_CHUNK].copy_from_slice(wide);
+        bytes[2 * SCAN_CHUNK..][..6].copy_from_slice(b"second");
+        let Response::Strings { strings, truncated } = scan_test_strings(&bytes, 6).unwrap() else {
+            panic!("expected strings");
+        };
+        assert!(!truncated);
+        assert_eq!(strings.len(), 2);
+        assert_eq!(strings[0].text, "abcdef");
+        assert_eq!(strings[0].address, 0x1000 + begin as u64);
+        assert_eq!(strings[0].length, Some(12));
+        assert_eq!(strings[1].text, "second");
+        assert_eq!(strings[1].address, 0x1000 + 2 * SCAN_CHUNK as u64);
     }
 
     #[test]

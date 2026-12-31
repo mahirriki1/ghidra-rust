@@ -49,6 +49,18 @@ pub(super) fn scan_strings(
             let chunk = snapshot
                 .get(start..end)
                 .ok_or("Section extends past immutable image snapshot")?;
+            // A leading zero can complete the preceding UTF-16LE unit.
+            // Two more flush both possible parities and leave previous=0.
+            // Still charge every mapped byte and validate the last address.
+            let chunk = if chunk.len() > 3 && super::snapshot::all_zero(chunk) {
+                section
+                    .address
+                    .checked_add(offset + count as u64 - 1)
+                    .ok_or("Section virtual address overflows")?;
+                &chunk[..3]
+            } else {
+                chunk
+            };
             for (index, &byte) in chunk.iter().enumerate() {
                 let address = section
                     .address

@@ -252,12 +252,20 @@ def worker_open(records, pid, size):
 
     require(one("request_result_error")["value"] == 0, "worker Open failed")
     scan = one("open_snapshot_copy")
+    staged, expand_us = size, 0
+    if any(r["phase"] in ("open_snapshot_staged_bytes", "open_snapshot_expand") for r in prefix):
+        staged = one("open_snapshot_staged_bytes")["value"]
+        expanded = one("open_snapshot_expand")
+        require(0 <= staged <= size and expanded["value"] == size,
+                "inconsistent staged snapshot")
+        expand_us = expanded["elapsed_us"]
     loader, builder = (one(key)["value"] for key in ("open_loader_bytes", "open_builder_bytes"))
     require(size == scan["value"] == loader == one("open_read")["value"] and builder in (0, size),
             "inconsistent image byte counts")
     return {"open_ms": one("open")["elapsed_us"] / 1000,
             "engine_ms": one("open_engine_image")["elapsed_us"] / 1000,
-            "copy_ms": scan["elapsed_us"] / 1000, "scan_bytes": size,
+            "copy_ms": (scan["elapsed_us"] + expand_us) / 1000,
+            "scan_bytes": size, "staged_bytes": staged,
             "loader_bytes": loader, "builder_bytes": builder, "duplicate_bytes": size + builder}
 
 
@@ -400,6 +408,7 @@ def resource_metrics(data, sampler):
 
 def validate_worker(data, size):
     require(field(data, "scan_bytes") == field(data, "loader_bytes") == size
+            and ("staged_bytes" not in data or 0 <= field(data, "staged_bytes") <= size)
             and field(data, "builder_bytes") in (0, size)
             and field(data, "duplicate_bytes") == size + data["builder_bytes"]
             and field(data, "engine_ms") + field(data, "copy_ms") <= field(data, "open_ms"),
@@ -869,6 +878,8 @@ def table(result):
             opened = case["initial_worker_open"]
             print(f"  Worker Open {opened['open_ms']:.2f} ms, engine {opened['engine_ms']:.2f} ms,"
                   f" duplicate image payload {opened['duplicate_bytes'] / 1024**2:.2f} MiB per worker")
+            if "staged_bytes" in opened:
+                print(f"  Snapshot payload during engine setup {opened['staged_bytes'] / 1024**2:.2f} MiB")
         if case["analysis_partial"]:
             print("  Partial discovery in reference")
         if case["output_changes"]:

@@ -194,6 +194,17 @@ class DesktopTraceTests(unittest.TestCase):
                 event("request_published", 1), event("graph")]
         rows[-1].update(request=2, dropped=3)
         self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 80)
+        self.assertEqual(desktop.worker_open(rows, 123, 80)["staged_bytes"], 80)
+        def staged(*events):
+            return desktop.worker_open(rows[:3] + list(events) + rows[3:], 123, 80)
+        compact = event("open_snapshot_staged_bytes", 5)
+        expanded = event("open_snapshot_expand", 80)
+        self.assertEqual(staged(compact, expanded)["staged_bytes"], 5)
+        self.assertEqual(staged(compact, expanded)["copy_ms"], 0.04)
+        for bad in [(expanded,), (compact,), (compact, expanded, expanded),
+                    (dict(compact, value=81), expanded), (compact, dict(expanded, value=79))]:
+            with self.assertRaises(ValueError):
+                staged(*bad)
         rows[4].update(value=80)
         self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 160)
         for i, bad in [(1, {"pid": 456}), (2, {"dropped": 1}), (3, {"value": 12}),
