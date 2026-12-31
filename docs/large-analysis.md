@@ -36,7 +36,10 @@ project still requires explicit selection of the correct binary.
    the first missing batch. The two modes have independent progress.
    A partially written temporary file never advances progress. One writer
    reserves the directory at a time, across both modes. Other sessions
-   can open the pages that were already published.
+   can open the pages that were already published. If a worker stops
+   while processing a batch, the controller can retry a shorter prefix.
+   The worker restart limit still applies. If a single entry repeatedly
+   stops discovery, the pass reports that address and retains prior pages.
 3. Navigate normally. After a memory-cache miss the desktop can read a
    single saved function in the background. A missing or invalid entry
    falls back to the ordinary worker path. Saved graphs and code keep the

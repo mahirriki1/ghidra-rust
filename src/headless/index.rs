@@ -6,7 +6,7 @@ use crate::discovery::Discovery;
 use crate::model::{DiscoveryBatch, Request, Response};
 use crate::project::index::{
     Destination, Key, Mode, OWNERS, Program, Progress, ProjectIndex, Projection, Publication,
-    layout_digest,
+    Rendered, layout_digest,
 };
 use crate::save_guards::Guards;
 use std::path::{Path, PathBuf};
@@ -136,26 +136,29 @@ impl Analyzer {
         notify(index.progress());
         while index.progress().committed < total {
             let start = index.progress().committed;
-            let end = (start + owners).min(total);
+            let mut end = (start + owners).min(total);
             let batch = loop {
                 if token.is_cancelled() {
                     return Err("Index operation cancelled".into());
                 }
                 if self.worker.is_none() {
-                    self.restart().map_err(|e| e.to_string())?;
+                    self.restart().map_err(|e| {
+                        let entry = self.data.info.functions[start].address;
+                        format!("Cannot resume indexing at {entry:#x}: {e}")
+                    })?;
                     if self.index_key(mode)? != key {
                         return Err("Worker analysis context changed during indexing".into());
                     }
                 }
                 match self.index_batch(start, end) {
                     Ok(batch) => break batch,
-                    // A dead worker can be replaced within the controller's
-                    // bounded restart allowance. Re-issue the precise prefix.
+                    // Keep the restart allowance. A problem later in a batch
+                    // must not permanently block earlier, independent owners.
                     Err(e)
                         if self.worker.is_none()
                             && matches!(e.code, ErrorCode::Timeout | ErrorCode::WorkerFailed) =>
                     {
-                        continue;
+                        end = start + 1;
                     }
                     Err(e) => return Err(e.to_string()),
                 }
@@ -179,7 +182,10 @@ impl Analyzer {
                     if self.worker_epoch != epoch && self.index_key(mode)? != key {
                         return Err("Worker analysis context changed during indexing".into());
                     }
-                    Ok(result)
+                    Ok(Rendered {
+                        saved: result,
+                        worker_stopped: self.worker.is_none(),
+                    })
                 },
             )?;
             owners = match publication {
@@ -240,9 +246,6 @@ impl Analyzer {
         mode: Mode,
         ranges: &crate::selection::MappedRanges,
     ) -> Result<Option<SavedFunction>, String> {
-        if self.worker.is_none() {
-            self.restart().map_err(|e| e.to_string())?;
-        }
         let mut view = match self.request(Request::Graph { address }) {
             Ok(Response::Graph { view }) if view.address == address => view,
             Ok(_) => return Err("Unexpected indexed graph reply".into()),

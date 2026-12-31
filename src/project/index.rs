@@ -7,7 +7,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use pages::{OWNERS, Publication};
+pub(crate) use pages::{OWNERS, Publication, Rendered};
 
 pub use references::{Direction, Reference, ReferenceKind, ReferencePage};
 pub use search::{Hit, Search, SearchResult, Source};

@@ -26,6 +26,12 @@ const MAX_FILES: usize = MAX_FUNCTIONS / 4;
 pub(crate) const OWNERS: usize = 32;
 const _: () = assert!(OWNERS <= MAX_ANALYSIS_FUNCTIONS);
 
+pub(crate) struct Rendered {
+    pub saved: Option<SavedFunction>,
+    /// An interrupted decompile can still leave a valid graph.
+    pub worker_stopped: bool,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Publication {
     Committed,
@@ -581,7 +587,7 @@ impl ProjectIndex {
         outcomes: &[DiscoveryOutcome],
         evidence: &CallAnalysis,
         token: &CancellationToken,
-        mut render: impl FnMut(u64) -> Result<Option<SavedFunction>, String>,
+        mut render: impl FnMut(u64) -> Result<Rendered, String>,
     ) -> Result<Publication, String> {
         cancelled(token)?;
         if self.file_count >= MAX_FILES || self.occupied >= self.budget {
@@ -625,9 +631,21 @@ impl ProjectIndex {
                 filter: Default::default(),
                 result: None,
             };
-            if outcome.status != DiscoveryStatus::Failed
-                && let Some(saved) = render(address)?
-            {
+            let result = if outcome.status == DiscoveryStatus::Failed {
+                None
+            } else {
+                let rendered = render(address)?;
+                cancelled(token)?;
+                if rendered.worker_stopped && offset + 1 < outcomes.len() {
+                    // A second worker loss in this page could repeatedly
+                    // exhaust the restart allowance before anything commits.
+                    // Retry through the interrupted owner with exact evidence
+                    // for that shorter range, never an aggregate for its tail.
+                    return Ok(Publication::Retry(offset + 1));
+                }
+                rendered.saved
+            };
+            if let Some(saved) = result {
                 self.program.validate(address, &saved)?;
                 row.code = saved.decompiled.is_some();
                 row.filter = search::Filter::for_function(&saved);

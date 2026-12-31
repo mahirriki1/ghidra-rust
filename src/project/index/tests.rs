@@ -96,7 +96,7 @@ impl Fixture {
                 &outcomes(owners),
                 &evidence(owners),
                 &Default::default(),
-                |pc| Ok(Some(function(pc))),
+                |pc| Ok(rendered(function(pc))),
             )
             .unwrap();
         assert_eq!(result, Publication::Committed);
@@ -139,6 +139,13 @@ fn identical_bytes_and_owners_have_distinct_keys_for_different_section_mappings(
     changed.sections.clone_from(&info.sections);
     changed.sections[1].executable = false;
     assert_ne!(key(info), key(&changed));
+}
+
+fn rendered(saved: SavedFunction) -> Rendered {
+    Rendered {
+        saved: Some(saved),
+        worker_stopped: false,
+    }
 }
 
 fn outcomes(owners: &[u64]) -> Vec<DiscoveryOutcome> {
@@ -246,7 +253,7 @@ fn an_inferred_call_in_a_lazy_record_still_requires_an_exact_inventory_entry() {
             &outcomes(&[LOW]),
             &evidence(&[LOW]),
             &Default::default(),
-            |_| Ok(Some(saved.clone())),
+            |_| Ok(rendered(saved.clone())),
         )
     };
     assert!(write(&mut index, saved.clone()).is_err());
@@ -395,7 +402,7 @@ fn oversized_page_retries_a_smaller_batch_without_slicing_reference_counts() {
             &outcomes(&owners),
             &evidence(&owners),
             &Default::default(),
-            |address| Ok(Some(function(address))),
+            |address| Ok(rendered(function(address))),
         )
         .unwrap();
     assert_eq!(result, Publication::Retry(1));
@@ -427,12 +434,69 @@ fn an_existing_page_alias_to_the_input_is_never_written_or_removed() {
         &outcomes(&[LOW]),
         &evidence(&[LOW]),
         &Default::default(),
-        |pc| Ok(Some(function(pc))),
+        |pc| Ok(rendered(function(pc))),
     );
     assert!(result.is_err());
     assert!(path.is_file());
     assert_eq!(writer.progress().committed, 0);
     fixture.protection.verify_current_snapshot().unwrap();
+}
+
+#[test]
+fn interrupted_render_retries_a_shorter_batch_before_committing_references() {
+    let owners = [LOW, LOW + 16, HIGH];
+    for keep_graph in [false, true] {
+        let f = Fixture::new(&owners);
+        let mut index = f.open(1, true).unwrap();
+        let render = |pc| {
+            if pc == LOW {
+                return Ok(rendered(function(pc)));
+            }
+            assert_eq!(pc, owners[1], "cannot continue with a stopped worker");
+            let saved = keep_graph.then(|| SavedFunction {
+                decompiled: None,
+                mappings: Vec::new(),
+                semantics: Default::default(),
+                ..function(pc)
+            });
+            Ok(Rendered {
+                saved,
+                worker_stopped: true,
+            })
+        };
+        let attempted = |index: &mut ProjectIndex, count: usize| {
+            index.append(
+                &f.destination(),
+                &outcomes(&owners[..count]),
+                &evidence(&owners[..count]),
+                &Default::default(),
+                render,
+            )
+        };
+        assert_eq!(attempted(&mut index, 3).unwrap(), Publication::Retry(2));
+        assert_eq!(index.progress().committed, 0);
+        assert_eq!(index.progress().references, 0);
+        assert_eq!(fs::read_dir(index.directory()).unwrap().count(), 0);
+        assert_eq!(attempted(&mut index, 2).unwrap(), Publication::Committed);
+        drop(index);
+
+        let mut resumed = f.open(1, true).unwrap();
+        assert_eq!(resumed.progress().restored, 2);
+        assert_eq!(resumed.progress().decompiled, 1);
+        assert_eq!(resumed.progress().failed, usize::from(!keep_graph));
+        assert_eq!(resumed.load(owners[1]).unwrap().is_some(), keep_graph);
+        assert!(!resumed.contains(HIGH));
+        assert!(
+            resumed
+                .references(Direction::Outgoing, HIGH, None)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        f.write(&mut resumed, &[HIGH]);
+        let calls = resumed.references(Direction::Incoming, HIGH, None).unwrap();
+        assert_eq!(calls.rows.len(), 9);
+    }
 }
 
 #[test]
@@ -449,7 +513,7 @@ fn cancelled_page_leaves_a_reopenable_prefix_and_no_uncommitted_references() {
         &token,
         |pc| {
             token.cancel();
-            Ok(Some(function(pc)))
+            Ok(rendered(function(pc)))
         },
     );
     assert!(result.is_err());
@@ -630,7 +694,7 @@ fn maximum_utf8_query_crosses_a_chunk_boundary_but_never_a_line_break() {
             &outcomes(&[LOW]),
             &evidence(&[LOW]),
             &Default::default(),
-            |_| Ok(Some(saved.clone())),
+            |_| Ok(rendered(saved.clone())),
         )
         .unwrap();
     let result = index
@@ -663,7 +727,7 @@ fn result_limit_reports_truncation_without_retaining_all_matches() {
             &outcomes(&[LOW]),
             &evidence(&[LOW]),
             &Default::default(),
-            |_| Ok(Some(saved.clone())),
+            |_| Ok(rendered(saved.clone())),
         )
         .unwrap();
     let result = index
@@ -690,7 +754,7 @@ fn rejected_or_conflicting_page_does_not_advance_the_database_or_touch_inputs() 
             &outcomes(&[LOW]),
             &evidence(&[LOW]),
             &Default::default(),
-            |_| Ok(Some(saved.clone())),
+            |_| Ok(rendered(saved.clone())),
         )
     };
     let mut bad = function(LOW);
@@ -712,7 +776,7 @@ fn rejected_or_conflicting_page_does_not_advance_the_database_or_touch_inputs() 
                 &failed,
                 &report,
                 &Default::default(),
-                |_| Ok(None)
+                |_| unreachable!("failed discovery owners have no render")
             )
             .is_err()
     );
@@ -725,7 +789,7 @@ fn rejected_or_conflicting_page_does_not_advance_the_database_or_touch_inputs() 
         &Default::default(),
         |pc| {
             f.write(&mut concurrent, &[LOW]);
-            Ok(Some(function(pc)))
+            Ok(rendered(function(pc)))
         },
     );
     assert!(error.is_err());
@@ -775,7 +839,7 @@ fn two_way_pagination_preserves_unsigned_order_past_the_live_report_cap() {
                 &outcomes(group),
                 &report,
                 &Default::default(),
-                |pc| Ok(Some(function(pc))),
+                |pc| Ok(rendered(function(pc))),
             )
             .unwrap();
     }
