@@ -703,8 +703,28 @@ pub struct SymbolNamePage {
     pub entries: Vec<SymbolName>,
 }
 
+/// The loader splits ARM code at every proven change of instruction set.
+/// A data mapping has no instruction set, even inside an ELF text section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmMode {
+    Arm,
+    Thumb,
+}
+
+impl ArmMode {
+    pub(crate) fn alignment(self) -> u64 {
+        match self {
+            Self::Arm => 4,
+            Self::Thumb => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SectionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_mode: Option<ArmMode>,
     pub name: String,
     pub address: u64,
     pub size: u64,

@@ -801,6 +801,7 @@ mod tests {
             sha256: "0".repeat(64),
             source_identity: None,
             sections: vec![crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0,
                 size: 0x20_0000,
@@ -998,6 +999,7 @@ mod tests {
     fn fetch_rejects_tables_naming_anything_but_aligned_file_backed_code() {
         use crate::model::SectionInfo;
         let section = |name: &str, address, size, file_size, executable| SectionInfo {
+            arm_mode: None,
             name: name.into(),
             address,
             size,

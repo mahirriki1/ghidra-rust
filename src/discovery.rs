@@ -1278,6 +1278,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x100000,
@@ -1659,6 +1660,7 @@ mod tests {
         let mut info = info(0);
         info.sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: MAX_PATTERN_SCAN_BYTES,
@@ -1667,6 +1669,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".far".into(),
                 address: 0x1_0000_0000,
                 size: 0x1000,

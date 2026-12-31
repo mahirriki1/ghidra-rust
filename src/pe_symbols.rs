@@ -564,6 +564,7 @@ mod tests {
         bytes[0x80..0x88].copy_from_slice(&0x1040u64.to_le_bytes());
         let sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x80,
@@ -572,6 +573,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".idata".into(),
                 address: 0x1080,
                 size: 0x80,
@@ -988,6 +990,7 @@ mod tests {
             metadata.imports.insert(0x1088, "UncalledImport".into());
             register(&mut program, &metadata, pointer_bytes).unwrap();
             let sections = vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x100,

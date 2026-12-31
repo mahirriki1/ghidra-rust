@@ -570,6 +570,7 @@ mod tests {
         }
         let sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: base + 0x1000,
                 size: 0x200,
@@ -578,6 +579,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".rdata".into(),
                 address: base + 0x2000,
                 size: 0x600,

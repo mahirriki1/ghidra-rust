@@ -373,6 +373,7 @@ mod tests {
     }
     fn section(address: u64, size: u64, file_size: u64) -> SectionInfo {
         SectionInfo {
+            arm_mode: None,
             name: "data".into(),
             address,
             size,
@@ -494,6 +495,7 @@ mod tests {
         let mut direct = witness(16, 1);
         direct.reason = AdmissionReason::InitMetadata;
         info.sections.push(SectionInfo {
+            arm_mode: None,
             executable: true,
             ..section(128, 32, 32)
         });

@@ -543,6 +543,7 @@ mod tests {
             source_identity: None,
             sections: vec![
                 SectionInfo {
+                    arm_mode: None,
                     name: ".text".into(),
                     address: 0x1000,
                     size: 0x1000,
@@ -551,6 +552,7 @@ mod tests {
                     executable: true,
                 },
                 SectionInfo {
+                    arm_mode: None,
                     name: ".bss".into(),
                     address: 0x4000,
                     size: 0x100,

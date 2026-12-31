@@ -570,6 +570,7 @@ mod tests {
             sha256: trace.header.sha256.clone(),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: ENTRY,
                 size: 32,
@@ -880,6 +881,7 @@ mod tests {
     fn file_aliases_and_multiple_graph_owners_are_ambiguous() {
         let (t, mut info, file, view) = fixture();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".other".into(),
             address: ENTRY + 0x1000,
             size: 1,
@@ -931,6 +933,7 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(i, (start, len, executable))| SectionInfo {
+            arm_mode: None,
             name: i.to_string(),
             address: ENTRY + 32 * i as u64,
             size: 32,

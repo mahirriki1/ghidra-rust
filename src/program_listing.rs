@@ -1314,6 +1314,7 @@ mod tests {
 
     fn section(address: u64, size: u64, file_size: u64) -> SectionInfo {
         SectionInfo {
+            arm_mode: None,
             name: format!("s{address:x}"),
             address,
             size,
@@ -2007,6 +2008,7 @@ mod evidence_tests {
 
     fn section(address: u64, size: u64, file_size: u64) -> SectionInfo {
         SectionInfo {
+            arm_mode: None,
             name: format!("s{address:x}"),
             address,
             size,

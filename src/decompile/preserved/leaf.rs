@@ -219,6 +219,7 @@ mod tests {
 
     fn ranges(length: usize) -> ExecutableRanges {
         ExecutableRanges::new(&[SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: BASE,
             size: length as u64,

@@ -1071,6 +1071,7 @@ mod tests {
         session.version = 3;
         session.signatures.push(signature(0x1000));
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 16,
@@ -1373,6 +1374,7 @@ mod tests {
     #[test]
     fn decoded_ranges_follow_mapped_virtual_bytes_including_zero_filled_tails() {
         let section = |address, size, file_size| SectionInfo {
+            arm_mode: None,
             name: "mapped".into(),
             address,
             size,

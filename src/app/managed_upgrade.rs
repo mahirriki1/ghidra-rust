@@ -1243,6 +1243,7 @@ mod tests {
             .unwrap()
             .sections
             .push(crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".bss".into(),
                 address: 0x2000,
                 file_offset: 256,

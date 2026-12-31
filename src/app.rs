@@ -12481,6 +12481,7 @@ mod tests {
             let mut app = keyboard_app();
             let info = app.info.as_mut().unwrap();
             info.sections.push(SectionInfo {
+                arm_mode: None,
                 name: ".bss".into(),
                 address: 0x2000,
                 size: 8,
@@ -13126,6 +13127,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 256,
@@ -13163,6 +13165,7 @@ mod tests {
                 info.sections[0].name = name.into();
                 info.sections[0].size = 512;
                 info.sections.push(SectionInfo {
+                    arm_mode: None,
                     name: ".data".into(),
                     address: 0x2000,
                     size: 256,
@@ -14554,6 +14557,7 @@ mod tests {
         app.info.as_mut().unwrap().sections.insert(
             0,
             SectionInfo {
+                arm_mode: None,
                 name: ".bss".into(),
                 address: 0,
                 size: 0x10,
@@ -14583,6 +14587,7 @@ mod tests {
         info.sections[0].file_offset = 0x400;
         info.sections[1].file_offset = 0x2700;
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x9000,
             size: 0x100,
@@ -16063,6 +16068,7 @@ mod tests {
         let info = app.info.as_mut().unwrap();
         info.file_len = 512;
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 256,
@@ -19209,6 +19215,7 @@ mod tests {
         let mut app = semantic_app();
         app.info.as_mut().unwrap().sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x2200,
@@ -19217,6 +19224,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x8000,
                 size: 0x100,

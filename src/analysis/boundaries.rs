@@ -18,6 +18,7 @@ struct Restricted {
     base: TranslateBase,
     entry: u64,
     definitions: Definitions,
+    mapped: Option<(Vec<crate::model::SectionInfo>, u64)>,
 }
 
 impl Translate for Restricted {
@@ -56,6 +57,31 @@ impl Translate for Restricted {
 
     fn instruction_length(&self, address: &Address) -> Result<i32> {
         let pc = address.get_offset();
+        if let Some((sections, alignment)) = &self.mapped {
+            if !pc.is_multiple_of(*alignment)
+                || !super::executable(sections, pc, *alignment as usize)
+            {
+                return Err(Error::BadData(format!("Outside mapped code at {pc:#x}")));
+            }
+            if let Some(mode) =
+                crate::architecture::section_at(sections, pc).and_then(|s| s.arm_mode)
+            {
+                let context = self
+                    .original
+                    .as_sleigh()
+                    .ok_or_else(|| Error::Lowlevel("Missing ARM translator".into()))?
+                    .context_database()
+                    .lock()
+                    .map_err(|_| Error::Lowlevel("Unavailable ARM context".into()))?;
+                if context.get_variable_value("TMode", address)?
+                    != u32::from(mode == crate::model::ArmMode::Thumb)
+                {
+                    return Err(Error::BadData(format!(
+                        "Conflicting ARM flow state at {pc:#x}"
+                    )));
+                }
+            }
+        }
         if !self.definitions.allows_pc(self.entry, pc) {
             // FlowInfo stops this path and marks the result as truncated. No
             // p-code from the excluded instruction reaches the action group.
@@ -63,6 +89,10 @@ impl Translate for Restricted {
         }
         let length = self.original.instruction_length(address)?;
         if length <= 0
+            || self
+                .mapped
+                .as_ref()
+                .is_some_and(|(sections, _)| !super::executable(sections, pc, length as usize))
             || pc
                 .checked_add(length as u64)
                 .is_none_or(|end| !self.definitions.allows_instruction(self.entry, pc, end))
@@ -89,6 +119,25 @@ impl Translate for Restricted {
         self.instruction_length(address)?;
         self.original.print_assembly(emit, address)
     }
+}
+
+/// The engine can follow flow beyond the visible graph, including padding
+/// read ahead by SLEIGH. Enforce mapped code there as well as in the walk.
+pub(super) fn install_map(
+    program: &mut Program,
+    info: &crate::model::BinaryInfo,
+    alignment: u64,
+) -> std::result::Result<(), String> {
+    let arch = program.architecture();
+    let original = arch.translate.clone().ok_or("Missing mapped translator")?;
+    arch.translate = Some(Arc::new(Restricted {
+        base: original.translate_base().clone(),
+        original,
+        entry: info.entry,
+        definitions: Definitions::default(),
+        mapped: Some((info.sections.clone(), alignment)),
+    }));
+    Ok(())
 }
 
 struct Restore<'a> {
@@ -121,6 +170,7 @@ pub(crate) fn scoped<T>(
         base: guard.original.translate_base().clone(),
         entry,
         definitions: definitions.clone(),
+        mapped: None,
     }));
     run(guard.program)
 }

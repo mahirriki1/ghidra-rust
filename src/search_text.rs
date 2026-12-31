@@ -739,6 +739,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0,
                 size: 0x10000,

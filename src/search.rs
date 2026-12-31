@@ -796,6 +796,7 @@ mod tests {
     }
     fn section(address: u64, offset: u64, length: u64) -> SectionInfo {
         SectionInfo {
+            arm_mode: None,
             name: "test".into(),
             address,
             size: length,

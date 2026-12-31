@@ -1,7 +1,77 @@
 //! The desktop's supported instruction sets and container-specific ABIs.
 //! Keep this narrower than the engine's embedded processor catalog.
+use crate::model::{ArmMode, BinaryInfo, SectionInfo};
 use object::read::macho::MachHeader;
 use object::{Architecture, BinaryFormat, Object};
+
+pub(crate) const ARM: &str = "ARM32";
+pub(crate) const ARM_HF: &str = "ARM32 hard-float";
+const ARM_LANGUAGE: &str = "ARM:LE:32:v8:default";
+
+pub(crate) fn is_arm(name: &str) -> bool {
+    matches!(name, ARM | ARM_HF)
+}
+
+fn arm_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    use object::elf::{EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5};
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("ARM/Thumb requires a 32-bit EABI5 ELF image".into());
+    };
+    if image.is_64()
+        || e_flags & !(EF_ARM_ABI_FLOAT_HARD | EF_ARM_ABI_FLOAT_SOFT) != EF_ARM_EABI_VER5
+    {
+        return Err(format!(
+            "ARM/Thumb requires EABI5 without unsupported flags (found {e_flags:#x})"
+        ));
+    }
+    match e_flags & (EF_ARM_ABI_FLOAT_HARD | EF_ARM_ABI_FLOAT_SOFT) {
+        EF_ARM_ABI_FLOAT_HARD => Ok((ARM_HF, ARM_LANGUAGE)),
+        EF_ARM_ABI_FLOAT_SOFT | 0 => Ok((ARM, ARM_LANGUAGE)),
+        _ => Err("ARM/Thumb ELF declares conflicting float ABIs".into()),
+    }
+}
+
+pub(crate) fn section_at(sections: &[SectionInfo], pc: u64) -> Option<&SectionInfo> {
+    let index = sections
+        .partition_point(|section| section.address <= pc)
+        .checked_sub(1)?;
+    let section = &sections[index];
+    (pc - section.address < section.size).then_some(section)
+}
+
+/// ARM and Thumb may share an ELF text section. Use the loader's proven
+/// state for the exact address, including for cached and manual instructions.
+pub(crate) fn alignment_at(info: &BinaryInfo, pc: u64) -> Option<u64> {
+    if is_arm(&info.architecture) {
+        return Some(section_at(&info.sections, pc)?.arm_mode?.alignment());
+    }
+    properties(&info.architecture).map(|(_, alignment)| alignment)
+}
+
+pub(crate) fn valid_encoding(info: &BinaryInfo, pc: u64, bytes: &[u8]) -> bool {
+    if is_arm(&info.architecture) {
+        return section_at(&info.sections, pc).is_some_and(|section| {
+            section.backs(pc, bytes.len() as u64) && arm_instruction(section.arm_mode, pc, bytes)
+        });
+    }
+    !is_riscv(&info.architecture) || rv_instruction(bytes)
+}
+
+pub(crate) fn arm_instruction(mode: Option<ArmMode>, pc: u64, bytes: &[u8]) -> bool {
+    match mode {
+        Some(ArmMode::Arm) => pc.is_multiple_of(4) && bytes.len() == 4,
+        Some(ArmMode::Thumb) if pc.is_multiple_of(2) && bytes.len() >= 2 => {
+            // Thumb-2 encodes a wide instruction with 11101, 11110 or 11111.
+            let wide = bytes[1] >> 3 >= 0b11101;
+            bytes.len() == if wide { 4 } else { 2 }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn expanded(info: &BinaryInfo) -> bool {
+    is_arm(&info.architecture)
+}
 
 /// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
 /// names are also used by validated worker and project metadata.
@@ -39,6 +109,9 @@ pub(crate) fn section_end(name: &str, address: u64, size: u64) -> Result<u64, &'
         .ok_or("Section address overflows")?;
     if name == RV32 && end > 1 << 32 {
         return Err("RV32 section exceeds the 32-bit address space");
+    }
+    if is_arm(name) && end > 1 << 32 {
+        return Err("ARM section exceeds the 32-bit address space");
     }
     Ok(end)
 }
@@ -87,11 +160,19 @@ impl Target {
         let pe = image.format() == BinaryFormat::Pe;
         let (name, language) = match image.architecture() {
             Architecture::I386 => {
-                let language = if pe { "x86:LE:32:default:windows" } else { "x86:LE:32:default:gcc" };
+                let language = if pe {
+                    "x86:LE:32:default:windows"
+                } else {
+                    "x86:LE:32:default:gcc"
+                };
                 ("x86", language)
             }
             Architecture::X86_64 => {
-                let language = if pe { "x86:LE:64:default:windows" } else { "x86:LE:64:default:gcc" };
+                let language = if pe {
+                    "x86:LE:64:default:windows"
+                } else {
+                    "x86:LE:64:default:gcc"
+                };
                 ("x86-64", language)
             }
             Architecture::Aarch64 if image.is_64() => {
@@ -103,8 +184,12 @@ impl Target {
                 ("AArch64", language)
             }
             Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
-            Architecture::Arm => return Err("ARM/Thumb is not supported yet: instruction-mode context and interworking require additional loader support.".into()),
-            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, little-endian AArch64 (64-bit ABI), and RV32 ILP32D or RV64 LP64D ELF with RVC.")),
+            Architecture::Arm => arm_target(image)?,
+            other => {
+                return Err(format!(
+                    "Unsupported architecture {other:?} for this image class and ABI."
+                ));
+            }
         };
         let (pointer_bytes, instruction_alignment) = properties(name).expect("supported name");
         Ok(Self {
@@ -132,6 +217,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "x86" => Some((4, 1)),
         "x86-64" => Some((8, 1)),
         "AArch64" => Some((8, 4)),
+        ARM | ARM_HF => Some((4, 2)),
         RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
         _ => None,
@@ -146,7 +232,7 @@ pub(crate) fn supports_debug_info(name: &str) -> bool {
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
     if language.starts_with("AARCH64:") {
         4
-    } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE) {
+    } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE | ARM_LANGUAGE) {
         2
     } else {
         1

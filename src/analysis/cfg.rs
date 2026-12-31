@@ -396,9 +396,15 @@ impl Walk {
             if instruction.address != address
                 || instruction.length == 0
                 || (alignment == 4 && instruction.length != 4)
+                || instruction.length != instruction.bytes.len()
                 || (alignment == 2
-                    && (instruction.length != instruction.bytes.len()
-                        || !crate::architecture::rv_instruction(&instruction.bytes)))
+                    && if program.language_id().starts_with("ARM:") {
+                        let mode = crate::architecture::section_at(sections, address)
+                            .and_then(|s| s.arm_mode);
+                        !crate::architecture::arm_instruction(mode, address, &instruction.bytes)
+                    } else {
+                        !crate::architecture::rv_instruction(&instruction.bytes)
+                    })
                 || !executable(sections, address, instruction.length)
             {
                 warning(

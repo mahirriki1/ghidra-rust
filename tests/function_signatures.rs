@@ -83,6 +83,7 @@ int main(void) { int64_t values[2]={4,8}; return (int)caller(values,1)+(int)stac
             .filter_map(|s| {
                 let (file_offset, file_size) = s.file_range()?;
                 Some(SectionInfo {
+                    arm_mode: None,
                     name: s.name().ok()?.into(),
                     address: s.address(),
                     size: s.size(),
@@ -383,6 +384,7 @@ fn current_abi_signatures_use_native_width_storage_on_other_supported_targets() 
         ),
     ] {
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,

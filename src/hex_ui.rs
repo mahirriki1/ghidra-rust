@@ -1008,6 +1008,7 @@ mod tests {
 
     fn section(address: u64, size: u64, file_size: u64) -> SectionInfo {
         SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address,
             size,

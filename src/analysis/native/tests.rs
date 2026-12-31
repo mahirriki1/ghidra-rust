@@ -120,6 +120,7 @@ fn read_only_calls_need_a_full_immutable_aligned_nonimport_slot() {
         p.info.sections[0].size = 9;
         p.info.sections[0].file_size = 9;
         p.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".pointers".into(),
             address: slot,
             size: 8,
@@ -222,6 +223,7 @@ fn fixed_table_lookups_require_both_links_and_a_constant_in_range_slot() {
         p.info.sections[0].size = 0x12;
         p.info.sections[0].file_size = 0x12;
         p.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".callbacks".into(),
             address: 0x1020,
             size: 24,

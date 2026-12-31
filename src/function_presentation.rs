@@ -572,6 +572,7 @@ mod tests {
     #[test]
     fn decompilation_is_validated_as_one_unit() {
         let sections = [SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 0x100,

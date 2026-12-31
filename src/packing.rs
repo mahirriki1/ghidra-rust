@@ -51,6 +51,7 @@ mod tests {
     fn packed_shape() -> (Vec<SectionInfo>, Vec<u8>) {
         let sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: "UPX0".into(),
                 address: 0x140001000,
                 size: 0x4000,
@@ -59,6 +60,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: "UPX1".into(),
                 address: 0x140005000,
                 size: 0x1000,

@@ -62,12 +62,14 @@ pub(crate) fn code_address_in_sections(
     let Some((_, alignment)) = crate::architecture::properties(architecture) else {
         return false;
     };
-    address.is_multiple_of(alignment)
-        && sections
-            .partition_point(|section| section.address <= address)
-            .checked_sub(1)
-            .and_then(|index| sections.get(index))
-            .is_some_and(|section| section.executable && section.backs(address, alignment))
+    crate::architecture::section_at(sections, address).is_some_and(|section| {
+        let alignment = match section.arm_mode {
+            Some(mode) if crate::architecture::is_arm(architecture) => mode.alignment(),
+            None if !crate::architecture::is_arm(architecture) => alignment,
+            _ => return false,
+        };
+        section.executable && address.is_multiple_of(alignment) && section.backs(address, alignment)
+    })
 }
 
 /// A worker function inventory as reference evidence owners. `data` adds the
@@ -313,6 +315,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 256,

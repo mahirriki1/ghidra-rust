@@ -10,6 +10,7 @@ fn analyze(language: &str, bytes: Vec<u8>) -> (DataAnalysis, AddressAnalysis) {
     };
     let sections = [
         SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -18,6 +19,7 @@ fn analyze(language: &str, bytes: Vec<u8>) -> (DataAnalysis, AddressAnalysis) {
             executable: true,
         },
         SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 64,

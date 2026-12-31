@@ -31,6 +31,7 @@ fn table_app(methods: Vec<u64>, rtti: u64, size: u64) -> DesktopApp {
     let mut app = semantic_app();
     let info = app.info.as_mut().unwrap();
     info.sections.push(SectionInfo {
+        arm_mode: None,
         name: ".data.rel.ro".into(),
         address: 0x2000,
         size,

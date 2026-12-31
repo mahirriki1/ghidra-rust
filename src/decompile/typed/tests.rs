@@ -18,6 +18,7 @@ fn fixture(code: &[u8]) -> (Program, Vec<SectionInfo>) {
     let program = Program::from_raw_bytes(code.to_vec(), ABI.language(), ADDRESS).unwrap();
     let sections = vec![
         SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: ADDRESS,
             file_offset: 0,
@@ -26,6 +27,7 @@ fn fixture(code: &[u8]) -> (Program, Vec<SectionInfo>) {
             executable: true,
         },
         SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: GLOBAL,
             file_offset: 0,

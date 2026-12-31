@@ -874,7 +874,9 @@ pub(crate) fn address_sinks(
             .collect(),
         "AArch64" => (0..31).map(|n| format!("x{n}")).collect(),
         // Do not infer address materialization into unverified register sinks.
-        name if crate::architecture::is_riscv(name) => return Ok(Vec::new()),
+        name if crate::architecture::is_riscv(name) || crate::architecture::is_arm(name) => {
+            return Ok(Vec::new());
+        }
         _ => return Err("Unsupported address analysis architecture".into()),
     };
     let translator = program
@@ -1178,6 +1180,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         "x86" => Ok((1, 4)),
         "x86-64" => Ok((1, 8)),
         "AArch64" => Ok((4, 8)),
+        name if crate::architecture::is_arm(name) => Ok((2, 4)),
         crate::architecture::RV32 if info.format == "ELF" => Ok((2, 4)),
         crate::architecture::RV64 if info.format == "ELF" => Ok((2, 8)),
         _ => Err("Unsupported data analysis architecture".into()),
@@ -1185,7 +1188,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
 }
 
 fn valid_pc(info: &BinaryInfo, alignment: u32, pointer_bytes: u32, address: u64) -> bool {
-    address.is_multiple_of(u64::from(alignment))
+    crate::call_analysis::code_address(info, address)
         && mapped_range(&info.sections, address, alignment, pointer_bytes, true)
 }
 
@@ -1197,6 +1200,7 @@ mod tests {
     fn sections() -> Vec<SectionInfo> {
         vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x200,
@@ -1205,6 +1209,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 0x200,
@@ -1815,6 +1820,7 @@ mod tests {
             assert_eq!(report.omitted_accesses, 1);
         }
         let high = vec![SectionInfo {
+            arm_mode: None,
             name: "high".into(),
             address: 0xffff_fff0,
             size: 64,
@@ -1975,6 +1981,7 @@ mod tests {
         let mut invalid = info.clone();
         invalid.architecture = "x86".into();
         invalid.sections.push(SectionInfo {
+            arm_mode: None,
             name: "high".into(),
             address: 0x1_0000_2000,
             size: 64,

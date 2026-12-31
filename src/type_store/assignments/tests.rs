@@ -21,6 +21,7 @@ fn local(function: u64, size: u32) -> LocalIdentity {
 
 fn section(address: u64, size: u64, file_size: u64, executable: bool) -> SectionInfo {
     SectionInfo {
+        arm_mode: None,
         name: "section".into(),
         address,
         size,

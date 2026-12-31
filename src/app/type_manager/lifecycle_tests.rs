@@ -43,6 +43,7 @@ fn clearing_last_assignment_requeues_an_interrupted_auto_scan_once() {
     for step in [AnalysisStep::Strings, AnalysisStep::Crypto] {
         let mut app = keyboard_app();
         app.info.as_mut().unwrap().sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x2000,
             file_offset: 256,
@@ -104,6 +105,7 @@ fn undo_and_redo_keep_the_selected_array_element_address() {
         let mut app = keyboard_app();
         let info = app.info.as_mut().unwrap();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             file_offset: 256,
@@ -226,6 +228,7 @@ fn manual_type_refresh_survives_inventory_rebinding_once_unless_superseded() {
         app.auto_decompile = false;
         let view = app.view().unwrap().clone();
         app.info.as_mut().unwrap().sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x2000,
             file_offset: 256,

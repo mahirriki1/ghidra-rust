@@ -567,6 +567,7 @@ mod tests {
             analysis,
         }));
         let section = SectionInfo {
+            arm_mode: None,
             name: "\u{1}".repeat(256),
             address: u64::MAX,
             size: u64::MAX,

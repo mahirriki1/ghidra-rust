@@ -8,6 +8,9 @@ use super::{
 use std::collections::BTreeSet;
 
 pub(super) const EXTENSIONS_VERSION: i64 = 9;
+/// Same record vocabulary as v9. The new interpretation is mandatory in
+/// the body, even if the user has made no listing or type edits.
+pub(super) const MAPPED_VERSION: i64 = 10;
 pub(super) const LISTING: &str = "listing";
 pub(super) const PROTOTYPES: &str = "prototypes";
 pub(super) const TYPE_SOURCES: &str = "type_sources";
@@ -40,7 +43,7 @@ pub(super) fn verify(db: &Connection, version: i64, supported: &[&str]) -> Resul
         .iter()
         .filter_map(|&(key, since)| (version >= since).then_some(key))
         .collect::<BTreeSet<_>>();
-    if version == EXTENSIONS_VERSION {
+    if version >= EXTENSIONS_VERSION {
         allowed.extend(EXTENSIONS);
     }
     // Read one extra row to catch overflow without sorting or scanning the
@@ -75,8 +78,8 @@ pub(super) fn verify(db: &Connection, version: i64, supported: &[&str]) -> Resul
     if !keys.contains("body") || !keys.contains("annotations") {
         return Err("Project metadata or annotations are missing".into());
     }
-    if version == EXTENSIONS_VERSION {
-        if !EXTENSIONS.iter().any(|&key| keys.contains(key)) {
+    if version >= EXTENSIONS_VERSION {
+        if version == EXTENSIONS_VERSION && !EXTENSIONS.iter().any(|&key| keys.contains(key)) {
             return Err("Project version 9 requires at least one extension record".into());
         }
         for key in EXTENSIONS {
@@ -143,6 +146,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v10_can_describe_a_map_without_extension_records() {
+        for keys in [
+            &["body", "annotations"][..],
+            &["body", "annotations", LISTING],
+        ] {
+            let db = database(keys);
+            verify(&db, MAPPED_VERSION, &EXTENSIONS).unwrap();
+            assert_eq!(
+                verify(&db, EXTENSIONS_VERSION, &EXTENSIONS).is_ok(),
+                keys.len() == 3
+            );
+            assert_eq!(verify(&db, MAPPED_VERSION, &[]).is_ok(), keys.len() == 2);
+        }
+        assert!(
+            verify(
+                &database(&["body", "annotations", "unknown"]),
+                MAPPED_VERSION,
+                &EXTENSIONS
+            )
+            .is_err()
+        );
     }
 
     #[test]

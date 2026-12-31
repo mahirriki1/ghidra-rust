@@ -55,6 +55,7 @@ fn code(address: u64, text: &str) -> PreparedDecompilation {
         vec![],
         SemanticInfo::default(),
         &[SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 256,

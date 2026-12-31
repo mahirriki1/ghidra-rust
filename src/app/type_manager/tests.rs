@@ -784,6 +784,7 @@ fn project_history_interleaves_annotations_and_types_without_crossing_a_new_bran
 fn with_data_section(mut app: DesktopApp) -> DesktopApp {
     let info = app.info.as_mut().unwrap();
     info.sections.push(crate::model::SectionInfo {
+        arm_mode: None,
         name: ".data".into(),
         address: 0x2000,
         file_offset: 256,

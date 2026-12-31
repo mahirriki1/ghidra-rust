@@ -108,8 +108,8 @@ impl Span {
 
     fn aligned(self, info: &BinaryInfo) -> Result<(), String> {
         self.executable(info)?;
-        let (_, alignment) = crate::architecture::properties(&info.architecture)
-            .ok_or("Unknown instruction architecture")?;
+        let alignment = crate::architecture::alignment_at(info, self.start)
+            .ok_or("Unknown instruction architecture or mode")?;
         if !self.start.is_multiple_of(alignment) || !self.end.is_multiple_of(alignment) {
             return Err(format!(
                 "{} requires {alignment}-byte aligned instruction boundaries at {:#x}..{:#x}",
@@ -141,8 +141,8 @@ impl Selection {
     pub(crate) fn validate(&self, info: &BinaryInfo) -> Result<(), String> {
         match self {
             Self::One { address } | Self::Flow { entry: address } => {
-                let (_, alignment) = crate::architecture::properties(&info.architecture)
-                    .ok_or("Unknown instruction architecture")?;
+                let alignment = crate::architecture::alignment_at(info, *address)
+                    .ok_or("Unknown instruction architecture or mode")?;
                 Span::new(*address, alignment)?.aligned(info)
             }
             Self::Ranges { ranges } => {
@@ -225,7 +225,9 @@ impl Selection {
 fn check_unit(info: &BinaryInfo, pc: u64, len: usize) -> Result<Span, String> {
     if !(1..=MAX_INSTRUCTION_BYTES).contains(&len)
         || (info.architecture == "AArch64" && len != 4)
-        || (crate::architecture::is_riscv(&info.architecture) && !matches!(len, 2 | 4))
+        || ((crate::architecture::is_riscv(&info.architecture)
+            || crate::architecture::is_arm(&info.architecture))
+            && !matches!(len, 2 | 4))
         || (matches!(info.architecture.as_str(), "x86" | "x86-64") && len > 15)
     {
         return Err(format!("Invalid instruction length at {pc:#x}"));
@@ -247,8 +249,7 @@ fn check_instructions(info: &BinaryInfo, instructions: &[Instruction]) -> Result
     let mut text = MAX_TEXT;
     for i in instructions {
         if i.address < end
-            || crate::architecture::is_riscv(&info.architecture)
-                && !crate::architecture::rv_instruction(&i.bytes)
+            || !crate::architecture::valid_encoding(info, i.address, &i.bytes)
             || i.mnemonic.is_empty()
             || i.mnemonic.len() > 128
             || i.operands.len() > 4096

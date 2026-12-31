@@ -214,6 +214,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 address: 0x2000,
                 size: 16,
                 file_size: 0,

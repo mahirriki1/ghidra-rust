@@ -529,6 +529,7 @@ fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
             &mut f.program,
             f.functions["shift_sample"],
             &[crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: f.code.len() as u64,

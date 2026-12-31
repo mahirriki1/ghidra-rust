@@ -14,6 +14,7 @@ pub(super) fn info() -> BinaryInfo {
         source_identity: None,
         sections: vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x180,
@@ -22,6 +23,7 @@ pub(super) fn info() -> BinaryInfo {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 0x100,

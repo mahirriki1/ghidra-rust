@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::model::*;
 
+mod arm;
 mod cfg;
 mod function_candidates;
 pub(crate) mod linkage;
@@ -680,9 +681,12 @@ fn mapped(section: &SectionInfo, address: u64) -> bool {
 /// Whether `length` bytes (at least one) at `address` are file-backed code.
 fn executable(sections: &[SectionInfo], address: u64, length: usize) -> bool {
     let length = (length as u64).max(1);
-    sections
-        .iter()
-        .any(|section| section.executable && section.backs(address, length))
+    crate::architecture::section_at(sections, address).is_some_and(|section| {
+        let alignment = section.arm_mode.map_or(1, ArmMode::alignment);
+        section.executable
+            && address.is_multiple_of(alignment)
+            && section.backs(address, length.max(alignment))
+    })
 }
 
 #[cfg(test)]
@@ -859,6 +863,7 @@ fn metadata_with_migration(
             ));
         }
         let published = SectionInfo {
+            arm_mode: None,
             name: section
                 .name()
                 .unwrap_or("<unnamed>")
@@ -910,6 +915,9 @@ fn metadata_with_migration(
         functions_truncated: false,
         warnings: Vec::new(),
     };
+    if crate::architecture::is_arm(target.name) {
+        arm::ranges(&object, &mut info)?;
+    }
     if crate::packing::detect_upx_pe(&info.format, info.entry, &info.sections, bytes) {
         warning(&mut info.warnings, crate::packing::UPX_PACKED_WARNING);
     }
@@ -1095,6 +1103,12 @@ impl LoadedProgram {
                 ),
             );
         }
+        if crate::architecture::is_arm(target.name) {
+            warning(
+                &mut info.warnings,
+                "Experimental ARM EABI5. Code modes use entry, function and mapping symbols. Stripped interworking, indirect targets, IT blocks and floating-point inference can be incomplete.",
+            );
+        }
         info.source_identity = FileIdentity::from_file(&file);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
         let snapshot = Arc::from(bytes.as_slice());
@@ -1134,6 +1148,12 @@ impl LoadedProgram {
                 "open_builder_bytes",
                 info.file_len * u64::from(arch.builder.is_some()),
             );
+        }
+        if crate::architecture::is_arm(target.name) {
+            arm::install(&mut program, &info)?;
+        }
+        if crate::architecture::expanded(&info) {
+            boundaries::install_map(&mut program, &info, target.instruction_alignment)?;
         }
         let mut pe_ranges = Vec::new();
         let mut pe_imports = BTreeMap::new();
@@ -4392,6 +4412,7 @@ pub(crate) mod tests {
         let (mut info, target) = metadata_with_target(Path::new("synthetic"), &image).unwrap();
         info.entry = 0x1000;
         info.sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5459,6 +5480,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5498,6 +5520,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.clone(), "x86:LE:64:default:windows", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5535,6 +5558,7 @@ pub(crate) mod tests {
         symbols.imports.insert(0x1080, "ExitProcess".into());
         crate::pe_symbols::register(&mut program, &symbols, 8).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 0x100,
@@ -5675,6 +5699,7 @@ pub(crate) mod tests {
             let program =
                 Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
             let sections = vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: bytes.len() as u64,
@@ -5737,6 +5762,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5826,6 +5852,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = [SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5895,6 +5922,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5963,6 +5991,7 @@ pub(crate) mod tests {
     fn mapped_reads_zero_fill_tails_and_refuse_gaps() {
         let snapshot = [1, 2, 3, 4];
         let sections = [SectionInfo {
+            arm_mode: None,
             name: "data".into(),
             address: 0x4000,
             size: 6,
@@ -6238,6 +6267,7 @@ pub(crate) mod tests {
         scan_strings(
             bytes,
             &[SectionInfo {
+                arm_mode: None,
                 name: "test strings".into(),
                 address: 0x1000,
                 size: bytes.len() as u64,

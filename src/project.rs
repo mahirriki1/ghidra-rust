@@ -38,7 +38,7 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const VERSION: i64 = records::EXTENSIONS_VERSION;
+const VERSION: i64 = records::MAPPED_VERSION;
 const SUPPORTED_EXTENSIONS: &[&str] =
     &[records::LISTING, records::PROTOTYPES, records::TYPE_SOURCES];
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
@@ -579,10 +579,14 @@ impl ProjectData {
             annotations,
             prototypes,
         } = prototypes::split(&self.session)?;
-        let version = records::save_version(
-            &self.types,
-            listing.is_some() || prototypes.is_some() || sources.is_some(),
-        );
+        let version = if crate::architecture::expanded(&self.info) {
+            records::MAPPED_VERSION
+        } else {
+            records::save_version(
+                &self.types,
+                listing.is_some() || prototypes.is_some() || sources.is_some(),
+            )
+        };
         let body = Body {
             listing_context: listing.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             type_context: types
@@ -592,7 +596,7 @@ impl ProjectData {
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
             debug_skip: self.debug_skip.clone(),
-            engine: ENGINE_FINGERPRINT.into(),
+            engine: image_engine(&self.info)?,
             signature_fingerprint: crate::signatures::STORAGE_FINGERPRINT.into(),
             signature_context: crate::signatures::state_digest(&self.session.signatures),
             mappings: self.mappings.clone(),
@@ -818,6 +822,9 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
+        if crate::architecture::expanded(&body.info) != (version == records::MAPPED_VERSION) {
+            return Err("Project version does not match the image interpretation".into());
+        }
         // The decoded records own their fields. Only the encoded length
         // is needed to preserve the shared metadata/discovery budget.
         let discovery_budget = MAX_BODY - body_bytes.len();
@@ -894,14 +901,15 @@ impl ProjectData {
         let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
         let before_indirect_flow =
             before_arm64_args || body.engine == ARM64_ARGS_ENGINE_FINGERPRINT;
-        let older_flow = before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || older_flow;
+        let older_flow = version < records::MAPPED_VERSION
+            && (before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT);
+        let graph_compatible = body.engine == image_engine(&body.info)? || older_flow;
         // Changed normal and exceptional reachability also affects discovery,
         // even in functions with no previously recognized terminal calls.
         let stale_elf_flow =
             older_flow && body.info.format == "ELF" && body.info.architecture == "x86-64";
         let scans_compatible = graph_compatible
-            || body.engine == FLOW_V1_ENGINE_FINGERPRINT
+            || version < records::MAPPED_VERSION && body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
@@ -1174,6 +1182,28 @@ impl ProjectData {
     }
 }
 
+/// Earlier readers cannot safely restore a map from the binary digest alone.
+/// Keep their fingerprints unchanged on the inputs they already understand.
+fn image_engine(info: &BinaryInfo) -> Result<String, String> {
+    if !crate::architecture::expanded(info) {
+        return Ok(ENGINE_FINGERPRINT.into());
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"ghidra-rust/mapped-image/v1\0");
+    let layout = (
+        &info.architecture,
+        &info.format,
+        info.entry,
+        info.file_len,
+        &info.sections,
+    );
+    digest.update(serde_json::to_vec(&layout).map_err(|e| e.to_string())?);
+    Ok(format!(
+        "{ENGINE_FINGERPRINT}:map-v1:{:x}",
+        digest.finalize()
+    ))
+}
+
 /// Whether two parses describe the same image hash, format and address mapping.
 pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
     a.sha256 == b.sha256
@@ -1189,6 +1219,7 @@ pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
                 && a.file_offset == b.file_offset
                 && a.file_size == b.file_size
                 && a.executable == b.executable
+                && a.arm_mode == b.arm_mode
         })
 }
 
@@ -1417,6 +1448,10 @@ pub(crate) fn validate_info(
     if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
         return Err("RV32 entry exceeds the 32-bit address space".into());
     }
+    let arm = crate::architecture::is_arm(&info.architecture);
+    if arm && (info.format != "ELF" || info.entry > u64::from(u32::MAX) || info.entry & 1 != 0) {
+        return Err("Invalid ARM image format or entry address".into());
+    }
     bounded(info.format.len(), 128, "Binary format")?;
     bounded(info.sha256.len(), 64, "Binary fingerprint")?;
     for warning in &info.warnings {
@@ -1425,6 +1460,13 @@ pub(crate) fn validate_info(
     let mut previous_end = None;
     for section in &info.sections {
         bounded(section.name.len(), 4096, "Section name")?;
+        if section.arm_mode.is_some() != (arm && section.executable)
+            || section
+                .arm_mode
+                .is_some_and(|mode| !section.address.is_multiple_of(mode.alignment()))
+        {
+            return Err("Invalid ARM instruction mode or region alignment".into());
+        }
         let end =
             crate::architecture::section_end(&info.architecture, section.address, section.size)?;
         let file_end = section
@@ -1553,10 +1595,11 @@ pub(crate) fn validate_view(
             bounded(instruction.operands.len(), 4096, "Instruction operands")?;
             mapped_range(ranges, instruction.address, instruction.bytes.len())?;
             require_code_address(info, instruction.address)?;
-            if crate::architecture::is_riscv(&info.architecture)
-                && !crate::architecture::rv_instruction(&instruction.bytes)
-            {
-                return Err("Invalid RISC-V instruction encoding length".into());
+            if !crate::architecture::valid_encoding(info, instruction.address, &instruction.bytes) {
+                return Err(format!(
+                    "Invalid {} instruction encoding length",
+                    info.architecture
+                ));
             }
             if !executable.contains_span(instruction.address, instruction.bytes.len() as u64) {
                 return Err("Code instruction span is not executable file-backed bytes".into());
@@ -1929,6 +1972,7 @@ mod tests {
             sha256: session::fingerprint(&path).unwrap(),
             source_identity: FileIdentity::from_file(&File::open(&path).unwrap()),
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 14,
@@ -2278,6 +2322,7 @@ mod tests {
     fn sample_with_data(directory: &Path) -> (ProjectData, BinaryProtection) {
         let (mut data, protection) = sample(directory);
         data.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x2000,
             size: 16,
@@ -2734,6 +2779,7 @@ mod tests {
     #[test]
     fn known_string_lengths_validate_preview_and_file_backing() {
         let section = |address, size, file_size| SectionInfo {
+            arm_mode: None,
             name: String::new(),
             address,
             size,
@@ -3605,6 +3651,7 @@ mod tests {
             data.info.file_len = 18;
             data.info.sections[0].size = 0x20;
             data.info.sections.push(SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 8,
@@ -3650,6 +3697,7 @@ mod tests {
             ordinary.info.file_len = 18;
             ordinary.info.sections[0].size = 0x20;
             ordinary.info.sections.push(SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 8,
@@ -3755,6 +3803,7 @@ mod tests {
         let mut unordered = data.clone();
         unordered.info.sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".b".into(),
                 address: 0x1008,
                 size: 8,
@@ -4071,6 +4120,7 @@ mod tests {
         let (mut data, protection) = sample(directory.path());
         data.info.sections[0].size = 32;
         data.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 14,

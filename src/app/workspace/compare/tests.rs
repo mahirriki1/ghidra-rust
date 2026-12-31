@@ -229,6 +229,7 @@ fn image(app: &DesktopApp) -> Image {
 
 fn section(name: &str, address: u64, file_offset: u64, len: u64) -> SectionInfo {
     SectionInfo {
+        arm_mode: None,
         name: name.into(),
         address,
         size: len,
@@ -258,6 +259,7 @@ fn section_digests_follow_relocated_bytes_across_pages_and_skip_padding() {
             section(".text", address, offset, 8),
             section(".data", 0x3000, 0, 8),
             SectionInfo {
+                arm_mode: None,
                 size: 4,
                 ..section(".tile", 0x4000, 64, 8)
             },
