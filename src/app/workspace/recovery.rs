@@ -7,6 +7,9 @@ use std::{fs, time::SystemTime};
 
 const MAX_COPIES: usize = 64;
 
+mod preparation;
+pub(super) use preparation::{Preparation, Trigger};
+
 #[derive(Clone, Copy, Default)]
 struct Options {
     minutes: u8,
@@ -216,7 +219,11 @@ impl DesktopApp {
         let mut fresh = false;
         let mut cancel = false;
         let dir = self.preferences.recovery_directory();
-        let can_save = self.session.is_some() && self.binary_protection.is_some() && dir.is_ok();
+        let pending = self.manual_recovery();
+        let can_save = self.session.is_some()
+            && self.binary_protection.is_some()
+            && dir.is_ok()
+            && pending.is_none();
         let modal = egui::Modal::new(egui::Id::unique("project-recovery")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(210., 480.));
             ui.heading("Autosave and recovery");
@@ -225,6 +232,9 @@ impl DesktopApp {
                 .id_salt("recovery-details")
                 .max_height((ctx.content_rect().height() - 165.).max(48.))
                 .show(ui, |ui| {
+                    if pending.is_some() {
+                        ui.label("Preparing a recovery copy. Close this dialog to continue.");
+                    }
                     if self.info.is_some() {
                         self.recovery_options(ui, &mut options);
                     }
@@ -278,7 +288,7 @@ impl DesktopApp {
             self.recovery.options = options;
             self.recovery.schedule(Instant::now());
             if now || fresh {
-                self.start_recovery(self.workspace.active, fresh, ctx);
+                self.capture_recovery(self.workspace.active, Trigger::Manual { fresh }, ctx);
             } else {
                 self.status = if options.minutes == 0 {
                     "Autosave disabled".into()
@@ -369,22 +379,31 @@ impl DesktopApp {
             )
             .filter_map(|(id, when)| when.map(|when| (when, id)))
             .min();
-        let Some((when, id)) = due else { return };
-        let delay = when.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let (delay, id, trigger) = if let Some((id, trigger)) = self.manual_recovery() {
+            (Duration::ZERO, id, trigger)
+        } else if let Some((when, id)) = due {
+            (when.saturating_duration_since(now), id, Trigger::Timed)
+        } else {
+            self.workspace.recovery_capture = None;
+            return;
+        };
         if !delay.is_zero() {
+            self.workspace.recovery_capture = None;
             ctx.request_repaint_after(delay);
         } else if self.workspace.reviewing_quit
             || self.program_switchable().is_err()
             || self.quit_confirmed
-            || ctx.input(|i| i.pointer.any_down() || !i.events.is_empty())
+            || trigger == Trigger::Timed
+                && ctx.input(|i| i.pointer.any_down() || !i.events.is_empty())
         {
             ctx.request_repaint_after(Duration::from_secs(1));
         } else {
-            self.start_recovery(id, false, ctx);
+            self.capture_recovery(id, trigger, ctx);
         }
     }
 
-    fn start_recovery(&mut self, id: u64, fresh: bool, ctx: &egui::Context) {
+    fn start_recovery(&mut self, id: u64, fresh: bool, info: BinaryInfo, ctx: &egui::Context) {
         let Some(program) = self.program_by_id(id) else {
             return;
         };
@@ -393,7 +412,7 @@ impl DesktopApp {
         let Some(protection) = program.binary_protection.clone() else {
             return;
         };
-        let data = match program.recovery_data() {
+        let data = match program.recovery_data(info) {
             Ok(data) => data,
             Err(error) => {
                 self.finish_recovery(Reply {
@@ -435,14 +454,14 @@ impl DesktopApp {
         });
     }
 
-    fn recovery_data(&self) -> Result<ProjectData, String> {
+    fn recovery_data(&self, info: BinaryInfo) -> Result<ProjectData, String> {
         Ok(ProjectData {
             session: self
                 .session
                 .as_ref()
                 .ok_or("No open session")?
                 .bounded_copy()?,
-            info: self.info.clone().ok_or("No open program")?,
+            info,
             definitions: self.definitions.clone(),
             types: self.types.clone(),
             debug_source: self.debug_source.clone(),
@@ -508,6 +527,10 @@ impl DesktopApp {
 mod tests {
     use super::*;
 
+    fn snapshot(app: &DesktopApp) -> ProjectData {
+        app.recovery_data(app.info.clone().unwrap()).unwrap()
+    }
+
     fn fixture(dir: &Path) -> DesktopApp {
         let mut app = crate::app::tests::keyboard_app();
         let binary = dir.join("source.bin");
@@ -548,7 +571,7 @@ mod tests {
                 &root,
                 None,
                 Guards::default(),
-                app.recovery_data().unwrap(),
+                snapshot(&app),
                 app.binary_protection.clone().unwrap(),
                 app.revision,
                 embedded,
@@ -580,7 +603,7 @@ mod tests {
                 &root,
                 app.recovery.latest.clone(),
                 Guards::default(),
-                app.recovery_data().unwrap(),
+                snapshot(&app),
                 app.binary_protection.clone().unwrap(),
                 app.revision,
                 embedded,
@@ -613,7 +636,7 @@ mod tests {
             &root,
             None,
             Guards::default(),
-            app.recovery_data().unwrap(),
+            snapshot(&app),
             app.binary_protection.clone().unwrap(),
             app.revision,
             false,
@@ -626,7 +649,7 @@ mod tests {
             &root,
             Some(first.clone()),
             Guards::default(),
-            app.recovery_data().unwrap(),
+            snapshot(&app),
             app.binary_protection.clone().unwrap(),
             app.revision,
             true,
@@ -699,7 +722,7 @@ mod tests {
         let moved = root.join("moved.grproj");
         let alias = root.join("alias.grproj");
         let mut app = fixture(&root);
-        let data = app.recovery_data().unwrap();
+        let data = snapshot(&app);
         let protection = app.binary_protection.as_ref().unwrap();
         data.save_with_guards(&path, protection, false, &Guards::default())
             .unwrap();

@@ -27,6 +27,8 @@ pub(super) fn file_label(path: &Path, width: usize) -> Option<String> {
 pub(super) struct Workspace {
     pub(super) workers: workers::Workers,
     comparison: compare::Comparison,
+    /// At most one partially copied inventory across all tabs.
+    recovery_capture: Option<recovery::Preparation>,
     /// Paths explicitly dropped by the user. No image data or open file jobs.
     dropped: Vec<PathBuf>,
     active: u64,

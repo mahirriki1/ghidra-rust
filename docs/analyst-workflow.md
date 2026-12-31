@@ -69,7 +69,9 @@ Choose an interval for this open program and click **Apply**, or use
 **Save copy now** for an immediate snapshot. Active and inactive programs
 share one file job. A due copy waits for dialogs, file operations and
 workspace changes. Applied edits trigger a copy. Moving around the listing
-and refreshing analysis do not. Save the primary project separately.
+and refreshing analysis do not. Large function lists are copied across
+frames. If an entry changes during preparation, the desktop restarts that
+step before saving. Save the primary project separately.
 
 Each copy uses the regular project format, binary fingerprint and protected
 atomic save. It includes applied annotations, manual listing edits, types,
