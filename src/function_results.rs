@@ -412,8 +412,9 @@ impl FunctionResults {
     }
 
     pub(crate) fn preview(&self, address: u64) -> Option<FunctionHit> {
-        let state = self.local_states.get(&address).map_or("", String::as_str);
-        let hit = self.store.preview(&self.key(address)?, state)?;
+        let hit = self
+            .store
+            .preview(&self.key(address)?, &self.local_state(address))?;
         Some(FunctionHit {
             graph: hit.graph,
             decompiled: hit.decompiled,
