@@ -590,8 +590,26 @@ def build_hot_paths(source):
     return Path(tests[0]["executable"])
 
 
-def stage(directory, revision=None, *, hot_paths=False):
+PROBES = Path("src/app/tests/performance.rs")
+
+
+def archive_probes(source, overlay):
+    """Optionally update only the ignored workload in a disposable archive."""
+    path = source / PROBES
+    require(source.resolve() != ROOT.resolve() and path.resolve(strict=True) == source.resolve() / PROBES
+            and path.is_file() and path.stat().st_nlink == 1, "expected a private archived test module")
+    original = digest(path)
+    current = digest(ROOT / PROBES)
+    if original != current:
+        require(overlay, "different hot path scenario (use --overlay-hot-paths for a compatible test module)")
+        shutil.copyfile(ROOT / PROBES, path)
+        require(digest(path) == current, "test module changed during staging")
+    return original, current
+
+
+def stage(directory, revision=None, *, hot_paths=False, overlay=False):
     """Freeze one instrumented executable for later alternating pairs."""
+    require(not overlay or (revision and hot_paths), "--overlay-hot-paths requires --revision and --with-hot-paths")
     require(not directory.exists(), "expected a new staging directory")
     if revision:
         # Build trusted local commits without switching branches or disturbing edits.
@@ -614,12 +632,12 @@ def stage(directory, revision=None, *, hot_paths=False):
             require(digest(source / hook) == digest(ROOT / hook), "different native measurement scenario")
             exe, build_meta = build_info(source, commit)
             if hot_paths:
-                hook = "src/app/tests/performance.rs"
-                require(digest(source / hook) == digest(ROOT / hook), "different hot path scenario")
+                original, scenario = archive_probes(source, overlay)
                 tests = build_hot_paths(source)
     else:
         exe, build_meta = build_info()
         if hot_paths:
+            original = scenario = digest(ROOT / PROBES)
             tests = build_hot_paths(ROOT)
     directory.mkdir(parents=True)
     copy = directory / exe.name
@@ -628,12 +646,13 @@ def stage(directory, revision=None, *, hot_paths=False):
     with (directory / "build.json").open("x", encoding="utf-8") as stream:
         json.dump(build_meta, stream, allow_nan=False)
     if hot_paths:
+        require(digest(ROOT / PROBES) == scenario, "test module changed during staging")
         probe = directory / ("hot-paths.exe" if WINDOWS else "hot-paths")
         shutil.copy2(tests, probe)
         require(digest(probe) == digest(tests), "library test changed while staging")
         with (directory / "hot-paths.json").open("x", encoding="utf-8") as stream:
             json.dump(dict(test_sha256=digest(probe), desktop_sha256=digest(copy),
-                           scenario_sha256=digest(ROOT / "src/app/tests/performance.rs")), stream)
+                           original_scenario_sha256=original, scenario_sha256=scenario), stream)
 
 
 def staged(directory):
@@ -935,6 +954,8 @@ def main():
     parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--revision", help="stage a trusted local Git revision using git archive")
     parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release library probes")
+    parser.add_argument("--overlay-hot-paths", action="store_true",
+                        help="copy only today's ignored tests into the temporary revision archive")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--baseline", type=Path, help="check the new measurement against this report")
@@ -947,11 +968,12 @@ def main():
         require(args.revision is None or (args.stage_build and args.revision.strip()),
                 "--revision requires --stage-build and a trusted reference")
         require(not args.with_hot_paths or args.stage_build, "--with-hot-paths requires --stage-build")
+        require(not args.overlay_hot_paths or args.with_hot_paths, "--overlay-hot-paths requires --with-hot-paths")
         if args.compare or args.stage_build:
             require(args.repeats is None and not args.resources and not args.large and not args.scale,
                     "workload options apply only when recording")
             if args.stage_build:
-                stage(args.stage_build, args.revision, hot_paths=args.with_hot_paths)
+                stage(args.stage_build, args.revision, hot_paths=args.with_hot_paths, overlay=args.overlay_hot_paths)
                 return 0
             before, after = map(load, args.compare)
         else:

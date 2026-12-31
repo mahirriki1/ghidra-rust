@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     call_analysis::CallIndex,
-    result_store::{FunctionKey, ProgramContext, ResultStore, Retained},
+    result_store::{DecompileKey, FunctionKey, ProgramContext, ResultStore, Retained},
     search::{MemoryPattern, MemorySearchSpec, SearchBinding, SearchDomain, SearchStop},
 };
 use std::hint::black_box;
@@ -46,6 +46,14 @@ fn hot_path_inventory_and_filter() {
     measure("inventory_validation", MAX_FUNCTIONS, || {
         calls.validate(info, &info.functions).unwrap()
     });
+    let mut mixed = calls.clone();
+    for (i, r) in mixed.references.iter_mut().enumerate() {
+        r.target = 0x1000 + (i * 9241 % MAX_CALL_REFERENCES * 16) as u64;
+    }
+    mixed.validate(info, &info.functions).unwrap();
+    let scattered = measure("reference_mixed", MAX_CALL_REFERENCES, || {
+        CallIndex::new(mixed)
+    });
     let index = measure("reference_index", MAX_CALL_REFERENCES, || {
         CallIndex::new(calls)
     });
@@ -53,6 +61,19 @@ fn hot_path_inventory_and_filter() {
     assert_eq!(index.outgoing.len(), MAX_ANALYSIS_FUNCTIONS);
     for i in 0..MAX_CALL_REFERENCES {
         assert_eq!(index.incoming[&(0x1000 + i as u64 * 16)], [i]);
+        assert_eq!(
+            scattered.incoming[&scattered.report.references[i].target],
+            [i]
+        );
+    }
+    for (name, group) in [("ordered", index), ("mixed", scattered)] {
+        let rows = group
+            .incoming
+            .values()
+            .chain(group.outgoing.values())
+            .map(Vec::capacity)
+            .sum::<usize>();
+        println!("index_capacity {name} {}", rows * size_of::<usize>());
     }
     app.rebuild_filter();
     for (name, query) in [
@@ -101,6 +122,38 @@ fn hot_path_memory_search() {
         bytes.len() as u64,
     )
     .unwrap();
+    let scan = |name: &str, bytes: &[u8], spec: MemorySearchSpec| {
+        let pattern = spec.compile().unwrap();
+        measure(name, bytes.len(), || {
+            let mut cursor = domain.start();
+            let mut found = Vec::new();
+            let mut scanned = 0;
+            for page in 0..MAX_SEARCH_STEPS {
+                let request = Request::SearchMemory {
+                    binding: SearchBinding {
+                        binary_sha256: "a".repeat(64),
+                        generation: 1,
+                        search_id: 1,
+                        worker_epoch: 1,
+                        page,
+                    },
+                    spec: spec.clone(),
+                    cursor,
+                    remaining_results: MAX_SEARCH_RESULTS - found.len(),
+                };
+                let context = domain.request_context(&request).unwrap();
+                let reply = domain.scan(bytes, &pattern, &context).unwrap();
+                found.extend(reply.hits.into_iter().map(|h| h.address - 0x1000));
+                scanned += reply.scanned;
+                if reply.stop == SearchStop::Complete {
+                    break;
+                }
+                cursor = reply.next_cursor.unwrap();
+            }
+            assert_eq!(scanned, bytes.len() as u64);
+            found
+        })
+    };
     for (name, spec) in [
         (
             "literal",
@@ -120,38 +173,18 @@ fn hot_path_memory_search() {
             },
         ),
     ] {
-        let pattern = spec.compile().unwrap();
-        let hits = measure(name, bytes.len(), || {
-            let mut cursor = domain.start();
-            let mut found = Vec::new();
-            let mut scanned = 0;
-            for page in 0..MAX_SEARCH_STEPS {
-                let request = Request::SearchMemory {
-                    binding: SearchBinding {
-                        binary_sha256: "a".repeat(64),
-                        generation: 1,
-                        search_id: 1,
-                        worker_epoch: 1,
-                        page,
-                    },
-                    spec: spec.clone(),
-                    cursor,
-                    remaining_results: MAX_SEARCH_RESULTS - found.len(),
-                };
-                let context = domain.request_context(&request).unwrap();
-                let reply = domain.scan(&bytes, &pattern, &context).unwrap();
-                found.extend(reply.hits.into_iter().map(|h| h.address - 0x1000));
-                scanned += reply.scanned;
-                if reply.stop == SearchStop::Complete {
-                    break;
-                }
-                cursor = reply.next_cursor.unwrap();
-            }
-            assert_eq!(scanned, bytes.len() as u64);
-            found
-        });
-        assert_eq!(hits, positions.map(|p| p as u64));
+        assert_eq!(scan(name, &bytes, spec), positions.map(|p| p as u64));
     }
+    bytes.fill(b'A');
+    let near_miss = MemorySearchSpec::hex(&("41 ".repeat(255) + "42")).unwrap();
+    assert!(scan("common_literal", &bytes, near_miss).is_empty());
+    let masked = MemorySearchSpec::hex("41 ?? 41 42").unwrap();
+    assert!(scan("common_wildcard", &bytes, masked).is_empty());
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = (i * 73 + 77) as u8;
+    }
+    let dense = MemorySearchSpec::hex(&("00 ".repeat(255) + "42")).unwrap();
+    assert!(scan("dense_literal", &bytes, dense).is_empty());
 }
 
 struct Payload(usize);
@@ -161,11 +194,8 @@ impl Retained for Payload {
     }
 }
 
-#[test]
-#[ignore = "release benchmark, run serially with --nocapture"]
-fn hot_path_cache_pressure() {
-    const ROWS: usize = 4096;
-    let context = Arc::new(ProgramContext {
+fn cache_context() -> Arc<ProgramContext> {
+    Arc::new(ProgramContext {
         listing_state: String::new(),
         debug_state: String::new(),
         binary_sha256: "a".repeat(64),
@@ -174,7 +204,14 @@ fn hot_path_cache_pressure() {
         signature_state: String::new(),
         inventory_state: String::new(),
         function_name_state: String::new(),
-    });
+    })
+}
+
+#[test]
+#[ignore = "release benchmark, run serially with --nocapture"]
+fn hot_path_cache_pressure() {
+    const ROWS: usize = 4096;
+    let context = cache_context();
     let key = |address| FunctionKey {
         context: context.clone(),
         address,
@@ -206,6 +243,69 @@ fn hot_path_cache_pressure() {
         .count();
     println!("cache_survivors {hits}");
     drop(pinned);
+}
+
+#[test]
+#[ignore = "release benchmark, run serially with --nocapture"]
+fn hot_path_cache_turnover() {
+    // 1,024 complete entries. Payloads simulate charges, not allocated bytes.
+    let context = cache_context();
+    let key = |address| FunctionKey {
+        context: context.clone(),
+        address,
+    };
+    let part = || Payload((32 << 10) - 2048);
+    let mut store = ResultStore::new(64 << 20);
+    store.set_context(context.clone());
+    measure("cache_fill", 2048, || {
+        for i in 0..1024 {
+            assert!(
+                store
+                    .admit_graph(&key(i), part(), ResultOrigin::Computed, None)
+                    .stored()
+            );
+            let code = DecompileKey {
+                function: key(i),
+                local_override_state: String::new(),
+            };
+            assert!(
+                store
+                    .admit_decompilation(&code, part(), ResultOrigin::Computed, None)
+                    .stored()
+            );
+        }
+    });
+    assert_eq!(store.usage().charged, 64 << 20);
+    measure("cache_saves", 128, || {
+        for _ in 0..128 {
+            let list = black_box(store.snapshot(128));
+            assert!(list.iter().map(|row| row.0).eq((896..1024).rev()));
+        }
+    });
+    let pinned = store.snapshot(128);
+    measure("cache_steady", 512, || {
+        for i in 1024..1536 {
+            assert!(
+                store
+                    .admit_graph(&key(i), part(), ResultOrigin::Computed, None)
+                    .stored()
+            );
+        }
+    });
+    assert!(store.usage().charged <= store.usage().budget);
+    let hits = measure("cache_hits", 8192, || {
+        (0..8192)
+            .map(|n| {
+                let hit = black_box(store.lookup(&key(n * 547 % 1024), ""));
+                usize::from(hit.graph.is_some()) + usize::from(hit.decompiled.is_some())
+            })
+            .sum::<usize>()
+    });
+    assert_eq!(hits, 8 * 1536);
+    for (address, _, _) in &pinned {
+        let hit = store.lookup(&key(*address), "");
+        assert!(hit.graph.is_some() && hit.decompiled.is_some());
+    }
 }
 
 #[test]

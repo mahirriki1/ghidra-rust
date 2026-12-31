@@ -63,7 +63,7 @@ def windows_fixture(work):
                    env=env, cwd=work, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([msvc() / "link.exe", "/nologo", "/nodefaultlib", "/entry:main", "/subsystem:console",
                     "/incremental:no", "/opt:noref,noicf", "/Brepro", "/map:fixture.map",
-                    "/out:fixture.exe", "fixture.obj"], env=env, cwd=work, check=True)
+                    "/out:fixture.exe", "fixture.obj"], env=env, cwd=work, check=True, stdout=sys.stderr)
     # LINK /MAP gives exact VAs without reading a PE in the benchmark driver.
     lines = (work / "fixture.map").read_text(errors="replace").splitlines()
     symbols = {}

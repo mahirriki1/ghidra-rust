@@ -155,7 +155,7 @@ def measure_client(client, exe, binary, address):
         return out.strip().decode(), times, payload, load
 
 
-def compare(executables, repeats, root, case, client=None):
+def compare(executables, repeats, root, case, client=None, compat_client=None):
     binary, identity = desktop.fixture(root, case)
     expected = None
     runs = [[], []]
@@ -175,8 +175,17 @@ def compare(executables, repeats, root, case, client=None):
             require(payloads.setdefault(index, payload) == payload, f"{case}: unstable image ownership")
             if i:
                 runs[index].append(times)
+    compatibility = []
+    if compat_client:
+        # Opened includes the file identity and path. Recreating an identical
+        # executable in another directory would invalidate this comparison.
+        for exe in executables:
+            digest, _, payload, _ = measure_client(compat_client, exe, binary, identity["branch"])
+            require(digest == expected, f"{case}: compatibility client replies differ")
+            compatibility.append(dict(replies_sha256=digest, worker_image_payloads=payload))
     require(desktop.digest(binary) == identity["input_sha256"], "fixture changed")
     return {"input": identity, "replies_sha256": expected, "runs_ms": runs,
+            "compatibility": compatibility,
             "host_busy_percent": loads if client else None,
             "worker_image_payloads": [payloads[0], payloads[1]],
             "mad_ms": [{k: desktop.gate.median_mad([r[k] for r in group])[1] for k in group[0]}
@@ -193,21 +202,29 @@ def main():
     parser.add_argument("--large", action="store_true", help="also measure a 32 MiB mapped payload")
     parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--client", type=Path, help="trusted worker-profile example, required on Windows")
+    parser.add_argument("--compat-client", type=Path,
+                        help="also check both workers with a second trusted client on the same file")
     args = parser.parse_args()
     desktop.require_native_platform()
     if not args.client and sys.platform != "linux":
         parser.error("use --client with a trusted worker-profile build on Windows")
+    if args.compat_client and not args.client:
+        parser.error("--compat-client requires --client")
     client = args.client.resolve(strict=True) if args.client else None
+    compat = args.compat_client.resolve(strict=True) if args.compat_client else None
     driver_hash = desktop.digest(client) if client else None
+    compat_hash = desktop.digest(compat) if compat else None
     exes = [args.reference.resolve(strict=True), args.candidate.resolve(strict=True)]
     hashes = list(map(desktop.digest, exes))
     with tempfile.TemporaryDirectory() as tmp:
         names = desktop.SCALE_CASES if args.scale else desktop.LARGE_CASES if args.large else desktop.CASES
-        cases = {case: compare(exes, args.repeats, Path(tmp), case, client) for case in names}
+        cases = {case: compare(exes, args.repeats, Path(tmp), case, client, compat) for case in names}
     require(hashes == list(map(desktop.digest, exes)), "executables changed")
     require(not client or desktop.digest(client) == driver_hash, "client changed")
+    require(not compat or desktop.digest(compat) == compat_hash, "compatibility client changed")
     print(json.dumps({"order": ["reference", "candidate"], "executable_sha256": hashes,
-                      "client_sha256": driver_hash, "host": desktop.host(), "cases": cases}, indent=2))
+                      "client_sha256": driver_hash, "compatibility_client_sha256": compat_hash,
+                      "host": desktop.host(), "cases": cases}, indent=2))
 
 
 if __name__ == "__main__":

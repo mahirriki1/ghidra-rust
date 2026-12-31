@@ -408,6 +408,25 @@ class StagedBuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "reused"):
                         desktop.build(Path("archive"))
 
+    def test_archive_overlay_is_explicit_and_never_targets_the_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            path = archive / desktop.PROBES
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"older test")
+            original = desktop.digest(path)
+            working = desktop.digest(desktop.ROOT / desktop.PROBES)
+            with self.assertRaisesRegex(ValueError, "different hot path"):
+                desktop.archive_probes(archive, False)
+            self.assertEqual(desktop.digest(path), original)
+            with self.assertRaisesRegex(ValueError, "private archived"):
+                desktop.archive_probes(desktop.ROOT, True)
+            with self.assertRaisesRegex(ValueError, "requires --revision"):
+                desktop.stage(archive / "result", hot_paths=True, overlay=True)
+            self.assertEqual(desktop.archive_probes(archive, True), (original, working))
+            self.assertEqual(desktop.digest(path), working)
+            self.assertEqual(desktop.digest(desktop.ROOT / desktop.PROBES), working)
+
     def test_staging_copies_a_verified_build_and_detects_substitutions(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

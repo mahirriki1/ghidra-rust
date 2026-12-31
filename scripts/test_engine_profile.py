@@ -82,6 +82,29 @@ class EngineProfile(unittest.TestCase):
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, "replies differ"):
                 self.compare(rows[:index] + [("changed", {"open": 10}, None)] + rows[index + 1:])
 
+    def test_compatibility_reuses_the_same_file_and_does_not_mix_timings(self):
+        fixture = Path("only-this-file.exe")
+        info = {"branch": 10, "input_sha256": "hash"}
+        clients = [("current", "after"), ("current", "before"), ("current", "before"),
+                   ("current", "after"), ("older", "before"), ("older", "after")]
+        for mismatch in (None, 4, 5):
+            rows = [("different" if n == mismatch else "same",
+                     {"open": 100 if n >= 4 else 2}, {"registry_bytes": int(n < 4)}, 10)
+                    for n in range(len(clients))]
+            with self.subTest(mismatch=mismatch), patch.object(engine.desktop, "fixture",
+                    return_value=(fixture, info)) as make, patch.object(engine.desktop, "digest",
+                    return_value="hash"), patch.object(engine, "measure_client", side_effect=rows) as run:
+                if mismatch is not None:
+                    with self.assertRaisesRegex(ValueError, "compatibility client replies differ"):
+                        engine.compare(["before", "after"], 1, None, "sample", "current", "older")
+                    continue
+                result = engine.compare(["before", "after"], 1, None, "sample", "current", "older")
+                make.assert_called_once()
+                self.assertEqual([c.args for c in run.call_args_list],
+                                 [(driver, exe, fixture, 10) for driver, exe in clients])
+                self.assertEqual(result["runs_ms"], [[{"open": 2}], [{"open": 2}]])
+                self.assertEqual(len(result["compatibility"]), 2)
+
     def test_image_ownership_can_change_between_builds_but_not_within_a_build(self):
         rows = [("same", {"open": 90}, {"duplicate_bytes": n}) for n in (1, 2, 2, 1, 1, 2)]
         result, _ = self.compare(rows)
