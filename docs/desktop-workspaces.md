@@ -102,6 +102,9 @@ by address, view or symbol and distinguishes code, listing rows and Hex
 spans. Selecting an earlier row keeps the forward entries available.
 Turn off breadcrumbs in Appearance to hide the trail.
 
+For opt-in recovery copies and reopening a copy without replacing your
+primary project, see [Autosave and recovery](analyst-workflow.md#autosave-and-recovery).
+
 ## Open and switch programs
 
 Open a binary (`Ctrl+O`), open a project (`Ctrl+Shift+O`), or drop a file.

@@ -70,6 +70,16 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn recovery_directory(&self) -> Result<PathBuf, String> {
+        let parent = self
+            .current
+            .as_ref()
+            .and_then(|s| s.path.as_ref())
+            .and_then(|p| p.parent())
+            .ok_or("Desktop settings directory is unavailable")?;
+        Ok(parent.join("recovery"))
+    }
+
     pub fn appearance(&self) -> Appearance {
         self.current
             .as_ref()

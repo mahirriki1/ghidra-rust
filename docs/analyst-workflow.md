@@ -52,3 +52,33 @@ Function tags and colors retain their exact entry address. If a function
 disappears from the inventory, its marks do not move to another function.
 Versions 1–4 and the two historical uses of version 4 are described in
 [Project formats](analysis.md#project-formats-and-saved-analysis).
+
+## Autosave and recovery
+
+Open **File → Autosave and recovery…**. Automatic copies are off by default.
+Choose an interval for this open program and click **Apply**, or use
+**Save copy now** for an immediate snapshot. Active and inactive programs
+share one file job. A due copy waits for dialogs, file operations and
+workspace changes. Applied edits trigger a copy. Moving around the listing
+and refreshing analysis do not. Save the primary project separately.
+
+Each copy uses the regular project format, binary fingerprint and protected
+atomic save. It includes applied annotations, manual listing edits, types,
+prototypes, selected listing address and debug settings. Analysis results,
+the undo stack and uncommitted editor drafts are excluded. Check **Include
+binary in recovery copy** to store the analyzed bytes locally. Otherwise
+you must locate the matching binary on recovery. Keep the original binary
+available for an external copy.
+
+**Recover a copy…** starts in the recovery folder beside desktop settings.
+Choose the project, then select the binary if prompted. Recovery opens an
+unsaved program. Use **Save project as…** to choose a new destination.
+The original program and any open projects remain protected.
+
+Copies are retained on exit. The filename contains a prefix of the binary
+SHA-256 and a creation timestamp. A program reuses one file during its
+session. The desktop checks the last saved file identity, length and
+modification time before replacing it. A changed destination stops autosave.
+Review the files and **Create fresh copy** if needed. Move older files out
+of the recovery folder before it reaches 64 entries. The desktop never
+cleans up recovery files automatically.

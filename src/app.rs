@@ -824,6 +824,8 @@ enum Intent {
 }
 
 enum FileEvent {
+    RecoverySaved(workspace::recovery::Reply),
+    Recover(Result<Option<PathBuf>, String>),
     Extension(Result<Option<extensions::Manifest>, String>),
     PreferencesSaved(
         Result<Box<preferences::Snapshot>, String>,
@@ -958,6 +960,7 @@ pub struct DesktopApp {
     pending_type_refresh: Option<u64>,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
+    recovery: workspace::recovery::Recovery,
     project_binary: Option<EmbeddedBinary>,
     opening_project: Option<Box<ProjectOpen>>,
     embed_binary: bool,
@@ -1261,6 +1264,7 @@ impl DesktopApp {
             pending_type_refresh: None,
             session_path: None,
             project_path: None,
+            recovery: Default::default(),
             project_binary: None,
             opening_project: None,
             embed_binary: true,
@@ -1541,6 +1545,7 @@ impl DesktopApp {
         self.project_path = None;
         self.project_binary = None;
         self.opening_project = None;
+        self.recovery = Default::default();
         self.revision = 0;
         self.saved_revision = 0;
         self.result_revision = 0;
@@ -4249,6 +4254,8 @@ impl DesktopApp {
                     self.use_debug_info = open_debug.enabled;
                     self.debug_skip = open_debug.skip.clone();
                     self.generation = self.generation.wrapping_add(1);
+                    self.recovery
+                        .begin_program(project.as_ref().map(|p| p.project_path.as_path()));
                     self.clear_views();
                     self.undo.clear();
                     self.redo.clear();
@@ -5729,7 +5736,13 @@ impl DesktopApp {
         self.tab = Tab::Listing;
         self.embed_binary = binary.is_some();
         self.project_binary = binary;
-        self.project_path = Some(project_path);
+        let recovering = self.recovery.source.as_ref() == Some(&project_path);
+        if recovering {
+            self.project_path = None;
+            self.revision = self.revision.wrapping_add(1);
+        } else {
+            self.project_path = Some(project_path);
+        }
         self.cached_strings = cache_compatible && !data.strings.is_empty();
         self.cached_crypto = cache_compatible && !data.crypto.is_empty();
         self.source_epochs.bump_strings();
@@ -5787,6 +5800,9 @@ impl DesktopApp {
             cache_compatible,
             context,
         );
+        if recovering {
+            self.status = "Recovery copy opened. Save as a new project to keep changes.".into();
+        }
     }
 
     fn open_project(&mut self, project_path: PathBuf, context: &egui::Context) {
@@ -5953,6 +5969,8 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            FileEvent::RecoverySaved(reply) => self.finish_recovery(reply),
+            FileEvent::Recover(result) => self.recover_selected(result, context),
             FileEvent::Extension(result) => self.review_extension(result),
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
@@ -11134,6 +11152,7 @@ impl DesktopApp {
         self.pump_text_search(&context);
         self.settle_program_open(&context);
         self.resume_program(&context);
+        self.pump_recovery(&context);
         if let Some(installed) = self.updater.poll(&context) {
             self.status = "Update ready. Restarting…".into();
             self.restart.set(crate::updater::Restart {
@@ -11185,6 +11204,7 @@ impl DesktopApp {
         self.layout_dialog(&context);
         self.appearance_dialog(&context);
         self.history_window(&context);
+        self.recovery_dialog(&context);
         self.extension_dialog(&context);
         self.comparison_dialog(&context);
         self.unsaved_window(&context);
@@ -12228,21 +12248,7 @@ fn edit_size(edit: &Edit) -> usize {
             })
         })
         + edit.function_name.as_ref().map_or(0, String::len)
-        + edit.before.as_ref().map_or(0, |annotation| {
-            annotation.label.len()
-                + annotation.comment.len()
-                + annotation.pre_comment.len()
-                + annotation.post_comment.len()
-                + annotation.plate_comment.len()
-                + annotation.marks.bytes()
-                + annotation
-                    .decoded
-                    .iter()
-                    .map(|decoded| {
-                        decoded.text.len() + decoded.parameters.len() + decoded.operation.len()
-                    })
-                    .sum::<usize>()
-        })
+        + edit.before.as_ref().map_or(0, Annotation::bytes)
 }
 
 /// Context entries for exact reference targets; each is its own explicit

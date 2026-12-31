@@ -319,6 +319,7 @@ impl super::DesktopApp {
             || self.docks.dialog_open()
             || self.preferences.editing_appearance()
             || self.history_dialog.is_some()
+            || self.recovery.editing()
             || self.extensions.open
             || self.comparing()
             || self.listing_edit.active()

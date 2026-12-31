@@ -7,6 +7,7 @@ use std::mem::swap;
 
 mod compare;
 mod dropped;
+pub(super) mod recovery;
 mod review;
 mod workers;
 
@@ -71,6 +72,7 @@ impl DesktopApp {
                 guards.binary(Some(source), None);
             }
         }
+        guards.path(self.recovery.source.as_ref());
         for path in &self.workspace.dropped {
             guards.path(Some(path));
         }
@@ -78,9 +80,22 @@ impl DesktopApp {
             let program = &slot.program;
             guards.binary(program.binary_protection.as_ref(), program.info.as_ref());
             guards.path(program.project_path.as_ref());
+            guards.path(program.recovery.source.as_ref());
             guards.path(program.session_path.as_ref());
         }
         guards
+    }
+
+    pub(super) fn program_by_id(&self, id: u64) -> Option<&Self> {
+        if id == self.workspace.active {
+            Some(self)
+        } else {
+            self.workspace
+                .parked
+                .iter()
+                .find(|slot| slot.id == id)
+                .map(|slot| slot.program.as_ref())
+        }
     }
 
     pub(super) fn active_program_id(&self) -> u64 {

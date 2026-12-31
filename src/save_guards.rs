@@ -22,6 +22,7 @@ pub(crate) struct Capture {
 
 #[derive(Default)]
 pub(crate) struct Guards {
+    destination: Option<(PathBuf, Option<FileStamp>)>,
     files: Vec<BinaryProtection>,
     originals: Vec<Original>,
 }
@@ -55,8 +56,45 @@ impl Capture {
     }
 }
 
+/// A background autosave must never adopt an unrelated existing file.
+/// Capture only identity and metadata, without opening any path from a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    identity: crate::model::FileIdentity,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let file = crate::session::open_regular_file(path, u64::MAX)?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        Ok(Self {
+            identity: crate::model::FileIdentity::from_file(&file)
+                .ok_or("Cannot identify recovery copy")?,
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|e| e.to_string())?,
+        })
+    }
+}
+
 impl Guards {
+    pub(crate) fn require_destination(&mut self, path: PathBuf, expected: Option<FileStamp>) {
+        self.destination = Some((path, expected));
+    }
+
     pub fn check(&self, destination: &Path) -> Result<(), String> {
+        if let Some((path, stamp)) = &self.destination {
+            let unchanged = path == destination
+                && match stamp {
+                    Some(previous) => FileStamp::read(path)? == *previous,
+                    None => matches!(std::fs::symlink_metadata(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                };
+            if !unchanged {
+                return Err("Recovery destination changed. Create a fresh copy.".into());
+            }
+        }
         for guard in &self.files {
             if safe_destination(destination, guard)? != destination {
                 return Err("Save destination changed during validation".into());
@@ -78,6 +116,26 @@ impl Guards {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn background_save_rechecks_the_named_destination_and_never_adopts_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.grproj");
+        let other = dir.path().join("other.grproj");
+        let mut guards = Guards::default();
+        guards.require_destination(path.clone(), None);
+        guards.check(&path).unwrap();
+        assert!(guards.check(&other).is_err());
+        fs::write(&path, b"original").unwrap();
+        assert!(guards.check(&path).is_err());
+        guards.require_destination(path.clone(), Some(FileStamp::read(&path).unwrap()));
+        guards.check(&path).unwrap();
+        fs::rename(&path, &other).unwrap();
+        assert!(guards.check(&path).is_err());
+        fs::write(&path, b"new file").unwrap();
+        assert!(guards.check(&path).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"original");
+    }
 
     #[test]
     fn identities_survive_renames_and_embedded_hints_are_never_followed() {

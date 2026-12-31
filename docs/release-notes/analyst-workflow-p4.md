@@ -11,3 +11,6 @@
 - Choose syntax colors and scale in Appearance. Browse exact navigation
   history with a filter, jump from breadcrumbs and preview cached functions,
   variables and reference sites without starting new analysis.
+- Opt into periodic recovery projects per open program. Keep applied
+  annotations, types, prototypes and listing edits in a separate copy
+  with optional embedded bytes. Reopen explicitly as an unsaved project.

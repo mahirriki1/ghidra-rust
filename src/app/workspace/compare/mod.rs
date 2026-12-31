@@ -272,18 +272,6 @@ impl Comparison {
 }
 
 impl DesktopApp {
-    fn program_by_id(&self, id: u64) -> Option<&Self> {
-        if id == self.workspace.active {
-            Some(self)
-        } else {
-            self.workspace
-                .parked
-                .iter()
-                .find(|slot| slot.id == id)
-                .map(|slot| slot.program.as_ref())
-        }
-    }
-
     pub(in crate::app) fn comparing(&self) -> bool {
         self.workspace.comparison.open
     }

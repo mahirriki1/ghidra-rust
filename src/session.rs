@@ -349,6 +349,25 @@ pub struct Annotation {
 }
 
 impl Annotation {
+    pub(crate) fn bytes(&self) -> usize {
+        self.label.len()
+            + self.comment.len()
+            + self.pre_comment.len()
+            + self.post_comment.len()
+            + self.plate_comment.len()
+            + self.marks.bytes()
+            + self
+                .decoded
+                .iter()
+                .map(|d| {
+                    std::mem::size_of::<DecodedAnnotation>()
+                        + d.text.len()
+                        + d.parameters.len()
+                        + d.operation.len()
+                })
+                .sum::<usize>()
+    }
+
     pub fn has_comment(&self) -> bool {
         CommentKind::ALL
             .iter()
@@ -528,6 +547,19 @@ impl Session {
     /// Never downgrade a session after removing annotations or editing locals.
     pub fn upgrade_version(&mut self) {
         self.version = self.version.max(self.needed_version());
+    }
+
+    /// Avoid duplicating an oversized live session for a background job.
+    /// Field and collection budgets alone permit much larger combinations.
+    pub(crate) fn bounded_copy(&self) -> Result<Self, String> {
+        let mut retained = 0usize;
+        for note in self.annotations.values() {
+            retained = retained.saturating_add(note.bytes());
+            if retained > MAX_SESSION_BYTES as usize {
+                return Err("Annotations exceed the 8 MiB background copy limit".into());
+            }
+        }
+        Ok(self.clone())
     }
 
     pub fn load(path: &Path, expected_sha256: &str) -> Result<Self, String> {

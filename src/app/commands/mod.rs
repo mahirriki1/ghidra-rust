@@ -47,6 +47,7 @@ actions! {
     OpenProject, "File", "Open project…", Chord::ctrl(Key::O).shifted();
     Save, "File", "Save project…", Chord::ctrl(Key::S);
     SaveAs, "File", "Save project as…";
+    Recovery, "File", "Autosave and recovery…";
     ExportAnnotations, "File", "Export annotations (JSON)…";
     LoadAnnotations, "File", "Open annotations…";
     Close, "File", "Close binary", Chord::ctrl(Key::W);
@@ -187,6 +188,7 @@ impl DesktopApp {
                     | ClassicLayout
                     | Open
                     | OpenProject
+                    | Recovery
                     | Help
                     | About
                     | Updates
@@ -202,6 +204,7 @@ impl DesktopApp {
         let enabled = match action {
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
             Open | OpenProject => return self.can_open_program(),
+            Recovery => self.preferences.ready(),
             Close => return self.program_switchable(),
             NextProgram | PreviousProgram | ComparePrograms => {
                 self.program_switchable()?;
@@ -286,6 +289,7 @@ impl DesktopApp {
             ConfigureKeys => {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
             }
+            Recovery => self.open_recovery_dialog(),
             Open => self.request_intent(Intent::OpenDialog, context),
             OpenProject => self.request_intent(Intent::OpenProjectDialog, context),
             Save | SaveAs => self.save_project(action == SaveAs, context),
@@ -457,7 +461,7 @@ impl DesktopApp {
         ui.menu_button("File", |ui| {
             self.items(ui, &[Open, OpenProject]);
             ui.separator();
-            self.items(ui, &[Save, SaveAs]);
+            self.items(ui, &[Save, SaveAs, Recovery]);
             ui.add_enabled_ui(self.info.is_some() && self.file_job.is_none(), |ui| {
                 ui.checkbox(&mut self.embed_binary, "Include binary in project")
                     .on_hover_text("Embed binary for portability; otherwise locate it on reopen.");
