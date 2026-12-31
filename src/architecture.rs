@@ -629,7 +629,7 @@ mod compiler_models {
     };
 
     #[test]
-    fn compiler_registers_match_the_freestanding_integer_fixtures() {
+    fn compiler_registers_match_freestanding_integer_and_floating_point_fixtures() {
         // Inspect the public model allocator, independently of display
         // names and of inferred or optimized-away decompiler parameters.
         for (key, name, result, left, right) in [
@@ -652,25 +652,44 @@ mod compiler_models {
             if key != "arm" {
                 assert_eq!(Some(model), arch.defaultfp, "{key}");
             }
-            let integer = arch
-                .types_mut()
-                .unwrap()
-                .get_base_no_char(target.pointer_bytes, TypeMetatype::Int)
-                .unwrap();
-            let proto = PrototypePieces {
-                model: Some(model),
-                outtype: Some(integer),
-                intypes: vec![integer; 2],
-                first_var_arg_slot: -1,
-                ..Default::default()
+            // The separately compiled second_measurement returns its second
+            // argument. ARM uses float to exercise both register banks.
+            let (size, fp) = match key {
+                "arm" => (4, ["r0", "r0", "r1"]),
+                "armhf" => (4, ["s0", "s0", "s1"]),
+                "mips" | "mipsel" => (8, ["f0_1", "f12_13", "f14_15"]),
+                "ppc" | "ppc64le" => (8, ["f1", "f1", "f2"]),
+                "rv32d" | "rv64d" => (8, ["fa0", "fa0", "fa1"]),
+                _ => unreachable!(),
             };
-            let mut locations = Vec::new();
-            assign_storage_glb(model, &proto, &mut locations, false, arch).unwrap();
-            let translate = arch.translator().unwrap();
-            assert_eq!(locations.len(), 3);
-            for (piece, expected) in locations.into_iter().zip([result, left, right]) {
-                let reg = translate.get_register(expected).unwrap();
-                assert_eq!(piece.addr, reg.get_addr(), "{key} {expected}");
+            for (kind, size, expected_regs) in [
+                (
+                    TypeMetatype::Int,
+                    target.pointer_bytes,
+                    [result, left, right],
+                ),
+                (TypeMetatype::Float, size, fp),
+            ] {
+                let ty = arch
+                    .types_mut()
+                    .unwrap()
+                    .get_base_no_char(size, kind)
+                    .unwrap();
+                let proto = PrototypePieces {
+                    model: Some(model),
+                    outtype: Some(ty),
+                    intypes: vec![ty; 2],
+                    first_var_arg_slot: -1,
+                    ..Default::default()
+                };
+                let mut locations = Vec::new();
+                assign_storage_glb(model, &proto, &mut locations, false, arch).unwrap();
+                let translate = arch.translator().unwrap();
+                assert_eq!(locations.len(), 3);
+                for (piece, expected) in locations.into_iter().zip(expected_regs) {
+                    let reg = translate.get_register(expected).unwrap();
+                    assert_eq!(piece.addr, reg.get_addr(), "{key} {expected}");
+                }
             }
         }
     }

@@ -1,6 +1,8 @@
 //! Map relocatable inputs in section-table order. Collect every patch before
 //! applying any of them. An undefined symbol never becomes a local call to
 //! the next instruction just because the assembler emitted a zero addend.
+mod arm64;
+
 use super::*;
 use crate::architecture::Target;
 use crate::linkage::{ExportTarget, ImportKind, LinkageTable};
@@ -45,7 +47,19 @@ fn elf_tables<'a, H: FileHeader>(file: &ElfFile<'a, H>, bytes: &'a [u8]) -> Resu
         return Err("Object section or symbol limit exceeded".into());
     }
     let mut count = 0usize;
-    for header in sections.iter() {
+    for (index, header) in sections.iter().enumerate() {
+        if index == 0 && header.sh_type(endian) != SHT_NULL {
+            return Err("Invalid ELF null section".into());
+        }
+        if header.sh_type(endian) == SHT_SYMTAB {
+            let step = std::mem::size_of::<H::Sym>();
+            if symbols.section().0 != index
+                || header.sh_entsize(endian).into() != step as u64
+                || header.sh_size(endian).into() != (symbols.len() * step) as u64
+            {
+                return Err("Invalid ELF object symbol table".into());
+            }
+        }
         let width = match header.sh_type(endian) {
             SHT_REL => std::mem::size_of::<H::Rel>(),
             SHT_RELA => std::mem::size_of::<H::Rela>(),
@@ -54,9 +68,22 @@ fn elf_tables<'a, H: FileHeader>(file: &ElfFile<'a, H>, bytes: &'a [u8]) -> Resu
             }
             _ => continue,
         };
-        let size = header.data(endian, bytes).map_err(|e| e.to_string())?.len();
+        // Check the typed record view too. The generic iterator converts a
+        // failing table read to an empty iterator.
+        let rows = if header.sh_type(endian) == SHT_RELA {
+            header
+                .rela(endian, bytes)
+                .map_err(|e| e.to_string())?
+                .map(|(rows, _)| rows.len())
+        } else {
+            header
+                .rel(endian, bytes)
+                .map_err(|e| e.to_string())?
+                .map(|(rows, _)| rows.len())
+        }
+        .ok_or("Missing ELF relocation records")?;
         if header.sh_entsize(endian).into() != width as u64
-            || !size.is_multiple_of(width)
+            || header.sh_size(endian).into() != (rows * width) as u64
             || header.link(endian) != symbols.section()
             || symbols.section().0 == 0
             || header.info_link(endian).0 == 0
@@ -64,7 +91,7 @@ fn elf_tables<'a, H: FileHeader>(file: &ElfFile<'a, H>, bytes: &'a [u8]) -> Resu
         {
             return Err("Invalid ELF object relocation table".into());
         }
-        count += size / width;
+        count += rows;
         if count > MAX_RECORDS {
             return Err("Object relocation limit exceeded".into());
         }
@@ -77,6 +104,32 @@ fn validate_tables(file: &object::File<'_>, bytes: &[u8]) -> Result<(), String> 
         object::File::Elf32(elf) => elf_tables(elf, bytes),
         object::File::Elf64(elf) => elf_tables(elf, bytes),
         object::File::Coff(coff) => {
+            use object::read::coff::{CoffHeader, ImageSymbol};
+            let header = coff.coff_header();
+            let symbols = coff.coff_symbol_table();
+            // Count auxiliary records even though Object::symbols skips
+            // them. A null table pointer can otherwise hide a nonzero count.
+            if symbols.len() > MAX_RECORDS
+                || symbols.len() != header.number_of_symbols() as usize
+                || symbols
+                    .iter()
+                    .any(|(i, s)| i.0 + 1 + usize::from(s.number_of_aux_symbols()) > symbols.len())
+            {
+                return Err("Invalid COFF symbol or auxiliary record count".into());
+            }
+            let offset = header.pointer_to_symbol_table() as usize;
+            if offset != 0 {
+                let strings = offset
+                    .checked_add(symbols.len() * std::mem::size_of::<object::pe::ImageSymbol>())
+                    .and_then(|start| bytes.get(start..))
+                    .ok_or("Invalid COFF string table offset")?;
+                let length = strings
+                    .first_chunk::<4>()
+                    .map(|b| u32::from_le_bytes(*b) as usize);
+                if length.is_none_or(|n| n < 4 || n > strings.len()) {
+                    return Err("Invalid COFF string table length".into());
+                }
+            }
             let mut count = 0;
             for (i, section) in coff.sections().enumerate() {
                 if i >= MAX_SECTIONS {
@@ -186,13 +239,18 @@ enum Fixup {
     Abs32,
     Signed32,
     Abs64,
-    Branch26,
+    Instruction(arm64::Field),
 }
 
 fn fixup(cpu: &str, flags: RelocationFlags) -> Result<Fixup, String> {
     use Fixup::*;
     use object::{elf::*, pe::*};
     let unknown = || format!("Unsupported object relocation for {cpu}: {flags:?}");
+    if cpu == "AArch64"
+        && let Some(field) = arm64::Field::from_flags(flags)
+    {
+        return Ok(Instruction(field));
+    }
     Ok(match flags {
         RelocationFlags::Elf { r_type } => match (cpu, r_type) {
             ("x86-64", R_X86_64_PC32 | R_X86_64_PLT32)
@@ -201,7 +259,6 @@ fn fixup(cpu: &str, flags: RelocationFlags) -> Result<Fixup, String> {
             ("x86-64", R_X86_64_64) | ("AArch64", R_AARCH64_ABS64) => Abs64,
             ("x86-64", R_X86_64_32) | ("x86", R_386_32) | ("AArch64", R_AARCH64_ABS32) => Abs32,
             ("x86-64", R_X86_64_32S) => Signed32,
-            ("AArch64", R_AARCH64_CALL26 | R_AARCH64_JUMP26) => Branch26,
             _ => return Err(unknown()),
         },
         RelocationFlags::Coff { typ } => match (cpu, typ) {
@@ -212,7 +269,6 @@ fn fixup(cpu: &str, flags: RelocationFlags) -> Result<Fixup, String> {
             ("x86-64", IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_ADDR32NB)
             | ("x86", IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB)
             | ("AArch64", IMAGE_REL_ARM64_ADDR32 | IMAGE_REL_ARM64_ADDR32NB) => Abs32,
-            ("AArch64", IMAGE_REL_ARM64_BRANCH26) => Branch26,
             _ => return Err(unknown()),
         },
         _ => return Err(unknown()),
@@ -236,7 +292,7 @@ impl Fixup {
         if reloc.has_implicit_addend() {
             value += match self {
                 Self::Abs64 => i128::from(i64::from_le_bytes(original.try_into().unwrap())),
-                Self::Branch26 => i128::from(((word << 6) as i32) >> 4),
+                Self::Instruction(_) => 0,
                 _ => i128::from(word as i32),
             };
         }
@@ -248,16 +304,8 @@ impl Fixup {
             Self::Pc32 => {
                 u64::from(i32::try_from(value - i128::from(place)).map_err(|_| overflow)? as u32)
             }
-            Self::Branch26 => {
-                let delta = value - i128::from(place);
-                if word & 0x7c00_0000 != 0x1400_0000
-                    || !place.is_multiple_of(4)
-                    || delta % 4 != 0
-                    || !(-(1 << 27)..(1 << 27)).contains(&delta)
-                {
-                    return Err("Invalid AArch64 branch relocation".into());
-                }
-                u64::from((word & 0xfc00_0000) | ((delta >> 2) as u32 & 0x03ff_ffff))
+            Self::Instruction(field) => {
+                u64::from(field.encode(word, place, value, reloc.has_implicit_addend())?)
             }
         })
     }
@@ -317,6 +365,16 @@ fn relocate(
                 return Err("Object relocation limit exceeded".into());
             }
             let kind = fixup(&info.architecture, relocation.flags())?;
+            if matches!(kind, Fixup::Instruction(_))
+                && (!offset.is_multiple_of(4)
+                    || (matches!(relocation.flags(), RelocationFlags::Elf { .. })
+                        && relocation.has_implicit_addend()))
+            {
+                return Err(
+                    "AArch64 instruction relocations require aligned fields and ELF RELA or COFF"
+                        .into(),
+                );
+            }
             let size = kind.width();
             let end = offset
                 .checked_add(size as u64)
@@ -422,9 +480,7 @@ pub(super) fn prepare(
         if symbol.kind() != SymbolKind::Text && !symbol.is_global() {
             continue;
         }
-        let Ok(raw) = symbol.name_bytes() else {
-            continue;
-        };
+        let raw = symbol.name_bytes().map_err(|e| e.to_string())?;
         name_budget = name_budget
             .checked_sub(raw.len())
             .ok_or("Object symbol names exceed budget")?;
@@ -449,8 +505,12 @@ pub(super) fn prepare(
         let Some(address) = addresses.get(&symbol.index().0).copied().flatten() else {
             continue;
         };
-        let code =
-            symbol.kind() == SymbolKind::Text && crate::call_analysis::code_address(&info, address);
+        let code = symbol.kind() == SymbolKind::Text
+            && symbol
+                .section_index()
+                .and_then(|s| sections.get(&s.0))
+                .is_some_and(|s| s.executable && symbol.address() < s.file_size)
+            && crate::call_analysis::code_address(&info, address);
         if code
             && raw.len() <= MAX_SYMBOL_RAW_BYTES
             && let Ok(name) = std::str::from_utf8(raw)

@@ -539,6 +539,29 @@ fn malformed_object_tables_and_targets_fail_in_the_worker() {
     let bytes = std::fs::read(fixture("rel-x86_64.obj")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.obj");
+    // A null symbol pointer with a declared count, an overlong auxiliary
+    // chain or an out-of-file string heap must not remove symbol evidence.
+    let symbols = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    assert!((1..255).contains(&count));
+    for (offset, replacement) in [
+        (8, &[0u8; 4][..]),
+        (symbols + 17, &[255]),
+        (symbols + count * 18, &[255; 4]),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + replacement.len()].copy_from_slice(replacement);
+        std::fs::write(&path, bad).unwrap();
+        assert!(
+            Analyzer::open(
+                Input::Binary(path.clone()),
+                Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+                Options::default(),
+            )
+            .is_err(),
+            "accepted COFF table mutation at {offset:#x}"
+        );
+    }
     // Section 5 contains the local call. The table pointer is a file offset.
     let table = 20 + 4 * 40 + 24;
     let at = u32::from_le_bytes(bytes[table..table + 4].try_into().unwrap()) as usize;
@@ -558,6 +581,37 @@ fn malformed_object_tables_and_targets_fail_in_the_worker() {
         .err()
         .expect("malformed object admitted");
         assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Clang ELF object with local and external calls"]
+fn malformed_elf_table_sizes_do_not_disappear_as_empty_relocation_lists() {
+    use object::{Object, ObjectSection};
+    let bytes = std::fs::read(fixture("rel-x86_64.o")).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let stride = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    assert_eq!(stride, 64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.o");
+    for name in [".symtab", ".rela.text.total_readings"] {
+        let header = shoff + file.section_by_name(name).unwrap().index().0 * stride;
+        for offset in [32, 56] {
+            // sh_size and sh_entsize
+            let mut bad = bytes.clone();
+            bad[header + offset] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                Analyzer::open(
+                    Input::Binary(path.clone()),
+                    Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+                    Options::default(),
+                )
+                .is_err(),
+                "accepted malformed {name} header field {offset}"
+            );
+        }
     }
 }
 
@@ -631,6 +685,88 @@ fn mips_delay_slots(name: &str, architecture: &str, be: bool) {
     api.execute(Command::Discover {}).unwrap();
     round_trip(api, project, meta.entry, (!be).then(|| file.clone()));
     assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires Clang AArch64 objects and independently linked ELF and PE output"]
+fn aarch64_object_page_and_low_offsets_match_lld_instructions() {
+    use object::{Object, ObjectSection};
+    let dir = tempfile::tempdir().unwrap();
+    for (suffix, executable) in [("o", "elf"), ("obj", "exe")] {
+        let path = fixture(&format!("refs-aarch64.{suffix}"));
+        let source = std::fs::read(&path).unwrap();
+        let linked = std::fs::read(fixture(&format!("refs-aarch64.{executable}"))).unwrap();
+        let file = object::File::parse(source.as_slice()).unwrap();
+        let text = file.section_by_name(".text").unwrap();
+        let expected = object::File::parse(linked.as_slice()).unwrap();
+        let expected_text = expected.section_by_name(".text").unwrap();
+        assert_eq!(
+            expected.section_by_name(".data").unwrap().address() - expected_text.address(),
+            4096
+        );
+        let length = text.size() as usize;
+        assert_eq!(length, 40);
+        let mut api = open(Input::Binary(path.clone()), Options::default());
+        let Output::Bytes { bytes, .. } = api
+            .execute(Command::Bytes {
+                address: 0x10000,
+                length,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(bytes, &expected_text.data().unwrap()[..length]);
+        assert_ne!(bytes, text.data().unwrap());
+        for entry in [0x10000, 0x10010, 0x1001c] {
+            exact_mapping(&function(&mut api, entry));
+        }
+        let Output::Discovery { snapshot, .. } = api.execute(Command::Discover {}).unwrap() else {
+            unreachable!()
+        };
+        let data = &snapshot.report.data.as_ref().unwrap().references;
+        for (site, target, access) in [
+            (0x10004, 0x11004, ghidra_rust::model::DataAccess::Read),
+            (0x10014, 0x1100c, ghidra_rust::model::DataAccess::Write),
+        ] {
+            assert!(
+                data.iter().any(|r| r.address == site
+                    && r.target == target
+                    && r.access == access
+                    && r.size == 4),
+                "{suffix}: {data:x?}"
+            );
+        }
+        assert!(
+            snapshot
+                .report
+                .addresses
+                .as_ref()
+                .unwrap()
+                .references
+                .iter()
+                .any(|r| r.address == 0x10020 && r.target == 0x11014)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), source);
+        let text_start = text.file_range().unwrap().0 as usize;
+        for field in [0, 4, 0x20] {
+            let mut bad = source.clone();
+            bad[text_start + field..text_start + field + 4].fill(0);
+            let path = dir.path().join(format!("wrong-op-{field}.{suffix}"));
+            std::fs::write(&path, bad).unwrap();
+            let error = Analyzer::open(
+                Input::Binary(path),
+                Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+                Options::default(),
+            )
+            .err()
+            .expect("admitted relocation on unrelated instruction");
+            assert!(
+                error.to_string().contains("instruction relocation"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

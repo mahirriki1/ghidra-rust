@@ -31,6 +31,16 @@ def universal(out, wide):
     (out / ("fat64.macho" if wide else "fat.macho")).write_bytes(data)
 
 
+RISC_TARGETS = [
+    ("ppc64le", "powerpc64le-linux-gnu", "elf64lppc", ["-mabi=elfv2", "-mcpu=power8"]),
+    ("ppc", "powerpc-linux-gnu", "elf32ppc", ["-mcpu=powerpc"]),
+    ("mips", "mips-linux-gnu", "elf32btsmip",
+     ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
+    ("mipsel", "mipsel-linux-gnu", "elf32ltsmip",
+     ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
+]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clang", required=True)
@@ -82,15 +92,7 @@ def main():
                 "-fno-asynchronous-unwind-tables", "-c", source,
                 "-o", out / f"rel-{cpu}.{extension}")
 
-    risc = [
-        ("ppc64le", "powerpc64le-linux-gnu", "elf64lppc", ["-mabi=elfv2", "-mcpu=power8"]),
-        ("ppc", "powerpc-linux-gnu", "elf32ppc", ["-mcpu=powerpc"]),
-        ("mips", "mips-linux-gnu", "elf32btsmip",
-         ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
-        ("mipsel", "mipsel-linux-gnu", "elf32ltsmip",
-         ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
-    ]
-    for name, triple, emulation, flags in risc:
+    for name, triple, emulation, flags in RISC_TARGETS:
         bc = out / f"{name}.bc"
         run(*clang, f"--target={triple}", *flags, "-c", "-emit-llvm", source, "-o", bc)
         obj = bc
@@ -110,6 +112,46 @@ def main():
     for wide in [False, True]:
         universal(out, wide)
     apple_variants(out, args.clang, args.rust_lld, source)
+    data_references(out, clang, args.rust_lld)
+
+
+def data_references(out, clang, linker):
+    source = SOURCES / "references.c"
+    # Give .text and .data the same page distance in each independently
+    # linked image as in the analysis layout. Keep address relaxations off.
+    for system, suffix in [("linux-gnu", "o"), ("pc-windows-msvc", "obj")]:
+        obj = out / f"refs-aarch64.{suffix}"
+        run(*clang, f"--target=aarch64-{system}", "-fno-asynchronous-unwind-tables",
+            "-c", source, "-o", obj)
+        if suffix == "o":
+            run(linker, "-flavor", "gnu", "-m", "aarch64linux", "-e", "load_sample",
+                "--image-base=0", "-Ttext=0x10000", "-Tdata=0x11000", "--no-relax", "-o", out / "refs-aarch64.elf", obj)
+        else:
+            run(linker, "-flavor", "link", "/nodefaultlib", "/entry:load_sample", "/opt:noref",
+                "/subsystem:console", "/machine:arm64", "/base:0x10000",
+                f"/out:{out / 'refs-aarch64.exe'}", obj)
+    flags = ["-flavor", "gnu", "-e", "load_sample", "-Ttext=0x10000",
+             "-Tdata=0x24000", "--image-base=0", "--no-relax"]
+    for name, mode in [("arm", "-marm"), ("thumb", "-mthumb"), ("soft", "-marm")]:
+        obj = out / f"refs-{name}.o"
+        target = "armv7a-linux-gnueabi" if name == "soft" else "armv7a-linux-gnueabihf"
+        abi = "soft" if name == "soft" else "hard"
+        run(*clang, f"--target={target}", f"-mfloat-abi={abi}", mode,
+            "-DREFERENCE_ABI", "-c", source, "-o", obj)
+        run(linker, *flags, "-m", "armelf_linux_eabi", "-o", obj.with_suffix(".elf"), obj)
+    for name, triple, emulation, args in [
+        *RISC_TARGETS,
+        ("rv32", "riscv32-linux-gnu", "elf32lriscv", ["-march=rv32gc", "-mabi=ilp32d"]),
+        ("rv64", "riscv64-linux-gnu", "elf64lriscv", ["-march=rv64gc", "-mabi=lp64d"]),
+    ]:
+        bc = out / f"refs-{name}.bc"
+        run(*clang, f"--target={triple}", *args, "-DREFERENCE_ABI", "-c", "-emit-llvm",
+            source, "-o", bc)
+        obj = bc
+        if name == "ppc64le":
+            obj = bc.with_suffix(".o")
+            run(linker, "-flavor", "gnu", "-m", emulation, "--lto-O1", "-r", "-o", obj, bc)
+        run(linker, *flags, "-m", emulation, "--lto-O1", "-o", bc.with_suffix(".elf"), obj)
 
 
 def apple_variants(out, clang, linker, source):
