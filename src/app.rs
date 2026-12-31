@@ -12297,6 +12297,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod native_filter;
     #[cfg(feature = "performance")]
     mod performance;
     mod prototypes;
