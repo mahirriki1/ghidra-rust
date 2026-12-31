@@ -268,6 +268,7 @@ try {
     $env:GHIDRA_RUST_TEST_X64_MACHO = $previousDarwin
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $previousDecompilerFixtures
+    $env:GHIDRA_RUST_TEST_INDIRECT = $previousIndirect
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $previousPrototypeClang

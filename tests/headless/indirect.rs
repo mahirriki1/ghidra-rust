@@ -226,3 +226,62 @@ fn cross_block_indirect_calls_and_references() {
         }
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gcc_optimized_callers_distinguish_mutable_sources() {
+    #[cfg(target_os = "linux")]
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
+    let path = {
+        let path = directory.path().join("optimized");
+        assert!(
+            Command::new("gcc")
+                .args([
+                    "-O2",
+                    "-static",
+                    "-nostdlib",
+                    "-fno-pie",
+                    "-Wl,-e,fixed_caller",
+                    "tests/fixtures/correctness/optimized_calls.c",
+                    "-o"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    };
+    #[cfg(windows)]
+    let Some(path) = std::env::var_os("GHIDRA_RUST_TEST_OPTIMIZED_CALLS").map(PathBuf::from) else {
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let symbol = |name| file.symbol_by_name(name).unwrap().address();
+    let mut api = Analyzer::open(Input::Binary(path), executable(), Options::default()).unwrap();
+    for (name, expected) in [
+        ("fixed_caller", Some(symbol("leaf"))),
+        ("mutable_caller", None),
+    ] {
+        let entry = symbol(name);
+        let result = analyze(&mut api, entry, true);
+        let [call] = &result.view.calls[..] else {
+            panic!("expected one call")
+        };
+        let block = result
+            .view
+            .blocks
+            .iter()
+            .find(|b| b.address == call.address)
+            .unwrap();
+        assert_ne!(block.address, entry);
+        let instruction = &block.instructions[0];
+        assert!(
+            matches!(instruction.bytes.as_slice(), [0xff, r] | [0x41,0xff,r] if (0xd0..=0xd7).contains(r))
+        );
+        assert_eq!(call.target, None);
+        assert_eq!(call.navigation_target(), expected);
+    }
+}
