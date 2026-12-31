@@ -72,7 +72,7 @@ impl DesktopApp {
                 guards.binary(Some(source), None);
             }
         }
-        guards.path(self.recovery.source.as_ref());
+        self.recovery.protect_source(&mut guards);
         for path in &self.workspace.dropped {
             guards.path(Some(path));
         }
@@ -80,7 +80,7 @@ impl DesktopApp {
             let program = &slot.program;
             guards.binary(program.binary_protection.as_ref(), program.info.as_ref());
             guards.path(program.project_path.as_ref());
-            guards.path(program.recovery.source.as_ref());
+            program.recovery.protect_source(&mut guards);
             guards.path(program.session_path.as_ref());
         }
         guards
@@ -368,6 +368,16 @@ impl DesktopApp {
     /// All user-selected files open alongside an existing program. The
     /// single-program replacement intent remains guarded for internal callers.
     pub(super) fn open_program(&mut self, path: PathBuf, project: bool, ctx: &egui::Context) {
+        self.open_program_source(path, project, None, ctx);
+    }
+
+    fn open_program_source(
+        &mut self,
+        path: PathBuf,
+        project: bool,
+        recovery: Option<Box<recovery::Source>>,
+        ctx: &egui::Context,
+    ) {
         if let Err(error) = self.program_switchable() {
             self.status = error;
             return;
@@ -392,6 +402,7 @@ impl DesktopApp {
                 ctx,
             );
         }
+        self.recovery.opening = recovery;
         self.request_intent(
             if project {
                 Intent::OpenProjectPath(path)

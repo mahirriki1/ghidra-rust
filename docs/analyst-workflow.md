@@ -80,9 +80,12 @@ you must locate the matching binary on recovery. Keep the original binary
 available for an external copy.
 
 **Recover a copy…** starts in the recovery folder beside desktop settings.
-Choose the project, then select the binary if prompted. Recovery opens an
-unsaved program. Use **Save project as…** to choose a new destination.
-The original program and any open projects remain protected.
+Sort by **Modified** to find recent copies. Choose the project, then
+select the binary if prompted. Recovery opens an unsaved program. Use
+**Save project as…** to choose a new destination. The desktop retains a
+read handle to the chosen copy while this program is open. Moving it does
+not prevent Save As or make the moved file available for replacement.
+The original program and any other open projects remain protected.
 
 Copies are retained on exit. The filename contains a prefix of the binary
 SHA-256 and a creation timestamp. A program reuses one file during its

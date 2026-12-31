@@ -68,9 +68,13 @@ pub(crate) struct FileStamp {
 impl FileStamp {
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let file = crate::session::open_regular_file(path, u64::MAX)?;
+        Self::from_file(&file)
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> Result<Self, String> {
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         Ok(Self {
-            identity: crate::model::FileIdentity::from_file(&file)
+            identity: crate::model::FileIdentity::from_file(file)
                 .ok_or("Cannot identify recovery copy")?,
             length: metadata.len(),
             modified: metadata.modified().map_err(|e| e.to_string())?,

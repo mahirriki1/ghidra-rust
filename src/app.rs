@@ -813,7 +813,7 @@ enum Intent {
 enum FileEvent {
     Transfer(Box<transfer::Reply>),
     RecoverySaved(workspace::recovery::Reply),
-    Recover(Result<Option<PathBuf>, String>),
+    Recover(Result<Option<Box<workspace::recovery::Source>>, String>),
     Extension(Result<Option<extensions::Manifest>, String>),
     PreferencesSaved(
         Result<Box<preferences::Snapshot>, String>,
@@ -5734,7 +5734,11 @@ impl DesktopApp {
         self.tab = Tab::Listing;
         self.embed_binary = binary.is_some();
         self.project_binary = binary;
-        let recovering = self.recovery.source.as_ref() == Some(&project_path);
+        let recovering = self
+            .recovery
+            .source
+            .as_ref()
+            .is_some_and(|source| source.path == project_path);
         if recovering {
             self.project_path = None;
             self.revision = self.revision.wrapping_add(1);
@@ -5810,9 +5814,16 @@ impl DesktopApp {
         // Only the user-selected project's directory is used. A source hint in
         // an untrusted project must never cause implicit network/file access.
         let initial_dir = project_path.parent().map(std::path::Path::to_path_buf);
+        let recovery = self.recovery.opening.clone();
         self.file_task(context, move || {
             let result = (|| {
+                if let Some(source) = &recovery {
+                    source.check(&project_path)?;
+                }
                 let mut project = ProjectData::load(&project_path)?;
+                if let Some(source) = &recovery {
+                    source.check(&project_path)?;
+                }
                 let binary_path = if let Some(binary) = &project.binary {
                     binary.path().to_owned()
                 } else {

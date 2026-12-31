@@ -21,6 +21,34 @@ struct CopyFile {
     embedded: bool,
 }
 
+/// Keep the chosen file pinned while the recovered program is open. A
+/// later rename must neither strand unsaved edits nor unprotect the inode.
+#[derive(Clone)]
+pub(in crate::app) struct Source {
+    pub(in crate::app) path: PathBuf,
+    file: BinaryProtection,
+    stamp: FileStamp,
+}
+
+impl Source {
+    fn open(path: PathBuf) -> Result<Box<Self>, String> {
+        let handle = crate::session::open_regular_file(&path, u64::MAX)?;
+        let stamp = FileStamp::from_file(&handle)?;
+        let resolved = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        let file = BinaryProtection::from_open_file(&resolved, handle)?;
+        let source = Box::new(Self { path, file, stamp });
+        source.check(&source.path)?;
+        Ok(source)
+    }
+
+    pub(in crate::app) fn check(&self, selected: &Path) -> Result<(), String> {
+        if self.path != selected || FileStamp::read(selected)? != self.stamp {
+            return Err("The selected recovery copy changed. Choose the file again.".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Recovery {
     options: Options,
@@ -28,8 +56,8 @@ pub(in crate::app) struct Recovery {
     next: Option<Instant>,
     latest: Option<CopyFile>,
     error: Option<String>,
-    opening: Option<PathBuf>,
-    pub(in crate::app) source: Option<PathBuf>,
+    pub(in crate::app) opening: Option<Box<Source>>,
+    pub(in crate::app) source: Option<Box<Source>>,
 }
 
 pub(in crate::app) struct Reply {
@@ -43,11 +71,17 @@ impl Recovery {
         let source = self
             .opening
             .take()
-            .filter(|path| loaded == Some(path.as_path()));
+            .filter(|source| loaded == Some(source.path.as_path()));
         *self = Self {
             source,
             ..Default::default()
         };
+    }
+
+    pub(super) fn protect_source(&self, guards: &mut Capture) {
+        if let Some(source) = &self.source {
+            guards.binary(Some(&source.file), None);
+        }
     }
 
     pub(super) fn finish_open_attempt(&mut self) {
@@ -234,10 +268,11 @@ impl DesktopApp {
             let Ok(path) = dir else { return };
             let sender = self.file_dialogs.sender();
             self.file_task(ctx, move || {
-                FileEvent::Recover(
-                    recovery_root(&path)
-                        .map(|dir| request_file(&sender, FileDialogKind::OpenProject, Some(dir))),
-                )
+                FileEvent::Recover(recovery_root(&path).and_then(|dir| {
+                    request_file(&sender, FileDialogKind::OpenProject, Some(dir))
+                        .map(Source::open)
+                        .transpose()
+                }))
             });
         } else if apply || now || fresh {
             self.recovery.options = options;
@@ -293,19 +328,16 @@ impl DesktopApp {
 
     pub(in crate::app) fn recover_selected(
         &mut self,
-        result: Result<Option<PathBuf>, String>,
+        result: Result<Option<Box<Source>>, String>,
         ctx: &egui::Context,
     ) {
         match result {
-            Ok(Some(path)) => {
-                if self.open_program_id(&path, true).is_some() {
+            Ok(Some(source)) => {
+                if self.open_program_id(&source.path, true).is_some() {
                     self.status = "This project is already open.".into();
                     return;
                 }
-                self.open_program(path.clone(), true, ctx);
-                if self.info.is_none() && self.file_job.is_some() {
-                    self.recovery.opening = Some(path);
-                }
+                self.open_program_source(source.path.clone(), true, Some(source), ctx);
             }
             Ok(None) => {}
             Err(error) => self.status = error,
@@ -623,10 +655,11 @@ mod tests {
     fn canceled_recovery_cannot_convert_a_later_open_of_the_same_file() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing.grproj");
+        let path = dir.path().join("invalid.grproj");
+        fs::write(&path, b"invalid").unwrap();
         let mut app = DesktopApp::empty(None);
-        app.recover_selected(Ok(Some(path.clone())), &ctx);
-        assert_eq!(app.recovery.opening.as_ref(), Some(&path));
+        app.recover_selected(Ok(Some(Source::open(path.clone()).unwrap())), &ctx);
+        assert_eq!(app.recovery.opening.as_ref().unwrap().path, path);
         let event = app
             .file_job
             .take()
@@ -642,16 +675,51 @@ mod tests {
 
     #[test]
     fn only_an_explicit_recovery_reopens_as_an_unsaved_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.grproj");
+        fs::write(&path, b"chosen").unwrap();
         let mut recovery = Recovery {
-            opening: Some(PathBuf::from("one.grproj")),
+            opening: Some(Source::open(path.clone()).unwrap()),
             ..Default::default()
         };
         recovery.begin_program(Some(Path::new("two.grproj")));
         assert!(recovery.source.is_none());
-        recovery.opening = Some(PathBuf::from("one.grproj"));
-        recovery.begin_program(Some(Path::new("one.grproj")));
-        assert_eq!(recovery.source.as_deref(), Some(Path::new("one.grproj")));
+        recovery.opening = Some(Source::open(path.clone()).unwrap());
+        recovery.begin_program(Some(&path));
+        assert_eq!(recovery.source.as_ref().unwrap().path, path);
         recovery.begin_program(None);
         assert!(recovery.source.is_none());
+    }
+
+    #[test]
+    fn moved_recovery_source_stays_protected_without_blocking_save_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("one.grproj");
+        let moved = root.join("moved.grproj");
+        let alias = root.join("alias.grproj");
+        let mut app = fixture(&root);
+        let data = app.recovery_data().unwrap();
+        let protection = app.binary_protection.as_ref().unwrap();
+        data.save_with_guards(&path, protection, false, &Guards::default())
+            .unwrap();
+        app.recovery.opening = Some(Source::open(path.clone()).unwrap());
+        app.recovery.begin_program(Some(&path));
+        fs::rename(&path, &moved).unwrap();
+        fs::hard_link(&moved, &alias).unwrap();
+        let guards = app.other_tab_guards().resolve().unwrap();
+        assert!(guards.check(&moved).is_err());
+        assert!(guards.check(&alias).is_err());
+        assert!(guards.check(&path).is_err());
+        let new = root.join("saved.grproj");
+        data.save_with_guards(&new, protection, false, &guards)
+            .unwrap();
+        let loaded = ProjectData::load(&new).unwrap();
+        assert_eq!(
+            loaded.data.session.annotations[&0x1000].plate_comment,
+            "before edit"
+        );
+        fs::write(&path, b"replacement").unwrap();
+        assert!(app.recovery.source.as_ref().unwrap().check(&path).is_err());
     }
 }
