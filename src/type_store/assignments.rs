@@ -164,11 +164,24 @@ impl TypeStore {
         architecture: &str,
         sections: &[SectionInfo],
     ) -> Result<(), String> {
-        if !self.has_assignments() {
+        self.validate_listing_assignments(architecture, sections, &Default::default())
+    }
+
+    /// Executable memory is available for a data assignment only where a
+    /// validated listing decision already bars instruction recovery. Recheck
+    /// the *whole* object, including after indirect changes to named layouts.
+    pub(crate) fn validate_listing_assignments(
+        &self,
+        architecture: &str,
+        sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
+    ) -> Result<(), String> {
+        if !self.has_assignments() && definitions.formats().is_empty() {
             return Ok(());
         }
         let (width, _) = crate::architecture::properties(architecture)
             .ok_or("Unknown architecture for applied types")?;
+        crate::listing_edits::data::check_storage(definitions.formats(), self, width)?;
         validate_data_sections(sections)?;
         for id in self.local_types().keys() {
             if (width == 4 && id.function > u64::from(u32::MAX))
@@ -196,10 +209,15 @@ impl TypeStore {
             let end = start
                 .checked_add(u64::from(size))
                 .ok_or("Memory type address overflows")?;
-            if (width == 4 && end > 1 << 32) || !mapped_data_span(sections, start, u64::from(size))
+            let reserved = definitions.cleared(start).is_some_and(|s| end <= s.end)
+                && (crate::listing_edits::Span { start, end })
+                    .section(sections)
+                    .is_ok_and(|s| s.executable && s.backs(start, u64::from(size)));
+            if (width == 4 && end > 1 << 32)
+                || !reserved && !mapped_data_span(sections, start, u64::from(size))
             {
                 return Err(format!(
-                    "The {size}-byte type at {start:#x} must fit in one non-executable data section"
+                    "The {size}-byte type at {start:#x} must fit in one non-executable data section or a cleared executable range"
                 ));
             }
         }

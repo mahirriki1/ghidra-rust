@@ -96,7 +96,14 @@ impl DesktopApp {
                 };
                 if action == Command::Enter {
                     match row {
-                        Some(Row::Instruction { owner, start, .. }) => {
+                        Some(
+                            Row::Instruction { owner, start, .. }
+                            | Row::Defined {
+                                owner: Some(owner),
+                                start,
+                                ..
+                            },
+                        ) => {
                             follow = self
                                 .row_follow_target(owner, start)
                                 .map(|target| (owner, target));
@@ -126,6 +133,10 @@ impl DesktopApp {
             context.request_repaint();
         }
         if let Some(row) = toggle {
+            if self.pointer_active(row) {
+                self.follow_manual_pointer(row.position().address, context);
+                return 0;
+            }
             self.toggle_program_row(row);
             context.request_repaint();
         }
@@ -213,8 +224,14 @@ impl DesktopApp {
             }
             Row::Function { entry }
             | Row::Pending { entry, .. }
+            | Row::Defined {
+                owner: Some(entry), ..
+            }
             | Row::Instruction { owner: entry, .. } => self.function_extent(layout, entry),
             Row::Section { start, .. }
+            | Row::Defined {
+                owner: None, start, ..
+            }
             | Row::Undefined { start, .. }
             | Row::Data { start, .. }
             | Row::Typed { start, .. }
@@ -228,8 +245,16 @@ impl DesktopApp {
         let instruction = |address: u64| {
             layout
                 .exact(Position::new(address, Rank::Body))
-                .filter(|row| matches!(row, Row::Instruction { owner, .. } if *owner == entry))
+                .filter(|row| matches!(row, Row::Instruction { owner, .. } | Row::Defined { owner: Some(owner), .. } if *owner == entry))
         };
+        if let Some(parts) = self.definitions.body(entry) {
+            let first = parts.first()?.start;
+            let last = self
+                .definitions
+                .unit_at(parts.last()?.end.checked_sub(1)?)?
+                .start;
+            return Some((instruction(first)?, instruction(last)?));
+        }
         if let Some((_, listing)) = self.row_view(entry) {
             let first = listing.iter().find_map(|i| instruction(i.address));
             let last = (0..listing.len())
@@ -1076,6 +1101,7 @@ mod tests {
         // `next` calls `third`; its view is cached, not displayed.
         let mut next = view(0x1040, 2);
         next.calls.push(crate::model::CallSite {
+            inferred: None,
             address: 0x1044,
             target: Some(0x1080),
             no_return: None,

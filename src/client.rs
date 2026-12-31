@@ -251,6 +251,8 @@ pub struct WorkerClient {
     peer_slot: managed_decompile::PeerSlot,
     pub(crate) managed_program: Option<String>,
     pub(crate) managed_revision: u64,
+    /// One host-cache hit or the front event deferred by a conditional poll.
+    /// Either blocks insertion of another host result.
     cached_reply: Option<TimedEvent>,
     binary_path: PathBuf,
     companion_path: Option<PathBuf>,
@@ -418,8 +420,17 @@ impl WorkerClient {
             Some(Err(error)) if required => return Err(error),
             _ => None,
         };
+        if required && let Some(input) = &companion {
+            protection.protect_debug_input(&input.path, &input.file)?;
+        }
         let mut launch_args = worker_args.clone();
-        launch_args.push(crate::worker::BOUND_ARGUMENT.into());
+        // Linux deliberately hides filenames. Pass selection intent outside
+        // the JSON request, so a PDB under a guessed dSYM name is never used.
+        launch_args.push(if required && companion.is_some() {
+            crate::worker::EXPLICIT_ARGUMENT.into()
+        } else {
+            crate::worker::BOUND_ARGUMENT.into()
+        });
         let command = worker_command(exe, &binary_path, companion.as_ref(), &launch_args)?;
         let spawning = crate::performance::span("worker_spawn");
         let mut child =
@@ -494,6 +505,7 @@ impl WorkerClient {
                 let mut reader = BufReader::new(output);
                 let mut answered = 0;
                 let mut sections = Vec::new();
+                let mut architecture = String::new();
                 let mut binary_sha256 = String::new();
                 let mut image_len = 0;
                 loop {
@@ -538,7 +550,11 @@ impl WorkerClient {
                                         &mut reply.response
                                     {
                                         if let Some(debug) = debug
-                                            && let Err(error) = debug.validate()
+                                            && let Err(error) = debug.validate_for(info).and_then(|()| {
+                                                if !required && debug.format == crate::debug_info::DebugFormat::Pdb {
+                                                    Err("PDB requires an explicitly selected companion".to_owned())
+                                                } else { Ok(()) }
+                                            })
                                         {
                                             let _ = sender.send(WorkerEvent::Failed(error));
                                             ctx.request_repaint();
@@ -577,6 +593,7 @@ impl WorkerClient {
                                             .unwrap_or_else(|e| e.into_inner()) = accepted.cloned();
                                         info.path.clone_from(&display_path);
                                         sections.clone_from(&info.sections);
+                                        architecture.clone_from(&info.architecture);
                                         binary_sha256.clone_from(&info.sha256);
                                         image_len = info.file_len;
                                     }
@@ -620,6 +637,7 @@ impl WorkerClient {
                                             mappings,
                                             semantics,
                                             &sections,
+                                            &architecture,
                                             &signature_context,
                                         );
                                         if let Err(error) = checked {
@@ -864,6 +882,9 @@ impl WorkerClient {
         &mut self,
         response: crate::model::Response,
     ) -> Result<u64, String> {
+        if self.cached_reply.is_some() {
+            return Err("A worker event is already pending".into());
+        }
         self.next_id = self
             .next_id
             .checked_add(1)
@@ -886,6 +907,23 @@ impl WorkerClient {
 
     pub fn poll(&mut self) -> Option<WorkerEvent> {
         self.poll_timed().map(|(_, event)| event)
+    }
+
+    /// Look at most one event ahead. Preserve the original arrival time
+    /// and ordering of everything declined, including transport failures.
+    pub(crate) fn poll_reply_if(
+        &mut self,
+        accept: impl FnOnce(std::time::Instant, &WorkerResponse) -> bool,
+    ) -> Option<Box<WorkerResponse>> {
+        let (ready, event) = self.poll_timed()?;
+        match event {
+            WorkerEvent::Reply(reply) if accept(ready, &reply) => Some(reply),
+            other => {
+                self.cached_reply = Some((ready, other));
+                self.context.request_repaint();
+                None
+            }
+        }
     }
 
     pub(crate) fn poll_timed(&mut self) -> Option<TimedEvent> {
@@ -1381,6 +1419,39 @@ impl WorkerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conditional_poll_preserves_the_front_event_and_its_deadline() {
+        let response = || crate::model::Response::Error {
+            message: "test".into(),
+        };
+        let arrived = std::time::Instant::now();
+        let mut client = WorkerClient::with_events(vec![
+            (
+                arrived,
+                WorkerEvent::Reply(Box::new(WorkerResponse {
+                    id: 1,
+                    response: response(),
+                })),
+            ),
+            (arrived, WorkerEvent::Failed("stopped".into())),
+        ]);
+        assert!(client.poll_reply_if(|_, reply| reply.id == 2).is_none());
+        assert!(!client.can_queue_verified_result());
+        assert!(client.queue_verified_result(response()).is_err());
+        let Some((time, WorkerEvent::Reply(reply))) = client.poll_timed() else {
+            panic!("lost the deferred reply")
+        };
+        assert_eq!((time, reply.id), (arrived, 1));
+        assert!(client.poll_reply_if(|_, _| true).is_none());
+        assert!(
+            matches!(client.poll_timed(), Some((time, WorkerEvent::Failed(error)))
+            if time == arrived && error == "stopped")
+        );
+        assert!(client.poll().is_none());
+        client.stop_and_wait().unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     fn open_pidfd(pid: i32) -> std::io::Result<std::os::fd::OwnedFd> {

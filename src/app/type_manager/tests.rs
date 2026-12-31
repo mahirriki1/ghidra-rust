@@ -5,6 +5,8 @@ use crate::type_store::TypeStore;
 use egui::{Event, Key, Modifiers};
 use std::{sync::mpsc, time::Instant};
 
+mod imports;
+
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::install(&ctx);
@@ -25,6 +27,8 @@ fn frame(ctx: &egui::Context, app: &mut DesktopApp, events: Vec<Event>) -> egui:
             ..Default::default()
         },
         |_| {
+            app.poll_files(ctx);
+            app.file_dialogs.show(ctx);
             app.type_manager_window(ctx);
             app.handle_shortcuts(ctx);
         },
@@ -57,16 +61,173 @@ fn click(ctx: &egui::Context, app: &mut DesktopApp, label: &str) {
 
 fn settle(ctx: &egui::Context, app: &mut DesktopApp) {
     let until = Instant::now() + Duration::from_secs(10);
-    while app
-        .type_manager
-        .as_ref()
-        .is_some_and(|m| m.checks.applying || m.checks.pending())
+    while app.file_job.is_some()
+        || app
+            .type_manager
+            .as_ref()
+            .is_some_and(|m| m.checks.applying || m.checks.pending())
     {
-        assert!(Instant::now() < until, "preview did not settle");
-        frame(ctx, app, vec![]);
+        let output = frame(ctx, app, vec![]);
+        assert!(
+            Instant::now() < until,
+            "preview did not settle: {:?}",
+            rendered_text(&output)
+        );
         std::thread::yield_now();
     }
     frame(ctx, app, vec![]);
+}
+
+#[test]
+fn recovered_layout_is_a_reviewed_draft_with_no_automatic_assignment() {
+    use crate::semantic::{
+        AccessKind, LocalIdentity, LocalStorage, LocalVariable, RecoveryFact, SemanticInfo,
+    };
+    let ctx = context();
+    let mut app = semantic_app();
+    app.auto_decompile = true;
+    let original = app.revision;
+    let facts =
+        [(0, 1, 0x1000), (4, 4, 0x1004), (8, 8, 0x1008)].map(|(offset, bytes, pc)| RecoveryFact {
+            local: 0,
+            offset,
+            bytes,
+            pc,
+            kind: AccessKind::FieldRead,
+        });
+    let semantics = SemanticInfo {
+        recovery: facts.into(),
+        locals: vec![LocalVariable {
+            identity: LocalIdentity {
+                function: 0x1000,
+                engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+                storage: LocalStorage::Register,
+                offset: 8,
+                size: 8,
+                verification: "a".repeat(64),
+            },
+            name: "reading".into(),
+            signature_parameter: None,
+        }],
+        ..Default::default()
+    };
+    crate::app::tests::show_code(&mut app, "void sample() {}", vec![], semantics);
+    let revision = app.code_text_revision;
+    app.begin_recovered_structure(0, revision.wrapping_add(1));
+    assert!(app.type_manager.is_none());
+    app.saved_analysis = true;
+    app.begin_recovered_structure(0, revision);
+    assert!(app.type_manager.is_none());
+    app.saved_analysis = false;
+    app.begin_recovered_structure(0, revision);
+    settle(&ctx, &mut app);
+    let manager = app.type_manager.as_ref().unwrap();
+    let ready = manager
+        .checks
+        .ready
+        .as_ref()
+        .expect("valid candidate draft");
+    assert_eq!(ready.preview.as_ref().unwrap().layout.layout.size, 16);
+    assert!(app.types.pristine() && app.revision == original);
+    assert!(app.code.is_some());
+    click(&ctx, &mut app, "Apply");
+    settle(&ctx, &mut app);
+    assert_eq!(app.revision, original + 1);
+    assert!(app.types.store().local_types().is_empty());
+    assert!(
+        app.types
+            .store()
+            .find(CategoryId::ROOT, "NewStructure")
+            .is_some()
+    );
+    assert!(app.code.is_none());
+    click(&ctx, &mut app, "Undo");
+    settle(&ctx, &mut app);
+    assert!(
+        app.types
+            .store()
+            .find(CategoryId::ROOT, "NewStructure")
+            .is_none()
+    );
+}
+
+#[test]
+fn prototype_dependencies_are_checked_before_type_history_or_callers_change() {
+    use crate::signatures::{
+        FunctionSignature, SIGNATURE_FINGERPRINT, SignatureBase, SignatureType,
+    };
+    use crate::type_store::{Ty, TypeRecord};
+    let ctx = context();
+    let mut app = semantic_app();
+    let (id, _) = app
+        .types
+        .commit(Abi::X64Gcc, |tx| {
+            tx.insert(TypeRecord::new(
+                "Gain",
+                Kind::typedef(Ty::builtin(BuiltinId::Float)),
+            ))
+        })
+        .unwrap();
+    let mut sig = FunctionSignature {
+        function: 0x1000,
+        abi: Abi::X64Gcc.language().into(),
+        engine: SIGNATURE_FINGERPRINT.into(),
+        return_type: SignatureType {
+            base: SignatureBase::Project(id),
+            pointer_depth: 0,
+        },
+        convention: Default::default(),
+        type_context: String::new(),
+        parameters: vec![],
+    };
+    sig.bind_types(&app.types).unwrap();
+    let session = app.session.as_mut().unwrap();
+    session.signatures = vec![sig.clone()];
+    session.upgrade_version();
+    app.results.signatures_committed(&session.signatures);
+    app.select_instruction(0x1004);
+    let before = app.types.clone();
+    let revision = app.revision;
+    app.begin_type_manager();
+    app.type_manager
+        .as_mut()
+        .unwrap()
+        .act(Action::Select(Item::Record(id)), true);
+    settle(&ctx, &mut app);
+    for action in [Action::Delete, Action::Undo] {
+        app.type_manager.as_mut().unwrap().act(action, true);
+        settle(&ctx, &mut app);
+        let checks = &app.type_manager.as_ref().unwrap().checks;
+        assert!(
+            checks
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("before deleting"))
+        );
+        assert!(app.types.same_snapshot(&before));
+        assert!(app.types.can_undo() && !app.types.can_redo());
+        assert_eq!(app.revision, revision);
+        assert!(app.view().is_some() && app.code.is_some());
+    }
+    let manager = app.type_manager.as_mut().unwrap();
+    let Draft::Record(draft) = &mut manager.draft else {
+        panic!()
+    };
+    draft.kind = Kind::typedef(Ty::builtin(BuiltinId::UInt64));
+    manager.edited();
+    manager.act(Action::Apply, true);
+    settle(&ctx, &mut app);
+    let changed = &app.session.as_ref().unwrap().signatures[0];
+    changed.check_types(&app.types).unwrap();
+    assert_ne!(changed.type_context, sig.type_context);
+    assert_eq!(app.revision, revision + 1);
+    assert!(app.view().is_none() && app.code.is_none());
+    assert_eq!(app.signature_restore_pc, Some((0x1000, 0x1004)));
+    assert!(
+        app.queue
+            .iter()
+            .any(|q| matches!(q.request, Request::Graph { address: 0x1000 }))
+    );
 }
 
 #[test]
@@ -121,7 +282,8 @@ fn desktop_apply_is_atomic_and_type_history_preserves_listing_and_annotations() 
             app.session.as_ref().unwrap().annotations[&0x1004].comment,
             "check tag"
         );
-        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.undo.len(), 1 + usize::from(exists));
+        assert_eq!(app.redo.len(), usize::from(!exists));
     }
     assert_eq!(
         app.queue
@@ -286,7 +448,12 @@ fn stale_preview_cannot_replace_a_new_draft_or_another_project() {
     assert!(app.type_manager.is_none() && app.types.pristine());
     app.info.as_mut().unwrap().format = "Mach-O".into();
     app.begin_type_manager();
-    assert!(app.type_manager.is_none() && app.status.contains("not supported"));
+    assert_eq!(app.type_manager.as_ref().unwrap().abi, Abi::X64Darwin);
+    let m = app.type_manager.as_mut().unwrap();
+    m.act(Action::New(New::Structure), false);
+    m.act(Action::Apply, false);
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.store().len(), 1);
 }
 
 #[test]
@@ -322,6 +489,7 @@ fn json_sidecars_cannot_acknowledge_unsaved_type_edits() {
         app.poll_files(&ctx);
         assert!(app.dirty());
         assert_eq!(app.types.store().categories().count(), 1);
+        assert!(app.manager_history_allowed(false));
     }
 }
 
@@ -517,6 +685,99 @@ fn variable_app() -> (DesktopApp, crate::semantic::LocalIdentity) {
 
 fn data_app() -> DesktopApp {
     with_data_section(keyboard_app())
+}
+
+#[test]
+fn immediate_manager_actions_follow_the_last_committed_type_step() {
+    let ctx = context();
+    let mut app = keyboard_app();
+    let (id, _) = app
+        .types
+        .commit(Abi::X64Gcc, |edit| {
+            edit.add_category(CategoryId::ROOT, "packet")
+        })
+        .unwrap();
+    app.record_edit(crate::app::Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+    app.begin_type_manager();
+    for (action, present) in [(Action::Undo, false), (Action::Redo, true)] {
+        let manager = app.type_manager.as_mut().unwrap();
+        manager.act(action, false);
+        let previous = app.revision;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.revision == previous {
+            assert!(std::time::Instant::now() < deadline, "{}", app.status);
+            frame(&ctx, &mut app, vec![]);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.types.store().category(id).is_some(), present);
+        // No extra render between publication and the next action.
+    }
+}
+
+#[test]
+fn project_history_interleaves_annotations_and_types_without_crossing_a_new_branch() {
+    use crate::session::Annotation;
+    let ctx = context();
+    let mut app = keyboard_app();
+    let (id, _) = app
+        .types
+        .commit(Abi::X64Gcc, |edit| {
+            edit.add_category(CategoryId::ROOT, "wire")
+        })
+        .unwrap();
+    app.record_edit(crate::app::Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+    let annotation = Annotation {
+        comment: "keep me".into(),
+        ..Default::default()
+    };
+    app.edit_annotation(0x1001, annotation.clone());
+    assert!(!app.manager_history_allowed(false));
+    app.begin_type_manager();
+    frame(&ctx, &mut app, vec![]);
+    let manager = app.type_manager.as_mut().unwrap();
+    manager.act(Action::Undo, false);
+    assert!(!manager.checks.applying);
+    click(&ctx, &mut app, "Close");
+    app.undo(&ctx);
+    assert!(app.manager_history_allowed(false));
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    app.undo(&ctx);
+    settle(&ctx, &mut app);
+    assert!(app.type_manager.is_none());
+    assert!(app.types.store().category(id).is_none());
+    assert_eq!((app.undo.len(), app.redo.len()), (0, 2));
+    frame(
+        &ctx,
+        &mut app,
+        vec![key_event(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)],
+    );
+    settle(&ctx, &mut app);
+    assert_eq!(app.types.store().category(id).unwrap().name, "wire");
+    frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+    assert_eq!(
+        app.session.as_ref().unwrap().annotations.get(&0x1001),
+        Some(&annotation)
+    );
+    app.undo(&ctx);
+    app.undo(&ctx);
+    settle(&ctx, &mut app);
+    assert!(app.types.can_redo());
+    app.edit_annotation(0x1002, annotation.clone());
+    assert!(!app.can_redo_edit() && !app.types.can_redo());
+    app.redo(&ctx);
+    assert!(app.types.store().category(id).is_none());
+    app.edit_annotation(0x1003, annotation.clone());
+    app.undo(&ctx);
+    let rev = app.revision;
+    app.edit_annotation(0x1002, annotation);
+    assert_eq!(app.revision, rev);
+    assert!(app.can_redo_edit(), "no-op edits must preserve redo");
 }
 
 fn with_data_section(mut app: DesktopApp) -> DesktopApp {

@@ -7,6 +7,7 @@ pub(super) fn candidate_entry(loaded: &LoadedProgram, start: u64) -> bool {
         start,
         loaded.target.instruction_alignment as usize,
     ) && start.is_multiple_of(loaded.target.instruction_alignment)
+        && loaded.definitions.allows_entry(start)
         && !loaded.coverage.incomplete
         && !loaded.coverage.contains(start)
         && !loaded
@@ -129,6 +130,7 @@ mod tests {
             walk.run(
                 &program,
                 &Bounds {
+                    definitions: &Default::default(),
                     sections: &sections,
                     is_function: &known,
                     pe_ranges: &[],

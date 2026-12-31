@@ -100,6 +100,7 @@ fn large_pe_metadata_analysis_and_project_round_trip() {
     eprintln!("Strings: {}, partial={truncated}", strings.len());
     let protection = worker.protection().bind_snapshot(&info).unwrap();
     let project = ProjectData {
+        definitions: Default::default(),
         types: Default::default(),
         debug_source: None,
         debug_state: String::new(),

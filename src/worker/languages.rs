@@ -4,7 +4,7 @@ use ghidra_decompiler::{
     embedded_languages::EMBEDDED_FILES,
     sleigh_arch::{LanguageRegistry, global_language_registry, set_global_language_registry},
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 static REPACKED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/worker_sla.rs"));
 
@@ -29,6 +29,21 @@ fn files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
     })
 }
 
+/// The embedded registry indexes each resource by its filename, including
+/// old/riscv_deprecated.ldefs. Never join its parent path to the private
+/// directory. A filename collision must leave the embedded registry in use.
+fn stage<'a>(dir: &Path, path: &'a str, data: &[u8]) -> Option<&'a str> {
+    if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    let name = path.rsplit('/').next()?;
+    fs::File::create_new(dir.join(name))
+        .ok()?
+        .write_all(data)
+        .ok()?;
+    Some(name)
+}
+
 fn prepare(
     parent: &Path,
     previous: &LanguageRegistry,
@@ -37,13 +52,17 @@ fn prepare(
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
         .ok()?;
-    for (name, data) in files() {
-        fs::write(dir.path().join(name), data).ok()?;
+    let mut staged = Vec::with_capacity(EMBEDDED_FILES.len());
+    for (path, data) in files() {
+        let name = stage(dir.path(), path, data)?;
+        staged.push((name, data));
     }
     let registry = LanguageRegistry::from_directory(dir.path()).ok()?;
     // The directory API can silently omit unreadable entries. Only publish
     // a complete registry, even if the affected file is not a language index.
-    if files().any(|(name, bytes)| registry.find_file(name).as_deref() != Some(bytes))
+    if staged
+        .into_iter()
+        .any(|(name, bytes)| registry.find_file(name).as_deref() != Some(bytes))
         || registry.get_warnings() != previous.get_warnings()
         || !registry
             .get_descriptions()
@@ -74,6 +93,29 @@ mod tests {
     use ghidra_decompiler::slaformat::decompress_sla;
 
     #[test]
+    fn nested_resources_cannot_escape_or_replace_a_staged_file() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(parent.path()).unwrap();
+        for path in [
+            "../other",
+            "old/../other",
+            "old//other",
+            "old\\other",
+            "/other",
+            ".",
+        ] {
+            assert!(stage(dir.path(), path, b"invalid").is_none());
+        }
+        assert!(!parent.path().join("other").exists());
+        assert_eq!(
+            stage(dir.path(), "old/test.ldefs", b"first"),
+            Some("test.ldefs")
+        );
+        assert!(stage(dir.path(), "test.ldefs", b"second").is_none());
+        assert_eq!(fs::read(dir.path().join("test.ldefs")).unwrap(), b"first");
+    }
+
+    #[test]
     fn missing_staging_parent_leaves_embedded_files_available() {
         let parent = tempfile::tempdir().unwrap();
         let embedded = LanguageRegistry::embedded();
@@ -95,7 +137,8 @@ mod tests {
         };
         assert_eq!(ids(&registry), ids(&embedded));
         for file in EMBEDDED_FILES {
-            let data = registry.find_file(file.path).unwrap();
+            let name = Path::new(file.path).file_name().unwrap().to_str().unwrap();
+            let data = registry.find_file(name).unwrap();
             if file.path.ends_with(".sla") {
                 assert!(
                     decompress_sla(&data).unwrap() == decompress_sla(file.data).unwrap(),
@@ -111,6 +154,8 @@ mod tests {
             "x86-64.sla",
             "AARCH64.sla",
             "AARCH64_AppleSilicon.sla",
+            "riscv.ilp32d.sla",
+            "riscv.lp64d.sla",
         ] {
             assert!(
                 registry.find_file(name) != embedded.find_file(name),

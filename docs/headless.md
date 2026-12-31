@@ -1,4 +1,4 @@
-# Headless analysis API v1
+# Headless analysis API
 
 Use `ghidra-rust-headless` to analyze a binary or checkpoint a project without
 a desktop window or OpenGL context. The native archives include the console
@@ -21,17 +21,21 @@ startup syntax.
 | `--binary PATH` | Analyze a binary, or provide the matching image for an external project |
 | `--project PATH` | Reopen a project. Embedded projects supply their own image and reject `--binary`. |
 | `--output-project PATH` | Allow commands to save a checkpoint at this path |
+| `--listing-edits` | Also accept [version 2 listing commands](headless-listing.md) |
 | `--no-debug-info` | Open without reading debug info or any companion file |
 | `--use-debug-info` | Re-enable debug info for a saved project and clear its saved per-function skips |
-| `--debug-info PATH` | Use this Mach-O dSYM companion. Project paths never select one. |
+| `--debug-info PATH` | Select a local PE PDB or Mach-O dSYM companion file. Saved paths never select one. |
+| `--allow-debug-type-imports` | Enable API v2 for explicitly reviewed debug type imports into the current session |
 
 A session belongs to one verified image. Start a new process to change it.
 Project source hints never select a file automatically.
 
 ## Framing and commands
 
-Send one UTF-8 JSON request per stdin line. Each request uses `api_version: 1`
-and a strictly increasing, nonzero unsigned 64-bit `id`. Addresses are
+Send one UTF-8 JSON request per stdin line. Use `api_version: 1` for the
+read-only interface. Hosts can also enable [API v2](#versions-and-schema).
+Request IDs are strictly increasing, nonzero unsigned 64-bit integers
+across both versions in a session. Addresses are
 unsigned JSON integers in decimal. Preserve 64-bit values exactly, including
 when using JavaScript clients.
 
@@ -63,11 +67,14 @@ Startup and transport failures return a failing process exit status.
 | `hello` | — | Supported API versions, command kinds, limits, and whether checkpoints are configured |
 | `functions` | optional `start` (0), `limit` | Inventory functions at or after `start`, with origin |
 | `symbols` | optional `cursor`, `limit` | Functions, labels, exports and import locations by address |
-| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `limit` | Call, read, write and address-taking references from committed discovery |
+| `xrefs` | `address`, `direction` (`to` or `from`), optional `cursor`, `limit` | Calls, reads, writes, address-taking references and defined pointer slots |
 | `search_memory` | `pattern`, optional `match_case` (false), `cursor`, `limit` | Mapped-byte matches and whether the bounded scan completed |
 | `search_text` | `query`, optional `match_case` (false), `sources` (all), `cursor`, `limit` | Matches in names, imports, exports, labels, comments and scanned strings |
 | `listing` | `address`, `length`, optional `rank` (`section`), `limit` | Program-listing rows that start in the range |
 | `data` | `address` | Section, saved type definition if present, candidate data item, exact function entry, and reference counts |
+| `debug_info` | optional `start` (0), `limit` | Active source, status, number of candidate prototypes and PDB names by entry |
+| `debug_types` | `source`, optional `selected`, `cursor`, `limit` | Read a page of the debug type import review |
+| `import_debug_types` (v2 only) | `token` | Apply the completed review once in an opted-in session |
 
 In a session started with `--output-project PATH`, send these lines after
 `info`. Replace `4198400` with a function entry from that reply.
@@ -148,16 +155,18 @@ the value shown only illustrates the form.
   display only. Only function rows carry `origin`. `truncated` means a
   source table hit its bounds. An inventory change invalidates a
   continuation.
-- **Xrefs** read committed discovery evidence. `to` returns calls whose
-  target is `address` and data evidence that starts exactly there. `from`
-  returns calls and data evidence decoded inside the function entered at
-  `address`. `evidence` is `none` before discovery, `saved` for a reopened
-  project's evidence, and `computed` after `discover`. `partial` means some
-  reference analysis was bounded. A continuation is bound to `address`,
-  `direction` and the committed evidence: each `discover` call that publishes
-  a discovery snapshot invalidates earlier continuations. That includes calls
-  after completion and a failed step that republishes committed evidence; a
-  `discover` refused as `cancelled` publishes nothing and leaves them valid.
+- **Xrefs** combine discovery evidence and defined pointer slots. `to`
+  returns calls and pointers targeting `address` and data evidence that
+  starts exactly there. `from` returns calls and data evidence decoded in
+  the function entered at `address`, or a pointer stored at that exact slot.
+  `evidence` describes discovery only. It is `none` before discovery,
+  `saved` while the index retains project-supplied evidence and `computed`
+  for live results. `partial` means some analysis was bounded or incomplete.
+  A continuation belongs to its `address`, `direction` and committed evidence.
+  A listing edit or publication of a discovery snapshot invalidates earlier
+  continuations. That includes calls after completion and failed steps that
+  republish evidence. A `discover` refused as `cancelled` publishes nothing
+  and leaves them valid.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
   per byte; at least one byte must be fixed), an `ascii` text, or a
   `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters
@@ -182,7 +191,9 @@ the value shown only illustrates the form.
   requested range. Rows sharing an address are ordered by `rank` as
   `section`, `function`, then `body`. Body rows have kind `instruction`,
   `undefined`, `zero_fill`, `pending`, `data`, or `typed`. Instructions come
-  only from views the page loads. One worker request loads up to 32
+  from views the page loads or the worker's verified manual disassembly.
+  An instruction's `function` is null when it has no function owner. A
+  removed entry cannot be requested as a function. One worker request loads up to 32
   functions, starting with the function entered at or before `address`
   and then entries inside the range. The listing leaves unclassified
   file bytes `undefined` without attempting linear disassembly. A
@@ -212,11 +223,88 @@ the value shown only illustrates the form.
 
 ## Saved types
 
-Open a `.grproj` with `--project` to reuse its memory definitions and
-decompiler variable types. `save_project` preserves both. API v1 has no
-type-editing command. Use the desktop to edit assignments and reopen the
-saved project in a new session. The `annotations` command returns the
+Open a `.grproj` with `--project` to reuse its listing edits, memory
+definitions and decompiler variable types. `save_project` preserves all
+three. API v1 has no listing or type editing command. Use the desktop or
+opt in to [version 2 listing edits](headless-listing.md). The `annotations` command returns the
 session annotations only. Applying types leaves the input bytes unchanged.
+
+### Review and import debug types
+
+Choose the image and optional companion when starting the process. A PE
+PDB requires explicit `--debug-info PATH` and a matching CodeView GUID and
+age. The worker never follows an embedded PDB path. For a dSYM, pass its
+file under `Contents/Resources/DWARF`. An automatic dSYM is also possible
+for [supported Mach-O images](analysis.md#mach-o-companions).
+
+```json
+{"api_version":1,"id":1,"command":{"kind":"hello"}}
+{"api_version":1,"id":2,"command":{"kind":"debug_info","limit":50}}
+{"api_version":1,"id":3,"command":{"kind":"debug_types","source":"companion","limit":100}}
+```
+
+`debug_info` reports the active format, indexing status, prototype count
+and a page of PDB aliases at known function entries. For another page,
+use its numeric `next` as `start`. Companion metadata contains the file's
+SHA-256, UUID or canonical GUID in `uuid` and `pdb_age` for a PDB. Paths
+are excluded. A rejected companion can leave embedded DWARF available.
+Check `info.warnings` for rejection or partial indexing.
+
+For `debug_types` choose `embedded` for in-image DWARF or `companion` for
+a verified PDB or dSYM. The first page reports diagnostics. Every row
+includes an incoming ID and definition, its source, a proposed project
+ID and name, the conflict decision and whether it is a dependency.
+Definitions refer to IDs in the incoming catalog. An empty or omitted
+`selected` requests the whole catalog. To narrow the review, start again
+with up to 2,048 distinct positive incoming IDs in increasing order.
+Required dependencies come along. Each new review replaces the previous
+one. Follow the opaque `next` as `cursor` with the same version, `source`
+and `selected` until `next` is null. Both queries accept a `limit` from 1
+to 1,024. The default is 1,024.
+
+Enum definitions use `size` in bytes and a `signed` flag. Each enumerator
+uses the project's signed 64-bit `value` field. For an unsigned eight-byte
+enum, interpret the bit pattern as unsigned. For example, `-1` represents
+`18446744073709551615` for that base.
+
+To apply a selection, the host must start the process with
+`--allow-debug-type-imports`. Check that `hello.api_versions.maximum` is
+at least 2. Start a v2 preview. Inspect every page, then use the final
+`token` if `changes` is positive. Replace the example ID and token below
+with values from your session. If you also enabled `--output-project PATH`,
+`save_project` persists this edit.
+
+```json
+{"api_version":2,"id":4,"command":{"kind":"debug_types","source":"companion","selected":[7]}}
+{"api_version":2,"id":5,"command":{"kind":"import_debug_types","token":"3-0123456789abcdef"}}
+{"api_version":2,"id":6,"command":{"kind":"save_project"}}
+```
+
+The import uses the project root. It reuses equivalent definitions,
+renames incoming conflicts and preserves existing definitions. A stale,
+replayed or cross-session token fails. The result `debug_types_imported`
+reports the number of changes. Importing invalidates affected results,
+checks any bound signatures and replays the worker when required. No
+prototype or assignment is created. Reopening a project retains copied
+records and provenance even without a companion.
+
+### Replay saved prototypes
+
+Saved function overrides replay before analysis of any direct caller.
+`annotations` includes formal types, non-default conventions and project
+type bindings. Check `info.unapplied_signatures` for per-entry failures.
+The function result's `semantics.prototype` reports an applied override's
+formal parameter order and return type even when the ABI uses hidden storage.
+Refreshing callers reuses the same verified prototype set.
+
+Rust hosts editing a project offline can create a `FunctionSignature` from
+a project definition with `FunctionSignature::from_definition` or call
+`bind_types(&data.types)` after an explicit draft edit. Inspect
+`StoragePlan::for_signature`, then call
+`data.set_signature(entry, Some(signature))` or pass `None` to remove it.
+The project drops affected analysis before saving. A worker independently
+checks the actual engine storage on reopen. Use `check_types` to verify a
+sidecar against a project without retargeting it.
 
 ### Looking up a memory object
 
@@ -225,12 +313,26 @@ address, `size` is the byte count for the image ABI, and `name` is the type
 spelling, including the category path for named project types. Use
 `[base, base + size)` to identify an object's extent. The project allows
 up to 4,096 non-overlapping memory objects. Each must occupy 1 byte to
-16 MiB within one non-executable section, including any zero-filled tail.
+16 MiB within one data section, including any zero-filled tail, or within
+one cleared range in file-backed executable memory.
+
+For explicit strings and pointers, `definition.format` gives the saved
+interpretation. `preview` is the escaped string prefix. `pointer` reports
+the containing slot's `source`, unsigned `value` and `mapped` flag.
+The worker rebuilds these values from the verified image on every open.
+The optional `references.pointers` count is the number of defined slots
+pointing to this address. In `xrefs`, pointer rows follow instruction evidence
+and carry `source` and `target`. Use `from` at the exact slot address or
+`to` at its mapped target. They are available before discovery. The
+`evidence` field describes the separate discovery results.
 
 The headless listing keeps structures and arrays collapsed. A label, comment,
 reference or boundary between file bytes and zero fill can split an object
-into multiple `typed` rows. Each row repeats the same `definition`. When
-paging, follow `next` even if its address is inside that object. Starting
+into multiple `typed` rows. Each row keeps the same object base, size and
+name. For arrays, `definition.element` gives the element containing the
+row's first byte, its stride in bytes and its zero-based indices. The
+`data` command uses the requested byte instead. When paging, follow
+`next` even if its address is inside that object. Starting
 a listing inside an existing row skips that row. Use `data` to look up any
 interior byte, including padding, and `bytes` to read the object's contents.
 
@@ -248,9 +350,9 @@ These replies assume the samples are in `.data`, discovery has supplied
 no reference evidence, and no candidate overlaps the last byte.
 
 ```json
-{"api_version":1,"id":12,"result":{"kind":"listing","address":4210688,"end":4210696,"rows":[{"kind":"typed","address":4210688,"end":4210690,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":{"address":4210690,"rank":"body","length":6},"evidence":"none"}}
-{"api_version":1,"id":13,"result":{"kind":"listing","address":4210690,"end":4210696,"rows":[{"kind":"typed","address":4210690,"end":4210696,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"}}],"next":null,"evidence":"none"}}
-{"api_version":1,"id":14,"result":{"kind":"data","address":4210695,"section":{"index":3,"name":".data","executable":false,"file_backed":true},"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]"},"item":null,"function":null,"references":{"calls":0,"accesses":0,"addresses":0},"evidence":"none"}}
+{"api_version":1,"id":12,"result":{"kind":"listing","address":4210688,"end":4210696,"rows":[{"kind":"typed","address":4210688,"end":4210690,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210688,"size":2,"indices":[0]}}}],"next":{"address":4210690,"rank":"body","length":6},"evidence":"none"}}
+{"api_version":1,"id":13,"result":{"kind":"listing","address":4210690,"end":4210696,"rows":[{"kind":"typed","address":4210690,"end":4210696,"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210690,"size":2,"indices":[1]}}}],"next":null,"evidence":"none"}}
+{"api_version":1,"id":14,"result":{"kind":"data","address":4210695,"section":{"index":3,"name":".data","executable":false,"file_backed":true},"definition":{"base":4210688,"size":8,"name":"/demo/Sample[4]","element":{"address":4210694,"size":2,"indices":[3]}},"item":null,"function":null,"references":{"calls":0,"accesses":0,"addresses":0},"evidence":"none"}}
 ```
 
 ### Following a global in pseudocode
@@ -299,14 +401,15 @@ or stale match leaves the saved assignment available for desktop review.
 Debug info is on for a new binary. A reopened project keeps its saved
 setting. The Rust `Options` equivalents of the startup options are
 `use_debug_info: Some(false)`, `use_debug_info: Some(true)`, and
-`debug_info: Some(path)`. These additions keep the API at version 1.
+`debug_info: Some(path)`. Set `allow_debug_type_imports: true` to let
+`Analyzer::execute` review and apply debug type imports.
 
 - **Function** semantics include `prototype_source`: `inferred` or
   `debug_info`.
 - **Info** adds `use_debug_info` (the effective setting), `debug_status`
   (`enabled`, `disabled`, or `disabled_after_open_failure`), and
   `debug_skipped_functions`. The status describes the setting, not whether
-  a given function has usable DWARF.
+  a given function has a usable prototype.
 - If Open fails or times out with debug info on, the controller retries once
   with it off and adds a warning to `info.warnings`. Checkpoints save the
   disabled setting and the warning, so later opens keep both. A successful
@@ -314,7 +417,7 @@ setting. The Rust `Options` equivalents of the startup options are
   debug info back on automatically.
 
 Each `function` command still returns one response. The worker finishes the
-ordinary inferred render first. Optional DWARF work then runs in a disposable
+ordinary inferred render first. Optional debug work then runs in a disposable
 fork on a single-threaded Linux worker, or in a separate single-use sibling
 worker on Windows and with threaded workers. The response carries the checked
 debug render if it was accepted in time, or the inferred render with a
@@ -349,12 +452,17 @@ An engine error in a debug render keeps the function's inferred render, with
 
 ## Versions and schema
 
-Every request and reply carries `api_version: 1`. `hello` reports the
-supported range, the command kinds and the limits. A server older than
-`hello` rejects it with `invalid_request`; treat that as version 1 with only
-the commands listed before `hello` in the table above. Version 1 stays
-read-only. A later version will add annotation edits; servers will keep
-accepting version 1 requests unchanged. Within a version, replies may gain
+Every session accepts version 1. `hello` reports the supported range,
+commands for the requested version and limits. Older servers may reject
+`hello` with `invalid_request`. Treat those as version 1 with only the
+commands listed before `hello` in the table above. Version 1 stays
+read-only even in an opted-in process. It never issues an import token.
+`--listing-edits` enables listing operations and `--allow-debug-type-imports`
+enables reviewed type imports. Either switch enables version 2. Use both
+to share undo history across these edits. Version 2 also accepts all version
+1 commands. Replies use the supported request version. Startup,
+oversized, unrecognizable and unsupported-version errors use version 1.
+Within a version, replies may gain
 fields and new commands may be added, so clients must ignore unknown fields.
 
 [`headless-v1.schema.json`](headless-v1.schema.json) is a JSON Schema
@@ -371,6 +479,12 @@ bounds it at 128 characters). A `search_text` query is at most 256 UTF-8 bytes
 `1.0` or `1e0` wherever it accepts `1`; the server requires the
 plain-digit spelling described under
 [Framing and commands](#framing-and-commands).
+
+The [v2 schema](headless-v2.schema.json) adds `preview_data`, `edit_listing`
+and `import_debug_types` with their corresponding replies. Resolve
+references to the [v1 schema](headless-v1.schema.json) from the same
+directory. The host permissions, review ownership and token freshness
+are checked by the server.
 
 ## Limits and lifecycle
 

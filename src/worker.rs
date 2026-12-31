@@ -1,10 +1,41 @@
 //! Newline-delimited JSON protocol. Never write diagnostic text to stdout.
 use crate::analysis::LoadedProgram;
-use crate::model::{Request, Response, WorkerRequest, WorkerResponse};
+use crate::model::{
+    AnalysisProgress, AnalysisStage, MAX_ANALYSIS_FUNCTIONS, Request, Response, WorkerRequest,
+    WorkerResponse,
+};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::time::{Duration, Instant};
 
 #[cfg(worker_sla)]
 mod languages;
+
+/// The decoder reports every completed function. A fast batch can fill
+/// the bounded reply queue many times before one GUI poll, delaying its
+/// terminal reply. Keep all phase boundaries and four updates per full
+/// fast batch. Slower walks can still report after any completed function.
+#[derive(Default)]
+struct ProgressCadence {
+    last_call: Option<Instant>,
+}
+
+impl ProgressCadence {
+    fn publish(&mut self, progress: &AnalysisProgress, now: Instant) -> bool {
+        const STRIDE: usize = MAX_ANALYSIS_FUNCTIONS.div_ceil(4);
+        if progress.stage != AnalysisStage::Calls {
+            return true;
+        }
+        if !progress.functions_examined.is_multiple_of(STRIDE)
+            && self
+                .last_call
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(50))
+        {
+            return false;
+        }
+        self.last_call = Some(now);
+        true
+    }
+}
 
 /// The worker's role, chosen by its host on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +50,14 @@ enum Role {
 /// Exact internal arguments after `--analysis-worker`.
 pub const PEER_ARGUMENT: &str = "--debug-peer-once";
 pub(crate) const BOUND_ARGUMENT: &str = "--bound-worker-inputs";
+pub(crate) const EXPLICIT_ARGUMENT: &str = "--bound-worker-explicit-companion";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inputs {
+    Standalone,
+    Bound,
+    Explicit,
+}
 /// Treats this worker like one without process isolation (Windows or a
 /// threaded worker): no fork for optional or callee work. Hosts pass it
 /// only to test the sibling executor on Linux.
@@ -39,6 +78,7 @@ pub fn internal_argument(argument: &std::ffi::OsStr) -> bool {
     argument.to_str().is_some_and(|argument| {
         argument == PEER_ARGUMENT
             || argument == BOUND_ARGUMENT
+            || argument == EXPLICIT_ARGUMENT
             || argument == NO_FORK_ARGUMENT
             || argument.starts_with(FAULT_ARGUMENT)
     })
@@ -54,11 +94,12 @@ pub fn run_worker_with(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<(), String> {
     let mut role = Role::Primary;
-    let mut bound_inputs = false;
+    let mut inputs = Inputs::Standalone;
     for argument in arguments {
         match argument.to_str() {
             Some(PEER_ARGUMENT) if role == Role::Primary => role = Role::Peer,
-            Some(BOUND_ARGUMENT) if !bound_inputs => bound_inputs = true,
+            Some(BOUND_ARGUMENT) if inputs == Inputs::Standalone => inputs = Inputs::Bound,
+            Some(EXPLICIT_ARGUMENT) if inputs == Inputs::Standalone => inputs = Inputs::Explicit,
             Some(NO_FORK_ARGUMENT) => crate::decompile::disable_isolation(),
             #[cfg(feature = "test-hooks")]
             Some(fault) if fault.starts_with(FAULT_ARGUMENT) => {
@@ -76,7 +117,7 @@ pub fn run_worker_with(
     // A buffer larger than stdin's own makes every read bypass it, so the
     // bytes of a pipelined request are visible to `input_pending`.
     let input = BufReader::with_capacity(256 * 1024, io::stdin().lock());
-    protocol(input, io::stdout().lock(), true, role, bound_inputs)
+    protocol(input, io::stdout().lock(), true, role, inputs)
 }
 
 /// Whether host input is waiting: a buffered or readable request (or the
@@ -115,7 +156,10 @@ fn admit(role: Role, request: &Request, peer: &mut PeerState) -> Result<(), Stri
         }
         (
             Role::Peer,
-            Request::SyncFunctions { .. } | Request::SyncTypes { .. } | Request::Rename { .. },
+            Request::SyncFunctions { .. }
+            | Request::SyncListing { .. }
+            | Request::SyncTypes { .. }
+            | Request::Rename { .. },
         ) if peer.opened && !peer.signatures => Ok(()),
         (Role::Peer, Request::SyncSignatures { .. }) if peer.opened && !peer.signatures => {
             peer.signatures = true;
@@ -137,7 +181,7 @@ fn protocol<R: Read>(
     mut output: impl Write,
     enforce_limits: bool,
     role: Role,
-    bound_inputs: bool,
+    inputs: Inputs,
 ) -> Result<(), String> {
     #[cfg(worker_sla)]
     let languages = std::cell::OnceCell::new();
@@ -225,9 +269,12 @@ fn protocol<R: Read>(
         let request_id = request.id;
         let installs_types = matches!(
             request.request,
-            Request::SyncSignatures { .. } | Request::SyncTypes { .. }
+            Request::SyncSignatures { .. }
+                | Request::SyncTypes { .. }
+                | Request::SyncListing { .. }
         );
         let render_once = matches!(request.request, Request::RenderDebugOnce { .. });
+        let mut cadence = ProgressCadence::default();
         let _trace_context = crate::performance::context(request_id);
         let execution = crate::performance::span(crate::performance::operation(&request.request));
         let result =
@@ -236,13 +283,14 @@ fn protocol<R: Read>(
                     // An unsuccessful replacement must never leave a previous image active.
                     loaded = None;
                     #[cfg(worker_sla)]
-                    if bound_inputs && enforce_limits {
+                    if inputs != Inputs::Standalone && enforce_limits {
                         languages.get_or_init(languages::install);
                     }
                     let mut program = LoadedProgram::open_with_companion_policy(
                         &path,
                         &debug,
-                        role == Role::Primary && !bound_inputs,
+                        role == Role::Primary && inputs == Inputs::Standalone,
+                        inputs != Inputs::Bound,
                     )?;
                     program.bind_open(request_id);
                     let debug = program.debug_summary().cloned();
@@ -292,6 +340,9 @@ fn protocol<R: Read>(
                     .as_mut()
                     .ok_or_else(|| "Open a binary first.".to_string())?
                     .handle_with_progress(request, &mut |progress| {
+                        if !cadence.publish(&progress, Instant::now()) {
+                            return Ok(());
+                        }
                         send(
                             &mut output,
                             WorkerResponse {
@@ -527,11 +578,18 @@ mod tests {
             debug: Some(crate::debug_info::DebugSummary {
                 state: "a".repeat(96),
                 functions: crate::model::MAX_FUNCTIONS,
-                format: crate::debug_info::DebugFormat::Dwarf,
+                format: crate::debug_info::DebugFormat::Pdb,
                 status: crate::debug_info::DebugStatus::Partial,
+                names: (0..crate::debug_info::MAX_DEBUG_NAMES as u64)
+                    .map(|i| crate::debug_info::DebugName {
+                        entry: u64::MAX - i,
+                        name: "\\".repeat(MAX_FUNCTION_NAME_BYTES),
+                    })
+                    .collect(),
                 source: Some(crate::debug_info::companion::DebugSource {
                     path: "x".repeat(4096),
                     uuid: "f".repeat(32),
+                    pdb_age: Some(u32::MAX),
                     sha256: "f".repeat(64),
                     identity: Some(FileIdentity {
                         device: u64::MAX,
@@ -567,6 +625,63 @@ mod tests {
                 truncated: true,
             }),
         }));
+    }
+
+    #[test]
+    fn fast_discovery_progress_fits_one_poll_with_its_terminal_reply() {
+        let now = Instant::now();
+        let mut cadence = ProgressCadence::default();
+        let mut events = Vec::new();
+        let mut emit = |stage, functions_examined| {
+            let progress = AnalysisProgress {
+                stage,
+                functions_examined,
+                decode_attempts: functions_examined * 2,
+            };
+            if cadence.publish(&progress, now) {
+                progress
+                    .validate_event(events.len() + 1, events.last())
+                    .unwrap();
+                events.push(progress);
+            }
+        };
+        emit(AnalysisStage::Seeds, 0);
+        for count in 0..=MAX_ANALYSIS_FUNCTIONS {
+            emit(AnalysisStage::Calls, count);
+        }
+        emit(AnalysisStage::Publish, MAX_ANALYSIS_FUNCTIONS);
+        assert!(events.len() < 8);
+        assert_eq!(events[1].stage, AnalysisStage::Calls);
+        assert!(events.iter().any(|p| p.stage == AnalysisStage::Calls
+            && p.functions_examined > 0
+            && p.functions_examined < MAX_ANALYSIS_FUNCTIONS));
+        CallAnalysis {
+            functions_examined: MAX_ANALYSIS_FUNCTIONS,
+            decode_attempts: 2 * MAX_ANALYSIS_FUNCTIONS,
+            ..Default::default()
+        }
+        .validate_final(events.last())
+        .unwrap();
+    }
+
+    #[test]
+    fn slow_discovery_reports_between_checkpoints_and_keeps_exact_publish_totals() {
+        let mut cadence = ProgressCadence::default();
+        let now = Instant::now();
+        let mut progress = AnalysisProgress {
+            stage: AnalysisStage::Calls,
+            functions_examined: 0,
+            decode_attempts: 0,
+        };
+        assert!(cadence.publish(&progress, now));
+        progress.functions_examined = 1;
+        progress.decode_attempts = 800;
+        assert!(cadence.publish(&progress, now + Duration::from_millis(60)));
+        progress.functions_examined = 2;
+        progress.decode_attempts += 3;
+        assert!(!cadence.publish(&progress, now + Duration::from_millis(61)));
+        progress.stage = AnalysisStage::Publish;
+        assert!(cadence.publish(&progress, now + Duration::from_millis(62)));
     }
 
     #[test]
@@ -608,7 +723,7 @@ mod tests {
             &mut output,
             false,
             Role::Primary,
-            false,
+            Inputs::Standalone,
         )
         .unwrap();
         let replies: Vec<WorkerResponse> = output
@@ -710,7 +825,7 @@ mod tests {
             &mut output,
             false,
             Role::Primary,
-            false,
+            Inputs::Standalone,
         )
         .unwrap();
         let responses: Vec<WorkerResponse> = output
@@ -736,7 +851,7 @@ mod tests {
                 &mut output,
                 false,
                 Role::Primary,
-                false,
+                Inputs::Standalone,
             )
             .unwrap_err()
             .contains("Oversized")
@@ -752,7 +867,7 @@ mod tests {
             &mut output,
             false,
             role,
-            false,
+            Inputs::Standalone,
         );
         let replies = output
             .split(|byte| *byte == b'\n')
@@ -815,7 +930,7 @@ mod tests {
             &mut output,
             false,
             Role::Primary,
-            false,
+            Inputs::Standalone,
         )
         .unwrap();
         let responses: Vec<WorkerResponse> = String::from_utf8(output)

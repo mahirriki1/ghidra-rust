@@ -2,7 +2,7 @@
 //! source guards and navigation history. Trace contents supply no paths.
 use super::*;
 use crate::debugger::{
-    live_panel::timeline::{Binding, FileAction, FileResult},
+    live_panel::timeline::{Binding, FileAction, FileResult, Program},
     trace::store,
 };
 
@@ -23,8 +23,12 @@ impl DesktopApp {
         history.tick(
             ctx,
             binding,
-            self.binary_protection.as_ref(),
-            self.project_binary.as_ref(),
+            Program {
+                source: self.binary_protection.as_ref(),
+                lease: self.project_binary.as_ref(),
+                definitions: &self.definitions,
+                types: &self.types,
+            },
         );
         let action = history.file.take();
         let jump = history.jump.take();
@@ -33,7 +37,7 @@ impl DesktopApp {
         }
         if let Some((owner, pc)) = jump
             && history.open
-            && history.verified_for(binding.generation)
+            && history.verified_for(binding.generation, self.definitions.digest())
         {
             self.navigate_to(owner, Some(pc), true, ctx);
             ctx.request_repaint();
@@ -42,6 +46,7 @@ impl DesktopApp {
         let Some(action) = action else { return };
         let sender = self.file_dialogs.sender();
         let initial = self.dialog_directory();
+        let other = self.other_tab_guards();
         let source = self.binary_protection.clone();
         let project = self.project_path.clone();
         let annotations = self.session_path.clone();
@@ -76,8 +81,17 @@ impl DesktopApp {
                         for file in project.iter().chain(&annotations) {
                             guards.push(BinaryProtection::open(file)?);
                         }
-                        store::save(&path, &trace, compressed, &guards)?;
-                        Ok(FileResult::Exported(path))
+                        store::save_with_guards(
+                            &path,
+                            &trace,
+                            compressed,
+                            &guards,
+                            &other.resolve()?,
+                        )?;
+                        Ok(FileResult::Exported {
+                            path,
+                            snapshot: Arc::downgrade(&trace),
+                        })
                     }
                 })
                 .transpose();

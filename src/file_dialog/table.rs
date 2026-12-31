@@ -86,18 +86,24 @@ pub(super) fn compare(left: &Entry, right: &Entry, sort: SortState) -> Ordering 
 pub(super) enum TypeFilter {
     All,
     Projects,
+    Extensions,
     Traces,
+    Headers,
+    TypeLibraries,
     Annotations,
     Pe,
+    Pdb,
 }
 
 impl TypeFilter {
     /// The choices for `kind`; the first is the default.
     pub(super) fn choices(kind: FileDialogKind) -> &'static [Self] {
         match kind {
+            FileDialogKind::OpenPdb => &[Self::Pdb, Self::All],
             FileDialogKind::OpenDebugInfo
             | FileDialogKind::OpenBinary
             | FileDialogKind::LocateProjectBinary => &[Self::All, Self::Pe],
+            FileDialogKind::OpenExtension => &[Self::Extensions, Self::All],
             FileDialogKind::OpenProject | FileDialogKind::SaveProject => {
                 &[Self::Projects, Self::All]
             }
@@ -107,6 +113,10 @@ impl TypeFilter {
             FileDialogKind::OpenTrace
             | FileDialogKind::CompareTrace
             | FileDialogKind::ExportTrace => &[Self::Traces, Self::All],
+            FileDialogKind::OpenHeader => &[Self::Headers, Self::All],
+            FileDialogKind::OpenTypeLibrary | FileDialogKind::ExportTypeLibrary => {
+                &[Self::TypeLibraries, Self::All]
+            }
         }
     }
 
@@ -114,9 +124,13 @@ impl TypeFilter {
         match self {
             Self::All => "All files",
             Self::Projects => "Projects (*.grproj)",
+            Self::Extensions => "Search extensions (*.grext)",
             Self::Traces => "Traces (*.grtrace)",
+            Self::Headers => "C headers (*.h, *.inc, *.i)",
+            Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
+            Self::Pdb => "Program databases (*.pdb)",
         }
     }
 
@@ -124,9 +138,13 @@ impl TypeFilter {
         match self {
             Self::All => &[],
             Self::Projects => &["grproj"],
+            Self::Extensions => &["grext"],
             Self::Traces => &["grtrace"],
+            Self::Headers => &["h", "inc", "i"],
+            Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
             Self::Pe => &["exe", "dll", "sys"],
+            Self::Pdb => &["pdb"],
         }
     }
 

@@ -1,7 +1,7 @@
-//! Per-call evidence for optimized x86-64 code. A caller can leave a value
-//! in RAX across a direct call to a known leaf, even though the ABI normally
-//! permits the callee to overwrite it. Only refine this call's effect.
+//! Per-call evidence for registers preserved or overwritten by a known
+//! callee. Refine only the individual call, never a shared ABI or prototype.
 
+mod arm64;
 mod effect;
 mod leaf;
 
@@ -20,6 +20,8 @@ use std::sync::Arc;
 // The engine has linked call specifications here, but has not yet built
 // the SSA edges where it would substitute a speculative call result.
 const BEFORE_SSA: &str = "fullloop";
+// Parameter trials now have storage, but the engine has not chosen inputs.
+const BEFORE_ARGUMENTS: &str = "activeparam";
 const MAX_CALLS: i32 = 128;
 const MAX_PRECEDING_OPS: usize = 64;
 const MAX_DECODES: usize = 256;
@@ -27,7 +29,9 @@ const MAX_DECODES: usize = 256;
 pub(super) struct Analysis<'a> {
     action: &'a mut dyn Action,
     executable: &'a ExecutableRanges,
-    x64: bool,
+    hook: Option<&'static str>,
+    capture_stores: bool,
+    pub(super) entry_stores: super::entry_stack::EntryStores,
 }
 
 impl<'a> Analysis<'a> {
@@ -35,14 +39,20 @@ impl<'a> Analysis<'a> {
         action: &'a mut dyn Action,
         executable: &'a ExecutableRanges,
         language: &str,
+        capture_stores: bool,
     ) -> Self {
         Self {
             action,
             executable,
-            x64: matches!(
-                language,
-                "x86:LE:64:default:gcc" | "x86:LE:64:default:windows"
-            ),
+            capture_stores,
+            entry_stores: Default::default(),
+            hook: match language {
+                "x86:LE:64:default:gcc" | "x86:LE:64:default:windows" => Some(BEFORE_SSA),
+                "AARCH64:LE:64:v8A:default"
+                | "AARCH64:LE:64:v8A:windows"
+                | "AARCH64:LE:64:AppleSilicon:default" => Some(BEFORE_ARGUMENTS),
+                _ => None,
+            },
         }
     }
 
@@ -52,10 +62,11 @@ impl<'a> Analysis<'a> {
     }
 
     pub(super) fn perform(&mut self, data: &mut Funcdata, arch: &mut Architecture) -> Result<i32> {
-        if !self.x64 {
+        self.entry_stores = Default::default();
+        let Some(name) = self.hook else {
             return self.action.perform(data, arch);
-        }
-        let Some(hook) = self.action.get_sub_action(BEFORE_SSA) else {
+        };
+        let Some(hook) = self.action.get_sub_action(name) else {
             return self.action.perform(data, arch);
         };
         if hook.base().breakpoint & (BREAK_START | TMPBREAK_START) != 0 {
@@ -64,18 +75,33 @@ impl<'a> Analysis<'a> {
         hook.base_mut().breakpoint |= BREAK_START;
         let paused = Pause {
             action: self.action,
+            name,
         };
-        // The pinned action group can restart once. A restart rebuilds
-        // the call specs, so the proof must be applied to that pass too.
-        for _ in 0..2 {
+        // A restart rebuilds the call specs. Parameter recovery also
+        // repeats for delayed inputs. Cap the number of optional pauses
+        // and share the callee inspection budget across those iterations.
+        let mut budget = MAX_DECODES;
+        let limit = if name == BEFORE_SSA { 2 } else { 8 };
+        for _ in 0..limit {
             let status = paused.action.perform(data, arch)?;
             if status >= 0
                 || paused
                     .action
-                    .get_sub_action(BEFORE_SSA)
+                    .get_sub_action(name)
                     .is_none_or(|hook| hook.base().status != STATUS_BREAKSTARTHIT)
             {
                 return Ok(status);
+            }
+            if name == BEFORE_ARGUMENTS {
+                arm64::refine(data, arch, self.executable, &mut budget);
+                if budget == 0 {
+                    break;
+                }
+                continue;
+            }
+            if self.capture_stores {
+                self.entry_stores =
+                    super::entry_stack::EntryStores::capture(data, arch, self.executable);
             }
             refine_calls(data, arch, self.executable);
         }
@@ -88,11 +114,12 @@ impl<'a> Analysis<'a> {
 // breakpoint configuration even if analysis exits through an error or panic.
 struct Pause<'a> {
     action: &'a mut dyn Action,
+    name: &'static str,
 }
 
 impl Drop for Pause<'_> {
     fn drop(&mut self) {
-        if let Some(hook) = self.action.get_sub_action(BEFORE_SSA) {
+        if let Some(hook) = self.action.get_sub_action(self.name) {
             hook.base_mut().breakpoint &= !BREAK_START;
         }
     }
@@ -330,6 +357,8 @@ mod tests {
             &[0xc3],
         );
         let signature = signatures::FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function: ENTRY,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
             abi: abi.into(),

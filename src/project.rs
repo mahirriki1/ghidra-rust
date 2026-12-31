@@ -2,6 +2,9 @@
 //!
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
+mod prototypes;
+mod records;
+
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
     BinaryInfo, CodeMapping, CryptoMatch, EdgeEvidence, EdgeKind, FunctionView, MAX_CRYPTO_MATCHES,
@@ -14,6 +17,7 @@ use crate::session::{self, BinaryProtection, Session};
 use crate::type_store::{
     Abi, MAX_STORE_BYTES,
     history::{ProjectTypes, TypeEdit},
+    sources::MAX_SOURCE_BYTES,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, limits::Limit, params};
 use serde::{Deserialize, Serialize};
@@ -34,22 +38,27 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const VERSION: i64 = ASSIGNMENTS_VERSION;
+const VERSION: i64 = records::EXTENSIONS_VERSION;
+const SUPPORTED_EXTENSIONS: &[&str] =
+    &[records::LISTING, records::PROTOTYPES, records::TYPE_SOURCES];
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
 const MAX_FUNCTION_RESULTS: usize = 16 * 1024 * 1024;
 const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-const MAX_BINARY: usize = 128 * 1024 * 1024;
+const RAX_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
+const LARGE_EMBEDDED_IMAGE: u64 = 8 * 1024 * 1024;
 /// A full function inventory uses about 1.3 million metadata nodes.
 const MAX_JSON_NODES: usize = 3_000_000;
 const SCHEMA: &str = "CREATE TABLE project_data (key TEXT NOT NULL, value BLOB NOT NULL)";
 
 #[derive(Clone, Debug)]
 pub struct ProjectData {
+    pub definitions: crate::listing_edits::Definitions,
     pub types: ProjectTypes,
     pub debug_source: Option<crate::debug_info::companion::DebugSource>,
     pub debug_state: String,
@@ -129,6 +138,25 @@ pub struct PreparedFunction {
     pub code: Option<crate::function_presentation::PreparedDecompilation>,
 }
 
+/// Saved graphs are untrusted. Gather just the manual units on the file job
+/// before presentation preparation consumes the saved views. The resulting
+/// index is bounded by the number of distinct instructions in the listing.
+#[derive(Default)]
+pub(crate) struct CachedListing(std::collections::BTreeMap<u64, Vec<u8>>);
+
+impl CachedListing {
+    pub(crate) fn verify(&self, fresh: &[crate::model::Instruction]) -> Result<(), String> {
+        for (&pc, bytes) in &self.0 {
+            if crate::listing_edits::instruction_at(fresh, pc).is_none_or(|i| i.bytes != *bytes) {
+                return Err(format!(
+                    "Saved instruction bytes at {pc:#x} differ from the freshly decoded listing"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reconstruct bounded presentation data away from the GUI. Recent functions
 /// win; results which cannot fit are recomputed on demand after reopening.
 pub fn prepare_functions(data: &mut ProjectData) -> Vec<PreparedFunction> {
@@ -187,6 +215,8 @@ struct FunctionRecords {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listing_context: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     type_context: Option<[u8; 32]>,
     #[serde(default)]
@@ -331,7 +361,113 @@ pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     Abi::for_container(&info.architecture, format)
 }
 
+// Keep the v7/v8 digest exactly as written. Bind the separate provenance
+// record as well in v9, without exposing it to the analysis worker.
+fn type_context(types: &[u8], sources: Option<&[u8]>) -> [u8; 32] {
+    let Some(sources) = sources else {
+        return Sha256::digest(types).into();
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"ghidra-rust/project/type_sources/v1\0");
+    hash.update((types.len() as u64).to_le_bytes());
+    hash.update(types);
+    hash.update(sources);
+    hash.finalize().into()
+}
+
+// V7 and v8 encode a particular kind of type store. V9 instead records
+// independent extensions. Only type_sources binds a second document to types.
+fn load_types(db: &Connection, version: i64, body: &Body) -> Result<ProjectTypes, String> {
+    let sources = read_blob(db, records::TYPE_SOURCES, MAX_SOURCE_BYTES)?;
+    let Some(bytes) = read_blob(db, "types", MAX_STORE_BYTES)? else {
+        if sources.is_some()
+            || body.type_context.is_some()
+            || matches!(version, DEFINITIONS_VERSION | ASSIGNMENTS_VERSION)
+        {
+            return Err("Project types are missing".into());
+        }
+        return Ok(ProjectTypes::default());
+    };
+    if body.type_context != Some(type_context(&bytes, sources.as_deref())) {
+        return Err("Project type context does not match the type store".into());
+    }
+    let abi = type_abi(&body.info)?;
+    let mut types = ProjectTypes::loaded(&bytes, abi)?;
+    if version < records::EXTENSIONS_VERSION
+        && types.store().has_assignments() != (version == ASSIGNMENTS_VERSION)
+    {
+        return Err("Applied types require project version 8".into());
+    }
+    if let Some(sources) = sources {
+        types.load_sources(&sources, abi)?;
+    }
+    Ok(types)
+}
+
 impl ProjectData {
+    pub(crate) fn cached_listing(&self) -> Result<CachedListing, String> {
+        let mut cache = CachedListing::default();
+        if !self.definitions.is_empty() {
+            for view in self
+                .view
+                .iter()
+                .chain(self.function_results.iter().map(|saved| &saved.view))
+            {
+                for i in view.blocks.iter().flat_map(|block| &block.instructions) {
+                    if self.definitions.unit_at(i.address).is_some()
+                        && *cache.0.entry(i.address).or_insert_with(|| i.bytes.clone()) != i.bytes
+                    {
+                        return Err(format!(
+                            "Conflicting cached instruction bytes at {:#x}",
+                            i.address
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(cache)
+    }
+
+    /// Edit an offline project's formal prototype. Pass a bound signature
+    /// (see FunctionSignature::bind_types) or None to remove an override.
+    /// The next worker independently verifies the entry and engine storage.
+    pub fn set_signature(
+        &mut self,
+        function: u64,
+        replacement: Option<crate::signatures::FunctionSignature>,
+    ) -> Result<(), String> {
+        if crate::model::function_at(&self.info.functions, function).is_none()
+            || !crate::call_analysis::code_address(&self.info, function)
+        {
+            return Err("Choose an exact executable function entry".into());
+        }
+        if let Some(signature) = &replacement {
+            if signature.engine != crate::signatures::SIGNATURE_FINGERPRINT {
+                return Err("Cannot edit a signature for another engine".into());
+            }
+            crate::signatures::StoragePlan::for_signature(
+                signature,
+                &self.types,
+                crate::signatures::layout_abi(&self.info)?,
+            )?;
+        }
+        let signatures =
+            crate::signatures::replacing(&self.session.signatures, function, replacement)?;
+        if signatures != self.session.signatures {
+            self.session.signatures = signatures;
+            self.session.upgrade_version();
+            self.clear_signature_results();
+        }
+        Ok(())
+    }
+
+    fn clear_signature_results(&mut self) {
+        self.view = None;
+        self.function_results.clear();
+        self.discovery = None;
+        self.clear_decompiled_results();
+    }
+
     /// Stage a group of edits on a private copy. Validate the complete graph
     /// before publishing it and invalidating derived results. Run off the GUI thread.
     pub fn edit_types<T>(
@@ -349,7 +485,7 @@ impl ProjectData {
         self.change_types(ProjectTypes::redo)
     }
 
-    fn change_types<T>(
+    pub(crate) fn change_types<T>(
         &mut self,
         change: impl FnOnce(&mut ProjectTypes, Abi) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -358,10 +494,23 @@ impl ProjectData {
         let mut next = self.types.clone();
         let result = change(&mut next, type_abi(&self.info)?)?;
         if !self.types.same_snapshot(&next) {
-            next.store()
-                .validate_assignments(&self.info.architecture, &self.info.sections)?;
+            next.store().validate_listing_assignments(
+                &self.info.architecture,
+                &self.info.sections,
+                &self.definitions,
+            )?;
+            let signatures = crate::signatures::check_type_edit(
+                &self.session.signatures,
+                &next,
+                type_abi(&self.info)?,
+            )?;
+            if signatures != self.session.signatures {
+                self.session.signatures = signatures;
+                self.clear_signature_results();
+            } else {
+                self.clear_decompiled_results();
+            }
             self.types = next;
-            self.clear_decompiled_results();
         }
         Ok(result)
     }
@@ -383,40 +532,66 @@ impl ProjectData {
         protection: &BinaryProtection,
         embed_binary: bool,
     ) -> Result<(), String> {
+        self.save_with_guards(
+            path,
+            protection,
+            embed_binary,
+            &crate::save_guards::Guards::default(),
+        )
+    }
+
+    pub(crate) fn save_with_guards(
+        &self,
+        path: &Path,
+        protection: &BinaryProtection,
+        embed_binary: bool,
+        guards: &crate::save_guards::Guards,
+    ) -> Result<(), String> {
         self.validate()?;
         if let Some(discovery) = &self.discovery {
             discovery.validate(&self.info)?;
+            self.definitions.validate_discovery(discovery)?;
         }
         protection.ensure_bound(&self.info.sha256)?;
         protection.verify_identity(&self.info)?;
-        // Check both modes against the immutable worker fingerprint. An external
-        // reference to an already modified file would otherwise be unreopenable.
-        let image = protection.verified_snapshot()?;
-        if image.len() as u64 != self.info.file_len {
-            return Err("Binary length changed after analysis".into());
+        // An external reference to a modified file would be unreopenable.
+        // Embedded saves verify the exact bytes written inside the transaction.
+        if !embed_binary {
+            protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
         }
         let mut persisted_info = self.info.clone();
         persisted_info.source_identity = None; // live file identities are not portable capabilities
-        let types = if self.types.pristine() {
-            None
+        let listing = (!self.definitions.is_empty())
+            .then(|| self.definitions.encode())
+            .transpose()?;
+        let (types, sources) = if self.types.pristine() {
+            (None, None)
         } else {
-            Some(self.types.encoded(type_abi(&self.info)?)?)
+            let abi = type_abi(&self.info)?;
+            (
+                Some(self.types.encoded(abi)?),
+                self.types.encoded_sources(abi)?,
+            )
         };
-        let version = if self.types.store().has_assignments() {
-            ASSIGNMENTS_VERSION
-        } else if types.is_some() {
-            DEFINITIONS_VERSION
-        } else {
-            UNTYPED_VERSION
-        };
+        let prototypes::Encoded {
+            annotations,
+            prototypes,
+        } = prototypes::split(&self.session)?;
+        let version = records::save_version(
+            &self.types,
+            listing.is_some() || prototypes.is_some() || sources.is_some(),
+        );
         let body = Body {
-            type_context: types.as_ref().map(|bytes| Sha256::digest(bytes).into()),
+            listing_context: listing.as_ref().map(|bytes| Sha256::digest(bytes).into()),
+            type_context: types
+                .as_ref()
+                .map(|bytes| type_context(bytes, sources.as_deref())),
             debug_source: self.debug_source.clone(),
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
             debug_skip: self.debug_skip.clone(),
             engine: ENGINE_FINGERPRINT.into(),
-            signature_fingerprint: crate::signatures::SIGNATURE_FINGERPRINT.into(),
+            signature_fingerprint: crate::signatures::STORAGE_FINGERPRINT.into(),
             signature_context: crate::signatures::state_digest(&self.session.signatures),
             mappings: self.mappings.clone(),
             semantics: self.semantics.clone(),
@@ -446,9 +621,9 @@ impl ProjectData {
             MAX_FUNCTION_RESULTS,
         )?;
         check_function_json(&functions)?;
-        let annotations = encode(&self.session, session::MAX_SESSION_BYTES as usize)?;
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
+        guards.check(&destination)?;
         let directory = destination
             .parent()
             .ok_or("Project path has no directory")?;
@@ -465,7 +640,11 @@ impl ProjectData {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(sql_error)?;
-            configure(&db, false)?;
+            // Incremental BLOB saves allocate the row and then fill it. Larger
+            // pages reduce I/O for both passes, but waste space on small files.
+            let page_size =
+                (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
+            configure_with_page_size(&db, false, page_size)?;
             db.execute_batch(
                 "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
             )
@@ -476,11 +655,35 @@ impl ProjectData {
                 .map_err(sql_error)?;
             db.execute_batch(SCHEMA).map_err(sql_error)?;
             let transaction = db.transaction().map_err(sql_error)?;
+            if let Some(bytes) = &listing {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
+                        params![records::LISTING, bytes],
+                    )
+                    .map_err(sql_error)?;
+            }
+            if let Some(prototypes) = &prototypes {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
+                        params![records::PROTOTYPES, prototypes],
+                    )
+                    .map_err(sql_error)?;
+            }
             if let Some(bytes) = &types {
                 transaction
                     .execute(
                         "INSERT INTO project_data (key,value) VALUES ('types',?1)",
                         params![bytes.as_ref()],
+                    )
+                    .map_err(sql_error)?;
+            }
+            if let Some(bytes) = &sources {
+                transaction
+                    .execute(
+                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
+                        params![records::TYPE_SOURCES, bytes],
                     )
                     .map_err(sql_error)?;
             }
@@ -518,12 +721,27 @@ impl ProjectData {
                     .map_err(sql_error)?;
             }
             if embed_binary {
+                let length = i32::try_from(self.info.file_len)
+                    .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
                 transaction
                     .execute(
                         "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
-                        params![&image],
+                        params![rusqlite::blob::ZeroBlob(length)],
                     )
                     .map_err(sql_error)?;
+                let mut blob = transaction
+                    .blob_open(
+                        "main",
+                        "project_data",
+                        "value",
+                        transaction.last_insert_rowid(),
+                        false,
+                    )
+                    .map_err(sql_error)?;
+                // A failed read, short write or final digest mismatch rolls
+                // back the transaction and discards the temporary database.
+                protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
+                blob.close().map_err(sql_error)?;
             }
             transaction.commit().map_err(sql_error)?;
             db.close().map_err(|(_, error)| sql_error(error))?;
@@ -546,6 +764,7 @@ impl ProjectData {
             drop(file);
             session::safe_destination(&destination, protection)?;
             protect_binary_destination(&destination, &self.info)?;
+            guards.check(&destination)?;
             session::atomic_replace(&temporary, &destination)
                 .map_err(|e| format!("Cannot replace project: {e}"))?;
             if let Ok(file) = File::open(directory) {
@@ -567,8 +786,16 @@ impl ProjectData {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = tempfile::NamedTempFile::new()
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
-        let copied = std::io::copy(&mut file.take(MAX_PROJECT + 1), snapshot.as_file_mut())
+        let limited_file = file.take(MAX_PROJECT + 1);
+        // Batch Windows reads and writes for large embedded projects. Keep
+        // the length cap inside the reader and Linux's file-copy fast path.
+        #[cfg(windows)]
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
+        #[cfg(not(windows))]
+        let mut reader = limited_file;
+        let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
+        drop(reader);
         if copied > MAX_PROJECT {
             return Err("Project exceeds the 224 MiB size limit".into());
         }
@@ -589,26 +816,30 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
-        let types = if version >= DEFINITIONS_VERSION {
-            let bytes =
-                read_blob(&db, "types", MAX_STORE_BYTES)?.ok_or("Project types are missing")?;
-            if body.type_context != Some(Sha256::digest(&bytes).into()) {
-                return Err("Project type context does not match the type store".into());
+        // The decoded records own their fields. Only the encoded length
+        // is needed to preserve the shared metadata/discovery budget.
+        let discovery_budget = MAX_BODY - body_bytes.len();
+        drop(body_bytes);
+        let definitions = if let Some(bytes) =
+            read_blob(&db, records::LISTING, crate::listing_edits::MAX_DOCUMENT)?
+        {
+            // Validate the sorted section table before resolving any spans.
+            validate_info(&body.info, 4096, false)?;
+            if body.listing_context != Some(Sha256::digest(&bytes).into()) {
+                return Err("Project listing context does not match its definitions".into());
             }
-            let types = ProjectTypes::loaded(&bytes, type_abi(&body.info)?)?;
-            if types.store().has_assignments() != (version >= ASSIGNMENTS_VERSION) {
-                return Err("Applied types require project version 8".into());
-            }
-            types
+            crate::listing_edits::Definitions::decode(&bytes, &body.info)?
         } else {
-            if body.type_context.is_some() {
-                return Err("Project types require version 7".into());
+            if body.listing_context.is_some() {
+                return Err("Project listing definitions are missing".into());
             }
-            ProjectTypes::default()
+            Default::default()
         };
+        // Version 9 can carry code-only decisions on a target with no type ABI.
+        let types = load_types(&db, version, &body)?;
         // Version 1 never recorded discovery; absence is not "never analyzed".
         let discovery = if version >= 2 {
-            read_blob(&db, "discovery", MAX_BODY - body_bytes.len())?
+            read_blob(&db, "discovery", discovery_budget)?
         } else {
             None
         };
@@ -621,9 +852,8 @@ impl ProjectData {
             .transpose()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
-        let session: Session = serde_json::from_slice(&annotations)
-            .map_err(|e| format!("Invalid project annotations: {e}"))?;
-        session.validate()?;
+        let session = prototypes::load(&db, &annotations)?;
+        drop(annotations);
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
         }
@@ -656,23 +886,33 @@ impl ProjectData {
         } else {
             crate::signatures::state_digest(&session.signatures)
         };
-        // Only the immediately preceding engine has the same graph, symbol
-        // and discovery rules. Earlier flow versions may reuse image scans only.
+        // Changes to inferred call inputs or outputs do not alter the graph,
+        // symbol or discovery rules. Earlier flow versions may reuse scans only.
         let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || previous_engine;
+        let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || before_arm64_args;
         let scans_compatible = graph_compatible
             || body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
+        // The old default x86-32 installer could retain an inferred purge.
+        // Rebuild those callers and graphs while keeping the editable v3
+        // records and identities. Other legacy scalar layouts are unchanged.
+        let storage_compatible = body.signature_fingerprint
+            == crate::signatures::STORAGE_FINGERPRINT
+            || session.version < 4
+                && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
+                && (session.signatures.is_empty() || body.info.architecture != "x86");
         let compatible =
             version >= 4
                 && graph_compatible
-                && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
+                && storage_compatible
                 && body.semantics.locals.iter().all(|v| {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
                 });
         let mut data = ProjectData {
+            definitions,
             types,
             debug_source: body.debug_source,
             debug_state: body.debug_state,
@@ -709,8 +949,11 @@ impl ProjectData {
         }
         data.validate()?;
         // Keep validated graphs, inventory and analyst edits. Only cached
-        // renders and their marks may still contain a spurious call output.
-        if compatible && previous_engine && data.info.architecture == "x86-64" {
+        // renders and their marks may contain a spurious RAX output or x8 input.
+        if compatible
+            && (previous_engine && data.info.architecture == "x86-64"
+                || before_arm64_args && data.info.architecture == "AArch64")
+        {
             data.clear_decompiled_results();
         }
         // Discovery also has its own format version.
@@ -719,6 +962,7 @@ impl ProjectData {
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
         {
             discovery.validate(&data.info)?;
+            data.definitions.validate_discovery(&discovery)?;
             data.discovery = Some(Arc::new(discovery));
         }
         let binary = if let Some((rowid, length)) = blob_properties(&db, "binary", MAX_BINARY)? {
@@ -790,14 +1034,23 @@ impl ProjectData {
         }
         if let Some(source) = &self.debug_source {
             source.validate()?;
+            if source.pdb_age.is_some() && self.info.format != "PE" {
+                return Err("A PDB source hint requires a PE image".into());
+            }
         }
 
         // Legacy projects allowed 4 KiB names and no aggregate name budget.
         let ranges = validate_info(&self.info, 4096, false)?;
-        self.types
-            .store()
-            .validate_assignments(&self.info.architecture, &self.info.sections)?;
+        self.types.store().validate_listing_assignments(
+            &self.info.architecture,
+            &self.info.sections,
+            &self.definitions,
+        )?;
+        self.definitions.validate_image(&self.info)?;
         self.session.validate_ranges_with(&ranges)?;
+        for signature in &self.session.signatures {
+            signature.check_types(&self.types)?;
+        }
         if self
             .session
             .local_renames
@@ -835,6 +1088,9 @@ impl ProjectData {
         )?;
         let mut addresses = std::collections::BTreeSet::new();
         if let Some(view) = &self.view {
+            self.definitions.validate_view(view)?;
+            self.definitions
+                .validate_mappings(view.address, &self.mappings)?;
             addresses.insert(view.address);
         }
         let context = if self.session.signatures.is_empty() {
@@ -844,6 +1100,9 @@ impl ProjectData {
         };
         let local_fingerprint = crate::semantic::local_fingerprint(&context);
         for saved in &self.function_results {
+            self.definitions.validate_view(&saved.view)?;
+            self.definitions
+                .validate_mappings(saved.view.address, &saved.mappings)?;
             if !addresses.insert(saved.view.address) {
                 return Err("Project has duplicate function results".into());
             }
@@ -913,13 +1172,16 @@ fn validate_function(
     }
     if let Some(text) = decompiled {
         validate_mappings(text, mappings, &info.sections)?;
-        semantics.validate(
+        semantics.validate_in_image(
             text,
             view.ok_or("Semantic cache has no function")?.address,
             &info.sections,
+            Some(&info.architecture),
         )?;
     } else if !mappings.is_empty()
         || !semantics.tokens.is_empty()
+        || !semantics.integers.is_empty()
+        || !semantics.recovery.is_empty()
         || !semantics.globals.is_empty()
         || !semantics.locals.is_empty()
         || !semantics.warnings.is_empty()
@@ -973,9 +1235,23 @@ pub(crate) fn protect_binary_destination(
     destination: &Path,
     info: &BinaryInfo,
 ) -> Result<(), String> {
-    protect_original_path(destination, Path::new(&info.path))?;
+    protect_source(
+        destination,
+        Path::new(&info.path),
+        info.file_len,
+        &info.sha256,
+    )
+}
+
+pub(crate) fn protect_source(
+    destination: &Path,
+    hint: &Path,
+    file_len: u64,
+    sha256: &str,
+) -> Result<(), String> {
+    protect_original_path(destination, hint)?;
     match fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == info.file_len => {
+        Ok(metadata) if metadata.is_file() && metadata.len() == file_len => {
             let file = session::open_regular_file(destination, MAX_BINARY as u64)?;
             let mut hash = Sha256::new();
             let mut bytes = [0u8; 64 * 1024];
@@ -994,7 +1270,7 @@ pub(crate) fn protect_binary_destination(
                 }
                 hash.update(&bytes[..length]);
             }
-            if count == info.file_len && format!("{:x}", hash.finalize()) == info.sha256 {
+            if count == file_len && format!("{:x}", hash.finalize()) == sha256 {
                 return Err(
                     "Cannot save a project over a file containing the original input binary".into(),
                 );
@@ -1046,52 +1322,7 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
         return Err("Project has an unsupported or unsafe database schema".into());
     }
 
-    // Read at most one key beyond the version's record limit. Check their type
-    // and length inside SQL before any Rust String allocation or
-    // DISTINCT/ordering over attacker-sized keys.
-    let records = if version >= DEFINITIONS_VERSION {
-        7
-    } else if version >= 5 {
-        6
-    } else if version >= 2 {
-        5
-    } else {
-        4
-    };
-    let mut statement=db.prepare("SELECT typeof(key),length(key),CASE WHEN typeof(key)='text' AND length(key)<=16 THEN key ELSE NULL END FROM project_data LIMIT 8").map_err(sql_error)?;
-    let mut rows = statement.query([]).map_err(sql_error)?;
-    let mut keys = std::collections::BTreeSet::new();
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        count += 1;
-        if count > records {
-            return Err("Project contains an invalid record count".into());
-        }
-        let kind: String = row.get(0).map_err(sql_error)?;
-        let length: i64 = row.get(1).map_err(sql_error)?;
-        if kind != "text" || !(1..=16).contains(&length) {
-            return Err("Project record key has an invalid type or size".into());
-        }
-        let key: String = row.get(2).map_err(sql_error)?;
-        if !matches!(
-            key.as_str(),
-            "body" | "annotations" | "decompiled" | "binary"
-        ) && !(version >= 2 && key == "discovery")
-            && !(version >= 5 && key == "functions")
-            && !(version >= DEFINITIONS_VERSION && key == "types")
-        {
-            return Err("Project contains unsupported records".into());
-        }
-        if !keys.insert(key) {
-            return Err("Project contains duplicate records".into());
-        }
-    }
-    if version >= DEFINITIONS_VERSION && !keys.contains("types") {
-        return Err("Project types are missing".into());
-    }
-    if !keys.contains("body") || !keys.contains("annotations") {
-        return Err("Project metadata or annotations are missing".into());
-    }
+    records::verify(db, version, SUPPORTED_EXTENSIONS)?;
     Ok(version)
 }
 
@@ -1117,6 +1348,9 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
         ("body", MAX_BODY),
         ("discovery", MAX_BODY),
         ("types", MAX_STORE_BYTES),
+        (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
+        (records::PROTOTYPES, crate::signatures::MAX_SIGNATURE_BYTES),
+        ("functions", MAX_FUNCTION_RESULTS),
         ("annotations", session::MAX_SESSION_BYTES as usize),
         ("decompiled", MAX_DECOMPILED_BYTES),
         ("binary", MAX_BINARY),
@@ -1141,6 +1375,12 @@ pub(crate) fn validate_info(
     }
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
+    if crate::architecture::is_riscv(&info.architecture) && info.format != "ELF" {
+        return Err("RISC-V metadata requires an ELF image".into());
+    }
+    if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
+        return Err("RV32 entry exceeds the 32-bit address space".into());
+    }
     bounded(info.format.len(), 128, "Binary format")?;
     bounded(info.sha256.len(), 64, "Binary fingerprint")?;
     for warning in &info.warnings {
@@ -1149,10 +1389,8 @@ pub(crate) fn validate_info(
     let mut previous_end = None;
     for section in &info.sections {
         bounded(section.name.len(), 4096, "Section name")?;
-        let end = section
-            .address
-            .checked_add(section.size)
-            .ok_or("Section address overflows")?;
+        let end =
+            crate::architecture::section_end(&info.architecture, section.address, section.size)?;
         let file_end = section
             .file_offset
             .checked_add(section.file_size)
@@ -1279,12 +1517,20 @@ pub(crate) fn validate_view(
             bounded(instruction.operands.len(), 4096, "Instruction operands")?;
             mapped_range(ranges, instruction.address, instruction.bytes.len())?;
             require_code_address(info, instruction.address)?;
+            if crate::architecture::is_riscv(&info.architecture)
+                && !crate::architecture::rv_instruction(&instruction.bytes)
+            {
+                return Err("Invalid RISC-V instruction encoding length".into());
+            }
             if !executable.contains_span(instruction.address, instruction.bytes.len() as u64) {
                 return Err("Code instruction span is not executable file-backed bytes".into());
             }
         }
     }
-    if view.calls.iter().any(|call| call.no_return.is_some())
+    if view
+        .calls
+        .iter()
+        .any(|call| call.no_return.is_some() || call.inferred.is_some())
         || view.edges.iter().any(|edge| {
             matches!(
                 edge.evidence,
@@ -1294,10 +1540,39 @@ pub(crate) fn validate_view(
     {
         use crate::model::NoReturnEvidence;
         let (pointer_bytes, _) = crate::architecture::properties(&info.architecture)
-            .ok_or("Unknown architecture for no-return evidence")?;
+            .ok_or("Unknown architecture for call evidence")?;
         let mut sites = std::collections::BTreeMap::<u64, usize>::new();
         for call in &view.calls {
             *sites.entry(call.address).or_default() += 1;
+        }
+        if view.calls.iter().any(|call| call.inferred.is_some()) {
+            let fallthrough: std::collections::BTreeMap<_, _> = view
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .map(|i| (i.address, i.address.checked_add(i.bytes.len() as u64)))
+                .collect();
+            for call in &view.calls {
+                let Some(hint) = call.inferred else { continue };
+                if call.target.is_some()
+                    || call.no_return.is_some()
+                    || sites[&call.address] != 1
+                    || !matches!(fallthrough.get(&call.address), Some(Some(end)) if *end != hint.target && *end > call.address)
+                    || crate::model::function_at(&info.functions, hint.target).is_none()
+                    || !crate::call_analysis::code_address(info, hint.target)
+                    || hint.pointer_slot.is_some_and(|slot| {
+                        !slot.is_multiple_of(pointer_bytes)
+                            || !ranges.backs_span(slot, pointer_bytes)
+                            || !crate::semantic::mapped_data_span(
+                                &info.sections,
+                                slot,
+                                pointer_bytes,
+                            )
+                    })
+                {
+                    return Err("Invalid inferred indirect call site, target or slot".into());
+                }
+            }
         }
         let terminals = view
             .blocks
@@ -1441,6 +1716,14 @@ fn sql_error(error: rusqlite::Error) -> String {
 }
 
 pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> {
+    configure_with_page_size(db, read_only, None)
+}
+
+fn configure_with_page_size(
+    db: &Connection,
+    read_only: bool,
+    page_size: Option<u32>,
+) -> Result<(), String> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sql_error)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
@@ -1470,6 +1753,12 @@ pub(crate) fn configure(db: &Connection, read_only: bool) -> Result<(), String> 
         Some(move || steps.fetch_add(1, Ordering::Relaxed) > 20_000 || Instant::now() > deadline),
     )
     .map_err(sql_error)?;
+    // Only set this on a fresh temporary file. SQLite converts the negative
+    // cache size from KiB to pages using the page size in effect at that time.
+    if let Some(size) = page_size {
+        db.pragma_update(None, "page_size", size)
+            .map_err(sql_error)?;
+    }
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;").map_err(sql_error)?;
     if read_only {
         db.execute_batch("PRAGMA query_only=ON;")
@@ -1581,6 +1870,10 @@ fn check_json_budget(bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod extensions;
+    mod listing;
+    mod prototypes;
+    mod type_sources;
     use super::*;
     use crate::model::{FileIdentity, FunctionInfo, SectionInfo};
     use crate::session::Annotation;
@@ -1624,6 +1917,7 @@ mod tests {
             },
         );
         let data = ProjectData {
+            definitions: Default::default(),
             types: Default::default(),
             debug_source: None,
             debug_state: String::new(),
@@ -1661,6 +1955,8 @@ mod tests {
             FunctionSignature, SignatureBase, SignatureParameter, SignatureType,
         };
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "saved-abi".into(),
@@ -2566,6 +2862,49 @@ mod tests {
     }
 
     #[test]
+    fn multi_chunk_snapshot_is_exact_and_late_mismatches_never_replace_a_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, original) = sample(directory.path());
+        let input = original.path().to_owned();
+        drop(original);
+        let mut bytes: Vec<_> = (0..LARGE_EMBEDDED_IMAGE + 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        fs::write(&input, &bytes).unwrap();
+        data.info.source_identity = FileIdentity::from_file(&File::open(&input).unwrap());
+        data.info.file_len = bytes.len() as u64;
+        data.info.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        data.session.binary_sha256.clone_from(&data.info.sha256);
+        let protection = BinaryProtection::open(&input)
+            .unwrap()
+            .bind_snapshot(&data.info)
+            .unwrap();
+        let path = directory.path().join("existing.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let reopened = ProjectData::load(&path).unwrap();
+        assert!(fs::read(reopened.binary.unwrap().path()).unwrap() == bytes);
+        assert!(protection.verified_snapshot().unwrap() == bytes);
+        protection.verify_current_snapshot().unwrap();
+        protection.verify_sha256(&data.info.sha256).unwrap();
+        let saved = fs::read(&path).unwrap();
+
+        // Simulate a bad worker binding without modifying a protected Windows file.
+        *bytes.last_mut().unwrap() ^= 1;
+        data.info.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        data.session.binary_sha256.clone_from(&data.info.sha256);
+        let mismatch = protection.bind_snapshot(&data.info).unwrap();
+        for embedded in [true, false] {
+            let error = data.save(&path, &mismatch, embedded).unwrap_err();
+            assert!(error.contains("changed after analysis"), "{error}");
+            assert!(fs::read(&path).unwrap() == saved);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        }
+        assert!(mismatch.verify_current_snapshot().is_err());
+        assert!(mismatch.verified_snapshot().is_err());
+        assert!(mismatch.verify_sha256(&data.info.sha256).is_err());
+    }
+
+    #[test]
     fn external_project_requires_explicit_matching_source_and_does_not_open_hint() {
         let directory = tempfile::tempdir().unwrap();
         let (mut data, protection) = sample(directory.path());
@@ -2801,6 +3140,124 @@ mod tests {
     }
 
     #[test]
+    fn decompiler_evidence_roundtrips_and_rejects_stale_or_forged_sites() {
+        use crate::semantic::{AccessKind, IntegerToken, LocalVariable, RecoveryFact};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.semantics.locals.push(LocalVariable {
+            identity: typed_local(),
+            name: "reading".into(),
+            signature_parameter: None,
+        });
+        data.semantics.integers.push(IntegerToken {
+            start: 24,
+            end: 25,
+            bytes: 4,
+            value: 0,
+        });
+        let base = RecoveryFact {
+            local: 0,
+            kind: AccessKind::FieldRead,
+            offset: 0,
+            bytes: 1,
+            pc: 0x1000,
+        };
+        data.semantics.recovery.extend([
+            base,
+            RecoveryFact {
+                offset: 4,
+                bytes: 4,
+                pc: 0x1004,
+                ..base
+            },
+        ]);
+        let path = directory.path().join("evidence.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let restored = ProjectData::load(&path).unwrap();
+        assert!(restored.cache_compatible);
+        assert_eq!(restored.data.semantics, data.semantics);
+
+        let check = |architecture: &str, pc: u64| {
+            let mut code = data.semantics.clone();
+            code.recovery[1].pc = pc;
+            code.validate_in_image(
+                data.decompiled.as_deref().unwrap(),
+                0x1000,
+                &data.info.sections,
+                Some(architecture),
+            )
+        };
+        check("AArch64", 0x1004).unwrap();
+        assert!(check("AArch64", 0x1005).is_err()); // unaligned
+        assert!(check("AArch64", 0x100c).is_err()); // incomplete instruction
+        assert!(check("x86", 0x1004).is_err()); // incompatible pointer width
+        for change in [
+            ("recovery", "pc", 0x2000),
+            ("recovery", "local", 1),
+            ("recovery", "bytes", 8),
+            ("integers", "value", 1),
+            ("integers", "end", 26),
+        ] {
+            data.save(&path, &protection, true).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| {
+                v["semantics"][change.0][0][change.1] = change.2.into();
+            });
+            drop(db);
+            assert!(ProjectData::load(&path).is_err(), "{change:?}");
+        }
+    }
+
+    #[test]
+    fn indirect_navigation_roundtrips_but_cannot_introduce_code_or_conflicting_edges() {
+        use crate::model::{BasicBlock, CallSite, IndirectTarget, Instruction, NoReturnEvidence};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.info.functions.push(FunctionInfo {
+            address: 0x1008,
+            name: "destination".into(),
+        });
+        let view = data.view.as_mut().unwrap();
+        view.blocks.push(BasicBlock {
+            address: 0x1000,
+            instructions: vec![Instruction {
+                address: 0x1000,
+                bytes: vec![0xff, 0xd0],
+                mnemonic: "CALL".into(),
+                operands: "RAX".into(),
+            }],
+        });
+        view.calls.push(CallSite {
+            address: 0x1000,
+            target: None,
+            no_return: None,
+            inferred: Some(IndirectTarget {
+                target: 0x1008,
+                pointer_slot: None,
+            }),
+        });
+        let path = directory.path().join("indirect.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let view = ProjectData::load(&path).unwrap().data.view.unwrap();
+        assert_eq!(view.calls[0].navigation_target(), Some(0x1008));
+        assert!(view.calls[0].target.is_none());
+        let ranges = MappedRanges::new(&data.info.sections).unwrap();
+        let invalid = |edit: fn(&mut CallSite)| {
+            let mut bad = view.clone();
+            edit(&mut bad.calls[0]);
+            assert!(validate_view(&bad, &ranges, &data.info).is_err());
+        };
+        invalid(|call| call.address = 0x1001);
+        invalid(|call| call.no_return = Some(NoReturnEvidence::NamedTarget));
+        invalid(|call| call.target = Some(0x1008));
+        invalid(|call| call.inferred.as_mut().unwrap().target = 0x1007);
+        invalid(|call| call.inferred.as_mut().unwrap().pointer_slot = Some(0x1008));
+        let mut duplicate = view.clone();
+        duplicate.calls.push(view.calls[0].clone());
+        assert!(validate_view(&duplicate, &ranges, &data.info).is_err());
+    }
+
+    #[test]
     fn no_return_evidence_roundtrips_and_rejects_inconsistent_graphs() {
         use crate::model::{CallSite, NoReturnEvidence};
         let directory = tempfile::tempdir().unwrap();
@@ -2817,6 +3274,7 @@ mod tests {
         }];
         view.edges.clear();
         view.calls = vec![CallSite {
+            inferred: None,
             address: 0x1000,
             target: Some(0x1008),
             no_return: Some(NoReturnEvidence::NamedTarget),
@@ -2946,6 +3404,7 @@ mod tests {
         for mutation in [
             "PRAGMA user_version=0",
             "PRAGMA user_version=9",
+            "PRAGMA user_version=10",
             // Version 1 never had discovery records.
             "DELETE FROM project_data WHERE key='functions'; PRAGMA user_version=1; INSERT INTO project_data VALUES ('discovery',x'7b7d')",
             "INSERT INTO project_data VALUES ('discovery',x'7b7d')",
@@ -3033,11 +3492,13 @@ mod tests {
         ];
         view.calls = vec![
             CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x9000),
                 no_return: None,
             },
             CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x1008),
                 no_return: None,
@@ -3188,6 +3649,7 @@ mod tests {
             .unwrap()
             .calls
             .push(crate::model::CallSite {
+                inferred: None,
                 address: 0x1000,
                 target: Some(0x9000),
                 no_return: None,
@@ -3392,7 +3854,11 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
+            ENGINE_FINGERPRINT.replace("-arm64-args-v1", ""),
+            RAX_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            RAX_ENGINE_FINGERPRINT.replace("-preserved-rax-v1", ""),
             PREVIOUS_ENGINE_FINGERPRINT
         );
         assert_eq!(
@@ -3447,48 +3913,57 @@ mod tests {
     }
 
     #[test]
-    fn previous_engine_keeps_graphs_and_only_refresh_x64_decompilation() {
+    fn previous_engines_keep_graphs_and_refresh_only_affected_call_renders() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("previous.grproj");
-        for (format, architecture) in [
-            ("ELF", "x86-64"),
-            ("PE", "x86-64"),
-            ("ELF", "x86"),
-            ("PE", "x86"),
+        for (format, architecture, engine, refresh) in [
+            ("ELF", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("PE", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("ELF", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),
+            ("PE", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),
+            ("PE", "x86-64", RAX_ENGINE_FINGERPRINT, false),
+            ("ELF", "AArch64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("PE", "AArch64", RAX_ENGINE_FINGERPRINT, true),
+            ("PE", "AArch64", ENGINE_FINGERPRINT, false),
         ] {
             let (mut data, protection) = sample(directory.path());
             data.info.format = format.into();
             data.info.architecture = architecture.into();
             data.function_results.push(additional_function());
+            if architecture == "AArch64" {
+                data.function_results[0].view.blocks[0].instructions[0].bytes =
+                    0xd65f03c0u32.to_le_bytes().to_vec();
+            }
             data.semantics.warnings.push("old output".into());
             data.function_results[0]
                 .semantics
                 .warnings
                 .push("also old".into());
             data.discovery = Some(Arc::new(discovered(&data)));
-            data.save(&path, &protection, true).unwrap();
-            let db = Connection::open(&path).unwrap();
-            rewrite_json(&db, "body", |body| {
-                body["engine"] = PREVIOUS_ENGINE_FINGERPRINT.into()
-            });
-            drop(db);
-            let loaded = ProjectData::load(&path).unwrap();
-            assert!(loaded.cache_compatible);
-            assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
-            assert_eq!(
-                loaded.data.session.annotations[&0x1000].comment,
-                "saved note"
-            );
-            assert_eq!(loaded.data.selected_address, Some(0x1000));
-            let other = &loaded.data.function_results[0];
-            assert_eq!(other.view.address, 0x1008);
-            let refresh = architecture == "x86-64";
-            assert_eq!(loaded.data.decompiled.is_none(), refresh);
-            assert_eq!(loaded.data.mappings.is_empty(), refresh);
-            assert_eq!(other.decompiled.is_none(), refresh);
-            assert_eq!(other.mappings.is_empty(), refresh);
-            assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
-            assert_eq!(other.semantics.warnings.is_empty(), refresh);
+            for embed in [false, true] {
+                data.save(&path, &protection, embed).unwrap();
+                let db = Connection::open(&path).unwrap();
+                rewrite_json(&db, "body", |body| body["engine"] = engine.into());
+                drop(db);
+                let mut loaded = ProjectData::load(&path).unwrap();
+                assert_eq!(loaded.binary.is_some(), embed);
+                loaded.accept_opened(&data.info, None).unwrap();
+                assert!(loaded.cache_compatible);
+                assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+                assert_eq!(
+                    loaded.data.session.annotations[&0x1000].comment,
+                    "saved note"
+                );
+                assert_eq!(loaded.data.selected_address, Some(0x1000));
+                let other = &loaded.data.function_results[0];
+                assert_eq!(other.view.address, 0x1008);
+                assert_eq!(loaded.data.decompiled.is_none(), refresh);
+                assert_eq!(loaded.data.mappings.is_empty(), refresh);
+                assert_eq!(other.decompiled.is_none(), refresh);
+                assert_eq!(other.mappings.is_empty(), refresh);
+                assert_eq!(loaded.data.semantics.warnings.is_empty(), refresh);
+                assert_eq!(other.semantics.warnings.is_empty(), refresh);
+            }
         }
     }
 

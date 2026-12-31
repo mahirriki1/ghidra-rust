@@ -21,7 +21,7 @@ use eframe::egui::{self, RichText};
 
 use crate::linkage::{
     Export, ExportTarget, GroupKey, Import, ImportKind, Linkage, LinkageFetch, LinkagePage,
-    LinkageSummary, LinkageView, LocationKind, import_locations,
+    LinkageSummary, LinkageView, LocationKind,
 };
 use crate::model::{BinaryInfo, Request};
 use crate::session::Session;
@@ -232,6 +232,34 @@ fn place_of(kind: LocationKind, address: u64, pointer: u64) -> Option<Place> {
     })
 }
 
+/// LinkageFetch validates strictly increasing (import, kind, address)
+/// triples. Only the two primary locations can also occur in that slice.
+/// Keep the first destination cheap even for a declaration with many uses.
+fn import_places<'a>(
+    linkage: &'a Linkage,
+    import: &Import,
+    pointer: u64,
+) -> impl Iterator<Item = Place> + 'a {
+    let id = import.id;
+    let primary = [
+        import.stub.map(|a| (LocationKind::Stub, a)),
+        import.slot.map(|a| (LocationKind::Slot, a)),
+    ];
+    let start = linkage
+        .locations
+        .partition_point(|location| location.import < id);
+    let others = linkage.locations[start..]
+        .iter()
+        .take_while(move |location| location.import == id)
+        .map(|location| (location.kind, location.address))
+        .filter(move |&location| !primary.contains(&Some(location)));
+    primary
+        .into_iter()
+        .flatten()
+        .chain(others)
+        .filter_map(move |(kind, address)| place_of(kind, address, pointer))
+}
+
 /// Every exact address `item` declares: the primary stub, then the primary
 /// slot, then further verified locations. Forwarders and unresolved entries
 /// have none; address zero is never a place.
@@ -241,23 +269,7 @@ pub(crate) fn places(linkage: &Linkage, item: LinkageItem, pointer: u64) -> Vec<
             let Some(import) = linkage.imports.get(id as usize) else {
                 return Vec::new();
             };
-            let primary = [
-                import.stub.map(|a| (LocationKind::Stub, a)),
-                import.slot.map(|a| (LocationKind::Slot, a)),
-            ];
-            let mut found: Vec<Place> = primary
-                .into_iter()
-                .flatten()
-                .filter_map(|(kind, address)| place_of(kind, address, pointer))
-                .collect();
-            for (kind, address) in import_locations(linkage, import) {
-                if let Some(place) = place_of(kind, address, pointer)
-                    && !found.contains(&place)
-                {
-                    found.push(place);
-                }
-            }
-            found
+            import_places(linkage, import, pointer).collect()
         }
         LinkageItem::Location(index) => linkage
             .locations
@@ -284,7 +296,12 @@ pub(crate) fn places(linkage: &Linkage, item: LinkageItem, pointer: u64) -> Vec<
 
 /// Where opening `item` goes: its stub, else its slot, else nowhere.
 pub(crate) fn destination(linkage: &Linkage, item: LinkageItem, pointer: u64) -> Option<Place> {
-    places(linkage, item, pointer).into_iter().next()
+    match item {
+        LinkageItem::Import(id) => {
+            import_places(linkage, linkage.imports.get(id as usize)?, pointer).next()
+        }
+        _ => places(linkage, item, pointer).into_iter().next(),
+    }
 }
 
 /// Outcome of a linkage reply for the current fetch.
@@ -2150,6 +2167,53 @@ mod tests {
             assert!(text(&frame(&mut tree, revision, vec![]), "Copy row").is_none());
             assert!(text(&frame(&mut tree, revision, vec![]), "Copy row").is_none());
         }
+    }
+
+    #[test]
+    fn the_default_import_location_is_the_first_distinct_navigable_choice() {
+        use crate::linkage::Location;
+        let mut symbol = fixture::import(0, Some("primary"), None);
+        symbol.stub = Some(STUB);
+        symbol.slot = Some(SLOT);
+        let mut table = Linkage {
+            imports: vec![symbol].into(),
+            locations: [
+                (LocationKind::Stub, 0),
+                (LocationKind::Stub, STUB),
+                (LocationKind::Stub, STUB + 4),
+                (LocationKind::Slot, SLOT),
+                (LocationKind::Slot, SLOT_ONLY),
+            ]
+            .map(|(kind, address)| Location {
+                import: 0,
+                kind,
+                address,
+            })
+            .into(),
+            ..Default::default()
+        };
+        let item = LinkageItem::Import(0);
+        let primary = Place::Data {
+            address: SLOT,
+            length: 4,
+        };
+        let extra = Place::Data {
+            address: SLOT_ONLY,
+            length: 4,
+        };
+        assert_eq!(
+            places(&table, item, 4),
+            [Place::Code(STUB), primary, Place::Code(STUB + 4), extra]
+        );
+        table.imports[0].stub = Some(0);
+        assert_eq!(destination(&table, item, 4), Some(primary));
+        assert_eq!(
+            places(&table, item, 4),
+            [primary, Place::Code(STUB), Place::Code(STUB + 4), extra]
+        );
+        table.imports[0].slot = None;
+        assert_eq!(destination(&table, item, 4), Some(Place::Code(STUB)));
+        assert_eq!(destination(&table, LinkageItem::Import(99), 4), None);
     }
 
     #[test]

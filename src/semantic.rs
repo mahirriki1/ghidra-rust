@@ -4,6 +4,12 @@ use crate::selection::ExecutableRanges;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod integer;
+mod recovery;
+pub use integer::{IntegerToken, MAX_INTEGERS};
+pub use recovery::{AccessKind, MAX_RECOVERY_FACTS, RecoveryFact};
+pub(crate) use recovery::{MAX_FIELD_END, plausible_layout};
+
 pub const LOCAL_FINGERPRINT: &str = "local-storage-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 pub const SIGNATURE_LOCAL_FINGERPRINT: &str =
     "local-signature-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -279,6 +285,18 @@ pub struct SemanticInfo {
     pub globals: Vec<GlobalToken>,
     #[serde(
         default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, { MAX_INTEGERS }>"
+    )]
+    pub integers: Vec<IntegerToken>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, { MAX_RECOVERY_FACTS }>"
+    )]
+    pub recovery: Vec<RecoveryFact>,
+    #[serde(
+        default,
         deserialize_with = "crate::bounded::vec::<_, _, { MAX_LOCALS }>"
     )]
     pub locals: Vec<LocalVariable>,
@@ -306,8 +324,23 @@ impl SemanticInfo {
         function: u64,
         sections: &[SectionInfo],
     ) -> Result<(), String> {
+        self.validate_in_image(text, function, sections, None)
+    }
+
+    /// The worker reader and project loader also have the target ABI. Use
+    /// it to reject a corrupted access size or misaligned operation PC
+    /// before a candidate can be displayed or copied into a type draft.
+    pub(crate) fn validate_in_image(
+        &self,
+        text: &str,
+        function: u64,
+        sections: &[SectionInfo],
+        architecture: Option<&str>,
+    ) -> Result<(), String> {
         if self.globals.len() > MAX_GLOBAL_TOKENS
-            || self.tokens.len() > MAX_TOKENS.saturating_sub(self.globals.len())
+            || self.integers.len() > MAX_INTEGERS
+            || self.tokens.len()
+                > MAX_TOKENS.saturating_sub(self.globals.len() + self.integers.len())
             || self.locals.len() > MAX_LOCALS
             || self.warnings.len() > MAX_FUNCTION_RENAMES
             || self.warnings.iter().any(|w| w.len() > 256)
@@ -388,7 +421,8 @@ impl SemanticInfo {
                 previous = global.end;
             }
         }
-        Ok(())
+        self.validate_recovery(&executable, architecture)?;
+        self.validate_integers(text)
     }
 }
 
@@ -405,6 +439,51 @@ mod tests {
             verification: "a".repeat(64),
         }
     }
+
+    #[test]
+    fn stack_access_witnesses_cannot_claim_bytes_outside_a_verified_slot() {
+        use AccessKind::*;
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            address: 0x1000,
+            size: 8,
+            file_size: 8,
+            file_offset: 0,
+            executable: true,
+        }];
+        let make = |kind, bytes, offset| RecoveryFact {
+            local: 0,
+            offset,
+            kind,
+            bytes,
+            pc: 0x1004,
+        };
+        let mut info = SemanticInfo {
+            locals: vec![LocalVariable {
+                identity: identity(),
+                name: "samples".into(),
+                signature_parameter: None,
+            }],
+            recovery: vec![
+                make(StackDefinition, 2, 0),
+                make(StackUse, 1, 0),
+                make(StackAddress, 4, 0),
+            ],
+            ..Default::default()
+        };
+        info.validate("", 0x1000, &sections).unwrap();
+        for bad in [
+            make(StackDefinition, 0, 0),
+            make(StackUse, 5, 0),
+            make(StackDefinition, u32::MAX, 0),
+            make(StackUse, 2, 1),
+            make(StackAddress, 2, 0),
+        ] {
+            info.recovery = vec![bad];
+            assert!(info.validate("", 0x1000, &sections).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn global_names_are_distinct_mapped_utf8_spans_including_zero_fill() {
         let sections = [
@@ -515,6 +594,8 @@ mod tests {
         let mut info = SemanticInfo {
             prototype_source: Default::default(),
             globals: vec![],
+            integers: vec![],
+            recovery: vec![],
             tokens: vec![SemanticToken {
                 start: 0,
                 end: 2,

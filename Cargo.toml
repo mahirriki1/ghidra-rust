@@ -12,7 +12,7 @@ exclude = ["third_party/msvc-demangler"]
 # Keep the build-time and runtime language files on the same engine pin.
 [workspace.dependencies]
 object = { version = "0.37", default-features = false, features = ["read", "std"] }
-ghidra-decompiler = { git = "https://github.com/koute/ghidra-decompiler", rev = "268c3a406d8d964bc00ae2ead4d3e1e1373aaa27", default-features = false, features = ["demangle", "x86", "aarch64"] }
+ghidra-decompiler = { git = "https://github.com/koute/ghidra-decompiler", rev = "268c3a406d8d964bc00ae2ead4d3e1e1373aaa27", default-features = false, features = ["demangle", "x86", "aarch64", "riscv"] }
 
 [dependencies]
 base64 = "0.22"
@@ -35,11 +35,17 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 profiling = { version = "1", default-features = false, features = ["profile-with-tracing"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_WindowsProgramming", "Win32_Security", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Use eframe's existing winit version for the opt-in native GUI test thread.
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 ghidra-decompiler.workspace = true
@@ -51,12 +57,14 @@ simd-adler32 = "0.3.10"
 
 [features]
 capture = ["eframe/__screenshot"]
-performance = []
-# Extra eframe scopes for the opt-in Linux desktop profiler only.
+performance = ["windows-sys/Win32_System_Performance"]
+# Extra eframe scopes for the opt-in native desktop profiler only.
 desktop-profile = ["capture", "performance", "dep:profiling"]
 # Worker fault hooks for integration tests (`--test-debug-fault=`). Never
 # enabled for distributed builds; their workers reject the argument.
 test-hooks = []
+# A separate developer example for the repository-owned arithmetic fixture.
+fixture-replay = []
 
 [profile.dev.package.ghidra-decompiler]
 opt-level = 2
@@ -70,8 +78,18 @@ opt-level = 2
 debug = 1
 
 [[example]]
+name = "fixture-replay"
+path = "examples/fixture-replay/main.rs"
+required-features = ["fixture-replay"]
+
+[[example]]
 name = "updater-test-driver"
 path = "tests/fixtures/updater_driver.rs"
+
+[[example]]
+name = "worker-profile"
+path = "tests/fixtures/worker_profile.rs"
+required-features = ["performance"]
 
 # The fork test must start with one OS thread, without libtest's scheduler.
 [[test]]

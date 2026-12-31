@@ -642,22 +642,26 @@ mod tests {
             edges: vec![],
             calls: vec![
                 CallSite {
+                    inferred: None,
                     address: 0x1020,
                     target: Some(0x10c0),
                     no_return: None,
                 },
                 CallSite {
+                    inferred: None,
                     address: 0x1024,
                     target: None,
                     no_return: None,
                 },
                 // A saved view can name mapped data or unmapped addresses.
                 CallSite {
+                    inferred: None,
                     address: 0x1028,
                     target: Some(0x2000),
                     no_return: None,
                 },
                 CallSite {
+                    inferred: None,
                     address: 0x102c,
                     target: Some(0x9000),
                     no_return: None,

@@ -2,7 +2,6 @@
 //! candidate inspection and Places probe off the GUI thread.
 use super::places::{self, Place, PlacesWork};
 use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -166,27 +165,7 @@ pub(super) fn native_units(value: &OsStr) -> usize {
 /// A display-only label: lossy UTF-8 with controls, line separators and bidi
 /// overrides shown as escapes. Never convert a label back into a path.
 pub(super) fn display(value: &OsStr) -> String {
-    let lossy = value.to_string_lossy();
-    let mut label = String::with_capacity(lossy.len());
-    for character in lossy.chars() {
-        if character.is_control()
-            || matches!(
-                character,
-                '\u{061c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-        {
-            let _ = write!(label, "\\u{{{:x}}}", u32::from(character));
-        } else {
-            label.push(character);
-        }
-    }
-    label
+    crate::theme::display_label(&value.to_string_lossy())
 }
 
 pub(super) fn size_text(bytes: u64) -> String {

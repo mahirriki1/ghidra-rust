@@ -25,6 +25,13 @@ pub(crate) struct Binding {
     pub session: u64,
 }
 
+pub(crate) struct Program<'a> {
+    pub source: Option<&'a BinaryProtection>,
+    pub lease: Option<&'a EmbeddedBinary>,
+    pub definitions: &'a crate::listing_edits::Definitions,
+    pub types: &'a crate::type_store::history::ProjectTypes,
+}
+
 pub(crate) enum FileAction {
     Open,
     Compare,
@@ -41,20 +48,24 @@ pub(crate) enum FileResult {
         path: PathBuf,
         compare: bool,
     },
-    Exported(PathBuf),
+    Exported {
+        path: PathBuf,
+        snapshot: std::sync::Weak<Trace>,
+    },
 }
 
 struct Track {
     trace: Arc<Trace>,
     session: Option<u64>,
     binary: Option<BinaryProtection>,
+    // Imported file or last export of precisely this immutable recording.
     path: Option<PathBuf>,
 }
 
 impl Track {
     fn label(&self) -> String {
         if let Some(name) = self.path.as_ref().and_then(|p| p.file_name()) {
-            name.to_string_lossy().into_owned()
+            theme::display_label(&name.to_string_lossy())
         } else {
             format!("PID {}", self.trace.header.pid)
         }
@@ -105,12 +116,45 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
-    pub(crate) fn verified_for(&self, generation: u64) -> bool {
-        self.verified.matches(generation)
+    pub(crate) fn verifying(&self) -> bool {
+        self.verified.busy()
     }
 
-    pub(crate) fn recorded_blocks(&self, generation: u64) -> Option<crate::graph::BlockCounts> {
-        self.verified.recorded_blocks(generation)
+    pub(super) fn needs_export(&self, latest: Option<&Arc<Trace>>) -> bool {
+        // A final stop can arrive after the previous toolbar frame. Treat a
+        // newer live snapshot as unexported until the timeline observes it.
+        let mut pending = latest.is_some();
+        for track in self.current.iter().chain(&self.other) {
+            if track.session.is_none() {
+                continue;
+            }
+            if track.path.is_none() {
+                return true;
+            }
+            if latest.is_some_and(|trace| Arc::ptr_eq(trace, &track.trace)) {
+                pending = false;
+            }
+        }
+        pending
+    }
+
+    pub(crate) fn recorded_inputs(&self) -> impl Iterator<Item = &BinaryProtection> {
+        self.current
+            .iter()
+            .chain(&self.other)
+            .filter_map(|track| track.binary.as_ref())
+    }
+
+    pub(crate) fn verified_for(&self, generation: u64, listing: &str) -> bool {
+        self.verified.matches(generation, listing)
+    }
+
+    pub(crate) fn recorded_blocks(
+        &self,
+        generation: u64,
+        listing: &str,
+    ) -> Option<crate::graph::BlockCounts> {
+        self.verified.recorded_blocks(generation, listing)
     }
 
     pub(super) fn observe(&mut self, epoch: u64, recording: &Recording) {
@@ -120,6 +164,7 @@ impl Timeline {
             {
                 if !Arc::ptr_eq(&current.trace, trace) {
                     current.trace = trace.clone();
+                    current.path = None;
                     self.selected = trace.stops.len() - 1;
                     self.reveal = true;
                     self.verified.invalidate();
@@ -199,8 +244,20 @@ impl Timeline {
                     self.enter();
                 }
             }
-            Ok(Some(FileResult::Exported(path))) => {
-                self.notice = Some((theme::EDGE_TRUE, format!("Exported {}", path.display())));
+            Ok(Some(FileResult::Exported { path, snapshot })) => {
+                let name = theme::display_label(&path.to_string_lossy());
+                // A successful export can still be a prefix of a newer live
+                // recording. Never clear a close warning for that newer stop.
+                if let Some(exported) = snapshot.upgrade()
+                    && let Some(track) = self
+                        .current
+                        .iter_mut()
+                        .chain(&mut self.other)
+                        .find(|t| t.session.is_some() && Arc::ptr_eq(&t.trace, &exported))
+                {
+                    track.path = Some(path);
+                }
+                self.notice = Some((theme::EDGE_TRUE, format!("Exported {name}")));
             }
             Ok(None) => {}
             Err(message) => self.notice = Some((theme::ERROR, message)),
@@ -333,21 +390,16 @@ impl Timeline {
             .filter(|t| t.trace.header.same_image(&primary.trace.header))
     }
 
-    pub(crate) fn tick(
-        &mut self,
-        ctx: &egui::Context,
-        binding: Binding,
-        source: Option<&BinaryProtection>,
-        lease: Option<&EmbeddedBinary>,
-    ) {
-        self.verified.poll(ctx, binding);
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, binding: Binding, program: Program<'_>) {
+        self.verified
+            .poll(ctx, binding, program.definitions.digest());
         if self.open
             && self.verified.requested
             && let Some(track) = &self.current
         {
             let other = self.compatible().map(|t| t.trace.clone());
             self.verified
-                .start(ctx, binding, track.trace.clone(), other, source, lease);
+                .start(ctx, binding, track.trace.clone(), other, program);
         }
     }
 

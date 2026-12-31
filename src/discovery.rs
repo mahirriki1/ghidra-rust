@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::*;
 
+mod targeted;
+pub(crate) use targeted::{Pass, Refresh};
+
 /// Saved discovery format and evidence semantics. A different value discards a
 /// project's saved discovery while keeping its other cached results.
 pub const DISCOVERY_FINGERPRINT: &str =
@@ -287,6 +290,10 @@ pub struct FunctionProgress {
 
 #[derive(Default)]
 pub struct Discovery {
+    definitions: crate::listing_edits::Definitions,
+    /// A post-edit pass never recruits the entire worker inventory or
+    /// recursively follows new targets. Auto Analyze always starts afresh.
+    pass: Option<Arc<Pass>>,
     entries: BTreeMap<u64, Entry>,
     pending: VecDeque<u64>,
     /// Seeds of the batch in flight; empty for a pattern-scan step.
@@ -303,7 +310,20 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn new(entry: Option<u64>, seeds: impl IntoIterator<Item = u64>, partial: bool) -> Self {
-        let mut state = Self::default();
+        Self::with_definitions(Default::default(), entry, seeds, partial)
+    }
+
+    pub(crate) fn with_definitions(
+        definitions: crate::listing_edits::Definitions,
+        entry: Option<u64>,
+        seeds: impl IntoIterator<Item = u64>,
+        partial: bool,
+    ) -> Self {
+        let entry = entry.filter(|&pc| definitions.allows_entry(pc));
+        let mut state = Self {
+            definitions,
+            ..Self::default()
+        };
         state.report.partial = partial;
         for address in entry.into_iter().chain(seeds) {
             state.admit(address);
@@ -317,6 +337,20 @@ impl Discovery {
         }
         if self.entries.len() == MAX_FUNCTIONS {
             self.capped = true;
+            return;
+        }
+        // Keep the incoming call and account for its target without ever
+        // asking the worker to rediscover code the analyst has suppressed.
+        if !self.definitions.allows_entry(address) {
+            self.entries.insert(
+                address,
+                Entry {
+                    status: Status::Failed,
+                    interruptions: 0,
+                },
+            );
+            self.report.failed_functions += 1;
+            self.report.partial = true;
             return;
         }
         self.entries.insert(
@@ -367,7 +401,12 @@ impl Discovery {
     /// Allocation-free counts. In-flight seeds remain unfinished until adoption;
     /// failed and limited attempts are terminal, just like successful walks.
     pub fn progress(&self) -> FunctionProgress {
-        let total = self.entries.len();
+        // A targeted pass can display prior evidence and unscheduled call
+        // targets. Neither represents work performed by the current pass.
+        let total = self
+            .pass
+            .as_ref()
+            .map_or(self.entries.len(), |p| p.owners.len());
         FunctionProgress {
             processed: total - self.remaining(),
             total,
@@ -648,7 +687,11 @@ impl Discovery {
             self.pending.push_front(address);
         }
         for reference in &batch.analysis.references {
-            self.admit(reference.target);
+            if self.targeted() {
+                self.note_target(reference.target);
+            } else {
+                self.admit(reference.target);
+            }
         }
         // Entries are never removed, so an inventory admitted by an earlier
         // commit only repeats no-ops and the sticky cap.
@@ -829,6 +872,9 @@ impl Discovery {
     }
 
     fn admit_inventory(&mut self, inventory: &WorkerInventory) {
+        if self.targeted() {
+            return;
+        }
         let key = (inventory.epoch, inventory.revision);
         if self.admitted != Some(key) {
             for function in inventory.functions() {
@@ -900,6 +946,10 @@ impl Discovery {
             batch.analysis.instruction_evidence(),
         )?;
         adoption.finish(u64::from(changed));
+        if changed {
+            self.definitions.validate_inventory(inventory.functions())?;
+        }
+        self.definitions.validate_evidence(&batch.analysis)?;
         self.commit_charged(info, batch, &inventory, inventory_validation_rows)?;
         Ok(ReplyCommit::Adopted(inventory, changed))
     }
@@ -1876,6 +1926,122 @@ mod tests {
         assert_eq!(state.admitted, Some((1, inventory.revision())));
         assert_eq!(inventory.functions(), info.functions);
         assert!(state.report.partial);
+    }
+
+    #[test]
+    fn targeted_refresh_retires_a_severed_path_without_scheduling_old_or_new_targets() {
+        use crate::listing_edits::{Change, Definitions, Span};
+        let info = info(3);
+        let mut old = Discovery::new(None, [0x1000, 0x1010], false);
+        let mut result = batch(old.begin(1, 1, 0).unwrap(), &info);
+        let independent = CallReference {
+            caller: 0x1010,
+            address: 0x1012,
+            target: 0x1020,
+        };
+        result.analysis.references = vec![
+            CallReference {
+                caller: 0x1000,
+                address: 0x1007,
+                target: 0x1020,
+            },
+            independent.clone(),
+        ];
+        commit_replacement(&mut old, &info, &result).unwrap();
+        let prior = old.save();
+        prior.validate(&info).unwrap();
+        let mut proposed = Definitions::default()
+            .prepare(
+                info.clone(),
+                Default::default(),
+                Change::Clear(Span::new(0x1002, 1).unwrap()),
+                &[],
+                std::iter::empty(),
+                None,
+            )
+            .unwrap();
+        let impact = proposed.scope.impact(
+            &info,
+            &proposed.functions,
+            std::iter::empty(),
+            std::iter::empty(),
+            Some(&prior.report),
+        );
+        proposed
+            .prepare_refresh(&info, Some(&prior), None, impact)
+            .unwrap();
+        let Refresh {
+            mut state,
+            index,
+            retained,
+        } = *proposed.refresh.unwrap();
+        assert!(retained && state.targeted());
+        assert_eq!(
+            index.report.references.as_slice(),
+            std::slice::from_ref(&independent)
+        );
+        assert_eq!(
+            state.progress(),
+            FunctionProgress {
+                processed: 0,
+                total: 1
+            }
+        );
+        let mut next = batch(state.begin(1, 2, 1).unwrap(), &info);
+        assert_eq!(next.outcomes.len(), 1);
+        assert_eq!(next.outcomes[0].address, 0x1000);
+        next.analysis.references.push(CallReference {
+            caller: 0x1000,
+            address: 0x1000,
+            target: 0x9000,
+        });
+        commit_replacement(&mut state, &info, &next).unwrap();
+        assert!(state.begin(1, 2, 1).is_none());
+        assert_eq!(
+            state.progress(),
+            FunctionProgress {
+                processed: 1,
+                total: 1
+            }
+        );
+        let saved = state.save();
+        saved.validate(&info).unwrap();
+        proposed.definitions.validate_discovery(&saved).unwrap();
+        assert_eq!(saved.pending, [0x1020, 0x9000]);
+        assert!(saved.report.partial);
+        assert_eq!(
+            saved.report.references,
+            [next.analysis.references[0].clone(), independent.clone()]
+        );
+        // Undo replaces the same source. The first pass is wholly
+        // superseded, so it cannot exhaust the remaining owner's budget.
+        let mut undo = proposed
+            .undo
+            .unwrap()
+            .undo(info.clone(), proposed.types)
+            .unwrap();
+        let impact = undo.scope.impact(
+            &info,
+            &undo.functions,
+            std::iter::empty(),
+            std::iter::empty(),
+            Some(&saved.report),
+        );
+        undo.prepare_refresh(
+            &info,
+            Some(&saved),
+            state.previous_pass().as_deref(),
+            impact,
+        )
+        .unwrap();
+        let baseline = undo.refresh.unwrap();
+        assert!(baseline.retained);
+        assert_eq!(baseline.index.report.references, [independent]);
+        assert_eq!(baseline.state.batches, prior.batches);
+        assert_eq!(
+            baseline.state.report.decode_attempts,
+            prior.report.decode_attempts
+        );
     }
 
     #[test]

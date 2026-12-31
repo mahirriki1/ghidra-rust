@@ -1,13 +1,24 @@
 //! Bounded, address-owned function prototypes applied through public engine APIs.
+mod definition;
+mod install;
+mod storage;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests;
+
+pub use install::apply;
+pub(crate) use install::apply_replay;
+pub(crate) use storage::Planner;
+pub use storage::{CallingConvention, StoragePlan};
+
 use crate::model::BinaryInfo;
 pub use crate::semantic::{SIGNATURE_LOCAL_FINGERPRINT, local_fingerprint};
+use crate::type_store::{BuiltinId, Ty, TypeId as ProjectId, TypeRef, history::ProjectTypes};
 use ghidra_decompiler::{
     address::Address,
     architecture::Architecture,
     error::Error,
     fspec::{ParameterPieces, PrototypePieces, assign_storage_glb},
     funcdata::Funcdata,
-    program::Program,
     types::{TypeFactory, TypeId, TypeMetatype},
 };
 use serde::{Deserialize, Serialize};
@@ -21,10 +32,14 @@ pub const MAX_SIGNATURE_BYTES: usize = 48 * 1024;
 pub const MAX_POINTER_DEPTH: u8 = 4;
 pub const MAX_INFERRED_NOTES: usize = MAX_PARAMETERS + 8;
 pub const SIGNATURE_FINGERPRINT: &str = "signature-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+// Editing and local identities remain compatible with scalar v3 annotations.
+// Render caches also depend on the ABI implementation, notably x86 stack pop.
+pub(crate) const STORAGE_FINGERPRINT: &str =
+    "prototype-storage-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_CONTEXT: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SignatureBase {
     Void,
     I8,
@@ -35,6 +50,48 @@ pub enum SignatureBase {
     U32,
     I64,
     U64,
+    F32,
+    F64,
+    Builtin(BuiltinId),
+    Project(ProjectId),
+}
+
+impl SignatureBase {
+    pub fn from_builtin(id: BuiltinId) -> Self {
+        match id {
+            BuiltinId::Void => Self::Void,
+            BuiltinId::Int8 => Self::I8,
+            BuiltinId::UInt8 => Self::U8,
+            BuiltinId::Int16 => Self::I16,
+            BuiltinId::UInt16 => Self::U16,
+            BuiltinId::Int32 => Self::I32,
+            BuiltinId::UInt32 => Self::U32,
+            BuiltinId::Int64 => Self::I64,
+            BuiltinId::UInt64 => Self::U64,
+            BuiltinId::Float => Self::F32,
+            BuiltinId::Double => Self::F64,
+            _ => Self::Builtin(id),
+        }
+    }
+
+    pub fn reference(self) -> TypeRef {
+        use SignatureBase::*;
+        TypeRef::Builtin(match self {
+            Void => BuiltinId::Void,
+            I8 => BuiltinId::Int8,
+            U8 => BuiltinId::UInt8,
+            I16 => BuiltinId::Int16,
+            U16 => BuiltinId::UInt16,
+            I32 => BuiltinId::Int32,
+            U32 => BuiltinId::UInt32,
+            I64 => BuiltinId::Int64,
+            U64 => BuiltinId::UInt64,
+            F32 => BuiltinId::Float,
+            F64 => BuiltinId::Double,
+            Builtin(id) => id,
+            Project(id) => return TypeRef::User(id),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,25 +105,29 @@ impl SignatureType {
         if self.pointer_depth > MAX_POINTER_DEPTH {
             return Err("Signature pointer depth exceeds four".into());
         }
+        if matches!(self.base, SignatureBase::Project(ProjectId(0)))
+            || matches!(self.base, SignatureBase::Builtin(id) if SignatureBase::from_builtin(id) != self.base)
+        {
+            return Err("Invalid or noncanonical signature type".into());
+        }
         Ok(())
     }
+
+    pub fn ty(self) -> Ty {
+        (0..self.pointer_depth).fold(Ty::Ref(self.base.reference()), |ty, _| Ty::pointer(ty))
+    }
+
     pub fn is_void(&self) -> bool {
         self.base == SignatureBase::Void && self.pointer_depth == 0
     }
 }
 impl std::fmt::Display for SignatureType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.base {
-            SignatureBase::Void => "void",
-            SignatureBase::I8 => "int8_t",
-            SignatureBase::U8 => "uint8_t",
-            SignatureBase::I16 => "int16_t",
-            SignatureBase::U16 => "uint16_t",
-            SignatureBase::I32 => "int32_t",
-            SignatureBase::U32 => "uint32_t",
-            SignatureBase::I64 => "int64_t",
-            SignatureBase::U64 => "uint64_t",
-        })?;
+        match self.base.reference() {
+            TypeRef::Builtin(id) => f.write_str(id.c_spelling())?,
+            TypeRef::User(id) => write!(f, "type #{}", id.0)?,
+            TypeRef::Archive(_) => unreachable!(),
+        }
         for _ in 0..self.pointer_depth {
             f.write_str(" *")?;
         }
@@ -106,6 +167,16 @@ pub struct FunctionSignature {
     pub engine: String,
     #[serde(deserialize_with = "short_string")]
     pub abi: String,
+    #[serde(default, skip_serializing_if = "CallingConvention::is_default")]
+    pub convention: CallingConvention,
+    /// Hash of the referenced project IDs and their transitive contents.
+    /// Omitted for portable signatures, preserving the v3 annotation digest.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "short_string"
+    )]
+    pub type_context: String,
     pub return_type: SignatureType,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_PARAMETERS }>")]
     pub parameters: Vec<SignatureParameter>,
@@ -122,6 +193,63 @@ fn validate_context(s: &str) -> Result<(), String> {
     Ok(())
 }
 impl FunctionSignature {
+    fn types(&self) -> impl Iterator<Item = SignatureType> + '_ {
+        std::iter::once(self.return_type).chain(self.parameters.iter().map(|p| p.ty))
+    }
+
+    pub fn uses_project_types(&self) -> bool {
+        self.types()
+            .any(|ty| matches!(ty.base, SignatureBase::Project(_)))
+    }
+
+    pub(crate) fn extended(&self) -> bool {
+        !self.convention.is_default()
+            || self.types().any(|ty| {
+                matches!(
+                    ty.base,
+                    SignatureBase::F32
+                        | SignatureBase::F64
+                        | SignatureBase::Builtin(_)
+                        | SignatureBase::Project(_)
+                )
+            })
+    }
+
+    fn binding(&self, types: &ProjectTypes) -> Result<String, String> {
+        if !self.uses_project_types() {
+            return Ok(String::new());
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"ghidra-rust/prototype-types/v1\0");
+        for ty in self.types() {
+            if let SignatureBase::Project(id) = ty.base {
+                digest.update(id.0.to_le_bytes());
+                digest.update(types.type_hash(id).ok_or_else(|| format!(
+                    "Function {:#x} uses missing project type #{}. Change its signature before deleting the type.",
+                    self.function, id.0
+                ))?);
+            }
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    /// Only for an explicit edit or type transaction. Never rebind an import
+    /// by name or by a coincidentally equal ID from a different project.
+    pub fn bind_types(&mut self, types: &ProjectTypes) -> Result<(), String> {
+        self.type_context = self.binding(types)?;
+        Ok(())
+    }
+
+    pub fn check_types(&self, types: &ProjectTypes) -> Result<(), String> {
+        if self.binding(types)? != self.type_context {
+            return Err(format!(
+                "Signature at {:#x} belongs to different project type definitions",
+                self.function
+            ));
+        }
+        Ok(())
+    }
+
     /// Structural validation deliberately permits saved incompatible engine/ABI IDs.
     pub fn validate(&self) -> Result<(), String> {
         validate_context(&self.engine)?;
@@ -129,6 +257,11 @@ impl FunctionSignature {
         self.return_type.validate()?;
         if self.parameters.len() > MAX_PARAMETERS {
             return Err("Signature has too many parameters".into());
+        }
+        if (self.uses_project_types() && !crate::search::valid_digest(&self.type_context))
+            || (!self.uses_project_types() && !self.type_context.is_empty())
+        {
+            return Err("Signature must bind exactly its referenced project types".into());
         }
         let mut names = BTreeSet::new();
         for parameter in &self.parameters {
@@ -141,6 +274,47 @@ impl FunctionSignature {
         Ok(())
     }
 }
+
+/// Refresh hashes only as part of a validated type transaction. A missing
+/// definition aborts the entire edit, including a delete via type undo.
+pub(crate) fn rebound(
+    signatures: &[FunctionSignature],
+    types: &ProjectTypes,
+) -> Result<Vec<FunctionSignature>, String> {
+    let mut result = signatures.to_vec();
+    for signature in &mut result {
+        signature.bind_types(types)?;
+    }
+    validate_signatures(&result)?;
+    Ok(result)
+}
+
+/// Expensive layout work for the type editor's background job. Pending
+/// overrides from another engine/ABI remain saved, as in normal replay.
+pub(crate) fn check_type_edit(
+    signatures: &[FunctionSignature],
+    types: &ProjectTypes,
+    abi: crate::type_store::Abi,
+) -> Result<Vec<FunctionSignature>, String> {
+    let next = rebound(signatures, types)?;
+    let mut planner = Planner::new(types, abi);
+    for signature in &next {
+        if signature.uses_project_types()
+            && signature.abi == abi.language()
+            && signature.engine == SIGNATURE_FINGERPRINT
+        {
+            planner
+                .plan(signature)
+                .map_err(|e| format!("Signature at {:#x}: {e}", signature.function))?;
+        }
+    }
+    Ok(next)
+}
+
+pub(crate) fn layout_abi(info: &BinaryInfo) -> Result<crate::type_store::Abi, String> {
+    crate::project::type_abi(info)
+}
+
 pub fn validate_signatures(signatures: &[FunctionSignature]) -> Result<(), String> {
     if signatures.len() > MAX_SIGNATURES {
         return Err("Too many function signatures".into());
@@ -164,6 +338,37 @@ pub fn validate_signatures(signatures: &[FunctionSignature]) -> Result<(), Strin
     Ok(())
 }
 
+/// Stage a single address-owned change. The worker still verifies the
+/// inventory, engine model and actual symbol storage before any GUI commit.
+pub(crate) fn replacing(
+    current: &[FunctionSignature],
+    function: u64,
+    replacement: Option<FunctionSignature>,
+) -> Result<Vec<FunctionSignature>, String> {
+    if replacement.as_ref().is_some_and(|s| s.function != function) {
+        return Err("Signature function does not match the editor".into());
+    }
+    let mut signatures = current.to_vec();
+    signatures.retain(|s| s.function != function);
+    signatures.extend(replacement);
+    signatures.sort_by_key(|s| s.function);
+    validate_signatures(&signatures)?;
+    Ok(signatures)
+}
+
+pub(crate) fn valid_statuses(
+    signatures: &[FunctionSignature],
+    statuses: &[crate::model::SignatureStatus],
+) -> bool {
+    statuses.len() <= signatures.len()
+        && statuses.windows(2).all(|w| w[0].function < w[1].function)
+        && statuses.iter().all(|status| {
+            !status.reason.trim().is_empty()
+                && status.reason.len() <= 1024
+                && signatures.iter().any(|s| s.function == status.function)
+        })
+}
+
 /// Order independent digest of the complete signature state (including empty state).
 pub fn state_digest(signatures: &[FunctionSignature]) -> String {
     let mut sorted: Vec<_> = signatures.iter().collect();
@@ -173,118 +378,7 @@ pub fn state_digest(signatures: &[FunctionSignature]) -> String {
 }
 
 pub fn current_abi(info: &BinaryInfo) -> Result<String, String> {
-    let pe = match info.format.as_str() {
-        "PE" => true,
-        "ELF" | "Mach-O" => false,
-        _ => return Err("Unsupported signature binary format".into()),
-    };
-    let language = match info.architecture.as_str() {
-        "x86" if pe => "x86:LE:32:default:windows",
-        "x86" => "x86:LE:32:default:gcc",
-        "x86-64" if pe => "x86:LE:64:default:windows",
-        "x86-64" => "x86:LE:64:default:gcc",
-        "AArch64" if pe => "AARCH64:LE:64:v8A:windows",
-        "AArch64" if info.format == "Mach-O" => "AARCH64:LE:64:AppleSilicon:default",
-        "AArch64" => "AARCH64:LE:64:v8A:default",
-        _ => return Err("Unsupported signature architecture".into()),
-    };
-    Ok(language.into())
-}
-
-fn engine_type(
-    types: &mut TypeFactory,
-    ty: SignatureType,
-) -> ghidra_decompiler::error::Result<TypeId> {
-    use SignatureBase::*;
-    let (size, meta) = match ty.base {
-        Void => (0, TypeMetatype::Void),
-        I8 => (1, TypeMetatype::Int),
-        U8 => (1, TypeMetatype::Uint),
-        I16 => (2, TypeMetatype::Int),
-        U16 => (2, TypeMetatype::Uint),
-        I32 => (4, TypeMetatype::Int),
-        U32 => (4, TypeMetatype::Uint),
-        I64 => (8, TypeMetatype::Int),
-        U64 => (8, TypeMetatype::Uint),
-    };
-    let mut id = if size == 0 {
-        types.get_type_void()?
-    } else {
-        types.get_base_no_char(size, meta)?
-    };
-    for _ in 0..ty.pointer_depth {
-        id = types.get_type_pointer(types.get_size_of_pointer(), id, 1)?;
-    }
-    Ok(id)
-}
-
-/// All addresses and storage are preflighted before changing any prototype.
-/// The worker must discard this Program if applying a preflighted batch fails.
-pub fn apply(
-    program: &mut Program,
-    signatures: &[FunctionSignature],
-    abi: &str,
-) -> Result<(), String> {
-    validate_signatures(signatures)?;
-    if program.language_id() != abi {
-        return Err("Signature ABI does not match the loaded engine language".into());
-    }
-    let architecture = program.architecture();
-    let code = architecture
-        .manager
-        .get_default_code_space()
-        .ok_or("Missing code address space")?;
-    if code.get_word_size() != 1 {
-        return Err("Signature application requires byte-addressed code".into());
-    }
-    let mut prepared = Vec::with_capacity(signatures.len());
-    for signature in signatures {
-        if signature.engine != SIGNATURE_FINGERPRINT || signature.abi != abi {
-            return Err("Saved signature engine or ABI is incompatible".into());
-        }
-        let db = architecture.symboltab_ref().map_err(|e| e.to_string())?;
-        let scope = db.get_global_scope().ok_or("Missing global scope")?;
-        let address = Address::new(code.clone(), signature.function);
-        let symbol = db
-            .scope_query_function(scope, &address)
-            .ok_or("Signature address is not an established function entry")?;
-        architecture
-            .with_function(symbol, |data, _| {
-                if data.get_address() != &address {
-                    return Err(Error::Lowlevel(
-                        "Signature address is not an exact function entry".into(),
-                    ));
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        let types = architecture.types.as_mut().ok_or("Missing type factory")?;
-        let outtype = engine_type(types, signature.return_type).map_err(|e| e.to_string())?;
-        let intypes = signature
-            .parameters
-            .iter()
-            .map(|p| engine_type(types, p.ty))
-            .collect::<ghidra_decompiler::error::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let pieces = PrototypePieces {
-            model: architecture.defaultfp,
-            name: String::new(),
-            outtype: Some(outtype),
-            intypes,
-            innames: signature
-                .parameters
-                .iter()
-                .map(|p| p.name.clone())
-                .collect(),
-            first_var_arg_slot: -1,
-        };
-        let storage = preflight(architecture, &pieces)?;
-        prepared.push((symbol, pieces, storage));
-    }
-    for (symbol, pieces, storage) in prepared {
-        install_prepared(architecture, symbol, &pieces, &storage)?;
-    }
-    Ok(())
+    Ok(layout_abi(info)?.language().to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +391,8 @@ pub struct InferredParameter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InferredSignature {
+    #[serde(default, skip_serializing_if = "CallingConvention::is_default")]
+    pub convention: CallingConvention,
     pub return_type: Option<SignatureType>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_PARAMETERS }>")]
     pub parameters: Vec<InferredParameter>,
@@ -306,6 +402,23 @@ pub struct InferredSignature {
     pub unsupported: Vec<String>,
 }
 impl InferredSignature {
+    pub(crate) fn formal(signature: &FunctionSignature) -> Self {
+        Self {
+            convention: signature.convention,
+            abi: signature.abi.clone(),
+            return_type: Some(signature.return_type),
+            parameters: signature
+                .parameters
+                .iter()
+                .map(|p| InferredParameter {
+                    name: p.name.clone(),
+                    ty: Some(p.ty),
+                })
+                .collect(),
+            unsupported: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_context(&self.abi)?;
         if self.parameters.len() > MAX_PARAMETERS
@@ -359,6 +472,8 @@ fn inferred_type(types: &TypeFactory, mut id: TypeId) -> Option<SignatureType> {
         (TypeMetatype::Uint, 4) => SignatureBase::U32,
         (TypeMetatype::Int, 8) => SignatureBase::I64,
         (TypeMetatype::Uint, 8) => SignatureBase::U64,
+        (TypeMetatype::Float, 4) => SignatureBase::F32,
+        (TypeMetatype::Float, 8) => SignatureBase::F64,
         _ => return None,
     };
     Some(SignatureType {
@@ -384,6 +499,32 @@ fn type_description(types: &TypeFactory, id: TypeId) -> String {
     )
 }
 
+/// A single field that fills a record can be resolved as the field or as
+/// the enclosing record. The pinned SplitDatatype::split_copy carries the
+/// field index onto scalar array elements, which have no field to resolve.
+/// Check only by-value pieces of the installed prototype, including its
+/// output. Pointers and unrelated functions retain normal array splitting.
+pub(crate) fn has_array_wrapper(data: &mut Funcdata, arch: &Architecture) -> bool {
+    let Some(types) = arch.types.as_ref() else {
+        return false;
+    };
+    let wrapper = |id| {
+        let ty = types.get(id);
+        ty.get_metatype() == TypeMetatype::Struct
+            && ty.needs_resolution()
+            && matches!(ty.get_fields(), [field] if types.get(field.tp).get_metatype() == TypeMetatype::Array)
+    };
+    let proto = data.get_func_proto_mut();
+    proto
+        .get_output_ref()
+        .is_some_and(|p| wrapper(p.get_type(arch)))
+        || (0..proto.num_params(arch).min(MAX_PARAMETERS as i32 + 1)).any(|i| {
+            proto
+                .get_param(i, arch)
+                .is_some_and(|p| wrapper(p.get_type(arch)))
+        })
+}
+
 /// Called after the complete analysis action and before Program clears analysis.
 pub(crate) fn capture(
     data: &mut Funcdata,
@@ -392,6 +533,7 @@ pub(crate) fn capture(
 ) -> InferredSignature {
     let proto = data.get_func_proto_mut();
     let mut result = InferredSignature {
+        convention: CallingConvention::Default,
         return_type: None,
         parameters: Vec::new(),
         abi: abi.into(),
@@ -408,9 +550,16 @@ pub(crate) fn capture(
             .push("Engine reported prototype storage errors".into());
     }
     if proto.get_model() != architecture.defaultfp {
-        result
-            .unsupported
-            .push("Nondefault calling convention is unsupported".into());
+        let model = proto
+            .get_model()
+            .map(|id| architecture.proto_models[id].get_name());
+        if let Some(convention) = CallingConvention::for_model(abi, model) {
+            result.convention = convention;
+        } else {
+            result.unsupported.push(
+                "Inferred calling convention is unavailable. Choose a supported model.".into(),
+            );
+        }
     }
     let Some(types) = architecture.types.as_ref() else {
         result
@@ -716,7 +865,7 @@ fn function_symbol(
 /// exact copy is the only safe way back to inference.
 pub(crate) struct SavedPrototype(ghidra_decompiler::fspec::FuncProto, PrototypePieces);
 
-/// DWARF uses exactly the user-signature storage checks, with a register veto.
+/// DWARF uses conservative default-model storage checks with a register veto.
 /// `extra_pop` (x86-32) and `inputs` are checked when supplied; a pending
 /// install defers `inputs` to [`installed_inputs_agree`] on its own render.
 pub(crate) fn install_debug(

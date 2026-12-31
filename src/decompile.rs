@@ -1,17 +1,24 @@
 //! Capture machine locations from the engine's semantic print marks.
 //!
-//! An action decorator refines proven call effects before SSA construction
-//! and reads analyzed p-code immediately before printing. The
+//! An action decorator checks callee register effects at the engine's SSA
+//! and argument recovery stages, then reads analyzed p-code before printing. The
 //! normal Program::decompile path still performs string enrichment, analysis,
 //! pretty printing, and cleanup. Neither cached source nor the engine is patched.
 
+mod entry_stack;
 mod globals;
+mod integers;
 mod preserved;
 #[cfg(target_os = "linux")]
 mod probe_process;
+mod recovery;
+mod stack;
 mod typed;
 
-pub(crate) use typed::{AppliedTypes, install_types};
+pub(crate) use typed::{
+    AppliedTypes, install_for_replay,
+    registry::{Cache as TypeCache, Registry as TypeRegistry},
+};
 
 use crate::model::{
     CodeMapping, MAX_CODE_ADDRESS_REFS, MAX_CODE_MAPPINGS, MAX_DECOMPILED_BYTES,
@@ -49,6 +56,9 @@ struct Capture {
     call_walk_complete: bool,
     locals: crate::local_symbols::Locals,
     globals: globals::Globals,
+    stack: stack::Stack,
+    recovery: Vec<crate::semantic::RecoveryFact>,
+    integers: integers::Integers,
     type_locks: typed::LocalLocks,
     tokens: Vec<SemanticToken>,
     prototype: Option<crate::signatures::InferredSignature>,
@@ -120,10 +130,15 @@ impl Action for CaptureAction {
     }
     fn perform(&mut self, data: &mut Funcdata, architecture: &mut Architecture) -> Result<i32> {
         let engine = crate::performance::span("engine_action");
+        if self.signature_owned && crate::signatures::has_array_wrapper(data, architecture) {
+            architecture.split_datatype_config &=
+                !ghidra_decompiler::options::OptionSplitDatatypes::OPTION_ARRAY;
+        }
         let mut analysis = preserved::Analysis::new(
             self.inner.as_deref_mut().expect("Installed action"),
             &self.executable,
             &self.abi,
+            !self.probe,
         );
         let result = analysis.perform(data, architecture)?;
         engine.finish(0);
@@ -168,6 +183,7 @@ impl Action for CaptureAction {
             )?;
         }
         crate::local_symbols::rename(&mut locals, architecture, &self.renames)?;
+        capture.stack = stack::Stack::capture(data, architecture, &locals);
         capture.globals = globals::Globals::capture(
             data,
             architecture,
@@ -186,6 +202,7 @@ impl Action for CaptureAction {
         for _ in 0..MAX_CAPTURED_OPS {
             let Some(id) = current else { break };
             let operation = data.op(id);
+            capture.integers.observe(data, operation);
             let address = operation.get_addr();
             let pc = address.get_offset();
             if !address.is_invalid()
@@ -218,6 +235,16 @@ impl Action for CaptureAction {
             current = data.obank.next_in_list(id, PcodeOp::INSERT_LIST);
         }
         capture.call_walk_complete = current.is_none();
+        if capture.call_walk_complete {
+            capture.recovery = recovery::recover(
+                data,
+                architecture,
+                &capture.locals,
+                &capture.stack,
+                &analysis.entry_stores,
+                &capture.operations,
+            );
+        }
         Ok(result)
     }
 }
@@ -463,6 +490,7 @@ pub(crate) fn probe_callees(
     program: &mut Program,
     addresses: &[u64],
     sections: &[SectionInfo],
+    definitions: &crate::listing_edits::Definitions,
     deadline: std::time::Instant,
 ) -> Vec<Option<crate::debug_info::abi::Evidence>> {
     #[cfg(target_os = "linux")]
@@ -471,7 +499,12 @@ pub(crate) fn probe_callees(
             return Vec::new();
         };
         let replies = probe_process::run(addresses.len(), deadline, |index| {
-            let evidence = probe_abi(program, addresses[index], sections).ok()?;
+            let entry = addresses[index];
+            let evidence =
+                crate::analysis::boundaries::scoped(program, entry, definitions, |program| {
+                    probe_abi(program, entry, sections)
+                })
+                .ok()?;
             evidence.complete.then(|| {
                 evidence
                     .inputs
@@ -500,7 +533,7 @@ pub(crate) fn probe_callees(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (program, addresses, sections, deadline);
+        let _ = (program, addresses, sections, definitions, deadline);
         Vec::new()
     }
 }
@@ -579,10 +612,12 @@ fn render_impl(
         }),
     );
     let engine = crate::performance::span("engine_decompile_inclusive");
+    let split_datatype_config = architecture.split_datatype_config;
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| program.decompile(address)));
     engine.finish(0);
     let architecture = program.architecture();
+    architecture.split_datatype_config = split_datatype_config;
     drop(architecture.allacts.actionmap.remove(&name));
     if let Some(original_action) = returned
         .lock()
@@ -648,12 +683,16 @@ fn render_impl(
     if capture.truncated {
         text.push_str(TRUNCATION_TRAILER);
     }
+    let globals = capture
+        .globals
+        .finish(&text, sections, capture.tokens.len());
+    let used = capture.tokens.len() + globals.len();
     let semantics = SemanticInfo {
         prototype_source: Default::default(),
         prototype: capture.prototype.take(),
-        globals: capture
-            .globals
-            .finish(&text, sections, capture.tokens.len()),
+        globals,
+        integers: capture.integers.finish(&text, used),
+        recovery: std::mem::take(&mut capture.recovery),
         tokens: std::mem::take(&mut capture.tokens),
         locals: std::mem::take(&mut capture.locals.variables),
         warnings: std::mem::take(&mut capture.locals.warnings),
@@ -915,7 +954,16 @@ impl Emit for LocationEmitter {
         }
         let start = self.text.len();
         self.token(text, op)?;
-        if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len() {
+        if highlight == SyntaxHighlight::ConstColor && self.text.len() - start == text.len() {
+            if let Some(node) = node {
+                self.capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .integers
+                    .emit(start, text, node);
+            }
+        } else if highlight == SyntaxHighlight::GlobalColor && self.text.len() - start == text.len()
+        {
             self.capture
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -928,6 +976,7 @@ impl Emit for LocationEmitter {
             let capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
             let local = match node {
                 Some(node) => capture.locals.nodes.get(&node.id).copied(),
+                None if op.is_some() => op.and_then(|mark| capture.stack.address(mark)),
                 None if self.declaration_overflow == 0 => {
                     self.declarations.last().copied().flatten()
                 }

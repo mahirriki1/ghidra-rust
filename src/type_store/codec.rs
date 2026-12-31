@@ -66,13 +66,7 @@ impl TypeStore {
                 memory: self.memory_types().iter().collect(),
             }),
         };
-        let mut out = Capped {
-            bytes: Vec::new(),
-            maximum: MAX_STORE_BYTES,
-        };
-        serde_json::to_writer(&mut out, &doc)
-            .map_err(|e| format!("Cannot serialize type store: {e}"))?;
-        Ok(out.bytes)
+        encode_capped(&doc, MAX_STORE_BYTES, "type store")
     }
 
     /// Decodes a bounded strict JSON store and validates it against `abi`.
@@ -166,6 +160,19 @@ fn check_no_archives(record: &TypeRecord) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn encode_capped(
+    value: &impl Serialize,
+    maximum: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = Capped {
+        bytes: Vec::new(),
+        maximum,
+    };
+    serde_json::to_writer(&mut out, value).map_err(|e| format!("Cannot serialize {what}: {e}"))?;
+    Ok(out.bytes)
+}
+
 struct Capped {
     bytes: Vec<u8>,
     maximum: usize,
@@ -175,7 +182,8 @@ impl Write for Capped {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if self.bytes.len().saturating_add(bytes.len()) > self.maximum {
             return Err(std::io::Error::other(format!(
-                "Type store exceeds {MAX_STORE_BYTES} bytes"
+                "Output exceeds {} bytes",
+                self.maximum
             )));
         }
         self.bytes.extend_from_slice(bytes);

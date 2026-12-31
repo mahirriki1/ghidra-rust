@@ -2,7 +2,7 @@
 use super::{Item, draft::Change};
 use crate::{
     app::{
-        AnalysisStep, DesktopApp, Pending, Request, Response, Tab,
+        AnalysisStep, DesktopApp, Edit, Pending, Request, Response, Tab,
         tests::{keyboard_app, semantic_app},
     },
     model::SectionInfo,
@@ -24,6 +24,18 @@ fn pending(app: &DesktopApp, request: Request) -> Pending {
     }
 }
 
+// A manager Undo must refer to the most recent project edit. Seed both
+// stacks just as the manager does when the initial assignment is accepted.
+fn assign_memory(app: &mut DesktopApp, ty: Ty) {
+    app.types
+        .commit(Abi::X64Gcc, |edit| edit.set_memory_type(0x2000, Some(ty)))
+        .unwrap();
+    app.record_edit(Edit {
+        types: app.types.step(false).cloned(),
+        ..Default::default()
+    });
+}
+
 #[test]
 fn clearing_last_assignment_requeues_an_interrupted_auto_scan_once() {
     let ctx = egui::Context::default();
@@ -38,11 +50,7 @@ fn clearing_last_assignment_requeues_an_interrupted_auto_scan_once() {
             size: 16,
             executable: false,
         });
-        app.types
-            .commit(Abi::X64Gcc, |edit| {
-                edit.set_memory_type(0x2000, Some(Ty::builtin(BuiltinId::UInt32)))
-            })
-            .unwrap();
+        assign_memory(&mut app, Ty::builtin(BuiltinId::UInt32));
         app.analysis_options.strings = step == AnalysisStep::Strings;
         app.analysis_options.crypto = step == AnalysisStep::Crypto;
         app.analysis_options.functions = true;
@@ -104,11 +112,7 @@ fn undo_and_redo_keep_the_selected_array_element_address() {
             executable: false,
         });
         info.file_len += file_size;
-        app.types
-            .commit(Abi::X64Gcc, |edit| {
-                edit.set_memory_type(0x2000, Some(Ty::array(Ty::builtin(BuiltinId::UInt16), 4)))
-            })
-            .unwrap();
+        assign_memory(&mut app, Ty::array(Ty::builtin(BuiltinId::UInt16), 4));
         app.set_listing_scope(ListingScope::Program);
         assert!(app.land_in_listing(0x2000, 1, Some(Rank::Body), false, &ctx));
         let cursor = |app: &DesktopApp| app.program_cursor(&app.program_layout().unwrap()).unwrap();

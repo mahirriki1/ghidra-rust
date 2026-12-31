@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(all(
     feature = "desktop-profile",
-    target_os = "linux",
+    any(target_os = "linux", windows),
     target_arch = "x86_64"
 ))]
 mod desktop_profile;
@@ -48,6 +48,11 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(windows))]
     let initial_path = argument.clone().map(PathBuf::from);
     let worker = argument.as_deref() == Some(std::ffi::OsStr::new("--analysis-worker"));
+    #[cfg(feature = "capture")]
+    if !worker && let Err(error) = ghidra_rust::validate_capture() {
+        eprintln!("capture failed: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     if let Err(error) = ghidra_rust::performance::init() {
         if worker {
             eprintln!("{error}");
@@ -75,6 +80,10 @@ fn main() -> std::process::ExitCode {
     }
     .is_ok();
     lifetime.finish(0);
+    #[cfg(feature = "capture")]
+    if ghidra_rust::capture_failed() {
+        success = false;
+    }
     if let Err(error) = ghidra_rust::performance::flush() {
         eprintln!("{error}");
         success = false;
@@ -89,10 +98,13 @@ fn main() -> std::process::ExitCode {
 fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
     #[cfg(all(
         feature = "desktop-profile",
-        target_os = "linux",
+        any(target_os = "linux", windows),
         target_arch = "x86_64"
     ))]
     let _profile = desktop_profile::subscribe();
+    let restart = ghidra_rust::updater::RestartSlot::default();
+    let (context, create_app) =
+        ghidra_rust::app::DesktopApp::prepare_launch(initial_path, restart.clone());
     let size = egui::vec2(1440.0, 920.0);
     let minimum = egui::vec2(1000.0, 640.0);
     let placement = ghidra_rust::window_chrome::initial_placement(size, minimum);
@@ -115,16 +127,11 @@ fn run_desktop(initial_path: Option<PathBuf>) -> eframe::Result<()> {
         centered: placement.is_none(),
         ..Default::default()
     };
-    let restart = ghidra_rust::updater::RestartSlot::default();
-    let app_restart = restart.clone();
-    eframe::run_native(
+    eframe::run_native_ext(
         "Ghidra Rust — Native reverse engineering",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(
-                ghidra_rust::app::DesktopApp::new(cc, initial_path).with_restart(app_restart),
-            ))
-        }),
+        context,
+        create_app,
     )?;
     if let Some(restart) = restart.take() {
         restart

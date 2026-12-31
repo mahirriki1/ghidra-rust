@@ -1,4 +1,5 @@
 //! Bounded, synchronous analysis. This module runs in the disposable worker process.
+pub(crate) mod boundaries;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(test)]
 use std::fs::File;
@@ -16,8 +17,10 @@ use crate::model::*;
 mod cfg;
 mod function_candidates;
 pub(crate) mod linkage;
+mod listing;
 #[doc(hidden)]
 pub mod managed;
+mod native;
 mod patterns;
 mod pointers;
 mod search;
@@ -27,8 +30,8 @@ use cfg::*;
 use managed::Report;
 use strings::*;
 
-const MAX_INSTRUCTIONS: usize = 2048;
-const MAX_BLOCKS: usize = 128;
+const MAX_INSTRUCTIONS: usize = MAX_GRAPH_INSTRUCTIONS;
+const MAX_BLOCKS: usize = MAX_GRAPH_BLOCKS;
 const MAX_BYTES: usize = MAX_BYTE_READ;
 const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CRYPTO_RESULTS: usize = 10_000;
@@ -71,6 +74,15 @@ impl std::io::Write for EncodedLength {
     }
 }
 
+// Public in-process callers, like disposable workers, must never observe
+// a program after a failed mid-installation or an interrupted type import.
+#[derive(PartialEq, Eq)]
+enum SignatureState {
+    Fresh,
+    Installing,
+    Applied,
+}
+
 pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
@@ -87,6 +99,8 @@ pub struct LoadedProgram {
     /// Instructions decoded from established functions in this worker.
     coverage: Coverage,
     pointers: Option<pointers::PointerRecovery>,
+    /// Derived exclusively from the current worker's immutable snapshot.
+    native: native::Image,
     /// Calls that never return, from the image's own symbols and imports.
     no_return: Arc<crate::no_return::NoReturnIndex>,
     /// Original symbols and display names derived at open, before any replay.
@@ -95,8 +109,9 @@ pub struct LoadedProgram {
     search: Option<search::CachedSearch>,
     signatures: Vec<crate::signatures::FunctionSignature>,
     applied_signatures: BTreeSet<u64>,
-    signature_state: Option<String>,
+    signature_state: SignatureState,
     types: crate::type_replay::Receiver,
+    definitions: crate::listing_edits::Definitions,
     analysis_started: bool,
     debug: crate::debug_info::DebugIndex,
     /// Recent graphs' call hints.
@@ -321,6 +336,7 @@ fn clip(
         mappings.retain(|mapping| mapping.end <= end);
         semantics.tokens.retain(|token| token.end <= end);
         semantics.globals.retain(|token| token.end <= end);
+        semantics.integers.retain(|token| token.end <= end);
         text.push_str(crate::decompile::TRUNCATION_TRAILER);
     }
 }
@@ -831,10 +847,7 @@ fn metadata_with_migration(
         if macho && !executable && !legacy_allocated(kind) {
             continue;
         }
-        section
-            .address()
-            .checked_add(section.size())
-            .ok_or("Section address overflow")?;
+        crate::architecture::section_end(target.name, section.address(), section.size())?;
         let (file_offset, file_size) = section.file_range().unwrap_or((0, 0));
         if file_offset
             .checked_add(file_size)
@@ -962,6 +975,7 @@ pub(crate) fn debug_return_pop(
     let recovered = recover_graph_budgeted(
         program,
         &Bounds {
+            definitions: &Default::default(),
             tail_entry: None,
             sections,
             is_function: &|_| false,
@@ -1013,13 +1027,14 @@ impl LoadedProgram {
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
     ) -> Result<Self, String> {
-        Self::open_with_companion_policy(path, debug_options, true)
+        Self::open_with_companion_policy(path, debug_options, true, true)
     }
 
     pub(crate) fn open_with_companion_policy(
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
         automatic_companion: bool,
+        allow_pdb: bool,
     ) -> Result<Self, String> {
         let path = Path::new(path);
         #[cfg(windows)]
@@ -1042,15 +1057,17 @@ impl LoadedProgram {
         if file_metadata.len() > MAX_IMAGE_BYTES {
             return Err("This prototype limits executable files to 128 MiB.".into());
         }
-        // Bounded reading also handles a file growing after the metadata check.
+        // Reserve once. One extra byte detects growth without letting a
+        // changing file double the allocation at the end of a large read.
         let reading = crate::performance::span("open_read");
-        let mut bytes = Vec::new();
+        let length = file_metadata.len();
+        let mut bytes = Vec::with_capacity(length as usize + 1);
         (&mut file)
-            .take(MAX_IMAGE_BYTES + 1)
+            .take(length + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("Cannot read executable: {e}"))?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err("Executable grew beyond the 128 MiB prototype limit while reading.".into());
+        if bytes.len() as u64 != length {
+            return Err("Executable length changed while reading. Reopen the file.".into());
         }
         reading.finish(bytes.len() as u64);
         let metadata_time = crate::performance::span("open_metadata_hash");
@@ -1065,6 +1082,19 @@ impl LoadedProgram {
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
             );
         }
+        if crate::architecture::is_riscv(target.name) {
+            let abi = if target.pointer_bytes == 4 {
+                "RV32 ILP32D"
+            } else {
+                "RV64 LP64D"
+            };
+            warning(
+                &mut info.warnings,
+                format!(
+                    "Experimental {abi} ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported."
+                ),
+            );
+        }
         info.source_identity = FileIdentity::from_file(&file);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
         let snapshot = Arc::from(bytes.as_slice());
@@ -1072,6 +1102,7 @@ impl LoadedProgram {
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = crate::pe::parse(&bytes, &info.sections)?;
         pe_time.finish(0);
+        let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
         let mut program =
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1080,6 +1111,28 @@ impl LoadedProgram {
         if program.language_id() != target.language {
             return Err(
                 "Engine language does not match the validated binary architecture and ABI.".into(),
+            );
+        }
+        // At this pin ObjectArchitecture::build_loader clones the original
+        // Vec into the loader. Once Program::from_image has also installed
+        // the translator and symbols, only initialization and engine XML
+        // restore need the builder. Workers never restore engine XML. Keep
+        // both the initialized loader and our independently hashed scan bytes.
+        let arch = program.architecture();
+        if arch.loader.is_none() || arch.translate.is_none() {
+            return Err("Engine image initialization is incomplete.".into());
+        }
+        arch.builder = None;
+        // Logical payloads, excluding allocator capacity and temporary copies.
+        #[cfg(feature = "performance")]
+        {
+            crate::performance::event(
+                "open_loader_bytes",
+                info.file_len * u64::from(arch.loader.is_some()),
+            );
+            crate::performance::event(
+                "open_builder_bytes",
+                info.file_len * u64::from(arch.builder.is_some()),
             );
         }
         let mut pe_ranges = Vec::new();
@@ -1169,8 +1222,20 @@ impl LoadedProgram {
         {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
-        let debug = if debug_options.enabled {
+        let mut pdb_rejection = None;
+        let read_debug =
+            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
+        let debug = if read_debug {
+            if info.format == "PE"
+                && allow_pdb
+                && let Some(path) = &debug_options.companion_path
             {
+                crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+                    .unwrap_or_else(|reason| {
+                        pdb_rejection = Some(reason);
+                        crate::debug_info::DebugIndex::build(&snapshot, &info)
+                    })
+            } else if info.format == "Mach-O" {
                 let companion = debug_options
                     .companion_path
                     .as_ref()
@@ -1185,28 +1250,40 @@ impl LoadedProgram {
                 } else {
                     crate::debug_info::DebugIndex::build(&snapshot, &info)
                 }
+            } else {
+                crate::debug_info::DebugIndex::build(&snapshot, &info)
             }
         } else {
             Default::default()
         };
         if debug_options.enabled
             && debug_options.companion_path.is_some()
+            && (allow_pdb || info.format == "Mach-O")
             && debug
                 .summary
                 .as_ref()
                 .and_then(|s| s.source.as_ref())
                 .is_none()
         {
+            let reason = pdb_rejection
+                .unwrap_or("UUID, architecture, file format, or file validation did not match.");
             warning(
                 &mut info.warnings,
-                "Debug companion rejected: UUID, architecture, file format, or file validation did not match.",
+                format!("Debug companion rejected: {reason}"),
             );
         }
         if let Some(summary) = &debug.summary {
             match summary.status {
                 crate::debug_info::DebugStatus::Partial => warning(
                     &mut info.warnings,
-                    "DWARF indexing is partial; unsupported functions retain inference.",
+                    match summary.format {
+                        crate::debug_info::DebugFormat::Dwarf => {
+                            "DWARF indexing is partial; unsupported functions retain inference."
+                        }
+                        crate::debug_info::DebugFormat::Pdb => {
+                            "PDB indexing is partial. Unsupported types or symbols were skipped and affected functions retain inference."
+                        }
+                    },
                 ),
                 crate::debug_info::DebugStatus::Unsupported => warning(
                     &mut info.warnings,
@@ -1217,6 +1294,7 @@ impl LoadedProgram {
         }
         Ok(Self {
             macho_legacy,
+            native,
             program,
             target,
             snapshot,
@@ -1233,8 +1311,9 @@ impl LoadedProgram {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
+            definitions: Default::default(),
             analysis_started: false,
             debug,
             debug_calls: VecDeque::new(),
@@ -1305,6 +1384,16 @@ impl LoadedProgram {
         Ok(self.finish(&job, &settled, published))
     }
 
+    /// The printer can expose an indirect machine-level prototype. Keep the
+    /// exact, acknowledged formal types and ordinals in semantic metadata.
+    fn formal_signature(&self, address: u64, semantics: &mut crate::semantic::SemanticInfo) {
+        if self.applied_signatures.contains(&address)
+            && let Some(signature) = self.signatures.iter().find(|s| s.function == address)
+        {
+            semantics.prototype = Some(crate::signatures::InferredSignature::formal(signature));
+        }
+    }
+
     /// Everything before optional debug work: validation, import resolution,
     /// cheap decisions, a verified cached result and the reference render,
     /// which is exactly the render without debug information. Nothing
@@ -1324,7 +1413,7 @@ impl LoadedProgram {
         let started = std::time::Instant::now();
         crate::semantic::validate_renames(renames, Some(address))?;
         self.check_unpacked()?;
-        self.check_code(address)?;
+        self.check_active_entry(address)?;
         // Import resolution and the engine can name or create functions.
         self.inventory.take_certificate(&self.info.functions);
         let imports = crate::performance::span("decompile_import_resolution");
@@ -1367,6 +1456,7 @@ impl LoadedProgram {
         };
         let callee_eligible = |program: &Self, callee| {
             callee != address
+                && program.definitions.allows_entry(callee)
                 && !program.applied_signatures.contains(&callee)
                 && if raw_refresh.is_some() {
                     program.callee_eligible(address, callee)
@@ -1389,18 +1479,21 @@ impl LoadedProgram {
         // The reference render is exactly the render without debug info, and
         // nothing else runs until it is complete.
         let reference_started = std::time::Instant::now();
-        let reference = crate::decompile::render_full(
-            &mut self.program,
-            address,
-            &self.info.sections,
-            renames,
-            &context,
-            owned,
-            Some(Arc::clone(&self.symbol_names)),
-            maybe_work || capture,
-            self.types.applied(),
-        )
-        .map_err(engine_error)?;
+        let reference =
+            boundaries::render(&mut self.program, address, &self.definitions, |program| {
+                crate::decompile::render_full(
+                    program,
+                    address,
+                    &self.info.sections,
+                    renames,
+                    &context,
+                    owned,
+                    Some(Arc::clone(&self.symbol_names)),
+                    maybe_work || capture,
+                    self.types.applied(),
+                )
+            })
+            .map_err(engine_error)?;
         let reference_end = std::time::Instant::now();
         let reference_time = reference_end - reference_started;
         let crate::decompile::Render {
@@ -1412,6 +1505,7 @@ impl LoadedProgram {
             calls_complete,
             ..
         } = reference;
+        self.formal_signature(address, &mut semantics);
         self.no_return
             .exceptions
             .annotate_decompilation(address, &mut semantics);
@@ -1833,10 +1927,15 @@ impl LoadedProgram {
     ) -> Result<Response, String> {
         // Peer workers call this directly to report the start event. They
         // must obey the same transfer gate as ordinary request dispatch.
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() {
             return Err("Complete the pending project type transfer before analysis".into());
         }
+        self.require_listing_types()?;
         self.analysis_started = true;
+        self.types.definitions = None;
         let ticket = job.ticket;
         let unavailable = |reason| Ok(managed::unavailable(ticket, reason));
         job.check()?;
@@ -1959,6 +2058,7 @@ impl LoadedProgram {
                     &self.applied_signatures,
                     &self.debug_long_names,
                     self.types.digest(),
+                    self.definitions.digest(),
                 )
             })
             .clone();
@@ -1991,6 +2091,7 @@ impl LoadedProgram {
     fn callee_eligible(&self, address: u64, callee: u64) -> bool {
         use crate::debug_info::Decision;
         callee != address
+            && self.definitions.allows_entry(callee)
             && !self.applied_signatures.contains(&callee)
             && match self.debug.decision(callee) {
                 Decision::Accepted => true,
@@ -2304,7 +2405,9 @@ impl LoadedProgram {
         // The target's unlocked probe runs before any callee lock exists.
         let mut probed = None;
         if job.target_work && self.debug.decision(address) == Decision::Undecided {
-            probed = self.debug.probe_pending(&mut self.program, address);
+            probed = boundaries::scoped(&mut self.program, address, &self.definitions, |program| {
+                self.debug.probe_pending(program, address)
+            });
         }
         let probed_at = started.elapsed();
         self.debug_callees(&callees, &mut budget);
@@ -2353,17 +2456,20 @@ impl LoadedProgram {
             // Any lock, the function's own included, changes how the engine
             // recovers every call's arguments: compare each candidate.
             let compare = true;
-            let rendered = crate::decompile::render_full(
-                &mut self.program,
-                address,
-                &self.info.sections,
-                job.renames,
-                job.context,
-                job.owned,
-                Some(Arc::clone(&self.symbol_names)),
-                compare,
-                self.types.applied(),
-            );
+            let rendered =
+                boundaries::render(&mut self.program, address, &self.definitions, |program| {
+                    crate::decompile::render_full(
+                        program,
+                        address,
+                        &self.info.sections,
+                        job.renames,
+                        job.context,
+                        job.owned,
+                        Some(Arc::clone(&self.symbol_names)),
+                        compare,
+                        self.types.applied(),
+                    )
+                });
             let Ok(render) = rendered else {
                 // A definitive engine failure: a provisional target is
                 // withdrawn for its callers.
@@ -2431,6 +2537,7 @@ impl LoadedProgram {
             let target_owns = target_owned
                 && self.debug.state(address).status == crate::debug_info::Status::Verified;
             let mut semantics = render.semantics;
+            self.formal_signature(address, &mut semantics);
             self.no_return
                 .exceptions
                 .annotate_decompilation(address, &mut semantics);
@@ -2556,6 +2663,7 @@ impl LoadedProgram {
         let recovered = recover_graph_budgeted(
             &self.program,
             &Bounds {
+                definitions: &self.definitions,
                 tail_entry: None,
                 sections: &self.info.sections,
                 is_function: &|entry| function_at(&self.info.functions, entry).is_some(),
@@ -2610,6 +2718,7 @@ impl LoadedProgram {
             &mut self.program,
             &addresses,
             &self.info.sections,
+            &self.definitions,
             budget.deadline,
         );
         // Only charge an unavailable attempt for explicit failed results
@@ -2635,6 +2744,7 @@ impl LoadedProgram {
         let shape = recover_graph_budgeted(
             &self.program,
             &Bounds {
+                definitions: &self.definitions,
                 tail_entry: None,
                 sections: &self.info.sections,
                 is_function: &|e| function_at(&self.info.functions, e).is_some(),
@@ -2678,9 +2788,15 @@ impl LoadedProgram {
     /// The displayed CFG. Known functions of unpacked images also resolve
     /// switch tables; other addresses keep raw instruction flow.
     fn graph(&mut self, address: u64) -> Result<FunctionView, String> {
+        self.check_active_entry(address)?;
         let mut remaining = MAX_INSTRUCTIONS;
-        let recovered =
-            self.graph_recovery_budgeted(address, &mut remaining, &mut SwitchBudget::new())?;
+        let recovered = self.graph_recovery_budgeted(
+            address,
+            &mut remaining,
+            &mut SwitchBudget::new(),
+            self.definitions.clone(),
+            true,
+        )?;
         if self.debug.active() {
             self.debug_calls.retain(|(entry, _)| *entry != address);
             if self.debug_calls.len() == 64 {
@@ -2702,7 +2818,8 @@ impl LoadedProgram {
         remaining: &mut usize,
         switches: &mut SwitchBudget,
     ) -> Result<FunctionView, String> {
-        self.graph_recovery_budgeted(address, remaining, switches)
+        self.check_active_entry(address)?;
+        self.graph_recovery_budgeted(address, remaining, switches, self.definitions.clone(), true)
             .map(|recovered| recovered.view)
     }
 
@@ -2711,42 +2828,32 @@ impl LoadedProgram {
         address: u64,
         remaining: &mut usize,
         switches: &mut SwitchBudget,
+        definitions: crate::listing_edits::Definitions,
+        capture_hints: bool,
     ) -> Result<cfg::GraphRecovery, String> {
         let functions = &self.info.functions;
         if !functions.is_sorted_by_key(|function| function.address) {
             return Err("Function inventory is not ordered by address".into());
         }
         let is_function = |candidate| function_at(functions, candidate).is_some();
-        let recovered = if self.upx_packed || !is_function(address) {
-            recover_graph_budgeted(
-                &self.program,
-                &Bounds {
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                &self.no_return,
-                None,
-            )?
-        } else {
-            recover_graph_switched(
-                &mut self.program,
-                &Bounds {
-                    tail_entry: None,
-                    sections: &self.info.sections,
-                    is_function: &is_function,
-                    pe_ranges: &self.pe_ranges,
-                },
-                address,
-                remaining,
-                switches,
-                &self.no_return,
-                None,
-            )?
-        };
+        let (mut recovered, trace) = recover_displayed(
+            &mut self.program,
+            &Bounds {
+                definitions: &definitions,
+                tail_entry: None,
+                sections: &self.info.sections,
+                is_function: &is_function,
+                pe_ranges: &self.pe_ranges,
+            },
+            address,
+            remaining,
+            (!self.upx_packed && is_function(address)).then_some(switches),
+            &self.no_return,
+            capture_hints && !self.upx_packed,
+        )?;
+        if let Some(trace) = trace {
+            self.annotate_indirect(&mut recovered.view, trace);
+        }
         Ok(recovered)
     }
 
@@ -2811,12 +2918,16 @@ impl LoadedProgram {
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
     ) -> Result<Response, String> {
+        if self.signature_state == SignatureState::Installing {
+            return Err("Failed signature installation requires a fresh worker".into());
+        }
         if self.types.pending() && !matches!(request, Request::SyncTypes { .. }) {
             return Err("Complete the pending project type transfer before analysis".into());
         }
         if matches!(
             request,
             Request::Graph { .. }
+                | Request::Disassemble { .. }
                 | Request::Listing { .. }
                 | Request::Decompile { .. }
                 | Request::DecompileWithLocals { .. }
@@ -2826,13 +2937,16 @@ impl LoadedProgram {
                 | Request::Discover
                 | Request::DiscoverBatch { .. }
         ) {
+            self.require_listing_types()?;
             self.analysis_started = true;
+            self.types.definitions = None;
         }
         // Requests that can change names, signatures, the inventory or the
         // engine's functions retire every cached render.
         if !matches!(
             request,
             Request::Graph { .. }
+                | Request::Disassemble { .. }
                 | Request::Listing { .. }
                 | Request::Decompile { .. }
                 | Request::DecompileWithLocals { .. }
@@ -2841,11 +2955,14 @@ impl LoadedProgram {
                 | Request::TryPreparedDebug { .. }
                 | Request::RenderDebugOnce { .. }
                 | Request::SearchMemory { .. }
+                | Request::PreviewData { .. }
+                | Request::DebugTypes { .. }
                 | Request::Bytes { .. }
                 | Request::Strings
                 | Request::StringsWithOptions { .. }
                 | Request::Crypto
                 | Request::SymbolNames { .. }
+                | Request::ClassTables
                 | Request::Linkage { .. }
         ) {
             self.result_epoch = self.result_epoch.wrapping_add(1);
@@ -2857,7 +2974,29 @@ impl LoadedProgram {
             self.debug_program_digest = None;
         }
         match request {
+            Request::DebugTypes { binding } => Ok(Response::DebugTypes {
+                recovered: self.debug.recover(
+                    &self.info.sha256,
+                    binding,
+                    crate::project::type_abi(&self.info)?,
+                )?,
+            }),
+            Request::ClassTables => Ok(Response::ClassTables {
+                report: self.class_tables()?,
+            }),
             request @ Request::SearchMemory { .. } => self.search_memory(request),
+            Request::Disassemble { selection } => self.disassemble_selection(selection),
+            Request::PreviewData { item } => Ok(Response::DataPreview {
+                binary_sha256: self.info.sha256.clone(),
+                context: self.definitions.digest().to_owned(),
+                item,
+                value: item.decode(&self.info, &self.snapshot)?,
+            }),
+            Request::SyncListing {
+                binary_sha256,
+                context,
+                listing,
+            } => self.sync_listing(binary_sha256, context, listing),
             Request::Listing { binding, entries } => Ok(Response::Listing {
                 binding,
                 outcomes: self.listing(&entries, ListingLimits::default())?,
@@ -3040,8 +3179,12 @@ impl LoadedProgram {
                 #[cfg(debug_assertions)]
                 {
                     // The full selection remains the oracle for every shortcut.
-                    let (expected, rejected) =
-                        select_functions(&self.program, &self.info, &owners)?;
+                    let (expected, rejected) = select_with_definitions(
+                        &self.program,
+                        &self.info,
+                        &owners,
+                        &self.definitions,
+                    )?;
                     assert_eq!(self.info.functions, expected, "inventory shortcut diverged");
                     assert_eq!(self.info.functions_truncated, truncated_before || rejected);
                 }
@@ -3071,23 +3214,25 @@ impl LoadedProgram {
                 })
             }
             request @ Request::SyncTypes { .. } => {
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err("Type replacement requires a fresh worker before analysis".into());
                 }
-                self.types.receive(request, &self.info, &mut self.program)
+                self.types
+                    .receive(request, &self.info, &mut self.program, &self.definitions)
             }
             Request::SyncSignatures {
                 binary_sha256,
                 context,
                 signatures,
             } => {
+                self.require_listing_types()?;
                 crate::signatures::validate_signatures(&signatures)?;
                 if binary_sha256 != self.info.sha256
                     || context != crate::signatures::state_digest(&signatures)
                 {
                     return Err("Signature state does not match this binary or its digest".into());
                 }
-                if self.analysis_started || self.signature_state.is_some() {
+                if self.analysis_started || self.signature_state != SignatureState::Fresh {
                     return Err(
                         "Signature replacement requires a fresh worker before analysis".into(),
                     );
@@ -3109,13 +3254,27 @@ impl LoadedProgram {
                         compatible.push(signature.clone());
                     }
                 }
-                crate::signatures::apply(&mut self.program, &compatible, &abi)?;
+                let layout = crate::signatures::layout_abi(&self.info)?;
+                self.signature_state = SignatureState::Installing;
+                crate::signatures::apply_replay(
+                    &mut self.program,
+                    &compatible,
+                    layout,
+                    self.types.definitions.take(),
+                    &mut unapplied,
+                )?;
+                unapplied.sort_unstable_by_key(|status| status.function);
                 self.applied_signatures = compatible
                     .iter()
                     .map(|signature| signature.function)
+                    .filter(|entry| {
+                        unapplied
+                            .binary_search_by_key(entry, |status| status.function)
+                            .is_err()
+                    })
                     .collect();
                 self.signatures = signatures;
-                self.signature_state = Some(context.clone());
+                self.signature_state = SignatureState::Applied;
                 Ok(Response::SignaturesSynced {
                     binary_sha256,
                     context,
@@ -3130,7 +3289,7 @@ impl LoadedProgram {
                 // Validate the entire request before touching the engine. The
                 // inventory admission routine retains its shared name/count caps.
                 for function in &functions {
-                    self.check_code(function.address)?;
+                    self.check_active_entry(function.address)?;
                 }
                 if functions.iter().all(|function| {
                     function_at(&self.info.functions, function.address)
@@ -3154,7 +3313,7 @@ impl LoadedProgram {
                 Ok(Response::FunctionsSynced)
             }
             Request::Rename { address, name } => {
-                self.check_code(address)?;
+                self.check_active_entry(address)?;
                 if name.trim().is_empty() || name.len() > 1024 || name.chars().any(char::is_control)
                 {
                     return Err(
@@ -3241,7 +3400,8 @@ impl LoadedProgram {
 
     /// [`function_list`] for `required` owners, certifying ordinary selections.
     fn rebuild_inventory(&mut self, required: &BTreeSet<u64>) -> Result<(), String> {
-        let (functions, rejected) = select_functions(&self.program, &self.info, required)?;
+        let (functions, rejected) =
+            select_with_definitions(&self.program, &self.info, required, &self.definitions)?;
         self.info.functions_truncated |= rejected;
         self.set_inventory(functions);
         // When every candidate fits, owner priority cannot change the selection.
@@ -3301,8 +3461,12 @@ impl LoadedProgram {
             }
             _ => {
                 // Establish the ordinary selection, which serves any owners it admits.
-                let (functions, rejected) =
-                    select_functions(&self.program, &self.info, &BTreeSet::new())?;
+                let (functions, rejected) = select_with_definitions(
+                    &self.program,
+                    &self.info,
+                    &BTreeSet::new(),
+                    &self.definitions,
+                )?;
                 if !rejected || owned(&functions) {
                     self.info.functions_truncated |= rejected;
                     self.set_inventory(functions);
@@ -3389,7 +3553,7 @@ impl LoadedProgram {
             pending.extend(seeds.iter().copied());
             scheduled.extend(seeds.iter().copied());
         } else {
-            if self.check_code(self.info.entry).is_ok() {
+            if self.check_active_entry(self.info.entry).is_ok() {
                 scheduled.insert(self.info.entry);
                 pending.push_back(self.info.entry);
             }
@@ -3420,6 +3584,19 @@ impl LoadedProgram {
                 break;
             }
             report.functions_examined += 1;
+            // Direct calls still describe byte addresses, even after an
+            // analyst removes their target. A queued target must never
+            // recreate the function or contribute references as an owner.
+            if !self.definitions.allows_entry(address) {
+                report.failed_functions += 1;
+                report.partial = true;
+                outcomes.push(DiscoveryOutcome {
+                    address,
+                    status: DiscoveryStatus::Failed,
+                });
+                emit(AnalysisStage::Calls, &report, progress)?;
+                continue;
+            }
             let available =
                 (MAX_ANALYSIS_INSTRUCTIONS - report.decode_attempts).min(MAX_INSTRUCTIONS);
             let mut remaining = available;
@@ -3436,6 +3613,7 @@ impl LoadedProgram {
                 walk.run(
                     &self.program,
                     &Bounds {
+                        definitions: &self.definitions,
                         tail_entry: Some(&|a| {
                             self.pointers
                                 .as_ref()
@@ -3468,12 +3646,18 @@ impl LoadedProgram {
             if admitted
                 && !self.upx_packed
                 && let Ok(pending) = &mut walk
-                && pending.switches(&mut self.program, sections, &mut switches)
+                && pending.switches(
+                    &mut self.program,
+                    sections,
+                    &self.definitions,
+                    &mut switches,
+                )
             {
                 decoding.measure(|| {
                     pending.run(
                         &self.program,
                         &Bounds {
+                            definitions: &self.definitions,
                             tail_entry: Some(&|a| {
                                 self.pointers
                                     .as_ref()
@@ -3583,6 +3767,7 @@ impl LoadedProgram {
             report.partial |= targets.len() > crate::pe_symbols::MAX_THUNK_TARGETS;
             let targets = targets
                 .into_iter()
+                .filter(|target| self.definitions.allows_entry(*target))
                 .take(crate::pe_symbols::MAX_THUNK_TARGETS)
                 .collect();
             let mut remaining = MAX_ANALYSIS_INSTRUCTIONS - report.decode_attempts;
@@ -3649,6 +3834,7 @@ impl LoadedProgram {
             let Ok(recovered) = recover_graph_budgeted(
                 &self.program,
                 &Bounds {
+                    definitions: &self.definitions,
                     tail_entry: None,
                     sections: &self.info.sections,
                     is_function: &|pc| function_at(&self.info.functions, pc).is_some(),
@@ -3681,6 +3867,9 @@ impl LoadedProgram {
                     .filter_map(|call| call.target),
             );
             for target in recovered.calls.iter().filter_map(|(call, _)| call.target) {
+                if !self.definitions.allows_entry(target) {
+                    continue;
+                }
                 if targets.len() < crate::pe_symbols::MAX_THUNK_TARGETS {
                     targets.insert(target);
                 }
@@ -3689,6 +3878,7 @@ impl LoadedProgram {
             let blocks: BTreeSet<_> = view.blocks.iter().map(|block| block.address).collect();
             for target in view.edges.iter().filter_map(|edge| edge.target) {
                 if !blocks.contains(&target)
+                    && self.definitions.allows_entry(target)
                     && self
                         .pe_ranges
                         .binary_search_by_key(&target, |range| range.0)
@@ -3940,10 +4130,21 @@ fn select_functions(
     info: &BinaryInfo,
     required: &BTreeSet<u64>,
 ) -> Result<(Vec<FunctionInfo>, bool), String> {
+    select_with_definitions(program, info, required, &Default::default())
+}
+
+fn select_with_definitions(
+    program: &Program,
+    info: &BinaryInfo,
+    required: &BTreeSet<u64>,
+    definitions: &crate::listing_edits::Definitions,
+) -> Result<(Vec<FunctionInfo>, bool), String> {
     let _inventory = crate::performance::span("inventory_rebuild");
     let alignment = crate::architecture::instruction_alignment(program.language_id());
     let code_entry = |address: u64| {
-        address.is_multiple_of(alignment) && executable(&info.sections, address, alignment as usize)
+        definitions.allows_entry(address)
+            && address.is_multiple_of(alignment)
+            && executable(&info.sections, address, alignment as usize)
     };
     let entries: Vec<_> = program
         .functions()
@@ -3982,6 +4183,20 @@ fn select_functions(
             },
             &mut admitted,
         );
+    }
+    // Loader and analysis-created symbols may outlive an analyst removal
+    // in the engine. The projection above applies even on a full rebuild.
+    for entry in definitions.entries() {
+        if admitted.contains_key(&entry) {
+            continue;
+        }
+        let i = entries
+            .binary_search_by_key(&entry, |f| f.address)
+            .map_err(|_| format!("Manual function {entry:#x} is missing from the worker"))?;
+        admit(entries[i].clone(), &mut admitted);
+        if !admitted.contains_key(&entry) {
+            return Err("Manual function exceeds the inventory budget".into());
+        }
     }
     let (first, rest): (Vec<_>, Vec<_>) = entries
         .into_iter()
@@ -4086,6 +4301,7 @@ fn read_virtual(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod listing;
     use super::strings::StringRun;
     use super::*;
     use crate::semantic::TokenKind;
@@ -4170,7 +4386,7 @@ pub(crate) mod tests {
         assert!(!segments.contains(b"__TEXT", 0x100001000, 8));
     }
 
-    fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_aarch64(bytes: Vec<u8>) -> LoadedProgram {
         let mut image = elf_fixture();
         image[18..20].copy_from_slice(&183u16.to_le_bytes());
         let (mut info, target) = metadata_with_target(Path::new("synthetic"), &image).unwrap();
@@ -4185,6 +4401,7 @@ pub(crate) mod tests {
         }];
         LoadedProgram {
             macho_legacy: None,
+            native: Default::default(),
             program: Program::from_raw_bytes(bytes.clone(), target.language, 0x1000).unwrap(),
             target,
             snapshot: Arc::from(bytes),
@@ -4201,8 +4418,9 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
+            definitions: Default::default(),
             analysis_started: false,
             debug: Default::default(),
             debug_calls: VecDeque::new(),
@@ -4221,7 +4439,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
+    pub(super) fn raw_x86(bytes: Vec<u8>) -> LoadedProgram {
         let mut loaded = raw_aarch64(bytes.clone());
         loaded.target = crate::architecture::Target {
             name: "x86-64",
@@ -4233,6 +4451,56 @@ pub(crate) mod tests {
         loaded.info.architecture = "x86-64".into();
         loaded.program = Program::from_raw_bytes(bytes, loaded.target.language, 0x1000).unwrap();
         loaded
+    }
+
+    #[test]
+    fn indirect_evidence_is_block_local_and_identical_in_graph_and_listing() {
+        // Original x64 instructions. The callee is a known, returning leaf.
+        let test = |prefix: &[u8], between: &[u8], known: bool| {
+            let mut code = prefix.to_vec();
+            code.extend([0x48, 0xb8, 0x20, 0x10, 0, 0, 0, 0, 0, 0]); // mov rax, 1020h
+            code.extend_from_slice(between);
+            let site = 0x1000 + code.len() as u64;
+            code.extend([0xff, 0xd0, 0xc3]); // call rax; ret
+            code.resize(0x20, 0x90);
+            code.push(0xc3);
+            let mut loaded = raw_x86(code);
+            loaded.info.functions = vec![FunctionInfo {
+                name: "caller".into(),
+                address: 0x1000,
+            }];
+            if known {
+                loaded.info.functions.push(FunctionInfo {
+                    name: "leaf".into(),
+                    address: 0x1020,
+                });
+            }
+            let graph = loaded.graph(0x1000).unwrap();
+            let listing = loaded.listing(&[0x1000], ListingLimits::default()).unwrap();
+            let listing = listing[0].view.as_ref().unwrap();
+            assert_eq!(
+                serde_json::to_value(&graph.calls).unwrap(),
+                serde_json::to_value(&listing.calls).unwrap()
+            );
+            let call = graph
+                .calls
+                .iter()
+                .find(|call| call.address == site)
+                .unwrap();
+            assert!(call.target.is_none() && call.no_return.is_none());
+            call.inferred
+        };
+        assert_eq!(
+            test(&[], &[], true),
+            Some(IndirectTarget {
+                target: 0x1020,
+                pointer_slot: None
+            })
+        );
+        assert_eq!(test(&[], &[], false), None);
+        assert_eq!(test(&[], &[0xb0, 0x20], true), None); // alias write, even to the same low byte
+        assert_eq!(test(&[], &[0xff, 0xd1], true), None); // possible clobber by another call
+        assert_eq!(test(&[0x85, 0xc9, 0x74, 0x0a], &[], true), None); // one path bypasses the mov
     }
 
     fn bulk_functions(loaded: &mut LoadedProgram, names: impl Iterator<Item = (u64, String)>) {
@@ -4665,6 +4933,7 @@ pub(crate) mod tests {
         walk.run(
             &loaded.program,
             &Bounds {
+                definitions: &Default::default(),
                 tail_entry: None,
                 sections: &loaded.info.sections,
                 is_function: &|pc| pc == 0x1020,
@@ -5223,6 +5492,7 @@ pub(crate) mod tests {
         };
         info.functions = function_list(&program, &mut info, &BTreeSet::new()).unwrap();
         let mut loaded = LoadedProgram {
+            native: Default::default(),
             macho_legacy: None,
             target: crate::architecture::Target::for_image(
                 &object::File::parse(elf_fixture().as_slice()).unwrap(),
@@ -5243,8 +5513,9 @@ pub(crate) mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             types: Default::default(),
+            definitions: Default::default(),
             analysis_started: false,
             debug: Default::default(),
             debug_calls: VecDeque::new(),
@@ -5352,6 +5623,7 @@ pub(crate) mod tests {
             walk.run(
                 &program,
                 &Bounds {
+                    definitions: &Default::default(),
                     tail_entry: None,
                     sections: &sections,
                     is_function: &is_function,
@@ -5412,6 +5684,7 @@ pub(crate) mod tests {
         walk.run(
             &program,
             &Bounds {
+                definitions: &Default::default(),
                 tail_entry: None,
                 sections: &sections,
                 is_function: &|_| false,
@@ -5441,6 +5714,7 @@ pub(crate) mod tests {
         walk.run(
             &program,
             &Bounds {
+                definitions: &Default::default(),
                 tail_entry: None,
                 sections: &sections,
                 is_function: &|_| false,
@@ -5495,6 +5769,7 @@ pub(crate) mod tests {
             executable: true,
         }];
         let bounds = Bounds {
+            definitions: &Default::default(),
             tail_entry: None,
             sections: &sections,
             is_function: &|_| false,
@@ -5567,6 +5842,7 @@ pub(crate) mod tests {
         walk.run(
             &program,
             &Bounds {
+                definitions: &Default::default(),
                 tail_entry: None,
                 sections: &sections,
                 is_function: &|_| false,
@@ -5715,7 +5991,17 @@ pub(crate) mod tests {
                 .iter()
                 .any(|hit| hit.algorithm.starts_with("ChaCha / Salsa"))
         );
-        let expected_text = loaded.program.decompile(0x401000).unwrap();
+        // Compare against the pinned engine's normal initialization, with
+        // the original builder and the unmodified fixture still attached.
+        let mut reference = Program::from_image(
+            &path.to_string_lossy(),
+            elf_fixture(),
+            Some(loaded.target.language),
+        )
+        .unwrap();
+        assert!(reference.architecture().builder.is_some());
+        assert!(loaded.program.architecture().builder.is_none());
+        let expected_text = reference.decompile(0x401000).unwrap();
         let Response::Decompiled { text, mappings, .. } = loaded
             .handle(Request::Decompile { address: 0x401000 })
             .unwrap()
@@ -6128,6 +6414,8 @@ pub(crate) mod tests {
                 pointer_depth: 0,
             };
             let signatures = vec![FunctionSignature {
+                convention: Default::default(),
+                type_context: String::new(),
                 function: branch,
                 engine: SIGNATURE_FINGERPRINT.into(),
                 abi: "x86:LE:64:default:gcc".into(),

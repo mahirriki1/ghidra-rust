@@ -26,10 +26,23 @@ Open a function from the Functions list. Click an instruction or mapped
 pseudocode to highlight its counterpart. Double-click a resolved call to
 follow it, and use Back to return.
 
-If the binary has supported DWARF debug info, the Decompiler shows inferred
-code first and then updates it in place with the source prototype once it
-is checked. Turn this off with **Analysis → Use debug info**.
+In the Decompiler, **Pin** keeps up to eight functions within reach.
+Select a variable to highlight its uses, fold a block with its gutter arrow,
+or right-click an integer to change how it is displayed. **Evidence** shows
+stack and field accesses, possible indirect calls and C++ table candidates.
+[Working with pseudocode](docs/decompiler.md)
+
+The Decompiler shows inferred code first and can update it in place with
+a checked DWARF or PDB prototype. For PE files, choose a local symbol file
+with **Analysis → Load PDB…**. The worker checks its CodeView GUID and age.
+Turn optional prototype recovery off with **Analysis → Use debug info**.
 [Debug information](docs/analysis.md#debug-information)
+
+Open the **command palette** with `Ctrl+Shift+P`. Use **View** to change
+shortcuts, pin a decompiler tab, or save a pane arrangement. Up to four
+programs can stay open with separate histories, annotations and analysis.
+Use **Analysis → Compare programs…** for byte and function-name differences.
+[Desktop workspaces](docs/desktop-workspaces.md) · [Search extensions](docs/desktop-extensions.md)
 
 Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
 to give the listing more space. **Recent** in the Functions pane limits
@@ -69,18 +82,22 @@ Opening a file for static analysis never executes it.
 
 | Input | Supported architectures |
 | --- | --- |
-| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI |
+| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, experimental RV32 ILP32D and RV64 LP64D with RVC |
 | PE | x86, x86-64, Windows ARM64 PE32+ |
 | Mach-O | Thin x86, x86-64, and baseline Apple Silicon arm64 |
 
 See the architecture guide for exclusions and platform validation.
 [Architecture coverage](docs/architectures.md)
 
-## Keyboard shortcuts
+## Default keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| `F1` | Show all shortcuts |
+| `F1` | Show active shortcuts |
+| `Ctrl+Shift+P` | Search commands |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open binary / project |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next program |
+| `Ctrl+W` | Close the current program |
 | `Space` | Switch between Listing and Function Graph |
 | `G` | Go to an address, exact name, or file offset |
 | `X` | Show references to the selected target |
@@ -89,11 +106,18 @@ See the architecture guide for exclusions and platform validation.
 | `Alt+Left` / `Alt+Right` | Go back / forward |
 | `Ctrl+T` | Open the Data Type Manager |
 | `T` | Set or clear the type of a decompiler variable or a data address |
-| `Ctrl+S` | Save a project |
+| `Ctrl+S` / `Ctrl+Z` | Save a project / undo the last project edit |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo a project edit |
 
 The Listing starts in **Program** scope. Choose **Function** in its title row
-to focus on one function. See the analysis guide for navigation, search, byte
-inspection, and editing. [Desktop workflows](docs/analysis.md#desktop-workflows)
+to focus on one function. Right-click an instruction, function header or
+undefined row to edit the listing. For an exact byte range, select it in
+**Hex / Memory Map** and choose **Edit listing…**. You can disassemble,
+preview an encoded string or a pointer table, define arrays of project
+types, clear data, and create, resize or remove functions. The desktop
+refreshes references for affected functions in the background.
+[Editing the listing](docs/analysis.md#editing-the-listing) ·
+[Desktop workflows](docs/analysis.md#desktop-workflows)
 
 ## Projects
 
@@ -106,7 +130,21 @@ For example, applying a pointer to a structure can turn pointer arithmetic
 into named field accesses. Save the project to keep these assignments.
 [Editing data types](docs/analysis.md#data-type-manager)
 
-A `.grproj` project stores annotations, types and selected analysis results.
+In the manager, choose **Import…** to review DWARF or PDB records, local C
+declarations, a versioned `.grtypes` library or built-in collections for C,
+Linux, ELF, Mach-O and Windows. Optional C preprocessing can resolve includes
+among the files you select. Check the layouts and conflicts before applying
+the batch. **Export…** saves reusable definitions with their dependencies.
+Imported types remain editable even after you move the source files.
+
+Use **Signature…** in the Decompiler to edit the return type, ordered
+parameters and calling convention. Choose a project type or copy a saved
+function definition, then inspect register and stack storage before applying.
+The worker reanalyzes known direct callers with the new prototype. **T** on
+a parameter changes only its type inside that function.
+[Editing prototypes](docs/analysis.md#function-prototypes)
+
+A `.grproj` project stores annotations, types, listing edits and selected analysis results.
 It includes the binary by default. For an external-binary project, select the
 matching binary when you reopen it. Reopened results show **Saved analysis**
 until recomputed. Open projects only from trusted sources because SQLite
@@ -119,8 +157,12 @@ Browse the full guide set online if you are reading from a portable archive.
 
 | If you want to… | Read |
 | --- | --- |
+| Configure the desktop or compare open programs | [Desktop workspaces](docs/desktop-workspaces.md) |
+| Add a named search to the palette | [Search extension API v1](docs/desktop-extensions.md) |
 | Analyze without a desktop window | [Headless API](docs/headless.md) |
+| Preview and edit listing definitions from the console | [Headless listing edits](docs/headless-listing.md) |
 | Understand what discovery can recover | [Analysis coverage](docs/analysis.md) |
+| Import C headers or share project types | [Type imports and libraries](docs/type-imports.md) |
 | Check static analysis against source fixtures | [Correctness tests and Ghidra comparison](docs/analysis-correctness.md) |
 | Interpret C++, Rust, or MSVC names | [Demangled display names](docs/demangling.md) |
 | Decode bytes or identify crypto constants | [Decode and FindCrypt](docs/crypto-signatures.md) |

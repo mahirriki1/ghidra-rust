@@ -450,7 +450,7 @@ fn stub_slot(bytes: &[u8], info: &BinaryInfo, address: u64) -> Option<u64> {
                 u32::from_le_bytes(code[8..12].try_into().ok()?),
             ],
         )
-    } else {
+    } else if matches!(info.architecture.as_str(), "x86" | "x86-64") {
         // IBT PLT entries (`.plt.sec`) begin with an ENDBR landing pad, and
         // MPX-era entries put a BND prefix on the indirect jump.
         let mut skip = 0;
@@ -466,6 +466,8 @@ fn stub_slot(bytes: &[u8], info: &BinaryInfo, address: u64) -> Option<u64> {
             &code[skip as usize..],
             crate::architecture::properties(&info.architecture)?.0 as u32,
         )
+    } else {
+        None
     }
 }
 
@@ -1272,6 +1274,17 @@ mod tests {
             file_size: size,
             executable,
         }
+    }
+
+    #[test]
+    fn x86_plt_bytes_are_not_evidence_for_other_instruction_sets() {
+        let code = [0xff, 0x25, 0x20, 0, 0, 0];
+        let mut image = info("ELF", "x86-64", vec![section(".plt", 0x1000, 6, 0, true)]);
+        assert_eq!(stub_slot(&code, &image, 0x1000), Some(0x1026));
+        image.architecture = "x86".into();
+        assert_eq!(stub_slot(&code, &image, 0x1000), Some(0x20));
+        image.architecture = crate::architecture::RV64.into();
+        assert_eq!(stub_slot(&code, &image, 0x1000), None);
     }
 
     fn records(table: &LinkageTable) -> (Vec<Library>, Vec<Import>, Vec<Export>, Vec<Location>) {

@@ -44,6 +44,7 @@ impl LoadedProgram {
             let recovered = recover_walk_switched(
                 &mut self.program,
                 &Bounds {
+                    definitions: &self.definitions,
                     tail_entry: None,
                     sections: &self.info.sections,
                     is_function: &is_function,
@@ -156,6 +157,7 @@ impl LoadedProgram {
                         walk.run(
                             &self.program,
                             &Bounds {
+                                definitions: &self.definitions,
                                 tail_entry: None,
                                 sections: &self.info.sections,
                                 is_function: &|address| address != start && known(address),
@@ -213,6 +215,7 @@ mod tests {
     fn x86_section(name: &str, bytes: Vec<u8>) -> LoadedProgram {
         let size = bytes.len() as u64;
         LoadedProgram {
+            native: Default::default(),
             macho_legacy: None,
             program: Program::from_raw_bytes(bytes.clone(), "x86:LE:64:default:gcc", 0x1000)
                 .unwrap(),
@@ -256,9 +259,10 @@ mod tests {
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
-            signature_state: None,
+            signature_state: SignatureState::Fresh,
             analysis_started: false,
             types: Default::default(),
+            definitions: Default::default(),
             debug: Default::default(),
             debug_calls: std::collections::VecDeque::new(),
             debug_large: BTreeSet::new(),

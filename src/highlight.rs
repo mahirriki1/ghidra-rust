@@ -14,6 +14,16 @@ use eframe::egui::{Color32, FontId, TextFormat, text::LayoutJob, text::LayoutSec
 // into millions of spans or tens of MiB of span metadata.
 const MAX_SYNTAX_SPANS: usize = 65_536;
 
+pub(crate) const MAX_FOLDS: usize = 4096;
+
+/// The braces stay visible. Only the complete source rows between them
+/// can be hidden. This index carries no machine-address information.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fold {
+    pub first: usize,
+    pub last: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Plain,
@@ -59,6 +69,49 @@ pub struct HighlightedCode {
 }
 
 impl HighlightedCode {
+    pub(crate) fn folds(&self, text: &str, lines: &[(usize, usize)]) -> Box<[Fold]> {
+        // A plain-text fallback after exhaustion cannot distinguish braces
+        // in strings or comments. Do not attempt to fold that render.
+        if self.spans.len() <= 1 || self.source_len != text.len() {
+            return Box::default();
+        }
+        let mut stack = Vec::new();
+        let mut folds = Vec::new();
+        let mut braces = 0;
+        for span in self.spans.iter().filter(|s| s.kind == Kind::Plain) {
+            for (index, ch) in text[span.range.clone()].match_indices(['{', '}']) {
+                braces += 1;
+                if braces > 8 * MAX_FOLDS {
+                    return Box::default();
+                }
+                let offset = span.range.start + index;
+                let line = lines.partition_point(|&(_, end)| end <= offset);
+                if ch == "{" {
+                    if stack.len() == 128 {
+                        return Box::default();
+                    }
+                    stack.push(line);
+                } else {
+                    let Some(first) = stack.pop() else {
+                        return Box::default();
+                    };
+                    if line < lines.len() && line > first + 1 {
+                        if folds.len() == MAX_FOLDS {
+                            return Box::default();
+                        }
+                        folds.push(Fold { first, last: line });
+                    }
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Box::default();
+        }
+        folds.sort_unstable_by_key(|fold| (fold.first, std::cmp::Reverse(fold.last)));
+        folds.dedup_by_key(|fold| fold.first);
+        folds.into()
+    }
+
     /// Allocation capacity of the span cache, excluding the source text.
     pub fn retained_bytes(&self) -> Option<usize> {
         crate::result_store::Bytes::of::<Self>()
@@ -201,23 +254,61 @@ impl HighlightedCode {
         selected: &[Range<usize>],
     ) -> LayoutJob {
         let mut job = self.line_job(text, range.clone(), font_size);
+        Self::overlay_ranges(&mut job, range, selected, |format| {
+            format.background = theme::CURRENT_LINE;
+        });
+        job
+    }
+
+    /// Underline symbol uses over the machine selection, retaining both
+    /// indications and the original syntax foreground at intersections.
+    pub(crate) fn overlay_uses(job: &mut LayoutJob, range: Range<usize>, uses: &[Range<usize>]) {
+        Self::overlay_ranges(job, range, uses, |format| {
+            if format.background == Color32::TRANSPARENT {
+                format.background = theme::RELATED;
+            }
+            format.underline = eframe::egui::Stroke::new(1.0, theme::ACCENT);
+        });
+    }
+
+    fn overlay_ranges(
+        job: &mut LayoutJob,
+        range: Range<usize>,
+        selected: &[Range<usize>],
+        style: impl Fn(&mut TextFormat),
+    ) {
+        // Walk the ordered, validated source ranges and syntax sections
+        // together. Clip only an intersection, without collecting a second
+        // list of line-relative ranges for each overlay.
         let first = selected.partition_point(|r| r.end <= range.start);
-        let selected: Vec<_> = selected[first..]
-            .iter()
-            .take_while(|r| r.start < range.end)
-            .map(|r| r.start.max(range.start) - range.start..r.end.min(range.end) - range.start)
-            .collect();
-        if selected.is_empty() {
-            return job;
+        let mut selected = &selected[first..];
+        if range.is_empty() || selected.first().is_none_or(|r| r.start >= range.end) {
+            return;
         }
-        let mut output = Vec::new();
-        for section in job.sections {
+        let mut output = Vec::with_capacity(job.sections.len());
+        for mut section in std::mem::take(&mut job.sections) {
             let mut cursor = section.byte_range.start.0;
             let end = section.byte_range.end.0;
-            let first = selected.partition_point(|span| span.end <= cursor);
-            for span in selected[first..].iter().take_while(|span| span.start < end) {
-                let start = span.start.max(cursor);
-                let selected_end = span.end.min(end);
+            while selected
+                .first()
+                .is_some_and(|r| r.end <= range.start + cursor)
+            {
+                selected = &selected[1..];
+            }
+            if selected
+                .first()
+                .is_some_and(|r| r.start <= range.start + cursor && r.end >= range.start + end)
+            {
+                style(&mut section.format);
+                output.push(section);
+                continue;
+            }
+            for span in selected
+                .iter()
+                .take_while(|span| span.start < range.start + end)
+            {
+                let start = span.start.saturating_sub(range.start).max(cursor);
+                let selected_end = span.end.saturating_sub(range.start).min(end);
                 if start >= selected_end {
                     continue;
                 }
@@ -228,7 +319,7 @@ impl HighlightedCode {
                 }
                 let mut middle = section.clone();
                 middle.byte_range = start.into()..selected_end.into();
-                middle.format.background = theme::CURRENT_LINE;
+                style(&mut middle.format);
                 output.push(middle);
                 cursor = selected_end;
             }
@@ -239,7 +330,6 @@ impl HighlightedCode {
             }
         }
         job.sections = output;
-        job
     }
 
     /// Layout a visible range of the same source used by [`Self::new`].
@@ -630,6 +720,68 @@ mod tests {
         assert_eq!(job.sections.len(), 1);
         assert_eq!(job.sections[0].format.color, theme::TEXT);
         assert_eq!(job.sections[0].byte_range, 0.into()..job.text.len().into());
+    }
+
+    #[test]
+    fn overlays_clip_to_the_visible_line_and_keep_intersecting_styles() {
+        let text = "prefix\nreturn café + 1;\nsuffix";
+        let code = HighlightedCode::new(text);
+        let line = 7..text.rfind('\n').unwrap();
+        let selected = [0..10, 11..19, 22..text.len()];
+        let mut job = code.selected_line_job(text, line.clone(), 13.0, &selected);
+        let other = 9..21;
+        HighlightedCode::overlay_ranges(
+            &mut job,
+            line.clone(),
+            std::slice::from_ref(&other),
+            |fmt| {
+                fmt.italics = true;
+            },
+        );
+        assert_eq!(job.text, text[line.clone()]);
+        let mut cursor = line.start;
+        for part in &job.sections {
+            assert_eq!(part.byte_range.start.0 + line.start, cursor);
+            let end = part.byte_range.end.0 + line.start;
+            assert!(text.is_char_boundary(end) && cursor < end);
+            for byte in cursor..end {
+                assert_eq!(part.format.italics, other.contains(&byte));
+                assert_eq!(
+                    part.format.background == theme::CURRENT_LINE,
+                    selected.iter().any(|r| r.contains(&byte))
+                );
+            }
+            cursor = end;
+        }
+        assert_eq!(cursor, line.end);
+    }
+
+    #[test]
+    fn variable_uses_overlay_a_partial_selection_without_losing_syntax_or_utf8() {
+        let text = "é = field + 12;";
+        let code = HighlightedCode::new(text);
+        let mut job = code.selected_line_job(text, 0..text.len(), 13.0, &[0..2, 5..7]);
+        let before = job.clone();
+        HighlightedCode::overlay_uses(&mut job, 0..text.len(), &[0..2, 5..10]);
+        assert_eq!(job.text, text);
+        for section in &job.sections {
+            let start = section.byte_range.start.0;
+            let end = section.byte_range.end.0;
+            let original = before
+                .sections
+                .iter()
+                .find(|item| item.byte_range.contains(&section.byte_range.start))
+                .unwrap();
+            assert_eq!(section.format.color, original.format.color);
+            assert!(text.get(start..end).is_some());
+            assert_eq!(
+                section.format.underline.width > 0.0,
+                start < 2 || (5..10).contains(&start)
+            );
+            if start < 2 || (5..7).contains(&start) {
+                assert_eq!(section.format.background, theme::CURRENT_LINE);
+            }
+        }
     }
 
     #[test]

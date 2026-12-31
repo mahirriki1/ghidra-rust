@@ -1,6 +1,6 @@
 //! One cancellable verification job at a time. Build the count differences
 //! off the GUI thread, retaining only bounded rows and exact stop locations.
-use super::{BinaryProtection, Binding, EmbeddedBinary, Trace, Ui, theme};
+use super::{Binding, Program, Trace, Ui, theme};
 use crate::{
     debugger::trace::coverage::{self, Coverage},
     headless::CancellationToken,
@@ -59,6 +59,7 @@ fn merge<K: Ord + Copy>(
 
 struct Results {
     generation: u64,
+    listing: String,
     recorded_blocks: crate::graph::BlockCounts,
     locations: Vec<Option<(u64, u64)>>,
     block_at: Vec<Option<u64>>,
@@ -73,12 +74,18 @@ struct Results {
 }
 
 impl Results {
-    fn build(generation: u64, current: Coverage, baseline: Option<Coverage>) -> Self {
+    fn build(
+        generation: u64,
+        listing: &str,
+        current: Coverage,
+        baseline: Option<Coverage>,
+    ) -> Self {
         let old = baseline.as_ref();
         let single = |pc| (pc, None);
         let pair = |(first, second)| (first, Some(second));
         Self {
             generation,
+            listing: listing.to_owned(),
             locations: current.locations,
             block_at: current.block_at,
             branch_to: current.branch_to,
@@ -142,23 +149,33 @@ impl Drop for Verification {
 }
 
 impl Verification {
-    pub fn recorded_blocks(&self, generation: u64) -> Option<crate::graph::BlockCounts> {
+    fn current(&self, generation: u64, listing: &str) -> Option<&Results> {
         self.result
             .as_ref()
-            .filter(|r| r.generation == generation)
+            .filter(|r| r.generation == generation && r.listing == listing)
+    }
+
+    pub fn recorded_blocks(
+        &self,
+        generation: u64,
+        listing: &str,
+    ) -> Option<crate::graph::BlockCounts> {
+        self.current(generation, listing)
             .map(|r| r.recorded_blocks.clone())
     }
 
-    pub fn matches(&self, generation: u64) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|r| r.generation == generation)
+    pub fn matches(&self, generation: u64, listing: &str) -> bool {
+        self.current(generation, listing).is_some()
     }
 
     pub fn invalidate(&mut self) {
         self.cancel();
         self.error = None;
         self.result = None;
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.requested || self.pending.is_some()
     }
 
     pub fn cancel(&mut self) {
@@ -168,12 +185,8 @@ impl Verification {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, binding: Binding) {
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|r| r.generation != binding.generation)
-        {
+    pub fn poll(&mut self, ctx: &egui::Context, binding: Binding, listing: &str) {
+        if self.result.is_some() && !self.matches(binding.generation, listing) {
             self.result = None;
             ctx.request_repaint();
         }
@@ -192,10 +205,11 @@ impl Verification {
         };
         if !job.cancel.is_cancelled() && job.binding == binding {
             match result {
-                Ok(results) => {
+                Ok(results) if results.listing == listing => {
                     self.error = None;
                     self.result = Some(results);
                 }
+                Ok(_) => self.error = Some("The listing changed. Verify again.".into()),
                 Err(error) => self.error = Some(error),
             }
         }
@@ -211,8 +225,7 @@ impl Verification {
         binding: Binding,
         trace: Arc<Trace>,
         other: Option<Arc<Trace>>,
-        source: Option<&BinaryProtection>,
-        lease: Option<&EmbeddedBinary>,
+        program: Program<'_>,
     ) {
         self.requested = false;
         if self.pending.is_some() {
@@ -221,7 +234,8 @@ impl Verification {
         ctx.request_repaint();
         self.error = None;
         self.result = None;
-        let Some(source) = source
+        let Some(source) = program
+            .source
             .filter(|s| s.ensure_bound(&trace.header.sha256).is_ok())
             .cloned()
         else {
@@ -230,7 +244,9 @@ impl Verification {
             );
             return;
         };
-        let lease = lease.cloned();
+        let lease = program.lease.cloned();
+        let listing =
+            coverage::Listing::snapshot(program.definitions, program.types, &trace.header.sha256);
         let wake = ctx.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let cancel = CancellationToken::default();
@@ -238,9 +254,22 @@ impl Verification {
         match thread::Builder::new()
             .name("trace-coverage".into())
             .spawn(move || {
-                let result =
-                    coverage::analyze_pair(&trace, other.as_deref(), &source, lease, &token)
-                        .map(|(a, b)| Results::build(binding.generation, a, b));
+                let result = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| {
+                        coverage::verify(
+                            &trace,
+                            other.as_deref(),
+                            &source,
+                            lease,
+                            &token,
+                            &exe,
+                            &listing,
+                        )
+                    })
+                    .map(|(a, b)| {
+                        Results::build(binding.generation, listing.definitions.digest(), a, b)
+                    });
                 let _ = tx.send(result);
                 wake.request_repaint();
             }) {
@@ -459,7 +488,7 @@ mod tests {
             matched: 3,
             ..Default::default()
         };
-        let report = Results::build(1, current, Some(baseline));
+        let report = Results::build(1, "", current, Some(baseline));
         let frequent = &report.instructions[0];
         assert_eq!((frequent.count, frequent.baseline), (2, 1));
         assert_eq!(
@@ -504,6 +533,7 @@ mod tests {
             let (tx, rx) = mpsc::sync_channel(1);
             tx.send(Ok(Results::build(
                 initial.generation,
+                "original",
                 Coverage::default(),
                 None,
             )))
@@ -540,12 +570,12 @@ mod tests {
             },
         ] {
             let mut job = ready();
-            job.poll(&ctx, binding);
+            job.poll(&ctx, binding, "original");
             assert!(job.result.is_none() && job.pending.is_none());
         }
         let mut cancelled = ready();
         cancelled.invalidate();
-        cancelled.poll(&ctx, initial);
+        cancelled.poll(&ctx, initial, "original");
         assert!(cancelled.result.is_none());
         // Drain egui's startup frames. A background wake may be the last
         // input the desktop receives while the user reads another tab.
@@ -555,16 +585,26 @@ mod tests {
         }
         assert!(!ctx.has_requested_repaint());
         let mut job = ready();
-        job.poll(&ctx, initial);
-        assert!(job.matches(initial.generation));
+        job.poll(&ctx, initial, "original");
+        assert!(job.matches(initial.generation, "original"));
         assert!(ctx.has_requested_repaint());
-        assert!(job.recorded_blocks(5).is_none());
+        assert!(job.recorded_blocks(5, "original").is_none());
+        assert!(job.recorded_blocks(4, "edited").is_none());
+        assert!(!job.matches(4, "edited"));
+        let mut edited = ready();
+        edited.poll(&ctx, initial, "edited");
+        assert!(edited.result.is_none(), "stale reply must not publish");
+        edited = ready();
+        edited.poll(&ctx, initial, "original");
+        edited.poll(&ctx, initial, "edited");
+        assert!(edited.result.is_none(), "completed coverage must expire");
         job.poll(
             &ctx,
             Binding {
                 generation: 5,
                 ..initial
             },
+            "original",
         );
         assert!(job.result.is_none());
     }

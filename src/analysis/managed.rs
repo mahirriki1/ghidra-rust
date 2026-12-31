@@ -402,6 +402,7 @@ pub(crate) fn program_digest(
     applied: &std::collections::BTreeSet<u64>,
     long_names: &std::collections::BTreeMap<u64, String>,
     type_context: &str,
+    listing_context: &str,
 ) -> String {
     let mut hasher = Hasher::new("ghidra-rust/managed-program/v1");
     hasher.bytes(info.sha256.as_bytes());
@@ -417,6 +418,9 @@ pub(crate) fn program_digest(
             match &summary.source {
                 Some(source) => {
                     hasher.bytes(source.uuid.as_bytes());
+                    if let Some(age) = source.pdb_age {
+                        hasher.bytes(&age.to_le_bytes());
+                    }
                     hasher.bytes(source.sha256.as_bytes());
                     hasher.json(&source.identity);
                 }
@@ -429,6 +433,7 @@ pub(crate) fn program_digest(
     hasher.json(applied);
     hasher.json(long_names);
     hasher.bytes(type_context.as_bytes());
+    hasher.bytes(listing_context.as_bytes());
     hasher.finish()
 }
 

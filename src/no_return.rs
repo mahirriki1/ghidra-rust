@@ -272,6 +272,9 @@ impl NoReturnIndex {
             return slot;
         }
         let arm64 = program.language_id().starts_with("AARCH64:");
+        if !arm64 && !program.language_id().starts_with("x86:") {
+            return None;
+        }
         let count = if arm64 { 3 } else { 1 };
         let available = remaining.checked_sub(count)?;
         *remaining = available;

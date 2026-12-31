@@ -1,4 +1,4 @@
-//! Opt-in Linux desktop scenario for scripts/benchmark-desktop.py. This runs
+//! Opt-in native desktop scenario for scripts/benchmark-desktop.py. This runs
 //! after the ordinary App::ui callback has built the frame. All file and
 //! search jobs still go through the desktop's normal dispatch and adoption.
 use super::{DesktopApp, Intent, MemoryMode, SearchKind, SearchState, Tab, egui};
@@ -288,6 +288,7 @@ impl Scenario {
                         "engine_fingerprint": crate::project::ENGINE_FINGERPRINT,
                         "logical_cpus_available": std::thread::available_parallelism().unwrap().get()})
                 );
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 if std::env::var_os("GHIDRA_RUST_BENCH_RESOURCES").is_some() {
                     Stage::Idle(Instant::now() + Duration::from_secs(7))
                 } else {
@@ -332,8 +333,9 @@ struct Display {
     scale: f32,
 }
 
-fn first_frame(ctx: &egui::Context, frame: &eframe::Frame) -> Display {
-    // Use the same Linux clock as the parent before process creation.
+// The parent uses the same system-wide monotonic clock before process creation.
+#[cfg(target_os = "linux")]
+fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -343,10 +345,28 @@ fn first_frame(ctx: &egui::Context, frame: &eframe::Frame) -> Display {
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) },
         0
     );
-    event(
-        "desktop_first",
-        now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64,
-    );
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+#[cfg(windows)]
+fn monotonic_ns() -> u64 {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    let (mut ticks, mut frequency) = (0, 0);
+    // SAFETY: both functions receive live, writable 64-bit counters.
+    unsafe {
+        assert_ne!(QueryPerformanceCounter(&mut ticks), 0);
+        assert_ne!(QueryPerformanceFrequency(&mut frequency), 0);
+    }
+    assert!(ticks >= 0 && frequency > 0);
+    (ticks as u128 * 1_000_000_000 / frequency as u128)
+        .try_into()
+        .unwrap()
+}
+
+fn first_frame(ctx: &egui::Context, frame: &eframe::Frame) -> Display {
+    event("desktop_first", monotonic_ns());
     let gl = frame.gl().expect("Native Glow renderer");
     // SAFETY: eframe has made this window's GL context current on
     // this thread. Both constants are valid glGetString queries.

@@ -1,14 +1,20 @@
-# Native Linux desktop benchmarks
+# Native Windows and Linux desktop benchmarks
 
 Use the [desktop runner](../scripts/benchmark-desktop.py) to time the native
 application from process launch through a verified project reopen. The
 [worker baseline](analysis-regressions.md) measures analysis requests and
 process-tree memory separately.
 
+The [Windows results from 30 December 2026](native-performance-results.md)
+include the initial Open regression, paired desktop timings, worker image
+ownership and the effect of a power change on the sampling conditions.
+
 ## Record and check
 
-Use a quiet Linux x86-64 host with an X11 display, OpenGL, bubblewrap, working
-unprivileged user namespaces, GCC, GNU nm, Python 3 and Rust 1.98.1 via rustup.
+Use a quiet x86-64 host with OpenGL, Python 3 and Rust 1.98.1 via rustup.
+On Linux use an X11 display, bubblewrap, working unprivileged user namespaces,
+GCC and GNU nm. On native Windows use 64-bit Python, x64 MSVC Build Tools
+with vswhere and a Windows SDK. Use `python` in place of `python3` if needed.
 Use the same display, compositor, refresh rate, power profile, compiler and
 build settings each time. Keep the benchmark window visible and untouched.
 A dedicated display is best. In containers use an init that reaps children.
@@ -20,16 +26,16 @@ python3 -I -B scripts/benchmark-desktop.py --repeats 9
 ```
 
 For memory and idle CPU, record a separate reference. This mode needs access
-to Linux `/proc` and the measured processes' `smaps_rollup`. Both modes use
-the Python standard library.
+to the measured processes through Windows Tool Help and process counters or
+Linux `/proc` and `smaps_rollup`. Both modes use the Python standard library.
 
 ```sh
 python3 -I -B scripts/benchmark-desktop.py --resources --repeats 9
 ```
 
 The runner builds the locked release binary with `capture,performance` and
-uses a private project directory, XDG data/config locations and graphics
-cache. It selects X11 for the child process. Build artifacts go under
+uses a private project directory and temporary paths. On Linux it selects
+X11 and supplies private XDG data, config and cache locations. Build artifacts go under
 `target/desktop-baseline/build` unless you set `CARGO_TARGET_DIR`. Use a
 dedicated target directory for this instrumented build. The desktop scenario
 is disabled in ordinary builds. No workflow runs it in CI.
@@ -62,15 +68,52 @@ the candidate report available. No report is promoted automatically.
 
 The offline comparison computes frame maxima and listing-to-code delays
 from the original version 1 samples. You can replay two compatible older
-reports together. Record a new reference when the runner changes because
-its source is part of the measurement fingerprint.
+reports together. New version 2 reports add worker launch measurements,
+machine-wide CPU load, native compiler identity and optional larger inputs.
+Record a new reference when the runner changes because its source is part
+of the measurement fingerprint.
+
+### Alternate two local builds
+
+For a before/after comparison, freeze two instrumented builds in new
+directories. `--revision` uses a temporary Git archive of a **trusted local
+commit** and requires Python with tarfile's data extraction filter. Without
+it the runner builds the current working tree, including any edits. Record
+the full commits and keep each binary with its `build.json`. Only run staged
+executables you trust. Digests check consistency, not authorship.
+
+```powershell
+python -I -B scripts/benchmark-desktop.py --stage-build target/before --revision BEFORE_COMMIT
+python -I -B scripts/benchmark-desktop.py --stage-build target/after --revision AFTER_COMMIT
+python -I -B scripts/benchmark-desktop.py --pair target/before target/after --large --repeats 9
+python -I -B scripts/benchmark-desktop.py --pair target/before target/after --large --resources --repeats 3
+```
+
+Both builds must have the same native scenario. The runner checks the
+executable digests, runner, Rust compiler, flags, display and fixture
+identity. Each build gets one uncounted warm-up on the small input.
+Measured launches run serially, switching which build goes first between
+rounds and adjacent fixtures. The JSON stores each position in `order`.
+Compare on the same host and OS. The sampled load is the fraction of
+all system CPU time in use during each launch, including the workload.
+Record any competing work and repeat noisy runs when the machine is quiet.
+
+To verify local fixture reproducibility before measuring, set
+`GHIDRA_RUST_TEST_PERF_FIXTURES=1` for
+`python -I -B -m unittest discover -s scripts -p test_desktop_baseline.py`.
+This opt-in test builds each input in two different temporary directories
+and compares both the image SHA-256 and linker symbol addresses.
 
 ## Workload
 
-One uncounted launch warms a private graphics cache. Each round launches a
-fresh desktop on each of two GCC-built inputs in order. The first uses
-[sample.c](../tests/fixtures/sample.c). The second adds 1,024 functions and
-2 MiB of mapped read-only data. The generated files are analyzed as data.
+Each round launches a fresh desktop on two inputs in order. Linux uses
+[sample.c](../tests/fixtures/sample.c). Windows uses the freestanding
+[desktop.c](../tests/fixtures/desktop.c), with exported entry points and
+exact addresses from the linker map. The expanded input adds 1,024 functions
+and 2 MiB of mapped data. `--large` adds a third input with the same extra
+functions and 32 MiB of mapped data. The harness builds them locally and
+never executes them. A large data region exercises reading, hashing, scans,
+project I/O and memory. It does not simulate 32 MiB of executable code.
 
 1. Launch the application with the fixture path. Dismiss the first-open
    analysis prompt. Wait for the selected instruction of `main` to be fully
@@ -97,8 +140,8 @@ fresh desktop on each of two GCC-built inputs in order. The first uses
 
 ## Reading the results
 
-Times are elapsed milliseconds. The runner uses the Linux monotonic clock
-before process creation and at the end of the first non-discarded desktop
+Times are elapsed milliseconds. The runner uses the Linux monotonic clock or
+Windows performance counter before process creation and at the end of the first non-discarded desktop
 UI pass. The remaining phases use the existing application trace. A missing,
 dropped, panicking, mixed-process or truncated trace fails the run.
 
@@ -108,8 +151,12 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 | `listing_ms`, `first_code_ms` | Launch to the first usable listing and the first pass with both listing and pseudocode |
 | `listing_to_code_ms` | Additional wait for pseudocode from the listing marker, including scheduling and UI work. This can be zero if both arrive in one pass. |
 | `initial_open_ms` | Initial worker Open dispatch through desktop reply adoption |
+| `initial_worker_ms`, `reopen_worker_ms` | Client setup, including protected input, worker process creation and transport setup, before dispatch |
+| `initial_spawn_ms`, `reopen_spawn_ms` | Process creation within client setup, including Windows job setup or launching bubblewrap |
+| `initial_worker_open`, `reopen_worker_open` | Windows worker's own Open, engine and scan-copy times and logical byte counts, joined by worker PID |
 | `cached_ms` | Cached navigation request to the pass showing the selected instruction and pseudocode |
 | `cached_adoption_ms` | Lookup and adoption within that navigation, reported separately for diagnosis |
+| `cached_through_adoption_ms` | Navigation request through adoption, including retention of the outgoing listing and selection reset |
 | `analysis_ms` | Start of the active frame sequence through adoption of automatic discovery, including strings |
 | `text_ms`, `memory_ms` | Submission to a desktop pass with complete results, including scheduling and adoption |
 | `save_ms`, `project_bytes` | Save request to completion on the desktop, and embedded project size |
@@ -123,6 +170,54 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 
 Open times overlap other metrics. The three reopen components sum to
 `reopen_ms`. Search timings exclude typing and opening the dialog.
+On a command-line binary launch, worker setup and Open may overlap creation
+of the native window. The dispatch deadline still starts when Open is sent.
+After attaching the window the desktop polls the ordinary worker queue
+once so an already validated reply can begin setting up the listing.
+The first pass can also take a ready small Graph reply after layout and
+start background geometry work while the renderer presents the window.
+This check runs only for the original launch request within 12 ms of
+attachment. A deferred reply keeps its original position and arrival time.
+Project files follow the normal project dialog and verification path.
+
+When both components of a cached function are available as a different
+function's panes are being drawn, the desktop can ask egui to replace the
+old shapes with a second pass in the same frame. Only the first pass can
+request it, within four milliseconds of starting to draw. Consecutive
+switches, held keys, dialogs, work awaiting a worker and program changes
+skip the request. The interval to the new UI pass can therefore be shorter
+than one display interval. This metric ends when the new selection and
+pseudocode have been drawn, before the buffer swap.
+
+A fast 128-function discovery request can complete within the desktop's
+eight-event poll. The worker sends Seeds, Calls at the start and at each
+quarter of a full batch, Publish with the exact totals, then the result.
+If a walk takes longer, the worker can also send progress at a function
+boundary after 50 ms without a Calls update. The desktop still validates
+every event and compares Publish with the result. Progress never extends
+the request deadline.
+
+While adopting a discovery batch, the desktop can check once more after
+drawing a short, input-free frame. It never waits. A ready result goes through
+normal validation and cache accounting. Symbol and linkage work still go
+first. The program listing can use its turn to request visible bytes or
+function bodies, or hold it until the current rows are ready. If the listing
+declines the turn and the worker remains idle, discovery can send the next
+batch before rendering. The check skips extra layout passes, foreground work,
+dialogs, existing reservations and changes in program, worker, discovery run,
+selection or annotation state.
+The four-millisecond cutoff controls whether the extra work can start.
+It does not bound total frame duration.
+
+Windows workers flush a trace checkpoint after each terminal reply.
+The runner requires a complete, healthy initial Open through publication
+for each worker. Normal shutdown can truncate records after that checkpoint.
+Linux desktop workers keep their cleared environment and isolated filesystem.
+Use the [worker profiler](desktop-profiling.md#compare-engine-image-loading)
+for byte counts inside a disposable Linux sandbox.
+
+### Frame intervals
+
 `frames_us` stores 60 pairs of interval and UI duration in microseconds.
 The comparison uses the median of per-run p95s and the median of per-run
 maxima. The nearest-rank p95 selects interval 57 of 60 in sorted order.
@@ -134,7 +229,8 @@ For diagnosis, `slowest_interval` locates the longest interval in the
 candidate suite for each fixture. Round and interval numbers start at one.
 Ties use the first occurrence. `ui_ms` covers the callbacks in that specific
 interval. The remaining time can include rendering, scheduling and framework
-work. The runner also reports the pooled p95 and count over budget
+work. The runner also reports the pooled p95s for intervals and UI callbacks
+(`analysis_interval_p95_ms`, `analysis_ui_p95_ms`) and count over budget
 (`analysis_over_budget`) for intervals that started with analysis active. Their number
 varies by machine and load. This subset is diagnostic only. Idle time and
 delayed repaints outside the active sequence do not count.
@@ -145,7 +241,7 @@ the interval even when UI callbacks are short. Use comparable graphics
 hardware for interactive performance claims.
 
 To separate worker dispatch, reply handling, UI callbacks, drawing and the
-return from a native buffer swap, use the [Linux desktop profiler](desktop-profiling.md).
+return from a native buffer swap, use the [native desktop profiler](desktop-profiling.md).
 The profiler has its own build and report format. Continue to use the
 standard runner above for latency and resource comparisons.
 
@@ -156,8 +252,8 @@ resource use separately. Reading process memory can affect timing, so use
 the default mode for the latency and frame checks.
 
 The [external sampler](../scripts/desktop-resources.py) waits 50 ms between
-active snapshots. It follows parent IDs and checks process birth ticks, then
-reads RSS and PSS for the desktop and its descendants, including bubblewrap
+active snapshots. It follows parent IDs and checks process creation times.
+On Linux it reads RSS and PSS for the desktop and its descendants, including bubblewrap
 and the worker. The X server, compositor and observer are outside that tree.
 RSS counts shared pages in each process. PSS divides them among the processes
 sharing them. Snapshots are sequential and may miss brief peaks. Check the
@@ -169,6 +265,15 @@ RSS peaks by process count and reports median RSS and PSS from the same
 snapshots. Check those groups when a short-lived process could have shared
 pages with its parent. The regression test uses all runs regardless of
 process count.
+
+The [Windows sampler](../scripts/windows-resources.py) sums working set and
+private commit across the desktop and descendants at each snapshot. Working
+set includes resident shared pages in each process. Private commit can
+include pages outside RAM. The sampler records both values and the number
+of live processes at each independent peak. Neither value is Linux PSS.
+The desktop window manager, GPU allocations outside the tree and the
+observer are outside the totals. Job limits and watchdogs remain active.
+Windows workers have no filesystem or network sandbox.
 
 After the verified reopen, the desktop stays open for seven seconds without
 scripted interaction. The sampler allows one second to settle and takes two
@@ -183,7 +288,20 @@ the run.
 | `peak_rss_kib`, `peak_pss_kib` | Highest observed sum of resident or proportional memory across the tree |
 | `loaded_pss_kib` | Tree PSS at the start of the idle measurement |
 | `closed_pss_kib` | Desktop PSS at the first sample at least 500 ms after close |
+| `peak_working_set_kib`, `peak_private_kib` | Highest observed Windows tree working set and private commit |
+| `loaded_private_kib`, `closed_private_kib` | Windows tree private commit at idle start and desktop alone at least 500 ms after close |
 | `idle_cpu_percent` | Tree user and system CPU time divided by elapsed time, as a percentage of one logical CPU |
+
+The same samples can also estimate CPU use inside the 60 active frame
+intervals. `frame_cpu` records the change in total process-tree CPU ticks
+and elapsed nanoseconds between the first and last samples fully inside
+that window. At least three readings over 100 ms or more must have the same
+desktop, initial worker and helper process identities and nondecreasing
+counters. Otherwise the value is null. The comparison shows the number of
+usable runs, median and median absolute deviation in percentage points of
+one logical CPU. Multiple busy threads can exceed 100%. This rate is a
+diagnostic, independent of host load and the idle CPU check. Different
+frame intervals can cover different amounts of background analysis.
 
 The report retains the clock frequency, elapsed nanoseconds and CPU ticks.
 At 100 ticks per second, one tick in five seconds is about 0.2 percentage
@@ -205,6 +323,7 @@ reference median absolute deviations, the relative allowance and the floor.
 | Listing and first code | 15% | 25 ms |
 | Listing to first code | 25% | 1/60 s |
 | Initial and reopened worker Open | 20% | 15 ms |
+| Initial and reopened worker setup (version 2) | 20% | 2 ms |
 | Cached navigation to visible result | 20% | 3 ms |
 | Automatic analysis | 20% | 25 ms |
 | Each search and project save | 20% | 10 ms |

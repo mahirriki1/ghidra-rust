@@ -120,10 +120,21 @@ pub(crate) fn capture(
     }
     // Storage and full structural verification must select exactly one symbol.
     let mut candidates = Vec::new();
+    let hidden = usize::from(
+        signature_owned
+            && db
+                .scope_get_category_symbol(
+                    scope,
+                    ghidra_decompiler::database::Symbol::FUNCTION_PARAMETER as i32,
+                    0,
+                )
+                .is_some_and(|id| db.symbol(id).is_hidden_return()),
+    );
     for symbol in symbols {
         let sym = db.symbol(symbol);
         if sym.scope != scope
             || !matches!(sym.kind, SymbolKind::Base)
+            || sym.is_hidden_return()
             || sym.has_merge_problems()
             || sym.mapentry.len() != 1
         {
@@ -188,7 +199,9 @@ pub(crate) fn capture(
             name: arch.symboltab_ref()?.symbol(symbol).display_name.clone(),
             signature_parameter: {
                 let sym = arch.symboltab_ref()?.symbol(symbol);
-                (signature_owned && sym.category == 0).then_some(sym.catindex as usize)
+                (signature_owned && sym.category == 0)
+                    .then(|| (sym.catindex as usize).checked_sub(hidden))
+                    .flatten()
             },
         });
     }

@@ -18,8 +18,8 @@ use std::rc::Rc;
 use super::layout::{self, AlignFloor, CompositeLayout, Member};
 use super::*;
 
-/// Read-only archive records (DWARF now, PDB later), keyed by archive
-/// reference. Records it returns are untrusted and validated before use.
+/// Read-only records keyed by archive reference. Records returned by
+/// this source are untrusted and validated before use.
 /// Importers that build them must bound type-expression depth while they
 /// build (see [`Ty`]): validation rejects deep values but cannot make
 /// dropping them iterative.

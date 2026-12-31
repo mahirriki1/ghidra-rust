@@ -7,6 +7,13 @@ and workload the same. Avoid concurrent builds or other benchmarks.
 In containers, use an init process that reaps orphaned descendants, such
 as `tini -s --` before `cargo`. The test waits for the worker tree to exit.
 
+These thresholds apply to the Linux analysis harness. For native Windows
+and Linux GUI latency, project I/O and process-tree memory, use the
+[desktop comparison](desktop-performance.md#alternate-two-local-builds).
+For a small input-matched comparison with Ghidra 12.2, use the
+[headless function workload](matched-function-performance.md). Keep each
+report family separate.
+
 ## Record a reference
 
 Run this on the reference revision. Use a clean checkout when recording a

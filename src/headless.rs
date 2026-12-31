@@ -18,6 +18,8 @@ use crate::result_store::{ResultOrigin, Shared};
 use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
+pub mod debug;
+pub mod listing;
 pub mod protocol;
 pub mod queries;
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -25,6 +27,10 @@ mod tests;
 
 /// Version of the public console protocol, independent of worker/project formats.
 pub const API_VERSION: u16 = 1;
+/// Hosts enable API v2 for specific operations. Version 1 always retains its read-only surface.
+pub const EDIT_API_VERSION: u16 = 2;
+pub const IMPORT_API_VERSION: u16 = EDIT_API_VERSION;
+pub const LISTING_API_VERSION: u16 = EDIT_API_VERSION;
 
 #[derive(Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
@@ -51,6 +57,10 @@ pub struct Options {
     pub output_project: Option<PathBuf>,
     pub use_debug_info: Option<bool>,
     pub debug_info: Option<PathBuf>,
+    /// Allow explicit listing previews and edits through API v2.
+    pub allow_listing_edits: bool,
+    /// Opt in to adding reviewed debug definitions to this session.
+    pub allow_debug_type_imports: bool,
     /// May shorten, but never extend, the production worker deadline.
     pub worker_timeout: Duration,
     pub cancellation: CancellationToken,
@@ -75,6 +85,8 @@ impl Default for Options {
             output_project: None,
             use_debug_info: None,
             debug_info: None,
+            allow_listing_edits: false,
+            allow_debug_type_imports: false,
             worker_timeout: WORKER_REQUEST_TIMEOUT,
             cancellation: CancellationToken::default(),
             worker_arguments: Vec::new(),
@@ -127,8 +139,38 @@ impl std::error::Error for Error {}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    DebugInfo {
+        #[serde(default)]
+        start: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    DebugTypes {
+        source: crate::debug_info::recovery::Source,
+        #[serde(
+            default,
+            deserialize_with = "crate::bounded::vec::<_, _, {crate::debug_info::recovery::MAX_RECORDS}>"
+        )]
+        selected: Vec<crate::type_store::TypeId>,
+        #[serde(default)]
+        cursor: Option<queries::Continuation>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ImportDebugTypes {
+        #[serde(
+            deserialize_with = "crate::bounded::string::<_, {queries::MAX_CONTINUATION_BYTES}>"
+        )]
+        token: String,
+    },
     Info {},
     Annotations {},
+    PreviewData {
+        item: crate::listing_edits::data::Formatted,
+    },
+    EditListing {
+        edit: listing::ListingEdit,
+    },
     Function {
         address: u64,
         #[serde(default)]
@@ -250,6 +292,11 @@ pub struct FunctionAnalysis {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Output {
+    DebugInfo(Box<debug::InfoPage>),
+    DebugTypes(Box<debug::TypesPage>),
+    DebugTypesImported {
+        changes: usize,
+    },
     Info {
         info: Box<BinaryInfo>,
         use_debug_info: bool,
@@ -265,6 +312,17 @@ pub enum Output {
     },
     Annotations {
         session: Box<Session>,
+    },
+    DataPreview {
+        item: crate::listing_edits::data::Formatted,
+        value: crate::listing_edits::data::Value,
+    },
+    ListingEdited {
+        /// No listing address is implied by a type-only history step.
+        address: Option<u64>,
+        can_undo: bool,
+        can_redo: bool,
+        refreshed_functions: usize,
     },
     Function {
         analysis: Box<FunctionAnalysis>,
@@ -313,6 +371,9 @@ pub enum Output {
 /// stop before a debug-enabled function's baseline retries that function once
 /// with ordinary inference only and records no skip.
 pub struct Analyzer {
+    debug_summary: Option<crate::debug_info::DebugSummary>,
+    debug_review: Option<debug::Review>,
+    debug_review_id: u64,
     worker: Option<ReapingWorker>,
     data: ProjectData,
     /// The protection bound when the session opened. Replacement workers must
@@ -342,6 +403,7 @@ pub struct Analyzer {
     linkage: Option<crate::linkage::LinkageFetch>,
     /// Read-only query caches and the revisions that invalidate them.
     queries: queries::Queries,
+    history: listing::History,
 }
 
 /// Synchronously stops and reaps its worker on drop, releasing any retained
@@ -409,8 +471,7 @@ struct Opened {
     info: BinaryInfo,
     macho_legacy: Option<MachoLegacySections>,
     protection: BinaryProtection,
-    debug_state: String,
-    debug_source: Option<crate::debug_info::companion::DebugSource>,
+    debug: Option<crate::debug_info::DebugSummary>,
     symbols: Option<SymbolNameSummary>,
 }
 
@@ -457,8 +518,7 @@ fn open_worker(
         .bind_snapshot(&info)
         .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
     Ok(Opened {
-        debug_source: debug.as_ref().and_then(|d| d.source.clone()),
-        debug_state: debug.map_or_else(String::new, |d| d.state),
+        debug,
         info,
         macho_legacy,
         protection,
@@ -504,8 +564,11 @@ fn start_open_worker(
 
 /// The engine spelling of every controller function name, as replayed.
 fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
-    data.info
-        .functions
+    replay_functions(&data.info.functions)
+}
+
+fn replay_functions(functions: &[FunctionInfo]) -> Vec<FunctionInfo> {
+    functions
         .iter()
         .map(|function| FunctionInfo {
             address: function.address,
@@ -518,6 +581,8 @@ fn effective_functions(data: &ProjectData) -> Vec<FunctionInfo> {
 /// the complete sequence of names, memory and variable types, and signatures.
 #[derive(Default)]
 struct ReplayStatus {
+    manual_code: Vec<crate::model::Instruction>,
+    manual_data: crate::listing_edits::data::Values,
     unapplied_signatures: Vec<SignatureStatus>,
     type_warnings: Vec<String>,
 }
@@ -527,8 +592,28 @@ fn replay(
     data: &ProjectData,
     options: &Options,
 ) -> Result<ReplayStatus, Error> {
+    replay_with_listing(worker, data, options, None)
+}
+
+fn replay_with_listing(
+    worker: &mut WorkerClient,
+    data: &ProjectData,
+    options: &Options,
+    candidate: Option<&crate::listing_edits::Prepared>,
+) -> Result<ReplayStatus, Error> {
     let mut status = ReplayStatus::default();
-    let effective = effective_functions(data);
+    let definitions = candidate.map_or(&data.definitions, |edit| &edit.definitions);
+    let types = candidate.map_or(&data.types, |edit| &edit.types);
+    if let Some(request) = definitions.sync_request(&data.info.sha256) {
+        let reply = exchange(worker, request, options).map_err(fatal)?;
+        let decoded = definitions
+            .accept(&data.info, reply)
+            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        status.manual_code = decoded.instructions;
+        status.manual_data = decoded.data;
+    }
+    let effective =
+        replay_functions(candidate.map_or(&data.info.functions, |edit| &edit.functions));
     for chunk in sync_chunks(&effective) {
         if !matches!(
             exchange(
@@ -547,7 +632,9 @@ fn replay(
             ));
         }
     }
-    if let Some(mut replay) = crate::type_replay::Replay::new(&data.types, &data.info.sha256) {
+    if let Some(mut replay) =
+        crate::type_replay::Replay::new(types, &data.info.sha256, &data.session.signatures)
+    {
         loop {
             let reply = exchange(worker, replay.request(), options).map_err(fatal)?;
             if let Some(warnings) = replay
@@ -578,7 +665,10 @@ fn replay(
             binary_sha256,
             context: actual,
             unapplied,
-        } if binary_sha256 == data.info.sha256 && actual == context => {
+        } if binary_sha256 == data.info.sha256
+            && actual == context
+            && crate::signatures::valid_statuses(&data.session.signatures, &unapplied) =>
+        {
             status.unapplied_signatures = unapplied;
             Ok(status)
         }
@@ -651,10 +741,11 @@ impl Analyzer {
             mut info,
             macho_legacy,
             protection,
-            debug_state,
-            debug_source,
+            debug,
             symbols,
         } = opened;
+        let debug_source = debug.as_ref().and_then(|d| d.source.clone());
+        let debug_state = debug.as_ref().map_or_else(String::new, |d| d.state.clone());
         if !enabled && let Some(project) = &project {
             crate::debug_info::inherit_fallback(&mut info, &project.data.info);
         }
@@ -672,6 +763,12 @@ impl Analyzer {
                 cache_compatible = true;
                 info.functions.clone_from(&project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
+            } else {
+                project
+                    .data
+                    .definitions
+                    .project_inventory(&mut info.functions, &project.data.info.functions)
+                    .map_err(|e| Error::new(ErrorCode::Project, e))?;
             }
             // Preserve the original protected pathname as a hint, just as the GUI does.
             info.path.clone_from(&project.source_hint);
@@ -680,6 +777,7 @@ impl Analyzer {
             data
         } else {
             ProjectData {
+                definitions: Default::default(),
                 types: Default::default(),
                 debug_source,
                 debug_state,
@@ -729,9 +827,16 @@ impl Analyzer {
             Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
         };
         let replay_status = replay(&mut worker, &data, &options)?;
+        data.cached_listing()
+            .and_then(|cache| cache.verify(&replay_status.manual_code))
+            .map_err(|message| Error::new(ErrorCode::Project, message))?;
         queries.opened(&data);
         let mut analyzer = Self {
+            debug_summary: debug,
+            debug_review: None,
+            debug_review_id: 0,
             worker: Some(worker),
+            history: Default::default(),
             data,
             protection,
             source,
@@ -846,6 +951,9 @@ impl Analyzer {
         let recoverable = matches!(
             request,
             Request::Bytes { .. }
+                | Request::PreviewData { .. }
+                | Request::Disassemble { .. }
+                | Request::DebugTypes { .. }
                 | Request::Linkage { .. }
                 | Request::SymbolNames { .. }
                 | Request::Listing { .. }
@@ -897,6 +1005,8 @@ impl Analyzer {
     /// Stops and reaps the worker. Retained results, scans, annotations and
     /// committed discovery survive; per-worker state does not.
     fn stop(&mut self) {
+        self.debug_review = None;
+        self.debug_summary = None;
         drop(self.worker.take());
         self.peer_context = None;
         self.inventory = None;
@@ -914,6 +1024,8 @@ impl Analyzer {
     /// Starts preparing the function-result context for the current names.
     fn update_context(&mut self) {
         self.peer_context = None;
+        self.results
+            .set_listing_state(self.data.definitions.digest());
         self.results.update_inputs(
             self.data.info.functions.clone(),
             self.data.session.local_renames.clone(),
@@ -953,7 +1065,38 @@ impl Analyzer {
     }
 
     pub fn execute(&mut self, command: Command) -> Result<Output, Error> {
-        let result = self.execute_inner(command);
+        self.execute_version(command, self.maximum_api_version())
+    }
+
+    fn maximum_api_version(&self) -> u16 {
+        if self.options.allow_listing_edits || self.options.allow_debug_type_imports {
+            EDIT_API_VERSION
+        } else {
+            API_VERSION
+        }
+    }
+
+    fn execute_version(&mut self, command: Command, version: u16) -> Result<Output, Error> {
+        let allow_listing = self.options.allow_listing_edits && version == LISTING_API_VERSION;
+        if !allow_listing
+            && matches!(
+                command,
+                Command::EditListing { .. } | Command::PreviewData { .. }
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "Listing commands require API v2 and --listing-edits",
+            ));
+        }
+        let allow_import = self.options.allow_debug_type_imports && version == IMPORT_API_VERSION;
+        if !allow_import && matches!(command, Command::ImportDebugTypes { .. }) {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "Debug type imports require API v2 and --allow-debug-type-imports",
+            ));
+        }
+        let result = self.execute_inner(command, allow_listing, allow_import);
         if result.as_ref().is_err_and(|e| {
             matches!(
                 e.code,
@@ -965,7 +1108,12 @@ impl Analyzer {
         result
     }
 
-    fn execute_inner(&mut self, command: Command) -> Result<Output, Error> {
+    fn execute_inner(
+        &mut self,
+        command: Command,
+        allow_listing: bool,
+        allow_import: bool,
+    ) -> Result<Output, Error> {
         if self.options.cancellation.is_cancelled() {
             self.stop();
         }
@@ -990,6 +1138,14 @@ impl Analyzer {
             self.active()?;
         }
         match command {
+            Command::DebugInfo { start, limit } => self.debug_info_page(start, limit, allow_import),
+            Command::DebugTypes {
+                source,
+                selected,
+                cursor,
+                limit,
+            } => self.debug_types_page(source, selected, cursor, limit, allow_import),
+            Command::ImportDebugTypes { token } => self.import_debug_types(token),
             Command::Info {} => {
                 let mut info = self.data.info.clone();
                 info.source_identity = None;
@@ -1013,6 +1169,11 @@ impl Analyzer {
             Command::Annotations {} => Ok(Output::Annotations {
                 session: Box::new(self.data.session.clone()),
             }),
+            Command::PreviewData { item } => {
+                let (item, value) = self.preview_data(item)?;
+                Ok(Output::DataPreview { item, value })
+            }
+            Command::EditListing { edit } => self.edit_listing(edit),
             Command::Function { address, refresh } => self.function(address, refresh),
             Command::Discover {} => self.discover(),
             Command::Strings { minimum_length } => {
@@ -1103,7 +1264,7 @@ impl Analyzer {
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }
-            Command::Hello {} => Ok(self.hello()),
+            Command::Hello {} => Ok(self.hello(allow_listing, allow_import)),
             Command::Functions { start, limit } => self.functions(start, limit),
             Command::Symbols { cursor, limit } => self.symbols(cursor, limit),
             Command::Xrefs {
@@ -1136,6 +1297,12 @@ impl Analyzer {
     }
 
     fn function(&mut self, address: u64, refresh: bool) -> Result<Output, Error> {
+        if !self.data.definitions.allows_entry(address) {
+            return Err(Error::new(
+                ErrorCode::InvalidAddress,
+                "Address is not an active function start in the edited listing",
+            ));
+        }
         if !crate::call_analysis::code_address(&self.data.info, address) {
             return Err(Error::new(
                 ErrorCode::InvalidAddress,
@@ -1160,6 +1327,10 @@ impl Analyzer {
             if view.address != address {
                 return self.unexpected();
             }
+            self.data
+                .definitions
+                .validate_live_view(&view, &self.replay_status.manual_code)
+                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             let graph = PreparedGraph::validate(view, &self.data.info)
                 .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             (
@@ -1242,6 +1413,10 @@ impl Analyzer {
             if actual != address {
                 return self.unexpected();
             }
+            self.data
+                .definitions
+                .validate_mappings(address, &mappings)
+                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
             let code = PreparedDecompilation::validate(
                 address,
                 text,
@@ -1482,7 +1657,12 @@ impl Analyzer {
         } else {
             let context = Arc::new(managed::PeerContext {
                 launch: worker.peer_launch(),
-                types: crate::type_replay::Replay::new(&self.data.types, &self.data.info.sha256),
+                definitions: self.data.definitions.clone(),
+                types: crate::type_replay::Replay::new(
+                    &self.data.types,
+                    &self.data.info.sha256,
+                    &self.data.session.signatures,
+                ),
                 enabled: self.data.use_debug_info,
                 skip: self.data.debug_skip.clone(),
                 info: Arc::new(self.data.info.clone()),
@@ -1590,7 +1770,8 @@ impl Analyzer {
         // Saved discovery is display data: a run always starts fresh.
         let mut state = self.discovery.take().unwrap_or_else(|| {
             let info = &self.data.info;
-            let mut state = Discovery::new(
+            let mut state = Discovery::with_definitions(
+                self.data.definitions.clone(),
                 crate::call_analysis::code_address(info, info.entry).then_some(info.entry),
                 info.functions.iter().map(|v| v.address),
                 info.functions_truncated,
@@ -1614,6 +1795,7 @@ impl Analyzer {
         let snapshot = state.save();
         // Checkpoints keep committed evidence, including after a failed step.
         self.data.discovery = Some(Arc::new(snapshot.clone()));
+        self.history.pass = None;
         self.queries.evidence_changed();
         self.discovery = Some(state);
         result.map(|()| Output::Discovery {
@@ -1714,9 +1896,12 @@ impl Analyzer {
         self.protection
             .inherit_debug_sources(&opened.protection)
             .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
-        if self.data.debug_state != opened.debug_state {
-            self.data.debug_state = opened.debug_state;
-            self.data.debug_source = opened.debug_source;
+        self.debug_review = None;
+        self.debug_summary = opened.debug;
+        self.data.debug_source = self.debug_summary.as_ref().and_then(|d| d.source.clone());
+        let state = self.debug_summary.as_ref().map_or("", |d| d.state.as_str());
+        if self.data.debug_state != state {
+            self.data.debug_state = state.to_owned();
             // SaveProject also reads the last displayed render directly.
             // Its locals and mappings belong to the previous debug state.
             self.code = None;

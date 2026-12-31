@@ -131,13 +131,15 @@ fn prepare_worker_languages() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut table = String::from("&[\n");
     for file in EMBEDDED_FILES {
+        // Metadata can live in subdirectories, such as the deprecated
+        // RISC-V definitions. Only repacked SLAs are written to OUT_DIR.
+        if !file.path.ends_with(".sla") || file.path == "AARCH64BE.sla" {
+            continue;
+        }
         assert_eq!(
             std::path::Path::new(file.path).file_name().unwrap(),
             file.path
         );
-        if !file.path.ends_with(".sla") || file.path == "AARCH64BE.sla" {
-            continue;
-        }
         let raw = slaformat::decompress_sla(file.data).unwrap().unwrap();
         let mut data = Vec::new();
         slaformat::write_sla_header(&mut data);

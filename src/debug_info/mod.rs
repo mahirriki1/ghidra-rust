@@ -1,4 +1,5 @@
-//! Same-image DWARF prototypes. All parsing is worker-side and fails toward inference.
+//! Same-image or verified companion debug data. All parsing is worker-side
+//! and unsupported prototypes fail toward inference.
 mod abbreviations;
 pub(crate) mod abi;
 pub(crate) mod caller;
@@ -6,6 +7,8 @@ pub mod companion;
 pub(crate) mod companion_path;
 mod encodings;
 mod locations;
+mod pdb;
+pub mod recovery;
 mod units;
 use ghidra_decompiler::{
     program::Program,
@@ -34,6 +37,7 @@ const MAX_TYPE_NAME_BYTES: usize = 64;
 const MAX_METADATA_BYTES: usize = 8 * MAX_DIES + 16 * 1024 * 1024;
 /// Most per-binary skip entries a client may send or a project may save.
 pub const MAX_SKIPPED_FUNCTIONS: usize = 1024;
+pub(crate) const MAX_DEBUG_NAMES: usize = pdb::MAX_PROCEDURES;
 
 type R<'a> = g::EndianSlice<'a, g::LittleEndian>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,10 +129,11 @@ pub fn add_skipped(skip: &mut Vec<u64>, entry: u64) -> bool {
 }
 
 type Key = (usize, usize);
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DebugFormat {
     Dwarf,
+    Pdb,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +141,18 @@ pub enum DebugStatus {
     Applied,
     Partial,
     Unsupported,
+}
+
+/// Display-only evidence at a verified entry. Never installs an analyst
+/// rename, supplies no-return evidence or changes inventory identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebugName {
+    pub entry: u64,
+    #[serde(
+        deserialize_with = "crate::bounded::string::<_, {crate::model::MAX_FUNCTION_NAME_BYTES}>"
+    )]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +165,12 @@ pub struct DebugSummary {
     pub status: DebugStatus,
     #[serde(default)]
     pub source: Option<companion::DebugSource>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, {pdb::MAX_PROCEDURES}>"
+    )]
+    pub names: Vec<DebugName>,
 }
 pub(crate) const MAX_PROBE_ATTEMPTS: u8 = 2;
 
@@ -279,6 +302,7 @@ pub struct DebugIndex {
     companion: Option<Arc<[u8]>>,
     embedded: Option<Box<DebugIndex>>,
     companion_file: Option<Arc<std::fs::File>>,
+    pdb: Option<pdb::Pdb>,
 }
 fn dwarf<'a>(
     bytes: &'a [u8],
@@ -377,6 +401,7 @@ impl DebugIndex {
             format: DebugFormat::Dwarf,
             status: DebugStatus::Applied,
             source: None,
+            names: Vec::new(),
         });
         let compressed = object.sections().any(|s| {
             s.name().is_ok_and(|n| n.starts_with(".zdebug_"))
@@ -507,6 +532,14 @@ impl DebugIndex {
         timing.finish(summary.functions as u64);
         index
     }
+    pub(crate) fn with_pdb(
+        binary: &Arc<[u8]>,
+        info: &crate::model::BinaryInfo,
+        path: &std::path::Path,
+    ) -> Result<Self, &'static str> {
+        pdb::Pdb::open(binary, info, path)
+    }
+
     pub fn with_companion(
         binary: &Arc<[u8]>,
         info: &crate::model::BinaryInfo,
@@ -559,7 +592,7 @@ impl DebugIndex {
         index.companion_file = Some(file);
         index
     }
-    /// True when any DWARF prototype may be installed for this binary.
+    /// True when any debug prototype may be installed for this binary.
     pub fn active(&self) -> bool {
         self.summary.as_ref().is_some_and(|s| !s.state.is_empty())
     }
@@ -579,12 +612,13 @@ impl DebugIndex {
         }
         self
     }
-    /// Whether this exact entry has a DWARF prototype candidate.
+    /// Whether this exact entry has a debug prototype candidate.
     pub(crate) fn indexed(&self, entry: u64) -> bool {
-        self.owner(entry)
-            .entries
-            .get(&entry)
-            .is_some_and(|key| key.is_some())
+        let owner = self.owner(entry);
+        if let Some(pdb) = &owner.pdb {
+            return pdb.indexed(entry);
+        }
+        owner.entries.get(&entry).is_some_and(|key| key.is_some())
     }
     pub(crate) fn state(&self, entry: u64) -> EntryState {
         self.owner(entry)
@@ -706,6 +740,13 @@ impl DebugIndex {
     /// Parses `entry`'s prototype; one that cannot be extracted is rejected.
     fn candidate(&mut self, entry: u64) -> Option<Prototype> {
         let owner = self.owner_mut(entry);
+        if let Some(pdb) = &owner.pdb {
+            let prototype = pdb.prototype(entry);
+            if prototype.is_none() {
+                self.decide(entry, Status::Rejected);
+            }
+            return prototype;
+        }
         let key = owner.entries.get(&entry).copied().flatten()?;
         let debug_bytes = owner.companion.as_ref().or(owner.image.as_ref())?;
         let prototype = {
@@ -1480,6 +1521,23 @@ fn apply(
 }
 
 impl DebugSummary {
+    pub(crate) fn validate_for(&self, info: &crate::model::BinaryInfo) -> Result<(), String> {
+        self.validate()?;
+        if self.format == DebugFormat::Pdb && info.format != "PE"
+            || self.source.is_some() && self.format == DebugFormat::Dwarf && info.format != "Mach-O"
+            || self.names.iter().any(|name| {
+                !crate::call_analysis::code_address(info, name.entry)
+                    || info
+                        .functions
+                        .binary_search_by_key(&name.entry, |f| f.address)
+                        .is_err()
+            })
+        {
+            return Err("Debug source or entries do not match this binary".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if (self.state.is_empty() && self.source.is_none())
             || self.state.len() > 96
@@ -1493,6 +1551,30 @@ impl DebugSummary {
         }
         if let Some(source) = &self.source {
             source.validate()?;
+            if let Some(bound) = source.pdb_state()
+                && bound != self.state
+            {
+                return Err("Debug state is not bound to the selected PDB".into());
+            }
+        }
+        if self
+            .source
+            .as_ref()
+            .map_or(DebugFormat::Dwarf, companion::DebugSource::format)
+            != self.format
+            || (self.format == DebugFormat::Pdb
+                && (self.state.is_empty() || self.status == DebugStatus::Unsupported))
+            || (!self.names.is_empty() && self.format != DebugFormat::Pdb)
+            || self.names.len() > pdb::MAX_PROCEDURES
+            || !self.names.is_sorted_by(|a, b| a.entry < b.entry)
+            || self.names.iter().any(|n| {
+                n.name.trim().is_empty()
+                    || n.name.len() > crate::model::MAX_FUNCTION_NAME_BYTES
+                    || n.name.contains(char::is_control)
+            })
+            || self.names.iter().map(|n| n.name.len()).sum::<usize>() > pdb::MAX_SYMBOL_BYTES
+        {
+            return Err("Invalid debug source or symbol table".into());
         }
         Ok(())
     }

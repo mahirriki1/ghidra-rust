@@ -97,6 +97,8 @@ int main(void) {
 
     fn signature(&self, info: &BinaryInfo, name: &str) -> FunctionSignature {
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function: self.address(name),
             engine: SIGNATURE_FINGERPRINT.into(),
             abi: signatures::current_abi(info).unwrap(),

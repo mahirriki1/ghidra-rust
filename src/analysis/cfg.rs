@@ -34,6 +34,7 @@ pub(super) fn recover_graph_counted(
     let recovered = recover_graph_budgeted(
         program,
         &Bounds {
+            definitions: &Default::default(),
             tail_entry: None,
             sections,
             is_function: &|address| function_at(functions, address).is_some(),
@@ -115,6 +116,7 @@ impl Coverage {
 /// Where a walk may decode: aligned file-backed executable bytes, stopping at
 /// other established function entries and PE runtime-function starts.
 pub(super) struct Bounds<'a> {
+    pub(super) definitions: &'a crate::listing_edits::Definitions,
     pub(super) sections: &'a [SectionInfo],
     pub(super) is_function: &'a dyn Fn(u64) -> bool,
     pub(super) pe_ranges: &'a [(u64, u64)],
@@ -140,28 +142,27 @@ pub(super) fn recover_graph_budgeted(
     walk.finish(data)
 }
 
-/// Like [`recover_graph_budgeted`], also resolving switch tables through the
-/// engine when the walk reaches an indirect jump. `entry` must already be an
-/// engine function for recovery to run.
-pub(super) fn recover_graph_switched(
+/// Graph and Listing share this walk. Keep a bounded record of the p-code
+/// already decoded here, never a second decode allowance or discovery pass.
+pub(super) fn recover_displayed(
     program: &mut Program,
     bounds: &Bounds<'_>,
     entry: u64,
     remaining: &mut usize,
-    budget: &mut SwitchBudget,
+    budget: Option<&mut SwitchBudget>,
     no_return: &Arc<crate::no_return::NoReturnIndex>,
-    mut data: Option<&mut crate::data_analysis::DataCollector<'_>>,
-) -> Result<GraphRecovery, String> {
-    recover_walk_switched(
-        program,
-        bounds,
-        entry,
-        remaining,
-        budget,
-        no_return,
-        data.as_deref_mut(),
-    )?
-    .finish(data)
+    capture: bool,
+) -> Result<(GraphRecovery, Option<super::native::Trace>), String> {
+    let mut walk = Walk::new(program, bounds.sections, entry, no_return, None)?;
+    walk.trace = capture.then(super::native::Trace::default);
+    walk.run(program, bounds, remaining, None);
+    if let Some(budget) = budget
+        && walk.switches(program, bounds.sections, bounds.definitions, budget)
+    {
+        walk.run(program, bounds, remaining, None);
+    }
+    let trace = walk.trace.take();
+    Ok((walk.finish(None)?, trace))
 }
 
 /// Completes the same switch-aware walk without constructing display blocks
@@ -183,7 +184,7 @@ pub(super) fn recover_walk_switched(
         data.as_deref_mut(),
     )?;
     walk.run(program, bounds, remaining, data.as_deref_mut());
-    if walk.switches(program, bounds.sections, budget) {
+    if walk.switches(program, bounds.sections, bounds.definitions, budget) {
         walk.run(program, bounds, remaining, data);
     }
     Ok(walk)
@@ -226,6 +227,7 @@ impl SwitchBudget {
 /// An instruction-flow walk that can pause at unresolved indirect jumps,
 /// accept validated switch destinations, and resume with the same budget.
 pub(super) struct Walk {
+    trace: Option<super::native::Trace>,
     pub(super) entry: u64,
     pub(super) alignment: u64,
     pub(super) pending: VecDeque<u64>,
@@ -271,6 +273,7 @@ impl Walk {
             data.begin_function();
         }
         Ok(Self {
+            trace: None,
             entry,
             alignment,
             pending: VecDeque::from([entry]),
@@ -304,17 +307,27 @@ impl Walk {
         mut data: Option<&mut crate::data_analysis::DataCollector<'_>>,
     ) {
         let Bounds {
+            definitions,
             sections,
             is_function,
             pe_ranges,
             tail_entry,
         } = *bounds;
         let (entry, alignment) = (self.entry, self.alignment);
+        let explicit = definitions.body(entry).is_some();
+        // Explicit bodies may include disconnected blocks. Visit their starts
+        // only after ordinary flow, without inventing edges into those blocks.
+        let mut body = definitions.body_units(entry);
         // Give ordinary instruction boundaries priority over metadata.
         while let Some(address) = self
             .pending
             .pop_front()
             .or_else(|| self.pending_handlers.pop_front())
+            .or_else(|| {
+                let pc = body.find(|pc| !self.visited.contains(pc))?;
+                self.leaders.insert(pc);
+                Some(pc)
+            })
         {
             let warnings = &mut self.warnings;
             let nodes = &mut self.nodes;
@@ -339,8 +352,16 @@ impl Walk {
                 );
                 continue;
             }
+            if !definitions.allows_pc(entry, address) {
+                warning(
+                    warnings,
+                    "Flow stops at an edited function boundary, cleared byte or defined data.",
+                );
+                continue;
+            }
             if (address != entry && is_function(address))
-                || (address != entry
+                || (!explicit
+                    && address != entry
                     && pe_ranges
                         .binary_search_by_key(&address, |range| range.0)
                         .is_ok())
@@ -375,6 +396,9 @@ impl Walk {
             if instruction.address != address
                 || instruction.length == 0
                 || (alignment == 4 && instruction.length != 4)
+                || (alignment == 2
+                    && (instruction.length != instruction.bytes.len()
+                        || !crate::architecture::rv_instruction(&instruction.bytes)))
                 || !executable(sections, address, instruction.length)
             {
                 warning(
@@ -387,6 +411,13 @@ impl Walk {
                 warning(warnings, "Instruction address overflow.");
                 continue;
             };
+            if !definitions.allows_instruction(entry, address, next_address) {
+                warning(
+                    warnings,
+                    "An instruction overlaps an edited listing boundary and was omitted.",
+                );
+                continue;
+            }
             if nodes.range(address + 1..next_address).next().is_some() {
                 warning(
                     warnings,
@@ -459,6 +490,7 @@ impl Walk {
                         self.pending_handlers.push_back(*target);
                     } else if *kind == EdgeKind::Branch
                         && *target != entry
+                        && !explicit
                         && tail_entry.is_some_and(|test| test(*target))
                     {
                         warning(warnings, EXTERNAL_EXIT);
@@ -466,6 +498,9 @@ impl Walk {
                         self.pending.push_back(*target);
                     }
                 }
+            }
+            if let Some(trace) = &mut self.trace {
+                trace.observe(pcode);
             }
             nodes.insert(
                 address,
@@ -500,9 +535,10 @@ impl Walk {
         &mut self,
         program: &mut Program,
         sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
         budget: &mut SwitchBudget,
     ) -> bool {
-        self.switches_from(program, self.entry, sections, budget)
+        self.switches_from(program, self.entry, sections, definitions, budget)
     }
 
     /// The engine can already see an unregistered tail destination through
@@ -512,6 +548,7 @@ impl Walk {
         program: &mut Program,
         established: u64,
         sections: &[SectionInfo],
+        definitions: &crate::listing_edits::Definitions,
         budget: &mut SwitchBudget,
     ) -> bool {
         if self.indirect.is_empty() {
@@ -523,7 +560,9 @@ impl Walk {
         }
         budget.invocations += 1;
         let started = Instant::now();
-        let recovered = crate::switch_analysis::recover(program, established);
+        let recovered = super::boundaries::scoped(program, established, definitions, |program| {
+            crate::switch_analysis::recover(program, established)
+        });
         budget.spent += started.elapsed();
         match recovered {
             Ok(recovered) => self.apply(recovered, sections),
@@ -799,6 +838,7 @@ pub(super) fn flow(
                     continue;
                 }
                 calls.push(CallSite {
+                    inferred: None,
                     address: code.address,
                     target: if operation.opcode == OpCode::Call {
                         direct

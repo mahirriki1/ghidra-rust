@@ -5,7 +5,8 @@
 //! Every query reads the controller's verified state or bounded worker
 //! replies validated exactly as the desktop validates them, and returns at
 //! most [`MAX_PAGE_RECORDS`] records per reply. Nothing here writes the
-//! session, the project or the image; mutations belong to a later API version.
+//! session, the project or the image. Host-authorized debug imports are
+//! implemented by the controller in `debug`.
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ pub const MAX_PAGE_RECORDS: usize = MAX_SYMBOL_NAME_PAGE_RECORDS;
 /// Bytes in one continuation token.
 pub const MAX_CONTINUATION_BYTES: usize = 64;
 
-/// Every command kind this server accepts, in documentation order.
+/// Commands available on all API versions, in documentation order.
 pub const COMMANDS: &[&str] = &[
     "hello",
     "info",
@@ -52,6 +53,8 @@ pub const COMMANDS: &[&str] = &[
     "search_text",
     "listing",
     "data",
+    "debug_info",
+    "debug_types",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,7 +70,7 @@ pub enum XrefDirection {
 /// while deserializing and parsed only against the query it continues.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct Continuation(String);
+pub struct Continuation(pub(super) String);
 
 impl<'de> Deserialize<'de> for Continuation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -80,6 +83,10 @@ impl<'de> Deserialize<'de> for Continuation {
 /// unbound so a client may change `limit` between pages.
 #[derive(Clone, Copy, Debug, Hash)]
 enum Scope {
+    DebugTypes {
+        review: u64,
+        import: bool,
+    },
     Symbols {
         revision: u64,
     },
@@ -254,6 +261,8 @@ pub enum Evidence {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum XrefRow {
+    /// An explicit data slot has no function owner or instruction.
+    Pointer { source: u64, target: u64 },
     Call {
         function: u64,
         instruction: u64,
@@ -428,15 +437,66 @@ pub struct DataDefinition {
     pub base: u64,
     pub size: u32,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<crate::listing_edits::data::Format>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<ArrayElement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<PointerAt>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArrayElement {
+    pub address: u64,
+    pub size: u32,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PointerAt {
+    pub source: u64,
+    pub value: u64,
+    pub mapped: bool,
 }
 
 impl DataDefinition {
-    fn at(store: &crate::type_store::TypeStore, address: u64) -> Option<Self> {
+    fn at(api: &Analyzer, address: u64) -> Option<Self> {
+        let store = api.data.types.store();
         let (base, ty, size) = store.memory_at(address)?;
+        let data = &api.replay_status.manual_data;
+        let object = data.at(address);
+        let element = if object.is_none() {
+            let offset = (address - base) as u32;
+            let mut indices = Vec::new();
+            crate::program_listing::array_element(store, ty, size, offset, |i| indices.push(i)).map(
+                |(_, stride)| ArrayElement {
+                    address: base + u64::from(offset / stride * stride),
+                    size: stride,
+                    indices,
+                },
+            )
+        } else {
+            None
+        };
         Some(Self {
             base,
             size,
+            element,
             name: store.describe_type(ty),
+            format: object.map(|(item, _)| item.format),
+            preview: match object {
+                Some((_, crate::listing_edits::data::Value::String(value))) => {
+                    Some(value.text.clone())
+                }
+                _ => None,
+            },
+            pointer: data.pointer(address).map(|(source, value)| PointerAt {
+                source,
+                value,
+                mapped: crate::listing_edits::data::mapped(&api.data.info.sections, value),
+            }),
         })
     }
 }
@@ -457,7 +517,8 @@ pub enum ListingRow {
     Instruction {
         address: u64,
         end: u64,
-        function: u64,
+        /// None for explicitly disassembled instructions without a function.
+        function: Option<u64>,
         bytes: Vec<u8>,
         mnemonic: String,
         operands: String,
@@ -522,6 +583,8 @@ pub struct ReferenceCounts {
     pub calls: usize,
     pub accesses: usize,
     pub addresses: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointers: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -641,6 +704,12 @@ impl Queries {
         self.calls = None;
     }
 
+    pub(super) fn listing_edited(&mut self, retained: bool) {
+        let saved = self.evidence_saved && retained;
+        self.evidence_changed();
+        self.evidence_saved = saved;
+    }
+
     fn name_key(&self, address: u64, name: &str) -> (u64, u64) {
         (
             address,
@@ -699,6 +768,10 @@ impl Queries {
     /// and every opened offset is still bounds-checked.
     fn seal(&self, scope: Scope, offset: usize) -> String {
         format!("{offset:x}-{:016x}", self.mac(scope, offset))
+    }
+
+    pub(super) fn debug_ticket(&self, review: u64, offset: usize, import: bool) -> String {
+        self.seal(Scope::DebugTypes { review, import }, offset)
     }
 
     fn mac(&self, scope: Scope, offset: usize) -> u64 {
@@ -790,7 +863,7 @@ fn over_budget(what: &str) -> Error {
     )
 }
 
-fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
+pub(super) fn page_limit(limit: Option<usize>) -> Result<usize, Error> {
     match limit {
         None => Ok(MAX_PAGE_RECORDS),
         Some(limit) if (1..=MAX_PAGE_RECORDS).contains(&limit) => Ok(limit),
@@ -852,15 +925,22 @@ fn variants(bits: u8) -> Vec<&'static str> {
 }
 
 impl Analyzer {
-    pub(super) fn hello(&self) -> Output {
+    pub(super) fn hello(&self, allow_listing: bool, allow_import: bool) -> Output {
+        let mut commands = COMMANDS.to_vec();
+        if allow_listing {
+            commands.extend(["preview_data", "edit_listing"]);
+        }
+        if allow_import {
+            commands.push("import_debug_types");
+        }
         Output::Hello(Box::new(Hello {
             server: "ghidra-rust",
             version: env!("CARGO_PKG_VERSION"),
             api_versions: VersionRange {
                 minimum: API_VERSION,
-                maximum: API_VERSION,
+                maximum: self.maximum_api_version(),
             },
-            commands: COMMANDS.to_vec(),
+            commands,
             limits: Limits {
                 request_bytes: super::protocol::MAX_REQUEST_BYTES,
                 reply_bytes: MAX_REPLY_BYTES,
@@ -1208,7 +1288,6 @@ impl Analyzer {
             };
             let (items, count) = crate::xrefs::page(index, rows, offset, limit);
             total = count;
-            check_offset(offset, total)?;
             for item in items {
                 references.push(match item {
                     crate::xrefs::XrefItem::Call(i) => {
@@ -1251,9 +1330,31 @@ impl Analyzer {
                     }
                 });
             }
-        } else {
-            check_offset(offset, 0)?;
         }
+        // Preserve the existing call / access ordering. The pointer suffix
+        // can be paged even when discovery has never run.
+        let values = &self.replay_status.manual_data;
+        let outgoing = values
+            .pointer(address)
+            .filter(|&(slot, target)| {
+                slot == address
+                    && crate::listing_edits::data::mapped(&self.data.info.sections, target)
+            })
+            .map(|(slot, target)| (target, slot));
+        let slots = match direction {
+            XrefDirection::To => values.incoming(address),
+            XrefDirection::From => outgoing.as_slice(),
+        };
+        let skip = offset.saturating_sub(total);
+        total += slots.len();
+        check_offset(offset, total)?;
+        references.extend(
+            slots
+                .iter()
+                .skip(skip)
+                .take(limit - references.len())
+                .map(|&(target, source)| XrefRow::Pointer { source, target }),
+        );
         let end = offset + references.len();
         Ok(Output::Xrefs(Box::new(XrefsPage {
             address,
@@ -1675,7 +1776,8 @@ impl Analyzer {
                 listing: index.listing(view),
             }),
             failed,
-        );
+        )
+        .with_definitions(&self.data.definitions);
         let expansions = Expansions::default();
         let functions = &self.data.info.functions;
         let members = Default::default();
@@ -1733,8 +1835,14 @@ impl Analyzer {
                     name: self.data.info.sections[section].name.clone(),
                 },
                 Row::Function { entry } => header(entry),
-                Row::Instruction { owner, start, end } => {
-                    let decoded = instruction(owner, start).ok_or_else(|| {
+                Row::Instruction { start, end, .. } | Row::Defined { start, end, .. } => {
+                    let owner = current.function();
+                    let decoded = if matches!(current, Row::Defined { .. }) {
+                        crate::listing_edits::instruction_at(&self.replay_status.manual_code, start)
+                    } else {
+                        owner.and_then(|owner| instruction(owner, start))
+                    }
+                    .ok_or_else(|| {
                         Error::new(ErrorCode::CommandFailed, "Listing row lost its view")
                     })?;
                     ListingRow::Instruction {
@@ -1768,10 +1876,10 @@ impl Analyzer {
                     end,
                     evidence: self.data_evidence(kind),
                 },
-                Row::Typed { start, end, base } => ListingRow::Typed {
+                Row::Typed { start, end, .. } => ListingRow::Typed {
                     address: start,
                     end,
-                    definition: DataDefinition::at(types, base).ok_or_else(|| {
+                    definition: DataDefinition::at(self, start).ok_or_else(|| {
                         Error::new(ErrorCode::CommandFailed, "Listing row lost its data type")
                     })?,
                 },
@@ -1820,9 +1928,15 @@ impl Analyzer {
         let ranges =
             crate::selection::MappedRanges::new(&self.data.info.sections).map_err(worker_failed)?;
         for outcome in &outcomes {
-            let valid = crate::call_analysis::code_address(&self.data.info, outcome.entry)
+            let valid = self.data.definitions.allows_entry(outcome.entry)
+                && crate::call_analysis::code_address(&self.data.info, outcome.entry)
                 && outcome.view.as_ref().is_none_or(|view| {
                     crate::project::validate_view(view, &ranges, &self.data.info).is_ok()
+                        && self
+                            .data
+                            .definitions
+                            .validate_live_view(view, &self.replay_status.manual_code)
+                            .is_ok()
                 });
             if !valid {
                 self.stop();
@@ -1852,7 +1966,11 @@ impl Analyzer {
             file_backed: section.backs(address, 1),
         };
         let evidence = self.listing_evidence()?;
-        let item = match evidence.covering(address).copied() {
+        let item = match evidence
+            .covering(address)
+            .copied()
+            .filter(|item| !self.data.definitions.suppresses(item.start, item.end))
+        {
             Some(item) => {
                 let length = usize::try_from(item.end - item.start)
                     .unwrap_or(usize::MAX)
@@ -1880,8 +1998,11 @@ impl Analyzer {
             }
             None => None,
         };
+        let count = self.replay_status.manual_data.incoming(address).len();
+        let pointers = (count != 0).then_some(count);
         let references = self.call_index()?.map_or(
             ReferenceCounts {
+                pointers,
                 calls: 0,
                 accesses: 0,
                 addresses: 0,
@@ -1889,6 +2010,7 @@ impl Analyzer {
             |index| {
                 let counts = crate::xrefs::counts(&index, address);
                 ReferenceCounts {
+                    pointers,
                     calls: counts.calls,
                     accesses: counts.accesses,
                     addresses: counts.addresses,
@@ -1898,7 +2020,7 @@ impl Analyzer {
         Ok(Output::Data(Box::new(DataAt {
             address,
             section,
-            definition: DataDefinition::at(self.data.types.store(), address),
+            definition: DataDefinition::at(self, address),
             item,
             function: function_at(&self.data.info.functions, address)
                 .map(|f| self.queries.function_row(f)),

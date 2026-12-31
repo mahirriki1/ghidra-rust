@@ -60,28 +60,44 @@ pub fn serve(
                 ErrorCode::InvalidRequest,
                 "API request exceeds 64 KiB; stream closed",
             );
-            write_reply(&mut output, None, Err(error))?;
+            write_reply(&mut output, API_VERSION, None, Err(error))?;
             return Err(Error::new(ErrorCode::InvalidRequest, "Oversized API frame"));
         }
-        let id = available_id(&line).filter(|&id| id > last_id);
-        let parsed = parse(&line, last_id);
+        let max_version = analyzer.maximum_api_version();
+        let (version, id) = frame_metadata(&line, max_version);
+        let id = id.filter(|&id| id > last_id);
+        let parsed = parse(&line, last_id, max_version);
         if let Some(id) = id {
             last_id = id;
         }
-        let response = parsed.and_then(|request| analyzer.execute(request.command));
-        write_reply(&mut output, id, response)?;
+        let response = parsed
+            .and_then(|request| analyzer.execute_version(request.command, request.api_version));
+        write_reply(&mut output, version, id, response)?;
     }
 }
 
-fn parse(line: &[u8], last_id: u64) -> Result<Request, Error> {
+fn parse(line: &[u8], last_id: u64, max_version: u16) -> Result<Request, Error> {
     crate::bounded::check_json(line, 4096, 4096)
         .map_err(|e| Error::new(ErrorCode::InvalidRequest, e))?;
     let request: Request = serde_json::from_slice(line)
         .map_err(|e| Error::new(ErrorCode::InvalidRequest, e.to_string()))?;
-    if request.api_version != API_VERSION {
+    if !(API_VERSION..=max_version).contains(&request.api_version) {
         return Err(Error::new(
             ErrorCode::UnsupportedVersion,
-            "Unsupported API version; expected 1",
+            format!(
+                "Unsupported API version. This session supports {API_VERSION} through {max_version}"
+            ),
+        ));
+    }
+    if request.api_version == API_VERSION
+        && matches!(
+            request.command,
+            Command::EditListing { .. } | Command::PreviewData { .. }
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "Listing commands require API 2 with --listing-edits",
         ));
     }
     if request.id == 0 || request.id <= last_id {
@@ -93,20 +109,30 @@ fn parse(line: &[u8], last_id: u64) -> Result<Request, Error> {
     Ok(request)
 }
 
-fn available_id(line: &[u8]) -> Option<u64> {
-    crate::bounded::check_json(line, 4096, 4096).ok()?;
-    serde_json::from_slice::<serde_json::Value>(line)
-        .ok()?
-        .get("id")?
+// Recover only the envelope for error reporting. Dispatch always uses the
+// stricter typed parser, even when this frame has a recognizable ID.
+fn frame_metadata(line: &[u8], max_version: u16) -> (u16, Option<u64>) {
+    let Some(frame) = crate::bounded::check_json(line, 4096, 4096)
+        .ok()
+        .and_then(|_| serde_json::from_slice::<serde_json::Value>(line).ok())
+    else {
+        return (API_VERSION, None);
+    };
+    let version = frame["api_version"]
         .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|v| (API_VERSION..=max_version).contains(v))
+        .unwrap_or(API_VERSION);
+    (version, frame["id"].as_u64())
 }
 
 pub fn write_error(output: &mut impl Write, error: Error) -> Result<(), Error> {
-    write_reply(output, None, Err(error))
+    write_reply(output, API_VERSION, None, Err(error))
 }
 
 fn write_reply(
     output: &mut impl Write,
+    api_version: u16,
     id: Option<u64>,
     result: Result<Output, Error>,
 ) -> Result<(), Error> {
@@ -115,7 +141,7 @@ fn write_reply(
         Err(error) => Outcome::Failure { error },
     };
     let reply = Reply {
-        api_version: API_VERSION,
+        api_version,
         id,
         outcome,
     };
@@ -123,7 +149,7 @@ fn write_reply(
     if serde_json::to_writer(&mut buffer, &reply).is_err() {
         buffer.0.clear();
         let reply = Reply {
-            api_version: API_VERSION,
+            api_version,
             id,
             outcome: Outcome::Failure {
                 error: Error::new(
@@ -164,6 +190,39 @@ impl Write for Capped {
 mod tests {
     use super::*;
     #[test]
+    fn listing_frame_versions_and_malformed_edits_fail_closed() {
+        let frame = |version, operation| {
+            serde_json::to_vec(&serde_json::json!({
+                "api_version":version,"id":3,"command":{"kind":"edit_listing","edit":operation}
+            }))
+            .unwrap()
+        };
+        let undo = serde_json::json!({"operation":"undo"});
+        assert_eq!(
+            parse(&frame(2, undo.clone()), 0, API_VERSION)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedVersion
+        );
+        assert_eq!(
+            parse(&frame(1, undo.clone()), 0, 2).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        assert!(parse(&frame(2, undo.clone()), 0, 2).is_ok());
+        assert!(parse(&frame(2, undo), 3, 2).is_err());
+        for malformed in [
+            serde_json::json!({"operation":"clear","span":{"start":9,"end":11},"path":"input.bin"}),
+            serde_json::json!({"operation":"array","span":{"start":1,"end":2},"element":{"builtin":"uint8_t"},"dimensions":[1,1,1,1,1,1,1,1,1]}),
+            serde_json::json!({"operation":"define","item":{"span":{"start":5,"end":15},"format":{"kind":"string","encoding":"guess","terminated":false}}}),
+        ] {
+            assert_eq!(
+                parse(&frame(2, malformed), 0, 2).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
+    }
+
+    #[test]
     fn commands_reject_version_replay_unknown_fields_and_path_operations() {
         let frame = |version, id, command| {
             serde_json::to_vec(
@@ -172,13 +231,24 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            parse(&frame(2, 1, serde_json::json!({"kind":"info"})), 0)
-                .unwrap_err()
-                .code,
+            parse(
+                &frame(2, 1, serde_json::json!({"kind":"info"})),
+                0,
+                API_VERSION
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::UnsupportedVersion
         );
         for (id, last) in [(0, 0), (1, 1), (1, 2)] {
-            assert!(parse(&frame(1, id, serde_json::json!({"kind":"info"})), last).is_err());
+            assert!(
+                parse(
+                    &frame(1, id, serde_json::json!({"kind":"info"})),
+                    last,
+                    API_VERSION
+                )
+                .is_err()
+            );
         }
         for command in [
             serde_json::json!({"kind":"open","path":"/etc/passwd"}),
@@ -188,12 +258,16 @@ mod tests {
             serde_json::json!({"kind":"discover","path":"/etc/passwd"}),
             serde_json::json!({"kind":"crypto","path":"/etc/passwd"}),
         ] {
-            assert!(parse(&frame(1, 3, command), 2).is_err());
+            assert!(parse(&frame(1, 3, command), 2, API_VERSION).is_err());
         }
         assert_eq!(
-            parse(&frame(1, 3, serde_json::json!({"kind":"info"})), 2)
-                .unwrap()
-                .id,
+            parse(
+                &frame(1, 3, serde_json::json!({"kind":"info"})),
+                2,
+                API_VERSION
+            )
+            .unwrap()
+            .id,
             3
         );
     }
@@ -204,8 +278,15 @@ mod tests {
             bytes: vec![255; crate::model::MAX_REPLY_BYTES / 3],
         };
         let mut bytes = Vec::new();
-        write_reply(&mut bytes, Some(7), Ok(output)).unwrap();
+        write_reply(
+            &mut bytes,
+            super::super::IMPORT_API_VERSION,
+            Some(7),
+            Ok(output),
+        )
+        .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["api_version"], 2);
         assert_eq!(value["id"], 7);
         assert_eq!(value["error"]["code"], "response_too_large");
         assert!(bytes.len() < 1024);

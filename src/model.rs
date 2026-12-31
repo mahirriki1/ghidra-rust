@@ -50,7 +50,8 @@ pub const MAX_SYMBOL_NAME_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_FUNCTION_NAME_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// Largest encoded worker reply, excluding its newline. Fits the largest
 /// function inventory (19.7 MB) with either all three reference classes
-/// (about 6.3 MB) or worst-case section metadata (6.8 MB).
+/// (about 6.3 MB) or worst-case section metadata (6.8 MB) plus the live
+/// PDB name index (under 4.6 MB even when each name byte needs escaping).
 pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 /// Largest byte range one `Bytes` request may read.
 pub const MAX_BYTE_READ: usize = 64 * 1024;
@@ -884,14 +885,57 @@ impl TryFrom<EdgeRecord> for Edge {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "CallRecord", try_from = "CallRecord")]
 pub struct CallSite {
     pub address: u64,
+    /// Direct machine call only. No discovery or ABI decision may promote
+    /// a display-time indirect target to an established direct edge.
     pub target: Option<u64>,
+    pub inferred: Option<IndirectTarget>,
     /// Why this call has no normal return. A local exception landing pad
     /// can still be reachable. Absent in projects predating this analysis.
     pub no_return: Option<NoReturnEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndirectTarget {
+    pub target: u64,
+    /// None for a constant established entirely in registers.
+    pub pointer_slot: Option<u64>,
+}
+
+impl IndirectTarget {
+    pub fn label(self, name: Option<&str>) -> String {
+        name.map_or_else(
+            || format!("? {:#x}", self.target),
+            |name| format!("? {}", crate::annotation_display::preview(name, 128)),
+        )
+    }
+
+    pub fn description(self) -> String {
+        match self.pointer_slot {
+            Some(slot) => format!(
+                "Inferred indirect call to {:#x} through read-only slot {slot:#x}",
+                self.target
+            ),
+            None => format!(
+                "Inferred indirect call to {:#x} from a constant in this block",
+                self.target
+            ),
+        }
+    }
+}
+
+impl CallSite {
+    pub fn navigation_target(&self) -> Option<u64> {
+        match (self.target, self.inferred, self.no_return) {
+            (Some(target), None, _) => Some(target),
+            (None, Some(hint), None) => Some(hint.target),
+            _ => None,
+        }
+    }
 }
 
 // Old project readers deserialize calls before comparing cache fingerprints.
@@ -901,6 +945,8 @@ pub struct CallSite {
 struct CallRecord {
     address: u64,
     target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inferred: Option<IndirectTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_return: Option<NoReturnEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -916,6 +962,7 @@ impl From<CallSite> for CallRecord {
         Self {
             address: call.address,
             target: call.target,
+            inferred: call.inferred,
             no_return,
             no_return_via,
         }
@@ -926,6 +973,13 @@ impl TryFrom<CallRecord> for CallSite {
     type Error = &'static str;
 
     fn try_from(record: CallRecord) -> Result<Self, Self::Error> {
+        if record.inferred.is_some()
+            && (record.target.is_some()
+                || record.no_return.is_some()
+                || record.no_return_via.is_some())
+        {
+            return Err("Conflicting indirect call evidence");
+        }
         let no_return = match (record.no_return, record.no_return_via) {
             (None, Some(callee)) => Some(NoReturnEvidence::InferredWrapper { callee }),
             (Some(NoReturnEvidence::InferredWrapper { .. }), _) | (Some(_), Some(_)) => {
@@ -936,6 +990,7 @@ impl TryFrom<CallRecord> for CallSite {
         Ok(Self {
             address: record.address,
             target: record.target,
+            inferred: record.inferred,
             no_return,
         })
     }
@@ -984,6 +1039,16 @@ pub struct FunctionView {
     pub calls: Vec<CallSite>,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, { MAX_WARNINGS }>")]
     pub warnings: Vec<String>,
+}
+
+impl FunctionView {
+    /// A menu or double-click must never choose the first of conflicting
+    /// records. Duplicate identical records do not change the destination.
+    pub(crate) fn call_at(&self, pc: u64) -> Option<&CallSite> {
+        let mut calls = self.calls.iter().filter(|call| call.address == pc);
+        let first = calls.next()?;
+        calls.all(|other| first == other).then_some(first)
+    }
 }
 
 /// Identity of one Program-listing request: the binary generation and a
@@ -1071,6 +1136,9 @@ pub struct CryptoMatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    DebugTypes {
+        binding: crate::debug_info::recovery::Binding,
+    },
     Open {
         #[serde(default)]
         debug: crate::debug_info::DebugOptions,
@@ -1144,6 +1212,21 @@ pub enum Request {
         )]
         functions: Vec<FunctionInfo>,
     },
+    /// Decode a bounded selection without changing the program.
+    Disassemble {
+        selection: crate::listing_edits::Selection,
+    },
+    /// Interpret one explicitly bounded selection without changing the image.
+    PreviewData {
+        item: crate::listing_edits::data::Formatted,
+    },
+    /// Install definitions on a fresh worker before any analysis or type replay.
+    #[doc(hidden)]
+    SyncListing {
+        binary_sha256: String,
+        context: String,
+        listing: crate::listing_edits::Record,
+    },
     /// One contiguous part of the project type snapshot, before any analysis.
     #[doc(hidden)]
     SyncTypes {
@@ -1189,6 +1272,8 @@ pub enum Request {
         cursor: crate::search::SearchCursor,
         remaining_results: usize,
     },
+    /// Read-only C++ class and virtual-table evidence from the current image.
+    ClassTables,
     /// One page of the import/export table derived from the immutable snapshot.
     Linkage {
         cursor: usize,
@@ -1213,6 +1298,7 @@ impl Request {
                 | Self::DiscoverBatch { .. }
                 | Self::SyncFunctions { .. }
                 | Self::SyncTypes { .. }
+                | Self::SyncListing { .. }
                 | Self::SyncSignatures { .. }
                 | Self::Rename { .. }
         )
@@ -1223,12 +1309,16 @@ impl Request {
 #[serde(deny_unknown_fields)]
 pub struct SignatureStatus {
     pub function: u64,
+    #[serde(deserialize_with = "crate::bounded::string::<_, 1024>")]
     pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    DebugTypes {
+        recovered: crate::debug_info::recovery::Recovered,
+    },
     Opened {
         #[serde(default)]
         debug: Option<crate::debug_info::DebugSummary>,
@@ -1292,6 +1382,34 @@ pub enum Response {
         measured: crate::analysis::managed::Binding,
         outcome: crate::analysis::managed::PeerOutcome,
     },
+    DataPreview {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        item: crate::listing_edits::data::Formatted,
+        value: crate::listing_edits::data::Value,
+    },
+    Disassembled {
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_GRAPH_INSTRUCTIONS>")]
+        instructions: Vec<Instruction>,
+    },
+    #[doc(hidden)]
+    ListingSynced {
+        data: crate::listing_edits::data::Replay,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        binary_sha256: String,
+        #[serde(deserialize_with = "crate::bounded::string::<_, 64>")]
+        context: String,
+        #[serde(
+            deserialize_with = "crate::bounded::vec::<_, _, { crate::listing_edits::MAX_INSTRUCTIONS }>"
+        )]
+        instructions: Vec<Instruction>,
+    },
     FunctionsSynced,
     #[doc(hidden)]
     TypesSynced {
@@ -1338,6 +1456,9 @@ pub enum Response {
     SymbolNames {
         page: SymbolNamePage,
     },
+    ClassTables {
+        report: crate::class_tables::ClassReport,
+    },
     Linkage {
         summary: crate::linkage::LinkageSummary,
         page: crate::linkage::LinkagePage,
@@ -1373,6 +1494,7 @@ mod tests {
     #[test]
     fn wrapper_evidence_is_additive_for_previous_call_readers() {
         let record = CallSite {
+            inferred: None,
             address: 0x1000,
             target: Some(0x1100),
             no_return: Some(NoReturnEvidence::InferredWrapper { callee: 0x1200 }),

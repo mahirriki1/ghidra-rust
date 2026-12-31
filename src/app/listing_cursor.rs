@@ -236,7 +236,7 @@ pub(super) fn follow_target(
     let instruction = listing.get(listing.position(pc)?)?;
     let target = match unique(
         view.calls.iter().filter(|call| call.address == pc),
-        |call| call.target,
+        |call| call.navigation_target(),
     ) {
         Some(target) => target?,
         None => {
@@ -301,6 +301,7 @@ impl super::DesktopApp {
     /// popups and file operations.
     pub(super) fn navigation_shortcuts_blocked(&self, context: &egui::Context) -> bool {
         self.navigation_commands_blocked()
+            || egui::DragAndDrop::has_payload_of_type::<theme::DockPane>(context)
             || context.egui_wants_keyboard_input()
             || egui::Popup::is_any_open(context)
             || self.menu_owns_input(context)
@@ -310,8 +311,15 @@ impl super::DesktopApp {
     /// The operation and dialog guards shared by the shortcuts and by menu
     /// commands, which run from a popup and so omit input ownership.
     pub(super) fn navigation_commands_blocked(&self) -> bool {
-        self.opening.is_some()
-            || self.file_job.is_some()
+        self.opening.is_some() || self.file_job.is_some() || self.command_dialog_active()
+    }
+
+    pub(super) fn command_dialog_active(&self) -> bool {
+        self.commands.open()
+            || self.docks.dialog_open()
+            || self.extensions.open
+            || self.comparing()
+            || self.listing_edit.active()
             || self.intent.is_some()
             || self.browser_dialog.is_some()
             || self.help_dialog.is_some()
@@ -403,13 +411,12 @@ impl super::DesktopApp {
             return;
         }
         let page = page_rows(self.listing_cursor.available - viewport.chrome);
-        let loaded = self.info.is_some();
         // A same-batch command (dialog, history, tab switch) wins.
         let command = context.input(|input| {
-            input.events.iter().any(|event| {
-                super::shortcut(event)
-                    .is_some_and(|action| loaded || matches!(action, super::Shortcut::Help))
-            })
+            input
+                .events
+                .iter()
+                .any(|event| self.shortcut(event).is_some())
         });
         let held = if command { 0 } else { self.listing_cursor.held };
         if self.program_scope() {
@@ -551,6 +558,7 @@ mod tests {
 
     fn call(address: u64, target: Option<u64>) -> CallSite {
         CallSite {
+            inferred: None,
             address,
             target,
             no_return: None,
@@ -1212,6 +1220,26 @@ mod tests {
         h.frame(vec![key(egui::Key::Enter, true)]);
         h.frame(vec![key(egui::Key::Enter, true)]);
         assert_eq!(history(&h.app), after);
+    }
+
+    #[test]
+    fn indirect_navigation_uses_exact_call_history_and_does_not_create_a_direct_edge() {
+        let mut app = branch_app();
+        let mut view = branch_view();
+        view.calls[0].target = None;
+        view.calls[0].inferred = Some(crate::model::IndirectTarget {
+            target: 0x1040,
+            pointer_slot: None,
+        });
+        fixture::show_view(&mut app, view);
+        let mut h = Harness::new(app, 1.0, egui::vec2(700.0, 400.0));
+        h.click(0x1001);
+        assert!(h.app.view().unwrap().calls[0].target.is_none());
+        assert_eq!(h.app.listing_follow_target(0x1001), Some(0x1040));
+        h.keys(&[egui::Key::Enter]);
+        assert_eq!(history(&h.app), [0x1001, 0x1040]);
+        h.app.history_step(false, &h.context);
+        assert_eq!(h.app.selected, Some(0x1001));
     }
 
     #[test]

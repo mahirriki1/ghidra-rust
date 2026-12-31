@@ -22,7 +22,9 @@ use std::time::Duration;
 pub enum FileDialogKind {
     OpenBinary,
     OpenDebugInfo,
+    OpenPdb,
     OpenProject,
+    OpenExtension,
     LocateProjectBinary,
     SaveProject,
     OpenAnnotations,
@@ -30,13 +32,16 @@ pub enum FileDialogKind {
     OpenTrace,
     CompareTrace,
     ExportTrace,
+    OpenHeader,
+    OpenTypeLibrary,
+    ExportTypeLibrary,
 }
 
 impl FileDialogKind {
     fn is_save(self) -> bool {
         matches!(
             self,
-            Self::SaveAnnotations | Self::SaveProject | Self::ExportTrace
+            Self::SaveAnnotations | Self::SaveProject | Self::ExportTrace | Self::ExportTypeLibrary
         )
     }
 
@@ -44,7 +49,9 @@ impl FileDialogKind {
         match self {
             Self::OpenBinary => "Open binary",
             Self::OpenDebugInfo => "Load debug info",
+            Self::OpenPdb => "Load matching local PDB",
             Self::OpenProject => "Open project (.grproj)",
+            Self::OpenExtension => "Load search extension (.grext)",
             Self::LocateProjectBinary => "Locate project binary",
             Self::SaveProject => "Save project (.grproj)",
             Self::OpenAnnotations => "Open annotations",
@@ -52,6 +59,9 @@ impl FileDialogKind {
             Self::OpenTrace => "Open stop history (.grtrace)",
             Self::CompareTrace => "Compare with a trace of the same binary (.grtrace)",
             Self::ExportTrace => "Export to a new trace file (.grtrace)",
+            Self::OpenHeader => "Add a local C header",
+            Self::OpenTypeLibrary => "Open a type library (.grtypes)",
+            Self::ExportTypeLibrary => "Export to a new type library (.grtypes)",
         }
     }
 
@@ -60,6 +70,7 @@ impl FileDialogKind {
             Self::SaveAnnotations => "annotations.json",
             Self::SaveProject => "analysis.grproj",
             Self::ExportTrace => "session.grtrace",
+            Self::ExportTypeLibrary => "types.grtypes",
             _ => "",
         }
     }
@@ -68,6 +79,7 @@ impl FileDialogKind {
         match self {
             Self::SaveProject => Some("grproj"),
             Self::ExportTrace => Some("grtrace"),
+            Self::ExportTypeLibrary => Some("grtypes"),
             _ => None,
         }
     }
@@ -142,9 +154,56 @@ impl FileDialogs {
         self.requests.clone()
     }
 
+    /// Drive the native test through the ordinary path inspection. Only its
+    /// explicitly named, existing alias may receive a replacement decision.
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn select_fixture(
+        &mut self,
+        kind: FileDialogKind,
+        path: &Path,
+        expect_replace: bool,
+    ) -> Result<bool, String> {
+        let Some((picker, _)) = &mut self.active else {
+            return Err("No active fixture chooser".into());
+        };
+        if picker.kind != kind || !path.is_absolute() {
+            return Err(format!("Expected {kind:?} chooser"));
+        }
+        match &picker.confirmation {
+            Confirmation::Inspecting(_) => return Ok(false),
+            Confirmation::Replace(candidate) => {
+                if !expect_replace || candidate != path || kind != FileDialogKind::SaveProject {
+                    return Err("Unexpected replacement prompt".into());
+                }
+                self.finish(Some(path.to_owned()));
+                return Ok(true);
+            }
+            Confirmation::Idle => {}
+        }
+        let filename = path.to_str().ok_or("Non-UTF-8 test path")?;
+        if picker.filename == filename
+            && let Some(error) = &picker.error
+        {
+            return Err(format!("Fixture chooser: {error}"));
+        }
+        if !self.submit_capture_path(kind, path) {
+            return Err("Fixture chooser closed before path inspection".into());
+        }
+        Ok(false)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Answer the desktop's real file job with the test's explicit selection.
+    /// A saved source hint must never skip the request.
+    #[cfg(all(test, any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    pub(crate) fn select_project_binary_for_test(&self, selected: PathBuf) {
+        let request = self.receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(request.kind, FileDialogKind::LocateProjectBinary);
+        request.result.send(Some(selected)).unwrap();
     }
 
     pub fn show(&mut self, context: &egui::Context) {
@@ -252,6 +311,38 @@ impl FileDialogs {
         }
         self.scheduler.cancel();
         let _ = result.send(choice);
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn select_project_binary_for_capture(&mut self, path: &Path) -> bool {
+        self.submit_capture_path(FileDialogKind::LocateProjectBinary, path)
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn submit_pdb_for_capture(&mut self, path: &Path) -> bool {
+        self.submit_capture_path(FileDialogKind::OpenPdb, path)
+    }
+
+    /// Type the capture host's explicit fixture path into the active chooser.
+    /// The ordinary asynchronous inspection decides what to open.
+    #[cfg(any(feature = "capture", all(test, windows, target_arch = "x86_64")))]
+    fn submit_capture_path(&mut self, kind: FileDialogKind, path: &Path) -> bool {
+        let Some((picker, _)) = &mut self.active else {
+            return false;
+        };
+        assert_eq!(picker.kind, kind);
+        picker.filename = path.to_str().expect("UTF-8 fixture path").into();
+        picker.source = FilenameSource::Typed;
+        picker.touch();
+        let mut io = Io {
+            scheduler: &mut self.scheduler,
+            recents: &mut self.recents,
+            places: &self.places,
+        };
+        if let Some(choice) = picker.submit(&mut io) {
+            self.finish(Some(choice));
+        }
+        true
     }
 }
 
@@ -621,6 +712,13 @@ impl Picker {
                             self.filename = self.kind.default_name().into();
                         }
                         self.navigate(io, path, Intent::New, None);
+                        None
+                    }
+                    Verdict::Existing(_) if self.kind == FileDialogKind::ExportTypeLibrary => {
+                        self.error = Some(
+                            "Choose a new filename. Libraries cannot replace existing files."
+                                .into(),
+                        );
                         None
                     }
                     Verdict::Existing(_) if self.kind == FileDialogKind::ExportTrace => {

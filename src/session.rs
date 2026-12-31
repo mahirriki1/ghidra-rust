@@ -86,6 +86,15 @@ impl BinaryProtection {
         })
     }
 
+    /// A rejected, explicitly chosen companion remains an input for output
+    /// protection. This does not authorize it as a debug source.
+    pub(crate) fn protect_debug_input(&self, path: &Path, file: &File) -> Result<(), String> {
+        self.add_debug_guard(Self::from_open_file(
+            path,
+            file.try_clone().map_err(|e| e.to_string())?,
+        )?)
+    }
+
     /// Retain the independently verified, already-opened companion inode.
     pub(crate) fn retain_debug_file(
         &self,
@@ -101,6 +110,10 @@ impl BinaryProtection {
             return Err("Debug companion replaced while opening".into());
         }
         guard.verify_sha256(&source.sha256)?;
+        self.add_debug_guard(guard)
+    }
+
+    fn add_debug_guard(&self, guard: Self) -> Result<(), String> {
         let mut guards = self
             .debug_guards
             .lock()
@@ -162,7 +175,6 @@ impl BinaryProtection {
         self.identity == other.identity
     }
 
-    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     pub(crate) fn retained_file(&self) -> &File {
         &self._file
     }
@@ -175,30 +187,42 @@ impl BinaryProtection {
     /// Read the retained file, rather than following a pathname that may have changed.
     /// Reject concurrent changes if the bytes no longer match the analyzed image.
     pub fn verified_snapshot(&self) -> Result<Vec<u8>, String> {
+        let length = self.snapshot_len()?;
+        let mut bytes = Vec::with_capacity(length as usize);
+        self.copy_verified_snapshot(&mut bytes, length)?;
+        Ok(bytes)
+    }
+
+    /// Stream from the retained descriptor. The sink must remain private and
+    /// be discarded on any error, including a mismatch after the final write.
+    pub(crate) fn copy_verified_snapshot(
+        &self,
+        destination: &mut impl Write,
+        length: u64,
+    ) -> Result<(), String> {
         let expected = self
             .snapshot_sha256
             .as_deref()
             .ok_or("Binary has no verified analysis snapshot")?;
-        let bytes = self.read_snapshot()?;
-        if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        if self.hash_snapshot_into(destination, length)? != expected {
             return Err(
                 "Input binary changed after analysis; reopen it before saving a project or annotations".into(),
             );
         }
-        Ok(bytes)
+        Ok(())
     }
 
     /// Verify an explicitly selected external binary before starting analysis.
     pub fn verify_sha256(&self, expected: &str) -> Result<(), String> {
         validate_fingerprint(expected)?;
-        if format!("{:x}", Sha256::digest(self.read_snapshot()?)) != expected {
+        if self.hash_snapshot_into(&mut std::io::sink(), self.snapshot_len()?)? != expected {
             return Err("Project belongs to a different binary (SHA-256 mismatch)".into());
         }
         Ok(())
     }
 
     pub fn verify_current_snapshot(&self) -> Result<(), String> {
-        self.verified_snapshot().map(|_| ())
+        self.copy_verified_snapshot(&mut std::io::sink(), self.snapshot_len()?)
     }
 
     pub(crate) fn ensure_bound(&self, hash: &str) -> Result<(), String> {
@@ -209,45 +233,60 @@ impl BinaryProtection {
         }
     }
 
-    fn read_snapshot(&self) -> Result<Vec<u8>, String> {
-        const MAX: usize = 128 * 1024 * 1024;
+    fn snapshot_len(&self) -> Result<u64, String> {
         let length = self
             ._file
             .metadata()
             .map_err(|e| format!("Cannot inspect binary: {e}"))?
             .len();
-        if length > MAX as u64 {
+        if length > crate::analysis::MAX_IMAGE_BYTES {
             return Err("Binary exceeds the 128 MiB size limit".into());
         }
-        let mut bytes = Vec::with_capacity(length as usize);
+        Ok(length)
+    }
+
+    fn hash_snapshot_into(
+        &self,
+        destination: &mut impl Write,
+        length: u64,
+    ) -> Result<String, String> {
+        if length > crate::analysis::MAX_IMAGE_BYTES {
+            return Err("Binary exceeds the 128 MiB size limit".into());
+        }
+        let mut hash = Sha256::new();
+        let mut offset = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             #[cfg(unix)]
             let count = {
                 use std::os::unix::fs::FileExt;
-                self._file.read_at(&mut buffer, bytes.len() as u64)
+                self._file.read_at(&mut buffer, offset)
             };
             #[cfg(windows)]
             let count = {
                 use std::os::windows::fs::FileExt;
-                self._file.seek_read(&mut buffer, bytes.len() as u64)
+                self._file.seek_read(&mut buffer, offset)
             };
             #[cfg(not(any(unix, windows)))]
             let count: std::io::Result<usize> = Err(std::io::Error::other("Unsupported platform"));
             let count = count.map_err(|e| format!("Cannot read protected binary: {e}"))?;
-            if count == 0 {
+            if count == 0 && offset == length {
                 break;
             }
-            if count > MAX.saturating_sub(bytes.len()) {
-                return Err("Binary exceeds the 128 MiB size limit".into());
+            if count == 0 || count as u64 > length - offset {
+                return Err("Binary length changed after analysis".into());
             }
-            bytes.extend_from_slice(&buffer[..count]);
+            destination
+                .write_all(&buffer[..count])
+                .map_err(|e| format!("Cannot write protected snapshot: {e}"))?;
+            hash.update(&buffer[..count]);
+            offset += count as u64;
         }
-        Ok(bytes)
+        Ok(format!("{:x}", hash.finalize()))
     }
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub label: String,
     pub comment: String,
@@ -255,7 +294,7 @@ pub struct Annotation {
     pub decoded: Vec<DecodedAnnotation>,
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedAnnotation {
     pub operation: String,
     pub source_address: u64,
@@ -295,7 +334,13 @@ impl Session {
 
     /// Minimum format that can preserve every annotation in this session.
     pub fn needed_version(&self) -> u32 {
-        if !self.signatures.is_empty()
+        if self
+            .signatures
+            .iter()
+            .any(crate::signatures::FunctionSignature::extended)
+        {
+            4
+        } else if !self.signatures.is_empty()
             || self
                 .local_renames
                 .iter()
@@ -433,7 +478,7 @@ impl Session {
 
     /// Save annotations to a sidecar, rejecting the binary and its aliases.
     pub fn save(&self, path: &Path, protection: &BinaryProtection) -> Result<(), String> {
-        self.save_with_guards(path, protection, &[])
+        self.save_with_guards(path, protection, &crate::save_guards::Guards::default())
     }
 
     /// Extra protected files (such as the active project) are checked at both
@@ -442,7 +487,7 @@ impl Session {
         &self,
         path: &Path,
         protection: &BinaryProtection,
-        guards: &[BinaryProtection],
+        guards: &crate::save_guards::Guards,
     ) -> Result<(), String> {
         self.save_inner(path, protection, guards, || {})
     }
@@ -451,7 +496,7 @@ impl Session {
         &self,
         path: &Path,
         protection: &BinaryProtection,
-        guards: &[BinaryProtection],
+        guards: &crate::save_guards::Guards,
         before_publication: impl FnOnce(),
     ) -> Result<(), String> {
         self.validate()?;
@@ -465,9 +510,7 @@ impl Session {
         serde_json::to_writer_pretty(&mut output, self)
             .map_err(|error| format!("Cannot serialize session: {error}"))?;
         let path = safe_destination(path, protection)?;
-        for guard in guards {
-            safe_destination(&path, guard)?;
-        }
+        guards.check(&path)?;
         let directory = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -498,9 +541,7 @@ impl Session {
             // Recheck immediately before publication as well. We never open the
             // destination for writing, including when it names a symlink.
             safe_destination(&path, protection)?;
-            for guard in guards {
-                safe_destination(&path, guard)?;
-            }
+            guards.check(&path)?;
             atomic_replace(&temporary, &path)
                 .map_err(|error| format!("Cannot replace session: {error}"))?;
             // Some filesystems/platforms do not support syncing directories. The
@@ -518,9 +559,9 @@ impl Session {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=3) {
+        if !matches!(self.version, 1..=4) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 3)",
+                "Unsupported session version {} (expected 1 to 4)",
                 self.version
             ));
         }
@@ -528,6 +569,9 @@ impl Session {
             return Err("Session v1 cannot contain local names; use version 2".into());
         }
         if self.version < self.needed_version() {
+            if self.needed_version() == 4 {
+                return Err("Project types, floating types and calling conventions require session version 4".into());
+            }
             return Err(
                 "Session signatures and signature-context local names require version 3".into(),
             );
@@ -867,6 +911,8 @@ mod tests {
             FunctionSignature, SignatureBase, SignatureParameter, SignatureType,
         };
         FunctionSignature {
+            convention: Default::default(),
+            type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),
             abi: "saved-abi".into(),
@@ -1055,12 +1101,13 @@ mod tests {
         let protection = protect(&binary, &hash);
         let project_path = directory.path("active.grproj");
         fs::write(&project_path, b"existing project bytes").unwrap();
-        let project_guard = BinaryProtection::open(&project_path).unwrap();
+        let mut capture = crate::save_guards::Capture::default();
+        capture.path(Some(&project_path));
+        let guards = capture.resolve().unwrap();
         let destination = directory.path("annotations.json");
-        let result =
-            Session::new(hash).save_inner(&destination, &protection, &[project_guard], || {
-                fs::hard_link(&project_path, &destination).unwrap();
-            });
+        let result = Session::new(hash).save_inner(&destination, &protection, &guards, || {
+            fs::hard_link(&project_path, &destination).unwrap();
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&project_path).unwrap(), b"existing project bytes");
         assert_eq!(fs::read(&destination).unwrap(), b"existing project bytes");
@@ -1428,7 +1475,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 4, u32::MAX] {
+        for version in [0, 5, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1488,7 +1535,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 4;
+        replacement.version = 5;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);

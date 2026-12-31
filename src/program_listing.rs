@@ -31,14 +31,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::function_presentation::{Listing, ListingIndex};
+use crate::function_presentation::{IndexedView, Listing, PreparedGraph};
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
 use crate::model::{FunctionInfo, FunctionView, MAX_BYTE_READ, SectionInfo, function_at};
-use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET};
+use crate::result_store::{Bytes, ProgramContext, RESULT_STORE_BUDGET, Retained};
 use crate::type_store::TypeStore;
 
 mod typed;
-pub(crate) use typed::{Members, unalias};
+pub(crate) use typed::{Members, array_element, unalias};
 
 /// Order of rows sharing one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,6 +74,13 @@ pub enum Row {
     /// A decoded instruction of the loaded view of `owner`.
     Instruction {
         owner: u64,
+        start: u64,
+        end: u64,
+    },
+    /// Worker-decoded, analyst-defined instruction. Its function view need
+    /// not be resident and the instruction may have no owner.
+    Defined {
+        owner: Option<u64>,
         start: u64,
         end: u64,
     },
@@ -119,6 +126,7 @@ impl Row {
             Self::Section { start, .. } => Position::new(start, Rank::Section),
             Self::Function { entry } => Position::new(entry, Rank::Function),
             Self::Instruction { start, .. }
+            | Self::Defined { start, .. }
             | Self::Undefined { start, .. }
             | Self::ZeroFill { start, .. }
             | Self::Pending { start, .. }
@@ -133,6 +141,7 @@ impl Row {
         match *self {
             Self::Section { .. } | Self::Function { .. } => None,
             Self::Instruction { start, end, .. }
+            | Self::Defined { start, end, .. }
             | Self::Undefined { start, end }
             | Self::ZeroFill { start, end }
             | Self::Pending { start, end, .. }
@@ -162,6 +171,7 @@ impl Row {
         match *self {
             Self::Function { entry } | Self::Pending { entry, .. } => Some(entry),
             Self::Instruction { owner, .. } => Some(owner),
+            Self::Defined { owner, .. } => owner,
             _ => None,
         }
     }
@@ -190,6 +200,7 @@ pub struct BodySource<'a> {
 /// function's Listing and graph). Instructions that are empty or not inside
 /// one section's file-backed bytes are omitted too.
 pub struct ProgramRows {
+    definitions: crate::listing_edits::Definitions,
     spans: Vec<Span>,
     runs: BTreeMap<u64, (u64, u64)>,
     /// Entries whose view was loaded or failed; others are pending.
@@ -222,6 +233,7 @@ impl ProgramRows {
         }
         let mut rows = Self {
             spans,
+            definitions: Default::default(),
             runs: BTreeMap::new(),
             settled: failed.into_iter().collect(),
         };
@@ -248,6 +260,19 @@ impl ProgramRows {
             }
         }
         rows
+    }
+
+    /// An explicit body is already known even before its function graph
+    /// arrives. Never present a conflicting run from a retired graph.
+    pub fn with_definitions(mut self, definitions: &crate::listing_edits::Definitions) -> Self {
+        if !definitions.is_empty() {
+            self.runs.retain(|&start, &mut (end, owner)| {
+                definitions.allows_entry(owner) && definitions.allows_instruction(owner, start, end)
+            });
+            self.settled.extend(definitions.entries());
+            self.definitions = definitions.clone();
+        }
+        self
     }
 
     /// Navigation over these rows, the current inventory, which must be
@@ -297,7 +322,10 @@ impl ProgramRows {
 
     /// The owner of the run starting exactly at `address`.
     pub fn instruction_owner(&self, address: u64) -> Option<u64> {
-        self.runs.get(&address).map(|&(_, owner)| owner)
+        self.runs
+            .get(&address)
+            .map(|&(_, owner)| owner)
+            .or_else(|| self.definitions.instruction_owner(address))
     }
 }
 
@@ -394,6 +422,14 @@ impl Layout<'_> {
         let Some(evidence) = self.evidence else {
             return Row::Undefined { start, end };
         };
+        // An analyst's clear takes precedence over suggested strings and
+        // pointers, including evidence from a later scan. Keep split marks
+        // so annotations and reference destinations remain addressable.
+        if self.rows.definitions.cleared(address).is_some() {
+            let (start, end) = marks_around(evidence, address, start, end);
+            return Row::Undefined { start, end };
+        }
+        // unexpanded has clipped both ends at the nearest clear boundary.
         let admitted = |item: &crate::listing_evidence::Evidence| {
             start <= item.start && item.end <= end && !(item.start == start && self.is_entry(start))
         };
@@ -471,7 +507,16 @@ impl Layout<'_> {
         if let Some(entry) = self.next_entry(address, end) {
             end = entry;
         }
-        if !span.executable
+        let definitions = &self.rows.definitions;
+        if let Some(unit) = definitions.instruction_bounds(address, &mut start, &mut end) {
+            return Row::Defined {
+                start: unit.start,
+                end: unit.end,
+                owner: definitions.owner(address),
+            };
+        }
+        let reserved = definitions.cleared_bounds(address, &mut start, &mut end);
+        if (!span.executable || reserved)
             && let Some((types, expanded)) = self.types
         {
             if let Some((base, ty, size)) = types.memory_preceding(address)
@@ -495,7 +540,7 @@ impl Layout<'_> {
         }
         if address >= span.file_end {
             Row::ZeroFill { start, end }
-        } else if self.is_entry(start) && !self.rows.settled.contains(&start) {
+        } else if !reserved && self.is_entry(start) && !self.rows.settled.contains(&start) {
             Row::Pending {
                 entry: start,
                 start,
@@ -628,7 +673,7 @@ impl Layout<'_> {
             return Some(row);
         }
         let body = self.exact(Position::new(address, Rank::Body));
-        if let Some(row @ Row::Instruction { .. }) = body {
+        if let Some(row @ (Row::Instruction { .. } | Row::Defined { .. })) = body {
             return Some(row);
         }
         self.exact(Position::new(address, Rank::Function))
@@ -659,11 +704,11 @@ impl Layout<'_> {
         self.rows.contains(address)
     }
 
-    /// Only non-executable mapped sections admit project data definitions.
+    /// Executable sections require a reservation against later code recovery.
     pub fn is_data(&self, address: u64) -> bool {
-        self.rows
-            .span_at(address)
-            .is_some_and(|span| !span.executable)
+        self.rows.span_at(address).is_some_and(|span| {
+            !span.executable || self.rows.definitions.cleared(address).is_some()
+        })
     }
 
     /// The expanded run holding the byte row at `address`: its undefined
@@ -1041,9 +1086,9 @@ const RUN_INDEX_BYTES: usize = 64;
 
 /// A validated function view retained for the Program listing, with the
 /// program context it was computed under.
+#[derive(Clone)]
 pub struct CachedBody {
-    view: FunctionView,
-    index: ListingIndex,
+    rows: Arc<IndexedView>,
     context: Option<Arc<ProgramContext>>,
     bytes: usize,
 }
@@ -1052,29 +1097,39 @@ impl CachedBody {
     /// `view` must already have passed reply validation. A body without a
     /// context is shown but recomputed when next visible.
     pub fn new(view: FunctionView, context: Option<Arc<ProgramContext>>) -> Option<Self> {
-        let index = ListingIndex::new(&view);
+        Self::from_rows(Arc::new(IndexedView::new(view)), context)
+    }
+
+    pub(crate) fn from_graph(
+        graph: &PreparedGraph,
+        context: Option<Arc<ProgramContext>>,
+    ) -> Option<Self> {
+        Self::from_rows(graph.indexed_view(), context)
+    }
+
+    fn from_rows(rows: Arc<IndexedView>, context: Option<Arc<ProgramContext>>) -> Option<Self> {
+        // Charge the full rows in both stores. Either owner can outlive the
+        // other, and the listing cache must never keep graph geometry alive.
         // Each listed instruction may also hold one entry of the derived
         // `ProgramRows` run index; it is charged here, with its view.
         let bytes = Bytes::of::<Self>()
-            .add_total(crate::function_presentation::view_bytes(&view))
-            .slots::<(u32, u32)>(index.len())
-            .add_total(index.len().checked_mul(RUN_INDEX_BYTES))
+            .add_total(rows.retained_bytes())
+            .add_total(rows.listing().len().checked_mul(RUN_INDEX_BYTES))
             .plus(256)
             .total()?;
         Some(Self {
-            view,
-            index,
+            rows,
             context,
             bytes,
         })
     }
 
     pub fn view(&self) -> &FunctionView {
-        &self.view
+        self.rows.view()
     }
 
     pub fn listing(&self) -> Listing<'_> {
-        self.index.listing(&self.view)
+        self.rows.listing()
     }
 
     /// Whether this view was computed under exactly `context`.
@@ -1123,6 +1178,36 @@ impl ListingCache {
 
     pub fn bodies(&self) -> impl Iterator<Item = (u64, &Arc<CachedBody>)> {
         self.bodies.iter().map(|(&entry, body)| (entry, body))
+    }
+
+    pub(crate) fn listing_edited(
+        &mut self,
+        before: Option<&Arc<ProgramContext>>,
+        after: Option<&Arc<ProgramContext>>,
+        impact: &crate::listing_edits::Impact,
+    ) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.bodies.retain(|entry, body| {
+            if impact.graphs.contains(entry) {
+                self.bytes -= body.bytes;
+                return false;
+            }
+            if before.is_some_and(|previous| body.is_current(previous)) {
+                Arc::make_mut(body).context = after.cloned();
+            }
+            true
+        });
+        self.failed.retain(|entry, context| {
+            if impact.graphs.contains(entry) {
+                return false;
+            }
+            if before.is_some_and(|old| Arc::ptr_eq(context, old))
+                && let Some(next) = after
+            {
+                *context = next.clone();
+            }
+            true
+        });
     }
 
     /// Entries without a view: failed under some context, or blocked.
@@ -1219,6 +1304,7 @@ impl ListingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function_presentation::ListingIndex;
     use crate::model::{BasicBlock, Instruction};
 
     static NONE: Expansions = Expansions {
@@ -1595,8 +1681,23 @@ mod tests {
     }
 
     #[test]
+    fn cached_listing_survives_graph_eviction_without_retaining_geometry() {
+        let graph = PreparedGraph::new(view(0x1000, &[(0x1008, 1), (0x1000, 2)]));
+        let geometry = Arc::downgrade(&graph.geometry());
+        let body = CachedBody::from_graph(&graph, None).unwrap();
+        assert!(std::ptr::eq(body.view(), graph.view()));
+        assert!(Arc::ptr_eq(&body.rows, &graph.indexed_view()));
+        assert!(body.bytes >= body.rows.retained_bytes().unwrap() + 2 * RUN_INDEX_BYTES);
+        drop(graph);
+        assert!(geometry.upgrade().is_none());
+        assert_eq!(body.listing().position(0x1008), Some(1));
+        assert_eq!(body.listing().position(0x1001), None);
+    }
+
+    #[test]
     fn cache_needs_track_context_failures_and_budget_eviction() {
         let context = Arc::new(ProgramContext {
+            listing_state: String::new(),
             debug_state: String::new(),
             binary_sha256: "a".into(),
             engine_fingerprint: "e",
@@ -1625,6 +1726,18 @@ mod tests {
         cache.fail(0x2000, context.clone());
         assert!(!cache.needs(0x2000, &context), "failures are not retried");
         assert!(cache.needs(0x2000, &newer), "but are under a new context");
+        let leased = cache.get(0x1000).unwrap().clone();
+        let mut impact = crate::listing_edits::Impact::default();
+        impact.graphs.insert(0x2000);
+        cache.listing_edited(Some(&context), Some(&newer), &impact);
+        assert!(leased.is_current(&context));
+        assert!(!cache.needs(0x1000, &newer));
+        assert!(cache.needs(0x2000, &newer));
+        assert_eq!(cache.bytes(), charged);
+        assert!(std::ptr::eq(
+            leased.view(),
+            cache.get(0x1000).unwrap().view()
+        ));
         cache.block(0x3000);
         cache.clear();
         assert!(!cache.needs(0x3000, &newer), "crashes stay blocked");
@@ -1882,6 +1995,7 @@ mod tests {
 mod evidence_tests {
     use super::*;
     use crate::call_analysis::CallIndex;
+    use crate::function_presentation::ListingIndex;
     use crate::listing_evidence::EvidenceKind;
     use crate::model::{BasicBlock, BinaryInfo, Instruction, StringEntry};
     use crate::session::{Annotation, Session};

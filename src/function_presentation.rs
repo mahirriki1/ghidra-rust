@@ -2,10 +2,11 @@
 //! the ordered listing index, graph geometry, line ranges, and highlighting.
 //! Camera, selection, scroll requests and egui ids are deliberately absent.
 
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::graph::GraphGeometry;
-use crate::highlight::HighlightedCode;
+use crate::highlight::{Fold, HighlightedCode, MAX_FOLDS};
 use crate::model::{CodeMapping, FunctionView, Instruction, MAX_DECOMPILED_BYTES, SectionInfo};
 use crate::result_store::{Bytes, Retained};
 use crate::semantic::SemanticInfo;
@@ -129,10 +130,50 @@ impl<'a> Listing<'a> {
     }
 }
 
+/// The immutable part shared by a graph and the Program listing. Keep the
+/// index attached to its exact view, independent of the graph's geometry.
+pub(crate) struct IndexedView {
+    view: FunctionView,
+    index: ListingIndex,
+    retained: Option<usize>,
+}
+
+impl IndexedView {
+    const ALLOCATION: usize = size_of::<Self>() + 2 * size_of::<usize>();
+
+    pub(crate) fn new(view: FunctionView) -> Self {
+        let index = ListingIndex::new(&view);
+        // Calculate once, on the thread preparing the immutable rows.
+        let retained = Bytes::of::<()>()
+            .plus(Self::ALLOCATION)
+            .add_total(view_bytes(&view))
+            .slots::<(u32, u32)>(index.len())
+            .total();
+        Self {
+            view,
+            index,
+            retained,
+        }
+    }
+
+    pub(crate) fn view(&self) -> &FunctionView {
+        &self.view
+    }
+
+    pub(crate) fn listing(&self) -> Listing<'_> {
+        self.index.listing(&self.view)
+    }
+}
+
+impl Retained for IndexedView {
+    fn retained_bytes(&self) -> Option<usize> {
+        self.retained
+    }
+}
+
 /// A validated graph reply with its listing index and base geometry.
 pub struct PreparedGraph {
-    view: FunctionView,
-    listing: ListingIndex,
+    rows: Arc<IndexedView>,
     geometry: Arc<GraphGeometry>,
 }
 
@@ -154,17 +195,21 @@ impl PreparedGraph {
     /// this on its presentation thread.
     pub fn prepare(view: FunctionView, cancelled: &dyn Fn() -> bool) -> Option<Self> {
         let geometry = crate::performance::span("gui_graph_geometry");
-        let listing = ListingIndex::new(&view);
+        let rows = Arc::new(IndexedView::new(view));
         if cancelled() {
             return None;
         }
         let empty = std::collections::BTreeMap::new();
         let prepared = Self {
-            listing,
-            geometry: Arc::new(GraphGeometry::prepare(&view, &empty, &empty, cancelled)?),
-            view,
+            geometry: Arc::new(GraphGeometry::prepare(
+                rows.view(),
+                &empty,
+                &empty,
+                cancelled,
+            )?),
+            rows,
         };
-        geometry.finish(prepared.view.blocks.len() as u64);
+        geometry.finish(prepared.view().blocks.len() as u64);
         Some(prepared)
     }
 
@@ -177,23 +222,25 @@ impl PreparedGraph {
             .fold(0usize, usize::saturating_add);
         view_bytes(view)
             .unwrap_or(usize::MAX)
+            .saturating_add(size_of::<Self>() + IndexedView::ALLOCATION)
             .saturating_add(instructions.saturating_mul(size_of::<(u32, u32)>()))
             .saturating_add(GraphGeometry::estimated_bytes(view, 0))
     }
 
     pub fn view(&self) -> &FunctionView {
-        &self.view
+        self.rows.view()
     }
 
     pub fn address(&self) -> u64 {
-        self.view.address
+        self.view().address
     }
 
     pub fn listing(&self) -> Listing<'_> {
-        Listing {
-            view: &self.view,
-            index: &self.listing.0,
-        }
+        self.rows.listing()
+    }
+
+    pub(crate) fn indexed_view(&self) -> Arc<IndexedView> {
+        self.rows.clone()
     }
 
     pub fn geometry(&self) -> Arc<GraphGeometry> {
@@ -204,8 +251,7 @@ impl PreparedGraph {
 impl Retained for PreparedGraph {
     fn retained_bytes(&self) -> Option<usize> {
         Bytes::of::<Self>()
-            .add_total(view_bytes(&self.view))
-            .slots::<(u32, u32)>(self.listing.0.len())
+            .add_total(self.rows.retained_bytes())
             .add_total(self.geometry.retained_bytes())
             .total()
     }
@@ -258,6 +304,8 @@ pub struct PreparedDecompilation {
 struct PreparedSource {
     text: String,
     lines: Box<[(usize, usize)]>,
+    folds: Box<[Fold]>,
+    digest: [u8; 32],
     highlighted: HighlightedCode,
 }
 
@@ -294,6 +342,7 @@ impl PreparedDecompilation {
             .plus(text.capacity())
             .slots::<CodeMapping>(mappings.len())
             .slots::<(usize, usize)>(text.len().min(MAX_CODE_LINES))
+            .slots::<Fold>(text.len().min(MAX_FOLDS))
             .plus(HighlightedCode::estimated_bytes(text))
             .add_total(semantic_bytes(semantics));
         for mapping in mappings {
@@ -315,7 +364,7 @@ impl PreparedDecompilation {
         let highlighted = HighlightedCode::new(&text);
         highlighting.finish(text.len() as u64);
         let mut offset = 0;
-        let lines = text
+        let lines: Box<[_]> = text
             .split_inclusive('\n')
             .take(MAX_CODE_LINES)
             .map(|line| {
@@ -324,11 +373,15 @@ impl PreparedDecompilation {
                 range
             })
             .collect();
+        let folds = highlighted.folds(&text, &lines);
+        let digest = Sha256::digest(text.as_bytes()).into();
         Self {
             address,
             source: Arc::new(PreparedSource {
                 text,
                 lines,
+                folds,
+                digest,
                 highlighted,
             }),
             mappings: mappings.into(),
@@ -381,6 +434,16 @@ impl PreparedDecompilation {
     pub fn highlighted(&self) -> &HighlightedCode {
         &self.source.highlighted
     }
+
+    pub(crate) fn folds(&self) -> &[Fold] {
+        &self.source.folds
+    }
+
+    /// Presentation preferences only. Matching text never restores a
+    /// selection or supplies a missing instruction or token identity.
+    pub(crate) fn display_key(&self) -> (u64, [u8; 32]) {
+        (self.address, self.source.digest)
+    }
 }
 
 impl Retained for PreparedDecompilation {
@@ -392,6 +455,7 @@ impl Retained for PreparedDecompilation {
             .plus(self.source.text.capacity())
             .slots::<CodeMapping>(self.mappings.len())
             .slots::<(usize, usize)>(self.source.lines.len())
+            .slots::<Fold>(self.source.folds.len())
             .add_total(self.source.highlighted.retained_bytes())
             .add_total(semantic_bytes(&self.semantics));
         for mapping in self.mappings.iter() {
@@ -406,6 +470,8 @@ pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
     let mut bytes = Bytes::of::<()>()
         .slots::<crate::semantic::SemanticToken>(semantics.tokens.capacity())
         .slots::<crate::semantic::GlobalToken>(semantics.globals.capacity())
+        .slots::<crate::semantic::IntegerToken>(semantics.integers.capacity())
+        .slots::<crate::semantic::RecoveryFact>(semantics.recovery.capacity())
         .slots::<crate::semantic::LocalVariable>(semantics.locals.capacity())
         .slots::<String>(semantics.warnings.capacity());
     for local in &semantics.locals {

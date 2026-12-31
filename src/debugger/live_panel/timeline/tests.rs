@@ -9,6 +9,73 @@ fn opened(trace: Trace, compare: bool) -> Result<Option<FileResult>, String> {
     }))
 }
 
+impl Timeline {
+    pub(crate) fn observe_fixture(&mut self, epoch: u64) -> Arc<Trace> {
+        let trace = Arc::new(sample_trace());
+        let mut recording = Recording::default();
+        recording.trace = Some(trace.clone());
+        self.observe(epoch, &recording);
+        trace
+    }
+}
+
+#[test]
+fn export_acknowledges_only_its_snapshot_and_keeps_the_other_recording_pending() {
+    let mut history = Timeline::default();
+    history.finish_file(opened(sample_trace(), false));
+    assert!(!history.needs_export(None));
+    let export = |trace| {
+        Ok(Some(FileResult::Exported {
+            path: "saved.grtrace".into(),
+            snapshot: Arc::downgrade(trace),
+        }))
+    };
+    let first = history.observe_fixture(1);
+    assert!(history.needs_export(None));
+    history.finish_file(export(&first));
+    assert!(!history.needs_export(Some(&first)));
+    let later = Arc::new(sample_trace());
+    assert!(history.needs_export(Some(&later)));
+
+    let updated = history.observe_fixture(1);
+    history.finish_file(export(&first));
+    assert!(history.needs_export(Some(&updated)));
+    let second = history.observe_fixture(2);
+    history.finish_file(export(&second));
+    assert!(history.needs_export(None));
+    history.finish_file(export(&updated));
+    assert!(!history.needs_export(Some(&second)));
+
+    history.observe_fixture(3);
+    history.finish_file(Err("fixture export failed".into()));
+    assert!(history.needs_export(None));
+    history.forget();
+    assert!(!history.needs_export(None));
+}
+
+#[test]
+fn offline_traces_supply_no_file_capabilities_and_forgetting_releases_live_ones() {
+    let mut timeline = Timeline::default();
+    timeline.finish_file(opened(sample_trace(), false));
+    assert_eq!(timeline.recorded_inputs().count(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("recorded.exe");
+    std::fs::write(&exe, b"owned fixture").unwrap();
+    let file = BinaryProtection::open(&exe).unwrap();
+    timeline.current.as_mut().unwrap().binary = Some(file.clone());
+    timeline.finish_file(opened(sample_trace(), true));
+    assert!(
+        timeline
+            .recorded_inputs()
+            .any(|source| source.same_source(&file))
+    );
+    timeline.verified.requested = true;
+    assert!(timeline.verifying());
+    timeline.forget();
+    assert!(!timeline.verifying());
+    assert_eq!(timeline.recorded_inputs().count(), 0);
+}
+
 #[test]
 fn opening_a_trace_after_a_collapsed_session_reveals_the_stop_list() {
     let mut panel = LivePanel::default();

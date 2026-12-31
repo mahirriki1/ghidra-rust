@@ -10,6 +10,11 @@ permissions. Register values, instruction bytes, memory, symbol names and
 module paths can expose private data. Compression does not encrypt a trace.
 See [Resource limits and trust boundaries](analysis.md#resource-limits-and-trust-boundaries).
 
+For a separate, opt-in experiment with a fixed arithmetic loop, see
+[developer fixture replay](fixture-replay.md). It accepts only a complete
+sequence of the fixture's arithmetic steps. Ordinary timelines retain the
+limitations described here.
+
 ## Record a session
 
 1. [Launch or attach on Linux](linux.md#local-debugging) or
@@ -66,6 +71,9 @@ A separate worker analyzes the open binary. Verification checks the binary
 identity and hash, the main-image mapping, file-backed executable bytes
 and exact instruction boundaries in fresh function graphs. It does not
 execute the program. A saved project graph cannot supply this evidence.
+For an edited listing, the worker first replays the committed definitions.
+Changing a function body or another listing definition clears verified counts
+and static jumps. Verify again to match both recordings to the new boundaries.
 
 | View | What is counted |
 | --- | --- |
@@ -105,7 +113,14 @@ With no debug session open, use **Debug → Open trace…** to browse a
 `.grtrace` file offline. Opening a trace does not launch a target, attach
 to a process or open any recorded path. **Last timeline** reopens the
 in-memory view. **Swap sessions** exchanges the two retained histories.
-Export before opening more traces or exiting the app. **Forget traces…**
+Each program tab has its own debugger and timeline. Closing a program or
+quitting with an unexported recording prompts you to cancel or discard it.
+Cancel, then export from the timeline to keep it. Use **Swap sessions** to
+check the other retained recording. A new stop after export makes the
+recording unsaved again. A project save does not export either recording.
+
+Export before opening more traces or starting more sessions. Replacing a
+retained history can evict the older recording. **Forget traces…**
 discards the in-memory histories without deleting files on disk.
 
 ### Format and limits

@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v2.schema.json",
+  "title": "ghidra-rust headless API v2",
+  "description": "Enable listing operations with --listing-edits and reviewed debug imports with --allow-debug-type-imports. Each switch grants only its own operations. Resolve headless-v1.schema.json from this directory. The byte, numeric spelling, mapping and request ID rules still apply.",
+  "anyOf": [{"$ref": "#/$defs/request"}, {"$ref": "#/$defs/reply"}],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "required": ["api_version", "id", "command"],
+      "additionalProperties": false,
+      "properties": {"api_version": {"const": 2}, "id": {"$ref": "#/$defs/request_id"}, "command": {"$ref": "#/$defs/command"}}
+    },
+    "reply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["api_version", "id", "result"],
+          "additionalProperties": false,
+          "properties": {
+            "api_version": {"const": 2},
+            "id": {"$ref": "#/$defs/request_id"},
+            "result": {"$ref": "#/$defs/result"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["api_version", "id", "error"],
+          "additionalProperties": false,
+          "properties": {
+            "api_version": {"const": 2},
+            "id": {"anyOf": [{"$ref": "#/$defs/request_id"}, {"type": "null"}]},
+            "error": {"$ref": "headless-v1.schema.json#/$defs/error"}
+          }
+        }
+      ]
+    },
+    "request_id": {
+      "description": "Use nonzero, strictly increasing decimal IDs across both versions of a stream.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "command": {
+      "oneOf": [
+        {"$ref": "headless-v1.schema.json#/$defs/command"},
+        {"$ref": "#/$defs/command_import_debug_types"},
+        {
+          "type": "object",
+          "required": ["kind", "item"],
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "preview_data"}, "item": {"$ref": "#/$defs/item"}}
+        },
+        {
+          "type": "object",
+          "required": ["kind", "edit"],
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "edit_listing"}, "edit": {"$ref": "#/$defs/edit"}}
+        }
+      ]
+    },
+    "command_import_debug_types": {
+      "description": "Use the final page's token from the current completed v2 preview exactly once.",
+      "type": "object", "required": ["kind", "token"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "import_debug_types" },
+        "token": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "result_debug_types_imported": {
+      "type": "object", "required": ["kind", "changes"], "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "debug_types_imported" },
+        "changes": { "type": "integer", "minimum": 1, "maximum": 2048 }
+      }
+    },
+    "span": {
+      "description": "End is exclusive. The runtime checks order, byte limits, mapped sections and overlap.",
+      "type": "object",
+      "required": ["start", "end"],
+      "additionalProperties": false,
+      "properties": {
+        "start": {"$ref": "headless-v1.schema.json#/$defs/u64"},
+        "end": {"$ref": "headless-v1.schema.json#/$defs/u64"}
+      }
+    },
+    "item": {
+      "type": "object",
+      "required": ["span", "format"],
+      "additionalProperties": false,
+      "properties": {"span": {"$ref": "#/$defs/span"}, "format": {"$ref": "headless-v1.schema.json#/$defs/data_format"}}
+    },
+    "selection": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["mode", "address"],
+          "additionalProperties": false,
+          "properties": {"mode": {"const": "one"}, "address": {"$ref": "headless-v1.schema.json#/$defs/u64"}}
+        },
+        {
+          "type": "object",
+          "required": ["mode", "entry"],
+          "additionalProperties": false,
+          "properties": {"mode": {"const": "flow"}, "entry": {"$ref": "headless-v1.schema.json#/$defs/u64"}}
+        },
+        {
+          "type": "object",
+          "required": ["mode", "ranges"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"const": "ranges"},
+            "ranges": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/span"}}
+          }
+        }
+      ]
+    },
+    "builtin": {
+      "enum": ["bool", "char", "schar", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "longlong", "ulonglong", "wchar_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "float", "double", "longdouble", "undefined1", "undefined2", "undefined4", "undefined8"]
+    },
+    "element": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["builtin"],
+          "additionalProperties": false,
+          "properties": {"builtin": {"$ref": "#/$defs/builtin"}}
+        },
+        {
+          "type": "object",
+          "required": ["user"],
+          "additionalProperties": false,
+          "properties": {"user": {"type": "integer", "minimum": 1, "maximum": 4294967295}}
+        }
+      ]
+    },
+    "edit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["operation", "item"],
+          "additionalProperties": false,
+          "properties": {"operation": {"const": "define"}, "item": {"$ref": "#/$defs/item"}}
+        },
+        {
+          "type": "object",
+          "required": ["operation", "span", "element"],
+          "additionalProperties": false,
+          "properties": {
+            "operation": {"const": "data"},
+            "span": {"$ref": "#/$defs/span"},
+            "element": {"$ref": "#/$defs/builtin"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["operation", "span", "element", "dimensions"],
+          "additionalProperties": false,
+          "properties": {
+            "operation": {"const": "array"},
+            "span": {"$ref": "#/$defs/span"},
+            "element": {"$ref": "#/$defs/element"},
+            "dimensions": {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 8,
+              "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["operation", "span"],
+          "additionalProperties": false,
+          "properties": {"operation": {"enum": ["clear", "allow_analysis"]}, "span": {"$ref": "#/$defs/span"}}
+        },
+        {
+          "type": "object",
+          "required": ["operation", "selection"],
+          "additionalProperties": false,
+          "properties": {"operation": {"const": "disassemble"}, "selection": {"$ref": "#/$defs/selection"}}
+        },
+        {
+          "type": "object",
+          "required": ["operation", "entry", "create", "selection"],
+          "additionalProperties": false,
+          "properties": {
+            "operation": {"const": "function"},
+            "entry": {"$ref": "headless-v1.schema.json#/$defs/u64"},
+            "create": {"type": "boolean"},
+            "selection": {"$ref": "#/$defs/selection"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["operation", "entry"],
+          "additionalProperties": false,
+          "properties": {"operation": {"const": "remove"}, "entry": {"$ref": "headless-v1.schema.json#/$defs/u64"}}
+        },
+        {
+          "type": "object",
+          "required": ["operation"],
+          "additionalProperties": false,
+          "properties": {"operation": {"enum": ["undo", "redo"]}}
+        }
+      ]
+    },
+    "preview": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "length", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "string"},
+            "length": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "text": {"type": "string", "maxLength": 512}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "pointers"},
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32768,
+              "items": {"$ref": "headless-v1.schema.json#/$defs/u64"}
+            }
+          }
+        }
+      ]
+    },
+    "result": {
+      "oneOf": [
+        {"$ref": "headless-v1.schema.json#/$defs/result"},
+        {"$ref": "#/$defs/result_debug_types_imported"},
+        {
+          "type": "object",
+          "required": ["kind", "item", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "data_preview"},
+            "item": {"$ref": "#/$defs/item"},
+            "value": {"$ref": "#/$defs/preview"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "address", "can_undo", "can_redo", "refreshed_functions"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "listing_edited"},
+            "address": {"$ref": "headless-v1.schema.json#/$defs/next_address"},
+            "can_undo": {"type": "boolean"},
+            "can_redo": {"type": "boolean"},
+            "refreshed_functions": {"type": "integer", "minimum": 0, "maximum": 128}
+          }
+        }
+      ]
+    }
+  }
+}

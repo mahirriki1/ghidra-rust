@@ -16,7 +16,7 @@ impl Manager {
                 ui.heading("Project types");
                 overview(ui, self.browser.counts(CategoryId::ROOT), action);
                 ui.add_space(12.);
-                ui.weak("Close the manager, select a variable, global or data address, then press T. Save changes in a project.");
+                ui.weak("Close the manager, select a variable, global or data address, then choose Edit → Set data type… Save the project to keep changes.");
                 if store.has_assignments() {
                     super::assignment::overview(
                         ui,
@@ -77,6 +77,9 @@ impl Manager {
                     ui.label("Category");
                     changed |= self.browser.category_picker(ui, &mut r.category);
                 });
+                if let Some(entry) = self.types.provenance(r.id) {
+                    super::transfer::provenance(ui, entry, r.revision);
+                }
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(

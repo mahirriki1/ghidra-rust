@@ -101,13 +101,14 @@ pub(crate) fn check_code(
     mappings: &[CodeMapping],
     semantics: &SemanticInfo,
     sections: &[SectionInfo],
+    architecture: &str,
     signature_context: &str,
 ) -> Result<(), String> {
     if text.len() > crate::model::MAX_DECOMPILED_BYTES {
         return Err("Decompiler text exceeds limit".into());
     }
     crate::selection::validate_mappings(text, mappings, sections)?;
-    semantics.validate(text, address, sections)?;
+    semantics.validate_in_image(text, address, sections, Some(architecture))?;
     let expected = crate::semantic::local_fingerprint(signature_context);
     if semantics
         .locals
@@ -578,6 +579,7 @@ pub(crate) fn admit_prepared(
         &mappings,
         &semantics,
         &info.sections,
+        &info.architecture,
         signature_context,
     )?;
     if semantics.prototype_source != crate::semantic::PrototypeSource::Inferred {
@@ -672,6 +674,7 @@ pub(crate) fn check_candidate(
         &render.mappings,
         &render.semantics,
         &info.sections,
+        &info.architecture,
         signature_context,
     )?;
     if render.semantics.prototype_source != crate::semantic::PrototypeSource::Inferred
@@ -849,6 +852,7 @@ pub(crate) struct PeerLaunch {
 /// the primary's verified image, debug state, effective function names and
 /// signatures with their acknowledged unapplied statuses.
 pub(crate) struct PeerContext {
+    pub(crate) definitions: crate::listing_edits::Definitions,
     pub(crate) launch: PeerLaunch,
     pub(crate) types: Option<crate::type_replay::Replay>,
     pub(crate) enabled: bool,
@@ -1131,6 +1135,7 @@ fn run_peer(
             expected.identity == actual.identity
                 && expected.sha256 == actual.sha256
                 && expected.uuid == actual.uuid
+                && expected.pdb_age == actual.pdb_age
         }
         (None, None) => true,
         _ => false,
@@ -1145,6 +1150,11 @@ fn run_peer(
     let replaying = Instant::now();
     crate::performance::interval("sibling_open", opening, replaying, 0);
     timing.enter(SetupStage::Replay, cancel, replaying)?;
+    if let Some(request) = context.definitions.sync_request(&info.sha256) {
+        check()?;
+        let reply = exchange(worker, request, timing, cancel)?;
+        context.definitions.accept(&info, reply)?;
+    }
     let replay: Vec<FunctionInfo> = context
         .functions
         .iter()

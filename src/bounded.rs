@@ -142,10 +142,20 @@ fn reply_nodes(kind: &str) -> Option<usize> {
     const GRAPH: usize = 5 * MAX_GRAPH_BLOCKS
         + INSTRUCTION * MAX_GRAPH_INSTRUCTIONS
         + 7 * MAX_GRAPH_EDGES
-        + 5 * MAX_GRAPH_CALLS
+        + 11 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
-        "opened" => FUNCTION * MAX_FUNCTIONS + (SECTION + 1) * MAX_SECTIONS + MAX_WARNINGS + 12,
+        "opened" => {
+            FUNCTION * (MAX_FUNCTIONS + crate::debug_info::MAX_DEBUG_NAMES)
+                + (SECTION + 1) * MAX_SECTIONS
+                + MAX_WARNINGS
+                + 12
+        }
+        "debug_types" => {
+            3 * crate::debug_info::recovery::MAX_RECORDS
+                + crate::debug_info::recovery::MAX_NOTICES
+                + 24
+        }
         "functions" | "discovery_batch" => {
             FUNCTION * MAX_FUNCTIONS
                 + CALL * MAX_CALL_REFERENCES
@@ -155,6 +165,15 @@ fn reply_nodes(kind: &str) -> Option<usize> {
                 + 16
         }
         "graph" => GRAPH,
+        "data_preview" => crate::listing_edits::data::MAX_SLOTS,
+        "disassembled" => INSTRUCTION * MAX_GRAPH_INSTRUCTIONS,
+        "listing_synced" => {
+            // Two fields per text preview, one target and one sort index
+            // per pointer slot. The slot bound is shared by every table.
+            INSTRUCTION * crate::listing_edits::MAX_INSTRUCTIONS
+                + 5 * crate::listing_edits::MAX_RANGES
+                + 2 * crate::listing_edits::data::MAX_SLOTS
+        }
         // The worker starts no view once earlier views reach the reply-size
         // allowance, and each JSON node costs at least two bytes: views
         // before the last stay below half that many nodes.
@@ -167,6 +186,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
             8 * MAX_CODE_MAPPINGS
                 + MAX_CODE_ADDRESS_REFS
                 + 11 * crate::semantic::MAX_TOKENS
+                + 11 * crate::semantic::MAX_RECOVERY_FACTS
                 + 25 * crate::semantic::MAX_LOCALS
                 + crate::semantic::MAX_FUNCTION_RENAMES
                 + 16 * crate::signatures::MAX_PARAMETERS
@@ -187,6 +207,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         "strings" => 9 * MAX_STRING_RESULTS,
         "crypto" => 9 * MAX_CRYPTO_MATCHES,
         "symbol_names" => 7 * MAX_SYMBOL_NAME_PAGE_RECORDS + 10,
+        "class_tables" => 13 * crate::class_tables::MAX_TABLES + crate::class_tables::MAX_METHODS,
         // The widest record: a tag, eleven scalar fields and nothing nested.
         "linkage" => {
             25 * crate::linkage::MAX_LINKAGE_PAGE_RECORDS + crate::linkage::MAX_LINKAGE_GAPS + 32
@@ -266,6 +287,10 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "data_preview" {
+                    crate::listing_edits::data::MAX_PREVIEW
+                } else if kind == "debug_types" {
+                    crate::debug_info::recovery::MAX_CONTENTS
                 } else if kind == "types_synced" {
                     256
                 } else if kind == "symbol_names" {
@@ -330,6 +355,43 @@ mod tests {
     struct Pair {
         #[serde(deserialize_with = "vec::<_, _, 2>")]
         values: Vec<u8>,
+    }
+
+    #[test]
+    fn class_table_replies_fit_preflight_and_have_one_shared_slot_limit() {
+        use crate::class_tables::{
+            ClassReport, MAX_CLASS_NAME, MAX_METHODS, MAX_TABLES, TableAbi, VirtualTable,
+        };
+        let mut report = ClassReport::empty(TableAbi::Msvc);
+        for i in 0..MAX_TABLES {
+            report.tables.push(VirtualTable {
+                address: 0x3000 + i as u64 * 256,
+                rtti: 0x30000 + i as u64 * 32,
+                subobject_offset: 0,
+                name: format!("C{i:0width$}", width = MAX_CLASS_NAME - 1),
+                base_table: (i > 0).then_some(0),
+                end: (i + 1) * MAX_METHODS / MAX_TABLES,
+            });
+        }
+        report.methods = vec![0x1000; MAX_METHODS];
+        let reply = WorkerResponse {
+            id: 2,
+            response: Response::ClassTables {
+                report: report.clone(),
+            },
+        };
+        let line = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(check_reply(&line).unwrap().kind, "class_tables");
+        serde_json::from_slice::<WorkerResponse>(&line).unwrap();
+        let reject = |edit: fn(&mut ClassReport)| {
+            let mut value = report.clone();
+            edit(&mut value);
+            let encoded = serde_json::to_vec(&value).unwrap();
+            assert!(serde_json::from_slice::<ClassReport>(&encoded).is_err());
+        };
+        reject(|r| r.methods.push(0x1001));
+        reject(|r| r.tables.push(r.tables[0].clone()));
+        reject(|r| r.tables[0].name.push('a'));
     }
 
     /// The largest legal managed replies pass the shape preflight; one
@@ -424,6 +486,41 @@ mod tests {
         let encoded = serde_json::to_vec(&reply).unwrap();
         assert!(encoded.len() < MAX_REPLY_BYTES);
         assert_eq!(check_reply(&encoded).unwrap().kind, "strings");
+    }
+
+    #[test]
+    fn previews_cross_the_worker_boundary_with_a_single_table_budget() {
+        use crate::listing_edits::Span;
+        use crate::listing_edits::data::{ByteOrder, Format, Formatted, MAX_SLOTS, Value};
+        let table = |slots| {
+            serde_json::to_vec(&WorkerResponse {
+                id: 7,
+                response: Response::DataPreview {
+                    binary_sha256: "a".repeat(64),
+                    context: "b".repeat(64),
+                    item: Formatted {
+                        span: Span {
+                            start: 0x1000,
+                            end: 0x1000 + MAX_BYTE_READ as u64,
+                        },
+                        format: Format::Pointer {
+                            width: 2,
+                            order: ByteOrder::Big,
+                        },
+                    },
+                    value: Value::Pointers {
+                        values: vec![u64::from(u16::MAX); slots],
+                    },
+                },
+            })
+            .unwrap()
+        };
+        let full = table(MAX_SLOTS);
+        assert!(full.len() < MAX_REPLY_BYTES);
+        assert_eq!(check_reply(&full).unwrap().kind, "data_preview");
+        let _: WorkerResponse = serde_json::from_slice(&full).unwrap();
+        assert!(serde_json::from_slice::<WorkerResponse>(&table(MAX_SLOTS + 1)).is_err());
+        assert!(check_reply(&table(MAX_SLOTS + OBJECT_SLACK)).is_err());
     }
 
     #[test]

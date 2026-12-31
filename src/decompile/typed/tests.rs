@@ -118,6 +118,76 @@ fn pointer_assignment_drives_fields_and_retains_identity_across_renames_and_rean
 }
 
 #[test]
+fn a_manual_pointer_type_and_name_supersede_observed_field_widths() {
+    use crate::type_store::Packing;
+    // One byte and one dword read from the same pointer, with a gap.
+    let (mut program, sections) = fixture(&[0x0f, 0xb6, 7, 3, 0x47, 4, 0xc3]);
+    let (before, _, observed) = render(&mut program, ADDRESS, &sections).unwrap();
+    let local = observed
+        .recovery
+        .iter()
+        .find(|f| f.kind.field())
+        .expect("inferred layout")
+        .local;
+    let identity = observed.locals[local].identity.clone();
+    let mut project = ProjectTypes::default();
+    project
+        .commit(ABI, |edit| {
+            let mut layout = Composite::packed(vec![
+                Field::new("active", Ty::builtin(BuiltinId::UInt8)),
+                Field::new("count", Ty::builtin(BuiltinId::UInt32)),
+            ]);
+            layout.packing = Packing::Disabled;
+            layout.size = 8;
+            layout.fields[1].offset = 4;
+            let id = edit.insert(TypeRecord::new("Reading", Kind::Struct(layout)))?;
+            edit.set_local_type(identity.clone(), Some(Ty::pointer(Ty::user(id))))
+        })
+        .unwrap();
+    let types = Arc::new(install_types(&mut program, project.store(), ABI).unwrap());
+    let rename = LocalRename {
+        identity: identity.clone(),
+        name: "verified_reading".into(),
+    };
+    let result = render_full(
+        &mut program,
+        ADDRESS,
+        &sections,
+        &[rename],
+        "",
+        false,
+        None,
+        false,
+        Some(types),
+    )
+    .unwrap();
+    assert!(
+        result.semantics.warnings.is_empty(),
+        "{:?}",
+        result.semantics.warnings
+    );
+    assert!(
+        result.text.contains("Reading *verified_reading")
+            && result.text.contains("verified_reading->active")
+            && result.text.contains("verified_reading->count"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result
+            .semantics
+            .locals
+            .iter()
+            .any(|l| l.identity == identity && l.name == "verified_reading")
+    );
+    assert!(!result.semantics.recovery.iter().any(|f| f.kind.field()));
+    crate::selection::validate_mappings(&result.text, &result.mappings, &sections).unwrap();
+    let (restored, _, untyped) = render(&mut program, ADDRESS, &sections).unwrap();
+    assert_eq!(restored, before);
+    assert_eq!(untyped.recovery, observed.recovery);
+}
+
+#[test]
 fn stack_typedef_drives_local_declaration_without_leaking_between_renders() {
     // A loop accumulating a sum in a stack slot at entry SP - 12.
     let (mut program, sections) = fixture(&[
@@ -539,6 +609,8 @@ fn parameter_overlay_leaves_the_explicit_function_signature_intact() {
     let (mut program, sections) = fixture(PAIR_READ);
     render(&mut program, ADDRESS, &sections).unwrap();
     let signature = FunctionSignature {
+        convention: Default::default(),
+        type_context: String::new(),
         function: ADDRESS,
         engine: signatures::SIGNATURE_FINGERPRINT.into(),
         abi: ABI.language().into(),

@@ -13,6 +13,57 @@ file IDs. NTFS is recommended. The file chooser supports spaces and Unicode.
 Press **Ctrl+L** to type a path. UNC shares, mapped network drives, alternate
 data streams, and device paths are unsupported.
 
+## Native desktop regression
+
+Use a Windows x64 desktop and an original PE built from
+[the sample fixture](../tests/fixtures/sample.c) with the exported
+`branch_loop` function. Set `GHIDRA_RUST_TEST_PE` to the absolute PE path
+and run the following from a native x64 MSVC development shell.
+
+```powershell
+cargo build --locked --features test-hooks
+cargo test --locked --lib --features test-hooks native_windows_palette_selection_projects_and_layouts -- --ignored --test-threads=1
+```
+
+If the test executable is in a custom location, set
+`GHIDRA_RUST_TEST_WORKER` to the matching built application first.
+The ignored check opens its own Glow viewport and sends pointer and keyboard
+events to its own egui controls. It drags the Decompiler title below the
+listing, saves a preset, and rebinds the command palette to `Ctrl+K` in a
+private settings file. It selects temporary files through a test-only
+chooser hook and uses real analysis workers and save jobs. It checks two-way selection,
+program isolation, an unsaved-close cancellation, and a rejected save over a
+hard link to the other open input. It checks embedded and external projects,
+a reviewed extension search, image, section and open-function comparison,
+and on-disk desktop settings. It then opens an RV64 ELF and an AArch64
+v9 project with the same image base alongside both PE projects. This
+exercises the four-program limit, halfword-aligned selection, per-tab pins,
+undo and redo, closing and reopening RV64, and saving an imported typedef,
+prototype and listing definition. The worker analyzes both ELF fixtures as
+data. The test sends no OS-level input.
+Never distribute a test-hooks build.
+
+### Native project checks
+
+Use a dedicated Windows x64 desktop. Build with
+`cargo build --locked --features capture`. Run one scenario per process,
+starting from a clean set of `GHIDRA_RUST_CAPTURE_*` variables. Set
+`GHIDRA_RUST_CAPTURE_TO` to a new absolute `.ppm` path, and choose new
+absolute paths for each `.grproj` file. Launch the debug build of
+`ghidra-rust.exe` with the indicated original fixture as its only argument.
+
+| Fixture | Additional variables | Expected message on standard error |
+| --- | --- | --- |
+| [listing-edits.exe](../tests/fixtures/README.md#worker-integration) | Set `GHIDRA_RUST_CAPTURE_LISTING_PROJECT` to a new project. Add `GHIDRA_RUST_CAPTURE_LISTING_EXTERNAL` with the absolute fixture path for a separate external run. | `native listing check passed` |
+| [records.dll](../tests/fixtures/README.md#debug-records) | Set `GHIDRA_RUST_CAPTURE_PDB_CHECK` to the matching PDB and `GHIDRA_RUST_CAPTURE_PROJECT` to a new project. | `native debug import check passed` |
+| [decompiler-Od.dll](decompiler.md) | Set `GHIDRA_RUST_CAPTURE_DECOMPILER` to a new project. | `native decompiler check passed` |
+
+Each check reopens the project through the desktop, waits for the worker to
+exit, writes the frame without replacing an existing file and closes the
+window normally. Require a successful process exit, the message and both
+output files. Inspect the frame and remove the generated files after use.
+Do not distribute a capture build.
+
 ## Local debugging
 
 **Debug** opens the native Windows x64 debugger. Choose a trusted local
@@ -153,10 +204,11 @@ desktop. **Use trusted binaries and projects.**
 
 ### Debug info on Windows
 
-Windows always runs optional DWARF work in a separate, single-use sibling
-worker with its own Job Object. The sibling opens its own copy of the binary,
-so it can briefly add a second snapshot to memory use. Starting it, opening
-the image, and replaying names count against a setup budget. The budget is
+Windows runs optional DWARF and PDB prototype renders in a separate,
+single-use sibling worker with its own Job Object. The sibling opens its
+own copy of the binary and any companion, so it can briefly add a second
+snapshot of each to memory use. Starting it, opening the image and replaying
+names, types and signatures count against a setup budget. The budget is
 two seconds for the first sibling of an image, then adapts between one and
 five seconds. The render gets its own budget once the sibling is ready. On a
 cold or busy system, the function can keep its inferred prototype with
@@ -180,6 +232,24 @@ in debug and release, and the DWARF tests check the fixture's named
 declarations in both. Release tests also run the desktop executable in worker
 mode to exercise its inherited pipes. The packaged executables are built
 without the feature. GitHub Actions runs the script with `-SkipTests`.
+The local release checks also use the optimized worker for the generated
+[RV32 and RV64 ELF cases](../tests/fixtures/README.md#risc-v-compressed-instructions).
+The separate compiler-generated RISC-V checks are opt-in.
+
+The [debug record fixtures](../tests/fixtures/README.md#debug-records)
+exercise a local MSVC PDB, a PE DLL with DWARF, Clang/LLD x86 and ARM64
+PE/PDB pairs, and cross-linked ELF and Mach-O images. Clang compiles
+freestanding C++ declarations. The Rust toolchain's `rust-lld.exe` links
+the non-Windows images. The native x64 worker reads the files without
+executing them. A separate MSVC syntax check compares register contexts,
+debug events, memory records and PE layouts with the installed x64 SDK.
+Use **Analysis → Load PDB…** with the matching DLL and PDB to
+[review the types](analysis.md#local-pdb-files) in the desktop.
+
+The script also supplies Clang and LLD to the
+[function prototype tests](../tests/fixtures/README.md#function-prototypes).
+They inspect target-specific object storage and analyze linked PE callers
+on x86, x64 and ARM64. The test workers never execute these input images.
 
 To check the packaging gate natively, pass release pairs built with and
 without the feature:
