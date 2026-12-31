@@ -169,7 +169,11 @@ impl DesktopApp {
             area.text(
                 region.center(),
                 egui::Align2::CENTER_CENTER,
-                edge.label(),
+                if matches!(edge, Edge::Group) && *pane == DockPane::Annotations {
+                    "Window"
+                } else {
+                    edge.label()
+                },
                 egui::FontId::proportional(14.),
                 if hovered { theme::ACCENT } else { theme::TEXT },
             );

@@ -11281,26 +11281,23 @@ impl DesktopApp {
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
         self.mark_function_panes(&context, redraw_deadline);
+        // A drop or a viewport close can change placement at the end of
+        // desktop_panes. Never draw the same editor twice on that frame.
+        let annotations_docked = self.docks.annotations_docked();
         self.desktop_panes(ui);
         if !self.annotations_open && self.comment_draft_address != self.current_comment_address() {
             self.comment_draft_address = None;
         }
-        let mut annotations_open = self.annotations_open;
-        egui::Window::new("Annotations")
-            .open(&mut annotations_open)
-            .default_size(egui::vec2(540., 670.))
-            .vscroll(true)
-            .resizable(true)
-            .show(&context, |ui| {
-                self.annotation_browser(ui);
-                ui.separator();
-                if self.selected.is_none() && self.current_comment_address().is_none() {
-                    ui.weak("Select an address.");
-                } else {
-                    self.annotation_editor(ui);
-                }
-            });
-        self.annotations_open = annotations_open;
+        if !annotations_docked {
+            let mut annotations_open = self.annotations_open;
+            egui::Window::new("Annotations")
+                .open(&mut annotations_open)
+                .default_size(egui::vec2(540., 670.))
+                .vscroll(true)
+                .resizable(true)
+                .show(&context, |ui| self.annotation_contents(ui));
+            self.annotations_open = annotations_open;
+        }
         if let Some(dialog) = self.help_dialog
             && !dialog.show(&context, self.commands.help())
         {

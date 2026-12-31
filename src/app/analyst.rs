@@ -97,6 +97,46 @@ impl DesktopApp {
         }
     }
 
+    pub(super) fn annotation_contents(&mut self, ui: &mut egui::Ui) {
+        self.annotation_browser(ui);
+        ui.separator();
+        if self.selected.is_none() && self.current_comment_address().is_none() {
+            ui.weak("Select an address.");
+        } else {
+            self.annotation_editor(ui);
+        }
+    }
+
+    pub(super) fn annotations_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::theme;
+        let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Annotations);
+        let hide = theme::DockAction {
+            id: (),
+            label: "Hide",
+            tooltip: "Hide annotations and keep their dock position",
+            enabled: true,
+            priority: 0,
+            kind: theme::DockActionKind::Button,
+        };
+        if theme::pane_header(ui, "Annotations", None, &[hide], pane).is_some() {
+            self.annotations_open = false;
+            self.focus_comment = false;
+            self.analyst.focus_marks = None;
+            return;
+        }
+        // Bring the detached editor forward only for an explicit edit command.
+        if ui.is_enabled()
+            && ui.ctx().viewport_id() != egui::ViewportId::ROOT
+            && (self.focus_comment || self.analyst.focus_marks.is_some())
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("docked-annotations")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| self.annotation_contents(ui));
+    }
+
     pub(super) fn comment_kind_picker(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             for kind in CommentKind::ALL {

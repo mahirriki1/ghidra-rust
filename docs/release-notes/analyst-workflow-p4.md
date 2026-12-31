@@ -5,8 +5,8 @@
   without its own mapping reports the missing target.
 - Preserve both historical version 4 annotation formats and save new markup
   as version 5 while retaining the project’s separate extended prototypes.
-- Move trees, sidebar, decompiler and individual listing, graph and
-  analysis tabs to any edge or a detached window. Stack tabs by dropping
+- Move trees, sidebar, decompiler, annotations and individual listing, graph
+  and analysis tabs to any edge or a detached window. Stack tabs by dropping
   them on a docked panel header. Reorder them and save the arrangement
   in a named layout.
 - Set the desktop scale and preview seven syntax colors in Appearance.

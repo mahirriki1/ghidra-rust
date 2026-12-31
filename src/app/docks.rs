@@ -89,6 +89,8 @@ struct Layout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     analysis: Option<Dock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    annotations: Option<Position>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_size: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     analysis_size: Option<f32>,
@@ -125,6 +127,7 @@ impl Default for Layout {
             code_height: None,
             tree: None,
             analysis: None,
+            annotations: None,
             tree_size: None,
             analysis_size: None,
         }
@@ -138,6 +141,7 @@ impl Layout {
             DockPane::Decompiler => Some(self.decompiler),
             DockPane::Tree => self.tree,
             DockPane::Analysis => self.analysis,
+            DockPane::Annotations => self.annotations.map(|p| p.dock),
             DockPane::Tab(tab) => self.panels.0[tab as usize].map(|p| p.dock),
         }
     }
@@ -148,6 +152,12 @@ impl Layout {
             DockPane::Decompiler => self.decompiler = target.unwrap_or(Dock::Right),
             DockPane::Tree => self.tree = target,
             DockPane::Analysis => self.analysis = target,
+            DockPane::Annotations => {
+                self.annotations = target.map(|dock| Position {
+                    dock,
+                    size: self.annotations.and_then(|p| p.size),
+                });
+            }
             DockPane::Tab(tab) => {
                 self.tabs.detach(tab, target.is_none());
                 let position = &mut self.panels.0[tab as usize];
@@ -171,9 +181,16 @@ impl Layout {
         .into_iter()
         .flatten()
         .all(|v| v.is_finite() && v > 0. && v < 1.)
-            && self.panels.0.iter().flatten().all(|p| {
-                p.dock != Dock::Hidden && p.size.is_none_or(|v| v.is_finite() && v > 0. && v < 1.)
-            })
+            && self
+                .panels
+                .0
+                .iter()
+                .flatten()
+                .chain(self.annotations.iter())
+                .all(|p| {
+                    p.dock != Dock::Hidden
+                        && p.size.is_none_or(|v| v.is_finite() && v > 0. && v < 1.)
+                })
             && self.tabs.valid(&self.panels)
             && self.analysis != Some(Dock::Hidden)
             && self.tree != Some(Dock::Hidden)
@@ -274,10 +291,12 @@ pub(super) struct Docks {
     restore_tree: bool,
     restore_code: bool,
     last_sidebar: Dock,
-    restore_separate: [bool; GROUPS],
+    restore_separate: [bool; GROUPS + 1],
     headers: [Option<egui::Rect>; Tab::ALL.len()],
     #[cfg(all(test, windows, target_arch = "x86_64"))]
     rendered_native: bool,
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    rendered_annotations: bool,
 }
 
 impl Docks {
@@ -287,13 +306,23 @@ impl Docks {
             .place(DockPane::Decompiler, Some(Dock::Floating));
         self.current.place(DockPane::Tree, Some(Dock::Left));
         self.current.place(DockPane::Analysis, Some(Dock::Bottom));
+        self.current
+            .place(DockPane::Annotations, Some(Dock::Floating));
         self.reapply();
         self.rendered_native = false;
+        self.rendered_annotations = false;
     }
 
     #[cfg(all(test, windows, target_arch = "x86_64"))]
     pub(super) fn rendered_fixture(&self) -> bool {
-        self.rendered_native && self.separate_tree() && self.split_analysis()
+        self.rendered_native
+            && self.rendered_annotations
+            && self.separate_tree()
+            && self.split_analysis()
+    }
+
+    pub(super) fn annotations_docked(&self) -> bool {
+        self.current.annotations.is_some()
     }
 
     pub fn separate_tree(&self) -> bool {
@@ -584,6 +613,9 @@ impl DesktopApp {
         }
         if !full_height {
             self.decompiler_dock(ui, code_range(ui.available_width()), ui.available_width());
+        }
+        if self.annotations_open {
+            self.separate_dock(ui, DockPane::Annotations, GROUPS, "notes-only");
         }
         self.separate_dock(ui, DockPane::Tree, 0, "tree-only");
         if self.panel_selection(Some(DockPane::Analysis)).is_some() {
@@ -911,6 +943,45 @@ mod tests {
             new_width > width + 40.,
             "sidebar width {width} became {new_width}"
         );
+    }
+
+    #[test]
+    fn moving_annotations_keeps_the_selected_record_draft_and_undo_stack() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let pc = app.selected.unwrap();
+        app.open_comment(pc);
+        let pane = DockPane::Annotations;
+        app.docks.current.place(pane, Some(Dock::Bottom));
+        app.docks.reapply();
+        frame(&mut app, &ctx, vec![]);
+        app.comment_edit = "saved value".into();
+        app.apply_comment(pc);
+        frame(&mut app, &ctx, vec![]);
+        let revision = app.revision;
+        app.comment_edit = "unapplied draft".into();
+        for location in [Dock::Floating, Dock::Right, Dock::Bottom] {
+            app.docks.current.place(pane, Some(location));
+            app.docks.reapply();
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.current_comment_address(), Some(pc));
+            assert_eq!(app.comment_edit, "unapplied draft");
+            assert_eq!(app.note_at(pc).unwrap().comment, "saved value");
+            assert_eq!(app.revision, revision);
+            assert!(app.can_undo_edit());
+        }
+        let center = pos2(700., 560.);
+        let overlay = drag_title(&mut app, &ctx, "Annotations", center);
+        position(&overlay, "Window");
+        frame(&mut app, &ctx, vec![pointer(center, false)]);
+        assert!(!app.docks.annotations_docked());
+        assert!(app.annotations_open);
+        assert_eq!(app.comment_edit, "unapplied draft");
+        app.undo(&ctx);
+        assert!(app.note_at(pc).is_none_or(|note| note.comment.is_empty()));
     }
 
     #[test]

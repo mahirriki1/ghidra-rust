@@ -2,18 +2,24 @@
 //! Closing its viewport restores the group in the main window.
 use super::*;
 
-pub(super) const PANES: [(DockPane, &str); 4] = [
+pub(super) const PANES: [(DockPane, &str); 5] = [
     (DockPane::Sidebar, "Sidebar"),
     (DockPane::Decompiler, "Decompiler"),
     (DockPane::Tree, "Trees"),
     (DockPane::Analysis, "Analysis tabs"),
+    (DockPane::Annotations, "Annotations"),
 ];
 
 pub(super) fn placement(ui: &mut egui::Ui, pane: DockPane, layout: &mut Layout) {
-    let grouped = matches!(pane, DockPane::Tree | DockPane::Analysis | DockPane::Tab(_));
+    let grouped = !matches!(pane, DockPane::Sidebar | DockPane::Decompiler);
+    let default_label = if pane == DockPane::Annotations {
+        "Window"
+    } else {
+        "Group"
+    };
     if grouped
         && ui
-            .selectable_label(layout.in_default_group(pane), "Group")
+            .selectable_label(layout.in_default_group(pane), default_label)
             .clicked()
     {
         layout.place(pane, None);
@@ -36,6 +42,7 @@ impl Layout {
         Some(match pane {
             DockPane::Tree => &mut self.tree_size,
             DockPane::Analysis => &mut self.analysis_size,
+            DockPane::Annotations => &mut self.annotations.as_mut()?.size,
             DockPane::Tab(tab) => &mut self.panels.0[tab as usize].as_mut()?.size,
             DockPane::Sidebar | DockPane::Decompiler => return None,
         })
@@ -95,6 +102,7 @@ impl DesktopApp {
             DockPane::Sidebar => self.navigation_panel(ui),
             DockPane::Decompiler => self.side_panel(ui),
             DockPane::Tree => self.tree_contents(ui),
+            DockPane::Annotations => self.annotations_panel(ui),
             DockPane::Analysis | DockPane::Tab(_) => self.main_tabs(ui, Some(pane)),
         }
     }
@@ -106,6 +114,7 @@ impl DesktopApp {
             .map(|tab| (DockPane::Tab(tab), tab.title()));
         for (pane, title) in PANES.into_iter().chain(panels) {
             if layout.dock(pane) != Some(Dock::Floating)
+                || (pane == DockPane::Annotations && !self.annotations_open)
                 || (matches!(pane, DockPane::Tab(_) | DockPane::Analysis)
                     && self.panel_selection(Some(pane)).is_none())
             {
@@ -150,8 +159,9 @@ impl DesktopApp {
                     .frame(theme::view_frame())
                     .show(ui, |ui| self.pane_contents(ui, pane));
                 #[cfg(all(test, windows, target_arch = "x86_64"))]
-                if native && pane == DockPane::Decompiler {
-                    self.docks.rendered_native = true;
+                if native {
+                    self.docks.rendered_native |= pane == DockPane::Decompiler;
+                    self.docks.rendered_annotations |= pane == DockPane::Annotations;
                 }
                 if native && !blocked && ui.input(|i| i.focused) && !self.commands.open() {
                     self.handle_shortcuts(ui.ctx());

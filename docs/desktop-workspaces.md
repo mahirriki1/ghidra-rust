@@ -62,6 +62,13 @@ tabs to put them alongside Listing and Graph. The sidebar and decompiler
 can also be hidden. Detached panels have their own docking controls. Closing
 a detached window brings its group back into the main window.
 
+The **Annotations** row chooses where the editor opens. Its default
+**Window** floats inside the desktop. Choose an edge or **Detach** to
+keep notes beside other views. Use **View → Annotations** or an edit
+command to open it. **Hide** keeps the placement. Drag the docked title
+to **Window** to restore the original editor. Moving the panel keeps the
+current draft at the same address.
+
 - **Apply and save** remembers the active arrangement, including divider
   positions as fractions of the available area. Dragging alone changes the
   live layout. Reopen this dialog and apply it to remember the new sizes.

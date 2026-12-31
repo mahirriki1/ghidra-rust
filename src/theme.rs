@@ -519,6 +519,7 @@ pub(crate) enum DockPane {
     Decompiler,
     Tree,
     Analysis,
+    Annotations,
     Tab(DesktopTab),
 }
 
