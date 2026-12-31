@@ -298,7 +298,7 @@ mod tests {
             &BTreeMap::from([(
                 0x1004,
                 Annotation {
-                    comment: "mapped".into(),
+                    pre_comment: "mapped".into(),
                     ..Default::default()
                 },
             )]),

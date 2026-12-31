@@ -57,6 +57,7 @@ actions! {
     Rename, "Edit", "Rename function / label / local…", Chord::plain(Key::L);
     ApplyType, "Edit", "Set data type…", Chord::plain(Key::T);
     Comment, "Edit", "Edit comment…", Chord::plain(Key::Semicolon);
+    PreComment, "Edit", "Edit pre comment…", Chord::plain(Key::Semicolon).shifted();
     GoTo, "Navigation", "Go to…", Chord::plain(Key::G);
     Back, "Navigation", "Back", Chord::alt(Key::ArrowLeft);
     Forward, "Navigation", "Forward", Chord::alt(Key::ArrowRight);
@@ -217,7 +218,11 @@ impl DesktopApp {
                 }
                 true
             }
-            Rename | Comment => self.selected.is_some(),
+            Rename => self.selected.is_some(),
+            Comment | PreComment => {
+                self.selected.is_some()
+                    || matches!(self.comment_origin, super::CommentOrigin::CodeLine(_))
+            }
             GoTo | Xrefs => true,
             ApplyType => return self.type_action_available(true),
             Types => return self.type_action_available(false),
@@ -292,9 +297,10 @@ impl DesktopApp {
             }
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
-            Comment => {
-                self.annotations_open = true;
-                self.focus_comment = true;
+            Comment => self.begin_comment_edit(),
+            PreComment => {
+                self.begin_comment_edit();
+                self.switch_comment_kind(crate::session::CommentKind::Pre);
             }
             GoTo => self.begin_go_to(),
             Back | Forward => self.history_step(action == Forward, context),
@@ -303,6 +309,7 @@ impl DesktopApp {
             SearchMemory => self.open_search_dialog(DialogKind::Memory),
             SearchText => self.open_search_dialog(DialogKind::Text),
             ToggleGraph => {
+                self.comment_origin = super::CommentOrigin::AddressSelection;
                 self.flush_cursor_follow(context);
                 self.tab = if self.tab == Tab::Listing {
                     Tab::Graph
@@ -311,6 +318,9 @@ impl DesktopApp {
                 };
             }
             Listing | Graph | Strings | Crypto | Decode | Hex | References | SearchResults => {
+                if matches!(action, Listing | Graph) {
+                    self.comment_origin = super::CommentOrigin::AddressSelection;
+                }
                 if action == Graph {
                     self.flush_cursor_follow(context);
                 }
@@ -454,7 +464,7 @@ impl DesktopApp {
             ui.menu_button("Listing actions", |ui| {
                 self.items(ui, &listing_commands::Action::ALL.map(ListingDraft));
             });
-            self.items(ui, &[ApplyType, Comment]);
+            self.items(ui, &[ApplyType, Comment, PreComment]);
         });
         ui.menu_button("Navigation", |ui| {
             self.items(ui, &[GoTo, Back, Forward, Xrefs, FollowPointer]);

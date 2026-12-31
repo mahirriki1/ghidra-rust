@@ -391,3 +391,72 @@ fn convention_only_session_needs_no_definition_blob_and_old_purge_caches_are_dro
     assert!(loaded.cache_compatible && loaded.data.types.pristine());
     assert_eq!(loaded.data.session.signatures, data.session.signatures);
 }
+
+#[test]
+fn analyst_v5_preserves_split_prototypes_and_both_v4_dialects() {
+    use crate::session::{Bookmark, Markings};
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("markup.grproj");
+    let sidecar = directory.path().join("markup.json");
+    let (mut data, guard) = sample(directory.path());
+    let pc = 0x1000;
+    data.session.annotations.get_mut(&pc).unwrap().pre_comment = "before".into();
+    data.session.upgrade_version();
+    data.save(&project, &guard, false).unwrap();
+    assert_eq!(version(&project), 6);
+    // Historical pre-comment writer used v4 in a version 6 project.
+    let db = Connection::open(&project).unwrap();
+    rewrite_json(&db, "annotations", |v| v["version"] = 4.into());
+    drop(db);
+    let old = ProjectData::load(&project).unwrap().data.session;
+    assert_eq!(old.version, 5);
+    assert_eq!(old.annotations[&pc].pre_comment, "before");
+
+    let note = data.session.annotations.get_mut(&pc).unwrap();
+    note.plate_comment = "Parser".into();
+    note.post_comment = "after".into();
+    note.marks = Markings {
+        bookmark: Some(Bookmark {
+            category: "Checks".into(),
+            text: "Inspect".into(),
+        }),
+        tags: vec!["parser".into(), "tested".into()],
+        address_color: Some([1, 2, 3]),
+        function_color: Some([42, 91, 144]),
+    };
+    add(&mut data);
+    assert_eq!(data.session.version, 5);
+    data.session.save(&sidecar, &guard).unwrap();
+    let notes = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(notes.signatures, data.session.signatures);
+    assert_eq!(notes.annotations, data.session.annotations);
+    for embedded in [false, true] {
+        data.save(&project, &guard, embedded).unwrap();
+        assert_eq!(version(&project), 9);
+        let reopened = ProjectData::load(&project).unwrap().data;
+        assert_eq!(reopened.session.signatures, notes.signatures);
+        assert_eq!(reopened.session.annotations, notes.annotations);
+        assert_eq!(reopened.session.version, 5);
+        let db = Connection::open(&project).unwrap();
+        assert!(
+            read_blob(&db, "prototypes", session::MAX_SESSION_BYTES as usize)
+                .unwrap()
+                .is_some()
+        );
+        rewrite_json(&db, "annotations", |v| {
+            assert_eq!(v["signatures"], serde_json::json!([]));
+            v["version"] = 4.into();
+        });
+        drop(db);
+        assert!(
+            ProjectData::load(&project).is_err(),
+            "v4 must reject v5-only fields"
+        );
+    }
+    data.set_signature(pc, None).unwrap();
+    data.save(&project, &guard, false).unwrap();
+    let reopened = ProjectData::load(&project).unwrap().data.session;
+    assert!(reopened.signatures.is_empty());
+    assert_eq!(reopened.annotations, notes.annotations);
+    assert_eq!(reopened.version, 5);
+}

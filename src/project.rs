@@ -856,6 +856,9 @@ impl ProjectData {
             .ok_or("Project annotations are missing")?;
         let session = prototypes::load(&db, &annotations)?;
         drop(annotations);
+        if version < UNTYPED_VERSION && session.version >= 5 {
+            return Err("Project analyst annotations require version 6".into());
+        }
         if version < 4 && session.needed_version() >= 3 {
             return Err("Project signatures require version 4".into());
         }
@@ -1084,6 +1087,11 @@ impl ProjectData {
         )?;
         self.definitions.validate_image(&self.info)?;
         self.session.validate_ranges_with(&ranges)?;
+        if self.session.annotations.iter().any(|(&pc, note)| {
+            note.marks.has_function_marks() && !crate::call_analysis::code_address(&self.info, pc)
+        }) {
+            return Err("Function tags and colors require executable file-backed code".into());
+        }
         for signature in &self.session.signatures {
             signature.check_types(&self.types)?;
         }
@@ -1949,7 +1957,9 @@ mod tests {
             Annotation {
                 label: "entry".into(),
                 comment: "saved note".into(),
+                pre_comment: String::new(),
                 decoded: vec![],
+                ..Default::default()
             },
         );
         let data = ProjectData {
@@ -2525,6 +2535,70 @@ mod tests {
         assert_eq!(
             loaded.data.session.annotations[&0x1000].comment,
             "saved note"
+        );
+    }
+
+    #[test]
+    fn project_round_trips_both_comment_kinds() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        let path = directory.path().join("comments.grproj");
+        let embedded = |path: &Path| {
+            let db = Connection::open(path).unwrap();
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "SELECT value FROM project_data WHERE key='annotations'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        data.session.annotations.insert(
+            0x1008,
+            Annotation {
+                comment: "legacy".into(),
+                ..Default::default()
+            },
+        );
+        data.session.upgrade_version();
+        data.save(&path, &protection, true).unwrap();
+        let json = embedded(&path);
+        assert!(json["version"].as_u64().unwrap() <= 3);
+        assert!(json["annotations"]["4104"].get("pre_comment").is_none());
+
+        let both = data.session.annotations.get_mut(&0x1000).unwrap();
+        both.comment = "end of line".into();
+        both.pre_comment = "above\nsecond".into();
+        data.session.upgrade_version();
+        data.save(&path, &protection, true).unwrap();
+        assert_eq!(embedded(&path)["version"], 5);
+        let loaded = ProjectData::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.data.session).unwrap(),
+            serde_json::to_value(&data.session).unwrap()
+        );
+        let both = &loaded.data.session.annotations[&0x1000];
+        assert_eq!(
+            (both.label.as_str(), both.comment.as_str()),
+            ("entry", "end of line")
+        );
+        assert_eq!(both.pre_comment, "above\nsecond");
+        assert_eq!(loaded.data.session.annotations[&0x1008].pre_comment, "");
+
+        // A project version that predates comment kinds cannot carry them.
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |v| {
+            for key in ["debug_state", "use_debug_info", "debug_source"] {
+                v.as_object_mut().unwrap().remove(key);
+            }
+        });
+        db.pragma_update(None, "user_version", 5).unwrap();
+        drop(db);
+        assert!(
+            ProjectData::load(&path)
+                .unwrap_err()
+                .contains("analyst annotations require version 6")
         );
     }
 

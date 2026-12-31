@@ -103,13 +103,15 @@ impl Run {
     }
 
     fn edit(&mut self, text: &str) {
-        self.app.edit_annotation(
-            self.entry,
-            Annotation {
-                comment: text.into(),
-                ..Default::default()
-            },
-        );
+        self.app
+            .edit_annotation(
+                self.entry,
+                Annotation {
+                    comment: text.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
     }
 
     fn entry_ready(&self) -> bool {

@@ -108,13 +108,15 @@ impl Run {
                 {
                     return Err("The fourth program lost its v9 records or inherited an edit, undo step or pin".into());
                 }
-                self.app.edit_annotation(
-                    target,
-                    Annotation {
-                        comment: "TypedCount".into(),
-                        ..Default::default()
-                    },
-                );
+                self.app
+                    .edit_annotation(
+                        target,
+                        Annotation {
+                            comment: "TypedCount".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
                 self.tap(Key::Z, Modifiers::CTRL);
                 UndoTyped
             }

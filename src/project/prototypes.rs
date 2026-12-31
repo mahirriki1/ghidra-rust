@@ -19,7 +19,7 @@ pub(super) struct Encoded {
 
 pub(super) fn split(session: &Session) -> Result<Encoded, String> {
     let mut copy;
-    let (annotations, prototypes) = if session.needed_version() == 4 {
+    let (annotations, prototypes) = if session.has_extended_signatures() {
         copy = session.clone();
         let signatures = std::mem::take(&mut copy.signatures);
         (&copy, Some(encode(&signatures, MAX_SIGNATURE_BYTES)?))
@@ -42,21 +42,31 @@ pub(super) fn load(db: &Connection, annotations: &[u8]) -> Result<Session, Strin
     let mut session: Session = serde_json::from_slice(annotations)
         .map_err(|e| format!("Invalid project annotations: {e}"))?;
     if let Some(bytes) = read_blob(db, records::PROTOTYPES, MAX_SIGNATURE_BYTES)? {
-        if session.version != 4 || !session.signatures.is_empty() {
+        if !matches!(session.version, 4 | 5) || !session.signatures.is_empty() {
             return Err(
-                "Separate prototypes require version 4 annotations without inline signatures"
+                "Separate prototypes require version 4 or 5 annotations without inline signatures"
                     .into(),
             );
         }
         session.signatures = serde_json::from_slice::<Prototypes>(&bytes)
             .map_err(|e| format!("Invalid project prototypes: {e}"))?
             .0;
-        if session.needed_version() != 4 {
+        if !session.has_extended_signatures() {
             return Err("The prototypes record must contain an extended signature".into());
         }
+    } else if session.has_extended_signatures() {
+        return Err("Extended project signatures require a prototypes record".into());
     } else if session.version == 4 {
-        return Err("Version 4 project annotations require a prototypes record".into());
+        // Only the earlier comment writer emitted v4 without a prototypes
+        // record, including after its last pre comment was deleted.
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(super::sql_error)?;
+        if version != super::UNTYPED_VERSION {
+            return Err("Version 4 project annotations require a prototypes record".into());
+        }
     }
+    session.migrate_pre_comments();
     session.validate()?;
     Ok(session)
 }

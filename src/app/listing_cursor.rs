@@ -487,6 +487,7 @@ impl super::DesktopApp {
         });
         if clicked {
             cursor.active = Some(key);
+            self.comment_origin = super::CommentOrigin::AddressSelection;
         }
     }
 
@@ -498,6 +499,7 @@ impl super::DesktopApp {
         if self.selected != Some(address) {
             self.select_instruction(address);
         }
+        self.comment_origin = super::CommentOrigin::AddressSelection;
         self.pending_listing_scroll = Some(row);
         if let Some(canvas) = &mut self.canvas {
             canvas.reveal_instruction(address);

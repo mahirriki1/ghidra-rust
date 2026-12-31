@@ -16,7 +16,8 @@ fn program(name: &str, comment: &str) -> DesktopApp {
             comment: comment.into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     app
 }
 
@@ -423,7 +424,8 @@ fn redo_belongs_to_the_program_and_the_listing_editor_blocks_workspace_commands(
             comment: "new right".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert!(!app.can_redo_edit());
     frame(&mut app, &ctx, key(Key::PageUp));
     assert_eq!(app.workspace.active, 0);
@@ -566,7 +568,7 @@ fn closing_the_only_program_releases_its_tables_and_filters_but_keeps_preference
     app.debug_skip.push(0x1000);
     app.string_filter = "secret".into();
     app.linkage_filters = ["one".into(), "two".into()];
-    app.comment_rows.addresses.insert(0x1000);
+    app.comment_rows.inline.insert(0, 0x1000);
     let widget = egui::Id::unique("private-widget");
     ctx.data_mut(|data| data.insert_temp(widget, "typed text".to_owned()));
     let mut keys = app.commands.bindings.clone();
@@ -582,7 +584,7 @@ fn closing_the_only_program_releases_its_tables_and_filters_but_keeps_preference
     assert!(app.debug_path.is_none() && app.debug_state.is_empty() && app.debug_skip.is_empty());
     assert!(app.function_filter.is_empty() && app.string_filter.is_empty());
     assert!(app.linkage_filters.iter().all(String::is_empty));
-    assert!(app.comment_rows.addresses.is_empty());
+    assert!(app.comment_rows.inline.is_empty());
     assert!(ctx.data(|data| data.get_temp::<String>(widget)).is_none());
     assert!(app.docks.sidebar_hidden());
     assert_eq!(app.commands.bindings, keys);

@@ -270,6 +270,7 @@ impl DesktopApp {
             redo,
         );
         self.editor_address = None;
+        self.comment_draft_address = None;
         self.annotation_edited();
         if rename {
             self.commit_function_name(address, &name);
