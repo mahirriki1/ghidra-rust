@@ -106,6 +106,22 @@ impl Prepared {
 }
 
 impl Discovery {
+    /// One persisted page walks a known prefix only. Its targets are
+    /// evidence, never permission to grow the saved inventory.
+    pub(crate) fn index_page(
+        definitions: crate::listing_edits::Definitions,
+        owners: &[crate::model::FunctionInfo],
+    ) -> Self {
+        let mut state =
+            Self::with_definitions(definitions, None, owners.iter().map(|f| f.address), false);
+        state.pass = Some(Arc::new(Pass {
+            owners: owners.iter().map(|f| f.address).collect(),
+            batches: 0,
+            costs: Default::default(),
+        }));
+        state
+    }
+
     pub(crate) fn targeted(&self) -> bool {
         self.pass.is_some()
     }

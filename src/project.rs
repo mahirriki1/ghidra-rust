@@ -3,6 +3,7 @@
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
 mod incremental;
+pub mod index;
 mod prototypes;
 mod records;
 pub use incremental::{ProjectWriter, SaveStats};
@@ -14,7 +15,7 @@ use crate::model::{
     MAX_GRAPH_INSTRUCTIONS, MAX_INSTRUCTION_BYTES, MAX_PROJECT_STRINGS, MAX_SECTIONS, MAX_WARNINGS,
     SectionInfo, StringEntry, validate_functions,
 };
-use crate::selection::{MappedRanges, validate_mappings};
+use crate::selection::{ExecutableRanges, MappedRanges, validate_mappings};
 use crate::session::{self, BinaryProtection, Session};
 use crate::type_store::{
     Abi, MAX_STORE_BYTES,
@@ -1132,13 +1133,19 @@ impl ProjectData {
         if let Some(address) = self.selected_address {
             mapped(&ranges, address)?;
         }
+        let executable = ExecutableRanges::new(&self.info.sections)?;
+        let checks = GraphChecks {
+            info: &self.info,
+            ranges: &ranges,
+            executable: &executable,
+            known: &|pc| crate::model::function_at(&self.info.functions, pc).is_some(),
+        };
         validate_function(
             self.view.as_ref(),
             &self.decompiled,
             &self.mappings,
             &self.semantics,
-            &self.info,
-            &ranges,
+            &checks,
         )?;
         bounded(
             self.function_results.len(),
@@ -1170,8 +1177,7 @@ impl ProjectData {
                 &saved.decompiled,
                 &saved.mappings,
                 &saved.semantics,
-                &self.info,
-                &ranges,
+                &checks,
             )?;
             if saved
                 .semantics
@@ -1215,14 +1221,24 @@ pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
         })
 }
 
+// Share the exact same checks for live graphs, portable caches and index
+// pages. An index keeps sorted entry addresses without a second table of names.
+struct GraphChecks<'a> {
+    info: &'a BinaryInfo,
+    ranges: &'a MappedRanges,
+    executable: &'a ExecutableRanges,
+    known: &'a dyn Fn(u64) -> bool,
+}
+
 fn validate_function(
     view: Option<&FunctionView>,
     decompiled: &Option<String>,
     mappings: &[CodeMapping],
     semantics: &crate::semantic::SemanticInfo,
-    info: &BinaryInfo,
-    ranges: &MappedRanges,
+    checks: &GraphChecks<'_>,
 ) -> Result<(), String> {
+    let info = checks.info;
+    let ranges = checks.ranges;
     if decompiled
         .as_ref()
         .is_some_and(|s| s.len() > MAX_DECOMPILED_BYTES)
@@ -1252,7 +1268,7 @@ fn validate_function(
         return Err("Decompilation has no corresponding function view".into());
     }
     if let Some(view) = view {
-        validate_view(view, ranges, info)?;
+        validate_checked_view(view, checks)?;
         // Saved graphs have always required mapped exits and call sites.
         for edge in &view.edges {
             if let Some(target) = edge.target {
@@ -1542,6 +1558,20 @@ pub(crate) fn validate_view(
     ranges: &MappedRanges,
     info: &BinaryInfo,
 ) -> Result<(), String> {
+    validate_checked_view(
+        view,
+        &GraphChecks {
+            info,
+            ranges,
+            executable: &ExecutableRanges::new(&info.sections)?,
+            known: &|pc| crate::model::function_at(&info.functions, pc).is_some(),
+        },
+    )
+}
+
+fn validate_checked_view(view: &FunctionView, checks: &GraphChecks<'_>) -> Result<(), String> {
+    let info = checks.info;
+    let ranges = checks.ranges;
     bounded(view.blocks.len(), MAX_GRAPH_BLOCKS, "Basic block count")?;
     bounded(view.edges.len(), MAX_GRAPH_EDGES, "Edge count")?;
     bounded(view.calls.len(), MAX_GRAPH_CALLS, "Call count")?;
@@ -1553,7 +1583,7 @@ pub(crate) fn validate_view(
         .fold(0usize, usize::saturating_add);
     bounded(count, MAX_GRAPH_INSTRUCTIONS, "Instruction count")?;
     require_code_address(info, view.address)?;
-    let executable = crate::selection::ExecutableRanges::new(&info.sections)?;
+    let executable = checks.executable;
     for warning in &view.warnings {
         bounded(warning.len(), 4096, "Graph warning text")?;
     }
@@ -1625,7 +1655,7 @@ pub(crate) fn validate_view(
                     || call.no_return.is_some()
                     || sites[&call.address] != 1
                     || !matches!(fallthrough.get(&call.address), Some(Some(end)) if *end != hint.target && *end > call.address)
-                    || crate::model::function_at(&info.functions, hint.target).is_none()
+                    || !(checks.known)(hint.target)
                     || !crate::call_analysis::code_address(info, hint.target)
                     || hint.pointer_slot.is_some_and(|slot| {
                         !slot.is_multiple_of(pointer_bytes)

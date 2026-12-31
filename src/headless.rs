@@ -19,6 +19,7 @@ use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
 pub mod debug;
+mod index;
 pub mod listing;
 pub mod protocol;
 pub mod queries;
@@ -613,14 +614,15 @@ fn replay_with_listing(
         status.manual_code = decoded.instructions;
         status.manual_data = decoded.data;
     }
-    let effective =
-        replay_functions(candidate.map_or(&data.info.functions, |edit| &edit.functions));
-    for chunk in sync_chunks(&effective) {
+    // Bound the projected spellings by one transport chunk. A long label
+    // can only shrink when converted to its UTF-8-safe worker spelling.
+    let functions = candidate.map_or(&data.info.functions, |edit| &edit.functions);
+    for chunk in sync_chunks(functions) {
         if !matches!(
             exchange(
                 worker,
                 Request::SyncFunctions {
-                    functions: chunk.to_vec()
+                    functions: replay_functions(chunk)
                 },
                 options
             )
@@ -686,6 +688,15 @@ impl Analyzer {
     /// A startup error stops and reaps any worker before returning, so an
     /// extracted project image never outlives this call.
     pub fn open(input: Input, executable: &Path, options: Options) -> Result<Self, Error> {
+        Self::open_session(input, executable, options, false)
+    }
+
+    fn open_session(
+        input: Input,
+        executable: &Path,
+        options: Options,
+        indexing: bool,
+    ) -> Result<Self, Error> {
         if options.worker_timeout.is_zero() || options.worker_timeout > WORKER_REQUEST_TIMEOUT {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
@@ -695,14 +706,14 @@ impl Analyzer {
         if options.cancellation.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
         }
-        let (project, path) = match input {
-            Input::Binary(path) => (None, path),
+        let (project, path, project_writer) = match input {
+            Input::Binary(path) => (None, path, Default::default()),
             Input::Project {
                 path,
                 external_binary,
             } => {
-                let project =
-                    ProjectData::load(&path).map_err(|e| Error::new(ErrorCode::Project, e))?;
+                let (project, writer) = crate::project::ProjectWriter::load(&path)
+                    .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 let binary = match (&project.binary, external_binary) {
                     (Some(binary), None) => binary.path().to_owned(),
                     (None, Some(path)) => path,
@@ -719,7 +730,7 @@ impl Analyzer {
                         ));
                     }
                 };
-                (Some(project), binary)
+                (Some(project), binary, writer)
             }
         };
         // Declared after `project` so every early return reaps the worker
@@ -762,7 +773,7 @@ impl Analyzer {
                 .map_err(|e| Error::new(ErrorCode::Project, e))?;
             if project.cache_compatible {
                 cache_compatible = true;
-                info.functions.clone_from(&project.data.info.functions);
+                info.functions = std::mem::take(&mut project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
             } else {
                 project
@@ -811,7 +822,7 @@ impl Analyzer {
                 .filter(|v| !v.label.is_empty())
             {
                 function.name.clone_from(&annotation.label);
-                if !cache_compatible {
+                if !cache_compatible && !indexing {
                     labelled.push(index);
                 }
             }
@@ -820,17 +831,38 @@ impl Analyzer {
         // the whole compatible inventory, or else only the entries a saved
         // label renamed (the label is project-supplied even when the cached
         // analysis was rebuilt).
-        let saved_functions = if cache_compatible {
+        let saved_functions = if indexing {
+            // The dedicated pass never serves name queries. Conservatively
+            // retain saved provenance without a second per-name lookup.
+            queries.adopt_saved(Vec::new(), None);
+            None
+        } else if cache_compatible {
             Some(queries.saved_keys(&data.info.functions))
         } else if labelled.is_empty() {
             None
         } else {
             Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
         };
-        let replay_status = replay(&mut worker, &data, &options)?;
-        data.cached_listing()
-            .and_then(|cache| cache.verify(&replay_status.manual_code))
+        let cached_listing = data
+            .cached_listing()
             .map_err(|message| Error::new(ErrorCode::Project, message))?;
+        if indexing {
+            // Portable records passed project validation. Keep just their
+            // manual byte requirements across the independent worker replay.
+            data.function_results = Vec::new();
+            data.view = None;
+            data.decompiled = None;
+            data.mappings = Vec::new();
+            data.semantics = Default::default();
+            data.discovery = None;
+            data.strings = Vec::new();
+            data.crypto = Vec::new();
+        }
+        let replay_status = replay(&mut worker, &data, &options)?;
+        cached_listing
+            .verify(&replay_status.manual_code)
+            .map_err(|message| Error::new(ErrorCode::Project, message))?;
+        drop(cached_listing);
         queries.opened(&data);
         let mut analyzer = Self {
             debug_summary: debug,
@@ -838,14 +870,18 @@ impl Analyzer {
             debug_review_id: 0,
             worker: Some(worker),
             history: Default::default(),
-            project_writer: Default::default(),
+            project_writer,
             data,
             protection,
             source,
             binary_path,
             executable: executable.to_owned(),
             options,
-            results: FunctionResults::default(),
+            results: if indexing {
+                FunctionResults::new(crate::resources::budgets().results.min(8 * 1024 * 1024))
+            } else {
+                FunctionResults::default()
+            },
             graph: None,
             code: None,
             discovery: None,
@@ -870,8 +906,28 @@ impl Analyzer {
             analyzer.queries.adopt_saved(keys, charge);
         }
         analyzer.results.set_debug_state(&analyzer.data.debug_state);
-        analyzer.update_context();
-        analyzer.wait_context()?;
+        if indexing {
+            let deadline = Instant::now() + analyzer.options.worker_timeout;
+            analyzer
+                .results
+                .set_listing_state(analyzer.data.definitions.digest());
+            analyzer.results.prepare_index_inputs(
+                &analyzer.data.info.functions,
+                &analyzer.data.session.local_renames,
+            );
+            if analyzer.options.cancellation.is_cancelled() {
+                return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "Index context preparation timed out",
+                ));
+            }
+        } else {
+            analyzer.update_context();
+            analyzer.wait_context()?;
+        }
         for saved in crate::project::prepare_functions(&mut analyzer.data)
             .into_iter()
             .rev()
@@ -1361,14 +1417,19 @@ impl Analyzer {
         let (code, code_origin) = if let Some(code) = hit.decompiled {
             code
         } else {
-            let renames = self
-                .data
-                .session
-                .local_renames
-                .iter()
-                .filter(|r| r.identity.function == address)
-                .cloned()
-                .collect::<Vec<_>>();
+            // A published empty per-owner digest proves there are no overrides.
+            // An unavailable binding must still take the conservative full path.
+            let renames = if binding.is_some() && local.is_empty() {
+                Vec::new()
+            } else {
+                self.data
+                    .session
+                    .local_renames
+                    .iter()
+                    .filter(|r| r.identity.function == address)
+                    .cloned()
+                    .collect()
+            };
             let cached = self.decision_book.cached(
                 self.worker
                     .as_ref()

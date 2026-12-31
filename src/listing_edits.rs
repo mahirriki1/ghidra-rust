@@ -815,12 +815,20 @@ impl Definitions {
         view: &FunctionView,
         decoded: &[Instruction],
     ) -> Result<(), String> {
+        self.validate_live_bytes(view, |i| {
+            instruction_at(decoded, i.address).is_some_and(|unit| unit.bytes == i.bytes)
+        })
+    }
+
+    pub(crate) fn validate_live_bytes(
+        &self,
+        view: &FunctionView,
+        verified: impl Fn(&Instruction) -> bool,
+    ) -> Result<(), String> {
         self.validate_view(view)?;
         if !self.0.units.is_empty() {
             for i in view.blocks.iter().flat_map(|block| &block.instructions) {
-                if self.0.units.contains_key(&i.address)
-                    && instruction_at(decoded, i.address).is_none_or(|unit| unit.bytes != i.bytes)
-                {
+                if self.0.units.contains_key(&i.address) && !verified(i) {
                     return Err(format!(
                         "Instruction bytes at {:#x} differ from the verified listing",
                         i.address

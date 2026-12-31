@@ -142,6 +142,54 @@ fn successful_empty_decompilation_is_a_hit_and_partial_graph_requests_only_code(
 }
 
 #[test]
+fn every_local_rename_can_have_a_distinct_owner_at_the_smallest_cache_setting() {
+    use ghidra_rust::semantic::{LOCAL_FINGERPRINT, MAX_LOCAL_RENAMES};
+    let inventory: Vec<_> = (0..MAX_LOCAL_RENAMES)
+        .map(|i| FunctionInfo {
+            address: 0x1000 + 16 * i as u64,
+            name: format!("f{i}"),
+        })
+        .collect();
+    let mut renames: Vec<_> = inventory
+        .iter()
+        .rev()
+        .map(|f| LocalRename {
+            identity: LocalIdentity {
+                function: f.address,
+                engine: LOCAL_FINGERPRINT.into(),
+                storage: LocalStorage::Stack,
+                offset: 8,
+                size: 4,
+                verification: "a".repeat(64),
+            },
+            name: "quantity".into(),
+        })
+        .collect();
+    let mut results = FunctionResults::new(8 * 1024 * 1024);
+    results.open(&"d".repeat(64), &[]);
+    results.update_inputs(inventory.clone(), renames.clone());
+    ready(&mut results);
+    let last = inventory.last().unwrap().address;
+    for address in [0x1000, 0x1010, last] {
+        let state = results.local_state(address);
+        assert_eq!(
+            state,
+            ghidra_rust::function_results::local_override_state(&renames, address)
+        );
+        assert!(!state.is_empty());
+    }
+    assert!(results.local_state(last + 1).is_empty());
+    let first = results.local_state(0x1000);
+    populate(&mut results, 0x1000, "long quantity;");
+    // Reordering unrelated owners cannot invalidate the displayed result.
+    renames.reverse();
+    results.update_inputs(inventory, renames);
+    ready(&mut results);
+    assert!(results.lookup(0x1000, &first).complete(true));
+    assert!(results.usage().charged <= results.usage().budget);
+}
+
+#[test]
 fn local_edits_keep_other_functions_and_hash_unapplied_identity_records() {
     let mut results = opened();
     populate(&mut results, 0x1000, "A");

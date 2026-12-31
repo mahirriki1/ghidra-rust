@@ -127,6 +127,30 @@ pub(crate) fn check_json(bytes: &[u8], nodes: usize, max_string: usize) -> Resul
 }
 
 const OBJECT_SLACK: usize = 64;
+const REFERENCE_NODES: usize =
+    7 * MAX_CALL_REFERENCES + 13 * MAX_DATA_REFERENCES + 9 * MAX_ADDRESS_REFERENCES;
+
+/// Disk pages carry individual function results or a single batch of
+/// references. Neither needs a whole inventory's JSON allowance.
+#[derive(Clone, Copy)]
+pub(crate) enum IndexRecord {
+    Function,
+    References,
+}
+
+impl IndexRecord {
+    pub(crate) fn check(self, bytes: &[u8]) -> Result<(), String> {
+        let (nodes, text) = match self {
+            Self::Function => (
+                reply_nodes("graph").expect("graph limit")
+                    + reply_nodes("decompiled").expect("code limit"),
+                MAX_DECOMPILED_BYTES,
+            ),
+            Self::References => (REFERENCE_NODES + OBJECT_SLACK * 2, 128),
+        };
+        check_json(bytes, nodes, text).map_err(|e| format!("Invalid index record: {e}"))
+    }
+}
 
 /// Node budget for each reply kind, derived from the worker's own result
 /// limits. Counts include every container, key, and scalar. Only inventory
@@ -135,9 +159,6 @@ fn reply_nodes(kind: &str) -> Option<usize> {
     // Objects cost 1 + 2 nodes per field; arrays 1 + their elements.
     const FUNCTION: usize = 5;
     const SECTION: usize = 13;
-    const CALL: usize = 7;
-    const DATA: usize = 13;
-    const ADDRESS: usize = 9;
     const INSTRUCTION: usize = 9 + MAX_INSTRUCTION_BYTES;
     const GRAPH: usize = 5 * MAX_GRAPH_BLOCKS
         + INSTRUCTION * MAX_GRAPH_INSTRUCTIONS
@@ -157,12 +178,7 @@ fn reply_nodes(kind: &str) -> Option<usize> {
                 + 24
         }
         "functions" | "discovery_batch" => {
-            FUNCTION * MAX_FUNCTIONS
-                + CALL * MAX_CALL_REFERENCES
-                + DATA * MAX_DATA_REFERENCES
-                + ADDRESS * MAX_ADDRESS_REFERENCES
-                + 5 * MAX_ANALYSIS_FUNCTIONS
-                + 16
+            FUNCTION * MAX_FUNCTIONS + REFERENCE_NODES + 5 * MAX_ANALYSIS_FUNCTIONS + 16
         }
         "graph" => GRAPH,
         "data_preview" => crate::listing_edits::data::MAX_SLOTS,
