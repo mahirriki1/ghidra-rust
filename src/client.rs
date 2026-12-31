@@ -1379,10 +1379,10 @@ fn read_frame(reader: &mut impl BufRead, limit: usize, mut line: Vec<u8>) -> Res
     }
 }
 
-/// A client for host tests over an idle `sh` child that accepts every
-/// request: `events` are the only output events, in order.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 impl WorkerClient {
+    /// Give tests that send arbitrary requests an idle child to drain them.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_events(events: Vec<TimedEvent>) -> Self {
         use std::os::unix::process::CommandExt;
         // Its own group, as `kill_worker` signals the worker's group.
@@ -1395,6 +1395,15 @@ impl WorkerClient {
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
+        let (mut client, _) = Self::with_queued_events(events);
+        client.child = Some(child);
+        client.input = WorkerInput::Direct(input);
+        client
+    }
+
+    /// Receive a fixed sequence without a subprocess. Keep the bounded
+    /// request queue observable so a poll cannot silently send extra work.
+    pub(crate) fn with_queued_events(events: Vec<TimedEvent>) -> (Self, Receiver<Vec<u8>>) {
         let (sender, receiver) = mpsc::sync_channel(events.len() + 1);
         for event in events {
             sender.send(Some(event)).unwrap();
@@ -1402,15 +1411,16 @@ impl WorkerClient {
         // Queued events stay readable; later polls find none.
         drop(sender);
         let path = std::env::current_exe().unwrap();
-        Self {
-            child: Some(child),
+        let (input, requests) = mpsc::sync_channel(1);
+        let client = Self {
+            child: None,
             diagnostics: Arc::new(Mutex::new(Diagnostics::default())),
             eof: None,
             eof_reported: false,
             failure: None,
             interrupted: Arc::new(Mutex::new(None)),
             context: eframe::egui::Context::default(),
-            input: WorkerInput::Direct(input),
+            input: WorkerInput::Queued(input),
             events: receiver,
             next_id: 0,
             sent: Arc::new(AtomicU64::new(0)),
@@ -1428,7 +1438,8 @@ impl WorkerClient {
             source_lease: None,
             signature_context: Arc::new(Mutex::new(String::new())),
             sent_search: Arc::new(Mutex::new(None)),
-        }
+        };
+        (client, requests)
     }
 }
 
@@ -1471,14 +1482,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn conditional_poll_preserves_the_front_event_and_its_deadline() {
         let response = || crate::model::Response::Error {
             message: "test".into(),
         };
         let arrived = std::time::Instant::now();
-        let mut client = WorkerClient::with_events(vec![
+        let (mut client, requests) = WorkerClient::with_queued_events(vec![
             (
                 arrived,
                 WorkerEvent::Reply(Box::new(WorkerResponse {
@@ -1501,6 +1511,7 @@ mod tests {
             if time == arrived && error == "stopped")
         );
         assert!(client.poll().is_none());
+        assert!(requests.try_recv().is_err());
         client.stop_and_wait().unwrap();
     }
 

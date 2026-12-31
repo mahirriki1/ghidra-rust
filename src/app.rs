@@ -22252,7 +22252,6 @@ mod tests {
         assert_eq!(app.info.as_ref().unwrap().functions, functions);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn interleaved_memory_poll_respects_the_frame_deadline_and_worker_epoch() {
         let context = egui::Context::default();
@@ -22281,10 +22280,11 @@ mod tests {
             response: Response::MemorySearch(page),
         };
         app.pending = Some(pending);
-        app.client = Some(WorkerClient::with_events(vec![(
+        let (client, requests) = WorkerClient::with_queued_events(vec![(
             Instant::now(),
             WorkerEvent::Reply(Box::new(reply)),
-        )]));
+        )]);
+        app.client = Some(client);
         app.advance_ready_search(&context, Instant::now());
         assert!(app.pending.is_some());
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -22296,6 +22296,7 @@ mod tests {
         app.advance_ready_search(&context, deadline);
         assert!(app.pending.is_none());
         assert!(!memory_addresses(&app).is_empty());
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]
