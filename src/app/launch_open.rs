@@ -140,6 +140,72 @@ mod tests {
     }
 
     #[test]
+    fn large_inventory_waits_for_the_first_frame_without_consuming_the_reply() {
+        use crate::app::{Opening, Pending};
+        use crate::client::{WorkerClient, WorkerEvent};
+        use crate::model::{FunctionInfo, WorkerResponse};
+
+        let mut info = crate::app::tests::keyboard_app().info.take().unwrap();
+        info.file_len = 8192;
+        info.sections[0].size = info.file_len;
+        info.sections[0].file_size = info.file_len;
+        info.functions = (0..info.file_len)
+            .map(|i| FunctionInfo {
+                address: info.entry + i,
+                name: format!("f{i}"),
+            })
+            .collect();
+        let mut app = DesktopApp::empty(None);
+        let origin = app.request_origin();
+        app.opening = Some(Opening {
+            path: info.path.clone().into(),
+            preserve: false,
+            follow: None,
+            revision: app.revision,
+            follow_origin: origin,
+        });
+        let started = Instant::now();
+        app.pending = Some(Pending::new(
+            1,
+            Request::Open {
+                path: info.path.clone(),
+                debug: Default::default(),
+            },
+            started,
+            origin,
+            None,
+        ));
+        let reply = WorkerResponse {
+            id: 1,
+            response: Response::Opened {
+                info,
+                debug: None,
+                macho_legacy: None,
+                symbols: None,
+            },
+        };
+        let arrived = Instant::now();
+        let (client, requests) =
+            WorkerClient::with_queued_events(vec![(arrived, WorkerEvent::Reply(Box::new(reply)))]);
+        app.client = Some(client);
+
+        assert!(!app.poll_launch_open(&egui::Context::default()));
+        assert!(app.info.is_none() && app.opening.is_some());
+        assert_eq!(app.pending.as_ref().unwrap().started, started);
+        assert!(requests.try_recv().is_err());
+        let (ready, event) = app.client.as_mut().unwrap().poll_timed().unwrap();
+        assert_eq!(ready, arrived);
+        let WorkerEvent::Reply(reply) = event else {
+            panic!("the first frame lost the queued reply");
+        };
+        assert_eq!(reply.id, 1);
+        let Response::Opened { info, .. } = reply.response else {
+            panic!("the first frame lost the Open result");
+        };
+        assert_eq!(info.functions.len(), 8192);
+    }
+
+    #[test]
     fn immediate_handoff_leaves_normal_polling_in_charge() {
         let ctx = egui::Context::default();
         let launch = Launch::start(Box::new(DesktopApp::empty(None)), ctx);
