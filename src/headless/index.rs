@@ -1,9 +1,7 @@
 //! Host-selected, resumable indexing. A separate session replays the saved
 //! program in a disposable worker. No cache page can enqueue worker requests
 //! or mark live Auto Analysis as complete.
-use super::{
-    Analyzer, Command, Error, ErrorCode, Input, Options, Output, SavedFunction, WorkerInventory,
-};
+use super::{Analyzer, Error, ErrorCode, Input, Options, SavedFunction, WorkerInventory};
 use crate::discovery::Discovery;
 use crate::model::{DiscoveryBatch, Request, Response};
 use crate::project::index::{
@@ -118,7 +116,11 @@ impl Analyzer {
             return Err("The saved project and the active analysis differ. Save the project before indexing.".into());
         }
         self.protection.ensure_bound(&self.data.info.sha256)?;
-        self.protection.verify_current_snapshot()?;
+        crate::project::index::verify_snapshot(
+            &self.protection,
+            self.data.info.file_len,
+            &self.options.cancellation,
+        )?;
         let program = self.index_program(mode, key.clone())?;
         let protection = self.protection.clone();
         let destination = Destination {
@@ -129,6 +131,7 @@ impl Analyzer {
         let token = self.cancellation();
         let mut index = ProjectIndex::open(project, program, true, &token, &mut notify)?;
         let total = self.data.info.functions.len();
+        let ranges = crate::selection::MappedRanges::new(&self.data.info.sections)?;
         let mut owners = OWNERS;
         notify(index.progress());
         while index.progress().committed < total {
@@ -172,7 +175,7 @@ impl Analyzer {
                         return Err("Index operation cancelled".into());
                     }
                     let epoch = self.worker_epoch;
-                    let result = self.index_function(address, mode)?;
+                    let result = self.index_function(address, mode, &ranges)?;
                     if self.worker_epoch != epoch && self.index_key(mode)? != key {
                         return Err("Worker analysis context changed during indexing".into());
                     }
@@ -228,60 +231,55 @@ impl Analyzer {
         Ok(batch)
     }
 
+    /// Stream one worker result into the page. Avoid preparing graph
+    /// geometry, syntax highlighting, or a second copy for a memory cache
+    /// that this forward-only pass would never read.
     fn index_function(
         &mut self,
         address: u64,
         mode: Mode,
+        ranges: &crate::selection::MappedRanges,
     ) -> Result<Option<SavedFunction>, String> {
         if self.worker.is_none() {
             self.restart().map_err(|e| e.to_string())?;
         }
+        let mut view = match self.request(Request::Graph { address }) {
+            Ok(Response::Graph { view }) if view.address == address => view,
+            Ok(_) => return Err("Unexpected indexed graph reply".into()),
+            Err(e) if matches!(e.code, ErrorCode::WorkerFailed | ErrorCode::Timeout) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        // Validate the live graph before removing unmapped exits. The page
+        // writer checks the final graph, semantics and mappings together.
+        self.data
+            .definitions
+            .validate_live_view(&view, &self.replay_status.manual_code)?;
+        crate::project::validate_view(&view, ranges, &self.data.info)?;
+        crate::project::normalize_exits(&mut view, ranges);
+        let mut saved = SavedFunction {
+            view,
+            decompiled: None,
+            mappings: Vec::new(),
+            semantics: Default::default(),
+        };
         if mode == Mode::ListingAndCode {
-            match self.execute(Command::Function {
-                address,
-                refresh: true,
-            }) {
-                Ok(Output::Function { analysis }) => {
-                    return Ok(Some(SavedFunction {
-                        view: crate::project::persistable_view(
-                            &analysis.view,
-                            &self.data.info.sections,
-                        ),
-                        decompiled: Some(analysis.text),
-                        mappings: analysis.mappings,
-                        semantics: analysis.semantics,
-                    }));
+            match self.render_function(address, true) {
+                Ok(render) => {
+                    saved.decompiled = Some(render.text);
+                    saved.mappings = render.mappings;
+                    saved.semantics = render.semantics;
                 }
-                Ok(_) => return Err("Unexpected indexed function reply".into()),
-                Err(e)
-                    if matches!(
-                        e.code,
-                        ErrorCode::WorkerFailed | ErrorCode::Timeout | ErrorCode::CommandFailed
-                    ) =>
-                {
-                    // Keep a validated listing when optional pseudocode failed.
-                    if self.worker.is_none() {
-                        self.restart().map_err(|e| e.to_string())?;
-                    }
+                // A failed optional render need not discard the validated
+                // listing. Any subsequent request gets a fresh worker.
+                Err(e) if matches!(e.code, ErrorCode::WorkerFailed | ErrorCode::Timeout) => {
+                    self.stop()
                 }
+                Err(e) if e.code == ErrorCode::CommandFailed => {}
                 Err(e) => return Err(e.to_string()),
             }
         }
-        match self.request(Request::Graph { address }) {
-            Ok(Response::Graph { view }) if view.address == address => {
-                // Check the original graph before normalizing exits for disk.
-                let ranges = crate::selection::MappedRanges::new(&self.data.info.sections)?;
-                crate::project::validate_view(&view, &ranges, &self.data.info)?;
-                Ok(Some(SavedFunction {
-                    view: crate::project::persistable_view(&view, &self.data.info.sections),
-                    decompiled: None,
-                    mappings: Vec::new(),
-                    semantics: Default::default(),
-                }))
-            }
-            Ok(_) => Err("Unexpected indexed graph reply".into()),
-            Err(e) if matches!(e.code, ErrorCode::WorkerFailed | ErrorCode::Timeout) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
+        Ok(Some(saved))
     }
 }

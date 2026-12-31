@@ -183,8 +183,31 @@ fn saved_index_follows_the_replayed_context_across_renames_and_comment_only_save
         )
         .unwrap()
     };
+    // The streaming index skips interactive presentation preparation. The
+    // saved text, exact engine PCs, semantic identities and live graph of
+    // this fully mapped leaf still match a fresh interactive render.
+    let compare_leaf = |index: &ProjectIndex| {
+        let mut live = reopen(&path, Some(image.clone()));
+        let Output::Function { analysis } = live
+            .execute(Command::Function {
+                address: ENTRY,
+                refresh: true,
+            })
+            .unwrap()
+        else {
+            panic!("missing interactive result")
+        };
+        let saved = index.load(ENTRY).unwrap().unwrap();
+        assert_eq!(saved.decompiled.as_deref(), Some(analysis.text.as_str()));
+        assert_eq!(
+            serde_json::to_value((&saved.view, &saved.mappings, &saved.semantics)).unwrap(),
+            serde_json::to_value((&analysis.view, &analysis.mappings, &analysis.semantics))
+                .unwrap()
+        );
+    };
     let first = build();
     assert_eq!(first.progress().decompiled, 3);
+    compare_leaf(&first);
     let mut data = ProjectData::load(&path).unwrap().data;
     data.info.source_identity = FileIdentity::from_file(&std::fs::File::open(&image).unwrap());
     let guard = BinaryProtection::open(&image)
@@ -207,6 +230,7 @@ fn saved_index_follows_the_replayed_context_across_renames_and_comment_only_save
     let changed = build();
     assert_eq!(changed.progress().restored, 0);
     assert_eq!(changed.progress().decompiled, 3);
+    compare_leaf(&changed);
     assert!(first.load(ENTRY).unwrap().is_some());
     data.session.local_renames.push(LocalRename {
         identity: LocalIdentity {

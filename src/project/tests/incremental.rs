@@ -70,6 +70,27 @@ fn record_deltas_preserve_exact_versions_when_an_extended_prototype_is_undone() 
 }
 
 #[test]
+fn cancelled_background_open_stops_during_snapshot_copy_before_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-a-database.grproj");
+    File::create_new(&path)
+        .unwrap()
+        .set_len(3 * 1024 * 1024)
+        .unwrap();
+    let checked = std::cell::Cell::new(0);
+    let cancelled = || {
+        checked.set(checked.get() + 1);
+        checked.get() > 2
+    };
+    let error = ProjectWriter::load_until(&path, Some(&cancelled))
+        .err()
+        .unwrap();
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::metadata(path).unwrap().len(), 3 * 1024 * 1024);
+}
+
+#[test]
 fn opening_is_observed_but_only_locally_published_records_are_reused() {
     let dir = tempfile::tempdir().unwrap();
     let (mut data, protection) = sample(dir.path());

@@ -338,6 +338,28 @@ impl ProjectIndex {
     }
 }
 
+/// Recheck the opened image from its retained handle. The existing streaming
+/// verifier writes once per bounded read, including when only hashing the input.
+pub(crate) fn verify_snapshot(
+    protection: &BinaryProtection,
+    length: u64,
+    token: &CancellationToken,
+) -> Result<(), String> {
+    struct Check<'a>(&'a CancellationToken);
+    impl std::io::Write for Check<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            cancelled(self.0).map_err(std::io::Error::other)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    cancelled(token)?;
+    protection.copy_verified_snapshot(&mut Check(token), length)
+}
+
 fn cancelled(token: &CancellationToken) -> Result<(), String> {
     if token.is_cancelled() {
         Err("Index operation cancelled".into())

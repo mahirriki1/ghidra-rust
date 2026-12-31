@@ -279,6 +279,13 @@ impl From<ResultOrigin> for Origin {
     }
 }
 
+struct WorkerRender {
+    text: String,
+    mappings: Vec<CodeMapping>,
+    semantics: crate::semantic::SemanticInfo,
+    recovered: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FunctionAnalysis {
     pub view: FunctionView,
@@ -712,8 +719,22 @@ impl Analyzer {
                 path,
                 external_binary,
             } => {
-                let (project, writer) = crate::project::ProjectWriter::load(&path)
-                    .map_err(|e| Error::new(ErrorCode::Project, e))?;
+                let cancelled = || options.cancellation.is_cancelled();
+                let (project, writer) = if indexing {
+                    crate::project::ProjectWriter::load_until(&path, Some(&cancelled))
+                } else {
+                    crate::project::ProjectWriter::load(&path)
+                }
+                .map_err(|e| {
+                    Error::new(
+                        if cancelled() {
+                            ErrorCode::Cancelled
+                        } else {
+                            ErrorCode::Project
+                        },
+                        e,
+                    )
+                })?;
                 let binary = match (&project.binary, external_binary) {
                     (Some(binary), None) => binary.path().to_owned(),
                     (None, Some(path)) => path,
@@ -735,6 +756,9 @@ impl Analyzer {
         };
         // Declared after `project` so every early return reaps the worker
         // (dropping its lease) before the project's own image lease drops.
+        if options.cancellation.is_cancelled() {
+            return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+        }
         let source = project.as_ref().and_then(|p| p.binary.clone());
         let enabled = options
             .use_debug_info
@@ -1417,82 +1441,12 @@ impl Analyzer {
         let (code, code_origin) = if let Some(code) = hit.decompiled {
             code
         } else {
-            // A published empty per-owner digest proves there are no overrides.
-            // An unavailable binding must still take the conservative full path.
-            let renames = if binding.is_some() && local.is_empty() {
-                Vec::new()
-            } else {
-                self.data
-                    .session
-                    .local_renames
-                    .iter()
-                    .filter(|r| r.identity.function == address)
-                    .cloned()
-                    .collect()
-            };
-            let cached = self.decision_book.cached(
-                self.worker
-                    .as_ref()
-                    .and_then(|worker| worker.managed_program.as_deref()),
-                address,
-                &renames,
-                refresh,
-            );
-            let request = |inference_only| {
-                crate::client::managed_decompile::prepare_request(
-                    address,
-                    renames.clone(),
-                    refresh,
-                    inference_only,
-                )
-                .map_err(|e| Error::new(ErrorCode::CommandFailed, e))
-            };
-            let mut dispatched = Instant::now();
-            let first = match cached {
-                Some(reply) => Ok(reply),
-                None => self.prepare(request(false)?),
-            };
-            let (reply, recovered) = match first {
-                Ok(reply) => (reply, false),
-                Err(Prepared::Stopped(_))
-                    if self.data.use_debug_info && !self.data.debug_state.is_empty() =>
-                {
-                    // The worker stopped before any baseline (an exit, such
-                    // as the CPU limit, or the wall deadline). That says
-                    // nothing about debug work, so no skip is recorded: one
-                    // fresh worker renders only ordinary inference. A
-                    // second failure is the command's error. A
-                    // cancellation never launches the replacement.
-                    if self.options.cancellation.is_cancelled() {
-                        return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
-                    }
-                    self.restart_worker(false)?;
-                    dispatched = Instant::now();
-                    (self.request(request(true)?)?, true)
-                }
-                Err(Prepared::Stopped(error) | Prepared::Failed(error)) => return Err(error),
-            };
-            let (actual, text, mappings, semantics) = match reply {
-                Response::Decompiled {
-                    address,
-                    text,
-                    mappings,
-                    semantics,
-                } => (address, text, mappings, semantics),
-                prepared @ Response::PreparedDecompile { .. } if !recovered => {
-                    let (text, mappings, semantics) =
-                        self.settle_prepared(address, renames, prepared, dispatched)?;
-                    (address, text, mappings, semantics)
-                }
-                _ => return self.unexpected(),
-            };
-            if actual != address {
-                return self.unexpected();
-            }
-            self.data
-                .definitions
-                .validate_mappings(address, &mappings)
-                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+            let WorkerRender {
+                text,
+                mappings,
+                semantics,
+                recovered,
+            } = self.render_function(address, refresh)?;
             let code = PreparedDecompilation::validate(
                 address,
                 text,
@@ -1536,6 +1490,95 @@ impl Analyzer {
         self.data.selected_address = Some(address);
         Ok(Output::Function {
             analysis: Box::new(analysis),
+        })
+    }
+
+    /// Share the worker and debug-recovery policy with disk indexing.
+    /// Callers validate the final text and marks before adopting them.
+    fn render_function(&mut self, address: u64, refresh: bool) -> Result<WorkerRender, Error> {
+        // A published empty per-owner digest proves there are no overrides.
+        // An unavailable binding must still take the conservative full path.
+        let renames = if self.results.current_context().is_some()
+            && self.results.local_state_ref(address).is_empty()
+        {
+            Vec::new()
+        } else {
+            self.data
+                .session
+                .local_renames
+                .iter()
+                .filter(|r| r.identity.function == address)
+                .cloned()
+                .collect()
+        };
+        let cached = self.decision_book.cached(
+            self.worker
+                .as_ref()
+                .and_then(|worker| worker.managed_program.as_deref()),
+            address,
+            &renames,
+            refresh,
+        );
+        let request = |inference_only| {
+            crate::client::managed_decompile::prepare_request(
+                address,
+                renames.clone(),
+                refresh,
+                inference_only,
+            )
+            .map_err(|e| Error::new(ErrorCode::CommandFailed, e))
+        };
+        let mut dispatched = Instant::now();
+        let first = match cached {
+            Some(reply) => Ok(reply),
+            None => self.prepare(request(false)?),
+        };
+        let (reply, recovered) = match first {
+            Ok(reply) => (reply, false),
+            Err(Prepared::Stopped(_))
+                if self.data.use_debug_info && !self.data.debug_state.is_empty() =>
+            {
+                // The worker stopped before any baseline (an exit, such
+                // as the CPU limit, or the wall deadline). That says
+                // nothing about debug work, so no skip is recorded: one
+                // fresh worker renders only ordinary inference. A
+                // second failure is the command's error. A
+                // cancellation never launches the replacement.
+                if self.options.cancellation.is_cancelled() {
+                    return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+                }
+                self.restart_worker(false)?;
+                dispatched = Instant::now();
+                (self.request(request(true)?)?, true)
+            }
+            Err(Prepared::Stopped(error) | Prepared::Failed(error)) => return Err(error),
+        };
+        let (actual, text, mappings, semantics) = match reply {
+            Response::Decompiled {
+                address,
+                text,
+                mappings,
+                semantics,
+            } => (address, text, mappings, semantics),
+            prepared @ Response::PreparedDecompile { .. } if !recovered => {
+                let (text, mappings, semantics) =
+                    self.settle_prepared(address, renames, prepared, dispatched)?;
+                (address, text, mappings, semantics)
+            }
+            _ => return self.unexpected(),
+        };
+        if actual != address {
+            return self.unexpected();
+        }
+        self.data
+            .definitions
+            .validate_mappings(address, &mappings)
+            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        Ok(WorkerRender {
+            text,
+            mappings,
+            semantics,
+            recovered,
         })
     }
 

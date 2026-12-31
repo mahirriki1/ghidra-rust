@@ -272,6 +272,7 @@ impl DesktopApp {
         let protection = self.binary_protection.clone().ok_or("No verified binary")?;
         protection.ensure_bound(&info.sha256)?;
         let total = info.functions.len();
+        let length = info.file_len;
         self.project_index.detach();
         self.project_index.progress.total = total;
         if build {
@@ -286,7 +287,7 @@ impl DesktopApp {
                 context,
                 move |token, meter| {
                     let guards = capture.resolve()?;
-                    protection.verify_current_snapshot()?;
+                    crate::project::index::verify_snapshot(&protection, length, &token)?;
                     let options = Options {
                         cancellation: token,
                         debug_info,
@@ -316,7 +317,7 @@ impl DesktopApp {
                 "Reading saved references…",
                 context,
                 move |token, meter| {
-                    protection.verify_current_snapshot()?;
+                    crate::project::index::verify_snapshot(&protection, length, &token)?;
                     let index =
                         ProjectIndex::open(&project, snapshot.prepare()?, false, &token, |p| {
                             update(&meter, p)

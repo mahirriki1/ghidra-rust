@@ -801,10 +801,20 @@ impl ProjectData {
     }
 
     pub fn load(path: &Path) -> Result<LoadedProject, String> {
-        Self::load_snapshot(session::open_regular_file(path, MAX_PROJECT)?)
+        Self::load_snapshot(session::open_regular_file(path, MAX_PROJECT)?, None)
     }
 
-    fn load_snapshot(file: File) -> Result<LoadedProject, String> {
+    fn load_snapshot(
+        file: File,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<LoadedProject, String> {
+        let check = || -> Result<(), String> {
+            if cancelled.is_some_and(|stop| stop()) {
+                return Err("Project open cancelled".into());
+            }
+            Ok(())
+        };
+        check()?;
         // Read a private bounded copy: SQLite must not follow attacker-controlled
         // journals, race concurrent edits, or open a FIFO through a replaced path.
         let mut snapshot = tempfile::NamedTempFile::new()
@@ -816,8 +826,24 @@ impl ProjectData {
         let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
         #[cfg(not(windows))]
         let mut reader = limited_file;
-        let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
-            .map_err(|e| format!("Cannot snapshot project: {e}"))?;
+        let copy_error = |e: std::io::Error| format!("Cannot snapshot project: {e}");
+        let copied = if cancelled.is_some() {
+            // Index cancellation must also interrupt the copy before SQLite
+            // is opened. Keep the ordinary platform fast path otherwise.
+            const BLOCK: u64 = 1024 * 1024;
+            let mut copied = 0;
+            loop {
+                let n = std::io::copy(&mut (&mut reader).take(BLOCK), snapshot.as_file_mut())
+                    .map_err(copy_error)?;
+                check()?;
+                copied += n;
+                if n < BLOCK {
+                    break copied;
+                }
+            }
+        } else {
+            std::io::copy(&mut reader, snapshot.as_file_mut()).map_err(copy_error)?
+        };
         drop(reader);
         if copied > MAX_PROJECT {
             return Err(format!(
@@ -838,6 +864,7 @@ impl ProjectData {
         .map_err(sql_error)?;
         configure(&db, true)?;
         let version = verify_database(&db)?;
+        check()?;
         let body_bytes = read_blob(&db, "body", MAX_BODY)?.ok_or("Project metadata is missing")?;
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
@@ -846,6 +873,7 @@ impl ProjectData {
         // is needed to preserve the shared metadata/discovery budget.
         let discovery_budget = MAX_BODY - body_bytes.len();
         drop(body_bytes);
+        check()?;
         let definitions = if let Some(bytes) =
             read_blob(&db, records::LISTING, crate::listing_edits::MAX_DOCUMENT)?
         {
@@ -876,6 +904,7 @@ impl ProjectData {
                     .map_err(|e| format!("Invalid saved discovery: {e}"))
             })
             .transpose()?;
+        check()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
         let session = prototypes::load(&db, &annotations)?;
@@ -905,6 +934,7 @@ impl ProjectData {
         } else {
             Vec::new()
         };
+        check()?;
         let source_hint = body.info.path.clone();
         let displayed_entry = body.view.as_ref().map(|view| view.address);
         let local_context = if session.signatures.is_empty() {
@@ -1038,6 +1068,7 @@ impl ProjectData {
             let mut buffer = [0_u8; 64 * 1024];
             let mut copied = 0usize;
             loop {
+                check()?;
                 let length = blob
                     .read(&mut buffer)
                     .map_err(|e| format!("Cannot read embedded binary: {e}"))?;
@@ -1534,20 +1565,25 @@ pub(crate) fn persistable_view(view: &FunctionView, sections: &[SectionInfo]) ->
     let mut view = view.clone();
     // Invalid section metadata is rejected by the project validation itself.
     if let Ok(ranges) = MappedRanges::new(sections) {
-        let edges = view.edges.iter_mut().map(|edge| &mut edge.target);
-        let calls = view.calls.iter_mut().map(|call| &mut call.target);
-        for target in edges.chain(calls) {
-            if target.is_some_and(|address| !ranges.contains(address)) {
-                *target = None;
-            }
-        }
-        for edge in &mut view.edges {
-            if edge.target.is_none() {
-                edge.evidence = None;
-            }
-        }
+        normalize_exits(&mut view, &ranges);
     }
     view
+}
+
+/// The index owns each worker result and can normalize it in place.
+pub(crate) fn normalize_exits(view: &mut FunctionView, ranges: &MappedRanges) {
+    let edges = view.edges.iter_mut().map(|edge| &mut edge.target);
+    let calls = view.calls.iter_mut().map(|call| &mut call.target);
+    for target in edges.chain(calls) {
+        if target.is_some_and(|address| !ranges.contains(address)) {
+            *target = None;
+        }
+    }
+    for edge in &mut view.edges {
+        if edge.target.is_none() {
+            edge.evidence = None;
+        }
+    }
 }
 
 /// Structural graph bounds shared by projects and worker replies. Exits and

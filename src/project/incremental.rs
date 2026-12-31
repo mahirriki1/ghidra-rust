@@ -49,6 +49,13 @@ impl ProjectWriter {
     /// Open a project and guard the first subsequent replacement against a
     /// concurrent save. Loaded bytes are never a basis for a writable copy.
     pub fn load(path: &Path) -> Result<(LoadedProject, Self), String> {
+        Self::load_until(path, None)
+    }
+
+    pub(crate) fn load_until(
+        path: &Path,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(LoadedProject, Self), String> {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let witness = Witness::inspect(&file)?;
         let parent = path
@@ -59,7 +66,7 @@ impl ProjectWriter {
             .canonicalize()
             .map_err(|e| e.to_string())?
             .join(path.file_name().ok_or("Missing project filename")?);
-        let project = ProjectData::load_snapshot(file)?;
+        let project = ProjectData::load_snapshot(file, cancelled)?;
         let current = session::open_regular_file(&path, MAX_PROJECT)?;
         if witness != Witness::inspect(&current)? {
             return Err("Project changed while opening. Reopen the project.".into());
