@@ -244,3 +244,10 @@ and address-taken stack values have separate suggestions. Conflicting roles,
 owned parameters, manual edits, debug prototypes and name collisions suppress
 the suggestion. Refresh saved code first. Rust clients can pass their current
 local renames to `SemanticInfo::suggested_name`.
+
+Adjacent register CMP and SETcc or CMOVcc instructions also show a Boolean
+or conditional assignment in Function evidence. Signedness comes from the
+condition code and register names retain operand width. Values on the right
+are the inputs to the sequence. Memory operands and intervening flag writes
+do not qualify. This supplemental expression leaves printer text and
+semantic token positions unchanged.

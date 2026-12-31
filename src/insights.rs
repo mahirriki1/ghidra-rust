@@ -16,6 +16,13 @@ pub struct Insight {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Compare {
+        left: Register,
+        right: Register,
+        op: &'static str,
+        dest: Register,
+        on_true: Option<Register>,
+    },
     Array {
         base: Register,
         stride: u8,
@@ -39,6 +46,19 @@ pub enum Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Compare {
+                left,
+                right,
+                op,
+                dest,
+                on_true,
+            } => {
+                write!(f, "{dest:?} = ({left:?} {op} {right:?})")?;
+                if let Some(value) = on_true {
+                    write!(f, " ? {value:?} : {dest:?}")?;
+                }
+                Ok(())
+            }
             Self::Array {
                 base,
                 stride,
@@ -123,6 +143,7 @@ pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
 fn collect(run: &[Instruction], out: &mut Vec<Insight>) {
     stack_ranges(run, out);
     layouts(run, out);
+    comparisons(run, out);
 }
 
 // A stack range starts at an exact full store and extends to the last
@@ -288,6 +309,55 @@ fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
             first: first.ip(),
             last,
             kind,
+        });
+    }
+}
+
+// Only fold adjacent instructions. Comparing printed registers across an
+// intervening operation can silently use a different set of flags.
+fn comparisons(run: &[Instruction], out: &mut Vec<Insight>) {
+    use Mnemonic::*;
+    for pair in run.windows(2) {
+        let (cmp, consume) = (&pair[0], &pair[1]);
+        if cmp.mnemonic() != Cmp
+            || cmp.op0_kind() != OpKind::Register
+            || cmp.op1_kind() != OpKind::Register
+            || consume.op0_kind() != OpKind::Register
+        {
+            continue;
+        }
+        let op = match consume.mnemonic() {
+            Sete | Cmove => "==",
+            Setne | Cmovne => "!=",
+            Setl | Cmovl => "< signed",
+            Setle | Cmovle => "<= signed",
+            Setg | Cmovg => "> signed",
+            Setge | Cmovge => ">= signed",
+            Setb | Cmovb => "< unsigned",
+            Setbe | Cmovbe => "<= unsigned",
+            Seta | Cmova => "> unsigned",
+            Setae | Cmovae => ">= unsigned",
+            _ => continue,
+        };
+        let dest = consume.op0_register();
+        let on_true = if consume.op_count() == 2 {
+            if consume.op1_kind() != OpKind::Register || consume.op1_register() == dest {
+                continue;
+            }
+            Some(consume.op1_register())
+        } else {
+            None
+        };
+        out.push(Insight {
+            first: cmp.ip(),
+            last: consume.ip(),
+            kind: Kind::Compare {
+                left: cmp.op0_register(),
+                right: cmp.op1_register(),
+                op,
+                dest,
+                on_true,
+            },
         });
     }
 }

@@ -9,3 +9,5 @@
   loads. Inspect the supporting instructions without assigning a type.
 - Review evidence-based names in the existing local rename dialog. Committing
   a suggestion uses the same verified identity, undo and replay as a manual edit.
+- Read branchless x86-64 comparisons as Boolean or conditional assignments
+  with explicit signedness and links to the original instructions.

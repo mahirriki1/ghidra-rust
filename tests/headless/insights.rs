@@ -68,6 +68,16 @@ fn instruction_evidence_survives_replay() {
         assert_eq!(slots[0].last, file.entry() + 8);
         assert!(slots[1].first > slots[0].last);
         assert!(rows("uncertain_slots").is_empty());
+        assert_eq!(
+            rows("signed_select")[0].kind.to_string(),
+            "EAX = (EDI < signed ESI) ? ECX : EAX"
+        );
+        assert_eq!(
+            rows("unsigned_test")[0].kind.to_string(),
+            "AL = (EDI < unsigned ESI)"
+        );
+        assert!(rows("changed_flags").is_empty());
+        assert!(rows("conditional_load").is_empty());
         assert!(
             matches!(rows("words").as_slice(),[hint] if matches!(hint.kind,Kind::Array{stride:4,count:3,..}))
         );
