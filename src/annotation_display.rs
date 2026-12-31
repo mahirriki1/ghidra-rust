@@ -12,14 +12,120 @@ pub(crate) enum CodeRow {
     UnmappedHeading,
 }
 
+/// Fixed-pixel markers stay separate from syntax and the live PC strip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Marker {
+    pub color: Option<[u8; 3]>,
+    pub bookmark: bool,
+}
+
+impl Marker {
+    pub fn at(note: Option<&Annotation>, function_color: Option<[u8; 3]>) -> Self {
+        Self {
+            color: note.and_then(|n| n.marks.address_color).or(function_color),
+            bookmark: note.is_some_and(|n| n.marks.bookmark.is_some()),
+        }
+    }
+
+    pub fn paint(self, painter: &eframe::egui::Painter, rect: eframe::egui::Rect) {
+        use eframe::egui::{Color32, vec2};
+        if let Some([r, g, b]) = self.color {
+            painter.rect_filled(
+                rect.with_min_x(rect.right() - 5.).shrink2(vec2(0., 1.)),
+                1.,
+                Color32::from_rgb(r, g, b),
+            );
+        }
+        if self.bookmark {
+            painter.circle_filled(rect.right_center() - vec2(11., 0.), 3.5, Color32::GOLD);
+        }
+    }
+}
+
+/// A statement can contain several annotated instructions. Keep the gutter
+/// bounded without conflating an address color with a semantic selection.
+#[derive(Default)]
+pub(crate) struct LineMarks {
+    pub colors: Vec<[u8; 3]>,
+    pub bookmark: bool,
+}
+
+/// Keep only the extra rows. The program's instruction indices stay stable
+/// in history, selection, folds and keyboard commands. Row translation is a
+/// binary search over notes, even for very large functions.
+#[derive(Default)]
+pub(crate) struct ListingNotes(Vec<ListingNote>);
+
+struct ListingNote {
+    row: usize,
+    instruction: usize,
+    kind: CommentKind,
+}
+
+impl ListingNotes {
+    fn insert(&mut self, index: usize, note: &Annotation) {
+        for kind in [CommentKind::Plate, CommentKind::Pre, CommentKind::Post] {
+            if !kind.field(note).is_empty() {
+                self.0.push(ListingNote {
+                    row: index + self.0.len() + usize::from(kind == CommentKind::Post),
+                    instruction: index,
+                    kind,
+                });
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn instruction_row(&self, index: usize) -> usize {
+        index
+            + self.0.partition_point(|note| {
+                note.instruction < index
+                    || note.instruction == index && note.kind != CommentKind::Post
+            })
+    }
+
+    pub fn page(&self, index: usize, count: usize, down: bool, page: usize) -> usize {
+        let start = self.instruction_row(index);
+        let target = if down {
+            start
+                .saturating_add(page)
+                .min((count + self.len()).saturating_sub(1))
+        } else {
+            start.saturating_sub(page)
+        };
+        let (next, _) = self.at(target);
+        // A page containing only notes of the current instruction must
+        // still advance to the next instruction if there is one.
+        if down {
+            next.max(index + 1).min(count.saturating_sub(1))
+        } else {
+            next.min(index.saturating_sub(1))
+        }
+    }
+
+    pub fn at(&self, row: usize) -> (usize, Option<CommentKind>) {
+        let count = self.0.partition_point(|note| note.row < row);
+        if let Some(note) = self.0.get(count).filter(|note| note.row == row) {
+            (note.instruction, Some(note.kind))
+        } else {
+            (row - count, None)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CommentRows {
     pub rows: Vec<CodeRow>,
+    pub listing: ListingNotes,
     /// Raw source line -> first rendered row (including its comments), for
     /// one-shot counterpart scrolling.
     pub source_rows: Vec<usize>,
     pub comment_rows: BTreeMap<u64, usize>,
     pub inline: BTreeMap<usize, u64>,
+    pub marks: BTreeMap<usize, LineMarks>,
     /// Every mapped PC -> raw line of its first print mark (`lines.len()` when
     /// beyond the displayed source). Display-only; a comment for the PC renders
     /// above that line.
@@ -57,13 +163,35 @@ impl CommentRows {
             // An unmapped function entry's note belongs at its header.
             anchors.entry(entry).or_insert(0);
         }
-        for instruction in listing {
-            if has_comment(&instruction.address) {
+        let mut result = Self::default();
+        for (index, instruction) in listing.into_iter().enumerate() {
+            if let Some(note) = annotations
+                .get(&instruction.address)
+                .filter(|note| note.has_comment())
+            {
                 anchors.entry(instruction.address).or_insert(lines.len());
+                result.listing.insert(index, note);
             }
         }
         let mut by_line = BTreeMap::<usize, Vec<u64>>::new();
-        let mut result = Self::default();
+        for (&pc, &line) in &first_lines {
+            let Some(note) = annotations.get(&pc) else {
+                continue;
+            };
+            if line >= lines.len()
+                || (note.marks.address_color.is_none() && note.marks.bookmark.is_none())
+            {
+                continue;
+            }
+            let marks = result.marks.entry(line).or_default();
+            marks.bookmark |= note.marks.bookmark.is_some();
+            if let Some(color) = note.marks.address_color
+                && marks.colors.len() < 3
+                && !marks.colors.contains(&color)
+            {
+                marks.colors.push(color);
+            }
+        }
         for (address, line) in anchors {
             by_line.entry(line).or_default().push(address);
         }
@@ -307,7 +435,9 @@ pub(crate) struct BrowserEntry {
     plate: String,
     summary: String,
     flags: [bool; 4],
-    search: String,
+    // The original notes can be several MiB. Keep the text index lazy:
+    // normal listing and graph redraws need only the bounded previews.
+    search: std::cell::OnceCell<String>,
 }
 
 impl BrowserEntry {
@@ -341,6 +471,10 @@ pub(crate) struct AnnotationBrowser {
     key: Option<(u64, u64)>,
     pub query: String,
     query_used: String,
+    pub category: String,
+    pub tag: String,
+    category_used: String,
+    tag_used: String,
     pub comments_only: bool,
     pub bookmarks_only: bool,
     pub tagged_only: bool,
@@ -400,17 +534,7 @@ impl AnnotationBrowser {
                         !marks.tags.is_empty(),
                         marks.address_color.is_some() || marks.function_color.is_some(),
                     ],
-                    search: format!(
-                        "{address:08x} {address:#x} {} {} {} {} {} {} {}",
-                        note.label,
-                        note.comment,
-                        note.pre_comment,
-                        note.post_comment,
-                        note.plate_comment,
-                        summary,
-                        marks.bookmark.as_ref().map_or("", |b| &b.text)
-                    )
-                    .to_lowercase(),
+                    search: Default::default(),
                     summary,
                 });
             }
@@ -422,22 +546,65 @@ impl AnnotationBrowser {
             self.tagged_only,
             self.colored_only,
         ];
-        if changed || self.query_used != self.query || self.filters_used != filters {
+        if changed
+            || self.query_used != self.query
+            || self.filters_used != filters
+            || self.category_used != self.category
+            || self.tag_used != self.tag
+        {
             let query = self.query.to_lowercase();
             self.filtered = self
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    filters
+                    if filters
                         .iter()
                         .zip(entry.flags)
-                        .all(|(&required, set)| !required || set)
-                        && (query.is_empty() || entry.search.contains(&query))
+                        .any(|(&required, set)| required && !set)
+                    {
+                        return false;
+                    }
+                    if query.is_empty() && self.category.is_empty() && self.tag.is_empty() {
+                        return true;
+                    }
+                    let Some(note) = notes.get(&entry.address) else {
+                        return false;
+                    };
+                    if !self.category.is_empty()
+                        && note
+                            .marks
+                            .bookmark
+                            .as_ref()
+                            .is_none_or(|b| b.category != self.category)
+                        || !self.tag.is_empty() && !note.marks.tags.contains(&self.tag)
+                    {
+                        return false;
+                    }
+                    query.is_empty()
+                        || entry
+                            .search
+                            .get_or_init(|| {
+                                let address = entry.address;
+                                format!(
+                                    "{address:08x} {address:#x} {} {} {} {} {} {} {}",
+                                    note.label,
+                                    note.comment,
+                                    note.pre_comment,
+                                    note.post_comment,
+                                    note.plate_comment,
+                                    entry.summary,
+                                    note.marks.bookmark.as_ref().map_or("", |b| &b.text)
+                                )
+                                .to_lowercase()
+                            })
+                            .contains(&query)
                 })
                 .map(|(index, _)| index)
                 .collect();
             self.query_used.clone_from(&self.query);
+            self.category_used.clone_from(&self.category);
+            self.tag_used.clone_from(&self.tag);
             self.filters_used = filters;
         }
     }
@@ -446,6 +613,83 @@ impl AnnotationBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_notes_keep_machine_indices_and_visual_page_distances_separate() {
+        use CommentKind::*;
+        let mut rows = ListingNotes::default();
+        let note = Annotation {
+            plate_comment: "heading".into(),
+            pre_comment: "before".into(),
+            post_comment: "after".into(),
+            comment: "inline".into(),
+            ..Default::default()
+        };
+        rows.insert(1, &note);
+        rows.insert(2, &note);
+        assert_eq!(rows.at(0), (0, None));
+        assert_eq!(rows.at(1), (1, Some(Plate)));
+        assert_eq!(rows.at(2), (1, Some(Pre)));
+        assert_eq!(rows.at(3), (1, None));
+        assert_eq!(rows.at(4), (1, Some(Post)));
+        assert_eq!(rows.at(5), (2, Some(Plate)));
+        assert_eq!(rows.at(6), (2, Some(Pre)));
+        assert_eq!(rows.at(7), (2, None));
+        assert_eq!(rows.at(8), (2, Some(Post)));
+        assert_eq!(rows.at(9), (3, None));
+        for index in 0..10 {
+            assert_eq!(rows.at(rows.instruction_row(index)), (index, None));
+        }
+        assert_eq!(rows.page(0, 10, true, 4), 1);
+        assert_eq!(rows.page(1, 10, true, 1), 2);
+        assert_eq!(rows.page(2, 10, false, 1), 1);
+        assert_eq!(rows.page(3, 10, false, 6), 1);
+        assert_eq!(rows.page(9, 10, true, 1), 9);
+    }
+
+    #[test]
+    fn colors_follow_first_real_print_marks_without_synthesizing_code_rows() {
+        use crate::session::{Bookmark, Markings};
+        let notes = [2u64, 4, 6, 8, 10, 12]
+            .into_iter()
+            .map(|pc| {
+                (
+                    pc,
+                    Annotation {
+                        marks: Markings {
+                            address_color: Some([pc as u8, 0, 5]),
+                            bookmark: (pc == 10).then(|| Bookmark {
+                                category: "Review".into(),
+                                text: String::new(),
+                            }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let mappings = [
+            CodeMapping {
+                start: 0,
+                end: 1,
+                addresses: vec![2, 4, 6, 8, 10],
+            },
+            CodeMapping {
+                start: 4,
+                end: 5,
+                addresses: vec![2],
+            },
+        ];
+        let rows = CommentRows::new(Some(12), &[(0, 3), (3, 6)], &mappings, [], &notes);
+        assert_eq!(rows.rows, [CodeRow::Source(0), CodeRow::Source(1)]);
+        assert_eq!(rows.marks[&0].colors, [[2, 0, 5], [4, 0, 5], [6, 0, 5]]);
+        assert!(rows.marks[&0].bookmark);
+        assert!(!rows.marks.contains_key(&1));
+        let owner = Some([0, 0, 200]);
+        assert_eq!(Marker::at(notes.get(&2), owner).color, Some([2, 0, 5]));
+        assert_eq!(Marker::at(None, owner).color, owner);
+    }
 
     #[test]
     fn shared_statement_comments_use_first_real_mapping_and_never_nearest_pc() {
@@ -653,6 +897,55 @@ mod tests {
         notes.get_mut(&2).unwrap().comment.clear();
         browser.comments_only = true;
         browser.update(1, 5, &notes);
+        assert!(browser.filtered.is_empty());
+    }
+
+    #[test]
+    fn exact_mark_filters_do_not_confuse_text_or_substrings_with_membership() {
+        use crate::session::{Bookmark, Markings};
+        let mut browser = AnnotationBrowser::default();
+        let mut notes = BTreeMap::new();
+        for (pc, category, tag) in [
+            (1, "Review", "loop"),
+            (2, "Review later", "loop"),
+            (3, "Review", "loop count"),
+        ] {
+            notes.insert(
+                pc,
+                Annotation {
+                    marks: Markings {
+                        bookmark: Some(Bookmark {
+                            category: category.into(),
+                            text: "Review · loop".into(),
+                        }),
+                        tags: vec!["extra".into(), tag.into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        browser.update(1, 1, &notes);
+        assert_eq!(browser.filtered.len(), 3);
+        browser.category = "Review".into();
+        browser.tag = "loop".into();
+        browser.update(1, 1, &notes);
+        assert_eq!(browser.filtered, [0]);
+        assert!(
+            browser
+                .entries
+                .iter()
+                .all(|entry| entry.search.get().is_none())
+        );
+        browser.tag = "Loop".into();
+        browser.update(1, 1, &notes);
+        assert!(browser.filtered.is_empty());
+        browser.tag.clear();
+        browser.query = "count".into();
+        browser.update(1, 1, &notes);
+        assert_eq!(browser.filtered, [2]);
+        notes.get_mut(&3).unwrap().marks.tags.clear();
+        browser.update(1, 2, &notes);
         assert!(browser.filtered.is_empty());
     }
 

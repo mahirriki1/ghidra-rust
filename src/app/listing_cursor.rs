@@ -444,7 +444,17 @@ impl super::DesktopApp {
                             follow_target(view, listing, info, instruction.address)
                         });
                 } else {
-                    index = step(index, action, listing.len(), page);
+                    index = match (index, action) {
+                        (Some(row), Command::PageUp | Command::PageDown) => {
+                            Some(self.comment_rows.listing.page(
+                                row,
+                                listing.len(),
+                                action == Command::PageDown,
+                                page,
+                            ))
+                        }
+                        _ => step(index, action, listing.len(), page),
+                    };
                     moved = true;
                 }
                 follow.is_some()

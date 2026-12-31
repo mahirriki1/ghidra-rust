@@ -151,23 +151,46 @@ impl DesktopApp {
         address: u64,
         owner: Option<u64>,
     ) {
-        let note = self.note_at(address);
-        let color = note
-            .and_then(|n| n.marks.address_color)
-            .or_else(|| owner.and_then(|pc| self.note_at(pc)?.marks.function_color));
+        let function = owner.and_then(|pc| self.note_at(pc)?.marks.function_color);
+        let marker = crate::annotation_display::Marker::at(self.note_at(address), function);
+        if marker.color.is_some() || marker.bookmark {
+            let visible = rect.intersect(ui.clip_rect());
+            if visible.is_positive() {
+                marker.paint(&ui.painter_at(visible), visible);
+            }
+        }
+    }
+
+    pub(super) fn paint_code_mark(&self, ui: &egui::Ui, rect: egui::Rect, entry: u64, line: usize) {
+        let marks = self.comment_rows.marks.get(&line);
+        let colors = marks.map_or(&[][..], |m| m.colors.as_slice());
+        let function = self.note_at(entry).and_then(|n| n.marks.function_color);
+        let colors = if colors.is_empty() {
+            function.as_slice()
+        } else {
+            colors
+        };
+        let bookmark = marks.is_some_and(|m| m.bookmark);
+        if colors.is_empty() && !bookmark {
+            return;
+        }
         let painter = ui.painter_at(rect);
-        if let Some([r, g, b]) = color {
+        let top = rect.top() + 1.;
+        let height = (rect.height() - 2.) / colors.len().max(1) as f32;
+        for (i, &[r, g, b]) in colors.iter().enumerate() {
             painter.rect_filled(
-                rect.with_min_x(rect.right() - 5.)
-                    .shrink2(egui::vec2(0., 1.)),
-                1.,
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), top + height * i as f32),
+                    egui::vec2(4., height),
+                ),
+                0.,
                 egui::Color32::from_rgb(r, g, b),
             );
         }
-        if note.is_some_and(|n| n.marks.bookmark.is_some()) {
+        if bookmark {
             painter.circle_filled(
-                rect.right_center() - egui::vec2(11., 0.),
-                3.5,
+                rect.left_center() + egui::vec2(2.5, 0.),
+                2.5,
                 egui::Color32::GOLD,
             );
         }
@@ -188,6 +211,54 @@ fn color(ui: &mut egui::Ui, label: &str, value: &mut Option<[u8; 3]>) {
 }
 
 impl DesktopApp {
+    pub(super) fn listing_comment(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        address: u64,
+        kind: CommentKind,
+    ) -> egui::Response {
+        let text = self.note_at(address).map_or("", |note| kind.field(note));
+        let preview = crate::annotation_display::preview(text, 240);
+        let label = match kind {
+            CommentKind::Plate => format!("══ {preview} ══"),
+            CommentKind::Pre => format!("↑ {preview}"),
+            CommentKind::Post => format!("↓ {preview}"),
+            CommentKind::EndOfLine => preview,
+        };
+        let response = crate::theme::row_response(
+            ui,
+            ui.scope_id()
+                .with(("listing-comment", address, kind as usize)),
+            rect,
+            false,
+            self.selected == Some(address),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("{} comment at {address:#x} · {label}", kind.title()),
+            )
+        });
+        crate::theme::cell_text(
+            ui,
+            rect.with_min_x(rect.left() + 6.),
+            egui::RichText::new(label).monospace(),
+            self.preferences
+                .appearance()
+                .color(crate::theme::SYNTAX_COMMENT),
+        );
+        response.on_hover_ui(|ui| {
+            ui.set_max_width(450.);
+            ui.strong(format!(
+                "{} · {address:#x} · Double-click to edit",
+                kind.title()
+            ));
+            ui.monospace(crate::annotation_display::hover_text(text));
+        })
+    }
+
     pub(super) fn show_comment(
         &self,
         ui: &mut egui::Ui,
@@ -311,5 +382,49 @@ mod tests {
         assert!(app.edit_annotation(address, note).is_err());
         assert_eq!(app.revision, revision);
         assert_eq!(app.note_at(address).unwrap().marks.tags, ["parser"]);
+    }
+
+    #[test]
+    fn clearing_the_last_field_releases_a_slot_and_undo_restores_it() {
+        let mut app = crate::app::tests::keyboard_app();
+        let ctx = egui::Context::default();
+        let mut note = Annotation::default();
+        note.marks.bookmark = Some(Bookmark {
+            category: "Review".into(),
+            text: String::new(),
+        });
+        app.edit_annotation(0x1000, note.clone()).unwrap();
+        app.edit_annotation(0x1000, Annotation::default()).unwrap();
+        assert!(app.note_at(0x1000).is_none());
+        app.undo(&ctx);
+        assert_eq!(app.note_at(0x1000), Some(&note));
+        app.redo(&ctx);
+        assert!(app.note_at(0x1000).is_none());
+    }
+
+    #[test]
+    fn independently_valid_comments_cannot_multiply_the_live_text_limit() {
+        use crate::session::{MAX_COMMENT_BYTES, MAX_SESSION_BYTES};
+        let mut app = crate::app::tests::keyboard_app();
+        let session = app.session.as_mut().unwrap();
+        for address in 0..MAX_SESSION_BYTES / MAX_COMMENT_BYTES as u64 {
+            session.annotations.insert(
+                address,
+                Annotation {
+                    post_comment: "x".repeat(MAX_COMMENT_BYTES),
+                    ..Default::default()
+                },
+            );
+        }
+        let revision = app.revision;
+        let extra = Annotation {
+            plate_comment: "header".into(),
+            ..Default::default()
+        };
+        assert!(app.edit_annotation(0x1000, extra.clone()).is_err());
+        assert_eq!(revision, app.revision);
+        assert!(app.note_at(0x1000).is_none());
+        app.edit_annotation(0, Annotation::default()).unwrap();
+        app.edit_annotation(0x1000, extra).unwrap();
     }
 }

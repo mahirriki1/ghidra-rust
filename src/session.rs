@@ -350,21 +350,22 @@ pub struct Annotation {
 
 impl Annotation {
     pub(crate) fn bytes(&self) -> usize {
+        self.payload_bytes()
+            + self.decoded.len() * std::mem::size_of::<DecodedAnnotation>()
+            + self.marks.tags.len() * std::mem::size_of::<String>()
+    }
+
+    fn payload_bytes(&self) -> usize {
         self.label.len()
             + self.comment.len()
             + self.pre_comment.len()
             + self.post_comment.len()
             + self.plate_comment.len()
-            + self.marks.bytes()
+            + self.marks.payload_bytes()
             + self
                 .decoded
                 .iter()
-                .map(|d| {
-                    std::mem::size_of::<DecodedAnnotation>()
-                        + d.text.len()
-                        + d.parameters.len()
-                        + d.operation.len()
-                })
+                .map(|d| d.text.len() + d.parameters.len() + d.operation.len())
                 .sum::<usize>()
     }
 
@@ -427,15 +428,11 @@ impl Markings {
         self.function_color.is_some() || !self.tags.is_empty()
     }
 
-    pub(crate) fn bytes(&self) -> usize {
+    fn payload_bytes(&self) -> usize {
         self.bookmark
             .as_ref()
             .map_or(0, |b| b.category.len() + b.text.len())
-            + self
-                .tags
-                .iter()
-                .map(|t| t.len() + std::mem::size_of::<String>())
-                .sum::<usize>()
+            + self.tags.iter().map(String::len).sum::<usize>()
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -549,16 +546,42 @@ impl Session {
         self.version = self.version.max(self.needed_version());
     }
 
-    /// Avoid duplicating an oversized live session for a background job.
-    /// Field and collection budgets alone permit much larger combinations.
-    pub(crate) fn bounded_copy(&self) -> Result<Self, String> {
-        let mut retained = 0usize;
-        for note in self.annotations.values() {
-            retained = retained.saturating_add(note.bytes());
-            if retained > MAX_SESSION_BYTES as usize {
-                return Err("Annotations exceed the 8 MiB background copy limit".into());
-            }
+    /// Limit the aggregate live text before taking any more copies. Only
+    /// lengths are visited here. Serialization separately checks escaped JSON
+    /// and structural overhead, including signatures and local names.
+    fn check_payload(&self, except: Option<u64>, initial: usize) -> Result<(), String> {
+        let used = self
+            .annotations
+            .iter()
+            .filter(|(address, _)| Some(**address) != except)
+            .fold(initial, |bytes, (_, note)| {
+                bytes.saturating_add(note.payload_bytes())
+            });
+        if used > MAX_SESSION_BYTES as usize {
+            return Err("Annotation text exceeds the 8 MiB limit".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn check_annotation_edit(
+        &self,
+        address: u64,
+        next: &Annotation,
+    ) -> Result<(), String> {
+        let size = next.payload_bytes();
+        if size
+            > self
+                .annotations
+                .get(&address)
+                .map_or(0, Annotation::payload_bytes)
+        {
+            self.check_payload(Some(address), size)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bounded_copy(&self) -> Result<Self, String> {
+        self.check_payload(None, 0)?;
         Ok(self.clone())
     }
 

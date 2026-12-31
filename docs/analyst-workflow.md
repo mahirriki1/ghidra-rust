@@ -16,8 +16,11 @@ changing address. An empty comment clears that kind.
 - **Post** appears below it.
 - **Plate** adds a heading before any pre comments.
 
-Listing and Graph use compact previews. Hover an instruction in Listing
-for more detail. The decompiler inserts display rows without rewriting
+Function Listing places plate and pre comments above an instruction,
+end-of-line text beside it and post comments below. Arrow keys move
+between instructions and page movement accounts for note rows.
+Program Listing and Graph use compact previews. Hover an instruction in
+Listing for more detail. The decompiler inserts display rows without rewriting
 source, copied code or selection ranges. Double-click a comment to edit it.
 An unmapped function entry can show a note above the declaration.
 Other listing-only notes appear under **Comments without visible code**.
@@ -34,10 +37,16 @@ address color overrides a function color on that instruction. Select a
 known entry to assign a function color or up to 16 distinct comma-separated
 tags. Choose **Apply markings**. Uncheck a bookmark or color, or clear
 the tags, and apply again to remove it. A colored strip and a gold dot
-mark rows. Hover and the annotation browser also identify markings in text.
+mark rows. The decompiler shows up to three different address colors beside
+a shared statement, using only the first genuine print mark of each
+instruction. The graph marks readable instruction rows separately from the
+debugger location. Hover and the annotation browser also identify markings
+in text.
 
 Use the browser filter for an address, label, comment, bookmark category,
-description or tag. Combine filters to restrict the results. Select an
+description or tag. Expand **Category and tag filters** to require exact,
+case-sensitive names. Combine filters to restrict the results or choose
+**Clear filters** to show all annotations. Select an
 address to revisit it or **Edit** to open its annotations. Program text
 search includes all four comment kinds. Undo and redo belong to the
 current program. Save a project or export annotations to keep applied edits.

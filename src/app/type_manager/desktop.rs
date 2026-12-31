@@ -152,9 +152,15 @@ impl DesktopApp {
         if local.is_none() && global.is_none() {
             return;
         }
-        let Ok(abi) = self.manager_abi() else { return };
+        let abi = self.manager_abi().ok();
+        if abi.is_none() && !self.preferences.appearance().previews {
+            return;
+        }
         response.clone().on_hover_ui(|ui| {
             self.variable_preview(ui, byte);
+            // Semantic uses can be shown on architectures without an editable
+            // type ABI. Never invent a storage description or offer T there.
+            let Some(abi) = abi else { return };
             let store = self.types.store();
             let ty = if let Some(var) = local {
                 let id = &var.identity;

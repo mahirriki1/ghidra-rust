@@ -5280,7 +5280,14 @@ impl DesktopApp {
         {
             return Err("Function markings require an executable address".into());
         }
-        let before = session.annotations.insert(address, annotation);
+        session.check_annotation_edit(address, &annotation)?;
+        let before = if annotation.empty() && session.annotations.contains_key(&address) {
+            // Clearing the last field also releases its address slot. Undo
+            // still owns the exact record, including its other field kinds.
+            session.annotations.remove(&address)
+        } else {
+            session.annotations.insert(address, annotation)
+        };
         session.upgrade_version();
         self.record_edit(Edit {
             address,
@@ -8227,7 +8234,7 @@ impl DesktopApp {
 
     fn annotation_browser(&mut self, ui: &mut egui::Ui) {
         self.update_comment_rows();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.annotation_browser.query)
                     .hint_text("Filter by address, label, comment, category or tag")
@@ -8239,6 +8246,43 @@ impl DesktopApp {
             ui.checkbox(&mut self.annotation_browser.bookmarks_only, "Bookmarks");
             ui.checkbox(&mut self.annotation_browser.tagged_only, "Tagged");
             ui.checkbox(&mut self.annotation_browser.colored_only, "Colored");
+            if ui.small_button("Clear filters").clicked() {
+                let filters = &mut self.annotation_browser;
+                filters.comments_only = false;
+                filters.bookmarks_only = false;
+                filters.tagged_only = false;
+                filters.colored_only = false;
+                filters.query.clear();
+                filters.category.clear();
+                filters.tag.clear();
+            }
+        });
+        let filters = &mut self.annotation_browser;
+        let exact = !filters.category.is_empty() || !filters.tag.is_empty();
+        egui::CollapsingHeader::new(if exact {
+            "Category and tag filters · active"
+        } else {
+            "Category and tag filters"
+        })
+        .id_salt("annotation-attributes")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Category");
+                ui.add(
+                    TextEdit::singleline(&mut filters.category)
+                        .desired_width(145.)
+                        .char_limit(crate::session::MAX_MARK_NAME)
+                        .hint_text("Any category"),
+                );
+                ui.label("Function tag");
+                ui.add(
+                    TextEdit::singleline(&mut filters.tag)
+                        .desired_width(145.)
+                        .char_limit(crate::session::MAX_MARK_NAME)
+                        .hint_text("Any tag"),
+                );
+            });
+            ui.weak("Use the exact name, including capitalization.");
         });
         if let Some(session) = &self.session {
             self.annotation_browser
@@ -8637,9 +8681,14 @@ impl DesktopApp {
                     let Some(code) = self.code.as_deref() else {
                         return;
                     };
-                    let hidden = self
-                        .pseudocode_folds
-                        .control(ui, rect, code, index, &mut toggle);
+                    self.paint_code_mark(ui, rect, code.address(), index);
+                    let hidden = self.pseudocode_folds.control(
+                        ui,
+                        rect.with_min_x(rect.left() + 5.),
+                        code,
+                        index,
+                        &mut toggle,
+                    );
                     let (start, end) = code.lines()[index];
                     let line = code.text()[start..end].trim_end_matches(['\n', '\r']);
                     let visible = decompiler_line_len(line);
@@ -10412,11 +10461,21 @@ impl DesktopApp {
                                 self.debug_follow.blocks.clone(),
                             );
                         }
-                        if let Some(action) = canvas.show_selected(
+                        let notes = self.session.as_ref().map(|session| &session.annotations);
+                        let color = notes
+                            .and_then(|n| n.get(&view.address))
+                            .and_then(|n| n.marks.function_color);
+                        if let Some(action) = canvas.show_marked(
                             ui,
                             view,
                             self.selected,
                             &self.semantic.addresses,
+                            |pc| {
+                                crate::annotation_display::Marker::at(
+                                    notes.and_then(|n| n.get(&pc)),
+                                    color,
+                                )
+                            },
                             menu,
                         ) {
                             match action {
@@ -10503,16 +10562,39 @@ impl DesktopApp {
                 let mut follow = None;
                 let mut menu_opened = None;
                 let mut menu_chosen = None;
-                let reveal = self.pending_listing_scroll.take();
+                let mut edit_comment = None;
+                let notes = &self.comment_rows.listing;
+                let reveal = self
+                    .pending_listing_scroll
+                    .take()
+                    .map(|index| notes.instruction_row(index));
                 let (_, output) = theme::rows::<()>(
                     ui,
                     ("instruction-list", entry),
-                    listing.len(),
+                    listing.len() + notes.len(),
                     theme::ROW_HEIGHT,
                     0.0,
                     reveal,
-                    |ui, index, rect| {
+                    |ui, row, rect| {
+                        let (index, kind) = notes.at(row);
                         let instruction = listing.get(index)?;
+                        if let Some(kind) = kind {
+                            let pc = instruction.address;
+                            let response = self.listing_comment(ui, rect, pc, kind);
+                            if response.clicked() {
+                                selected = Some(pc);
+                            }
+                            if response.double_clicked() {
+                                edit_comment = Some((pc, kind));
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Edit comment…").clicked() {
+                                    edit_comment = Some((pc, kind));
+                                    ui.close();
+                                }
+                            });
+                            return None;
+                        }
                         let response = theme::row_response(
                             ui,
                             ui.scope_id().with(("listing-row", instruction.address)),
@@ -10551,7 +10633,7 @@ impl DesktopApp {
                                     .or_else(|| callee.map(|(name, _)| name)),
                                 comment: self
                                     .annotation_browser
-                                    .listing
+                                    .comments
                                     .get(&instruction.address)
                                     .map(String::as_str),
                             },
@@ -10602,7 +10684,10 @@ impl DesktopApp {
                     }
                 }
                 self.listing_cursor_drawn(ui, output.inner_rect);
-                if let Some(target) = follow {
+                if let Some((address, kind)) = edit_comment {
+                    self.open_comment(address);
+                    self.switch_comment_kind(kind);
+                } else if let Some(target) = follow {
                     self.follow_listing_target(target, &context);
                 }
                 self.finish_menu(menu_opened, menu_chosen, &context);
