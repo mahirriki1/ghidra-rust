@@ -500,7 +500,11 @@ impl Matching<'_> {
                 | TextSourceKey::PostComment(_)
                 | TextSourceKey::PlateComment(_)
         );
-        let snippet = snippet(text, range.clone(), comment);
+        let snippet = if comment {
+            snippet_with_mode(text, range.clone(), true)
+        } else {
+            snippet(text, range.clone())
+        };
         let extra = snippet.capacity();
         if self
             .result_bytes
@@ -691,9 +695,13 @@ fn declared(
 
 /// Escape a bounded window beginning at the match (with a little leading
 /// context). Each scalar is appended whole, including its escaped spelling.
-/// A `comment` snippet also shows invisible format and bidi scalars as a
+pub(crate) fn snippet(text: &str, range: Range<usize>) -> String {
+    snippet_with_mode(text, range, false)
+}
+
+/// Comments also show invisible format and bidi scalars as a
 /// space, like every other comment display; the matched field is unchanged.
-fn snippet(text: &str, range: Range<usize>, comment: bool) -> String {
+fn snippet_with_mode(text: &str, range: Range<usize>, comment: bool) -> String {
     let shown = |ch: char| {
         if comment && !ch.is_control() {
             crate::annotation_display::display_char(ch)
@@ -1117,7 +1125,7 @@ mod tests {
             "\u{202e}🦀\u{feff}".repeat(200)
         );
         let start = long.find("MATCH").unwrap();
-        let shown = snippet(&long, start..start + 5, true);
+        let shown = snippet_with_mode(&long, start..start + 5, true);
         assert!(shown.len() <= MAX_SEARCH_SNIPPET_BYTES, "{}", shown.len());
         assert!(shown.starts_with('…') && shown.ends_with('…'));
         assert!(shown.contains("é MATCH 🦀  🦀"), "{shown}");
@@ -1126,7 +1134,7 @@ mod tests {
                 .chars()
                 .all(|ch| crate::annotation_display::display_char(ch) == ch)
         );
-        let raw = snippet(&long, start..start + 5, false);
+        let raw = snippet(&long, start..start + 5);
         assert!(raw.contains("\u{200b}MATCH\u{202e}🦀\u{feff}"));
     }
 
@@ -1164,7 +1172,7 @@ mod tests {
         assert_eq!(result.state, SearchState::Complete);
         let text = format!("{}\nMATCH\t{}", "🦀".repeat(100), "\0".repeat(200));
         let range = 401..406;
-        let snippet = snippet(&text, range, false);
+        let snippet = snippet(&text, range);
         assert!(snippet.len() <= MAX_SEARCH_SNIPPET_BYTES && snippet.contains("MATCH\\t"));
         assert!(!snippet.chars().any(char::is_control));
         for sources in [TextSources(0), TextSources(64), TextSources(255)] {
