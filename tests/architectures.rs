@@ -313,6 +313,9 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
         drop(api);
         let mut loaded = ProjectData::load(&project).unwrap();
         loaded.accept_opened(&meta, None).unwrap();
+        // The project deliberately serialized no live file capability.
+        // Adopt the verified input descriptor just as Analyzer::open does.
+        loaded.data.info.source_identity = meta.source_identity;
         let ty = |base| SignatureType {
             base,
             pointer_depth: 0,
