@@ -494,6 +494,51 @@ mod tests {
     use commands::Action;
 
     #[test]
+    fn failed_settings_still_allow_explicit_recovery_without_writing_preferences() {
+        use crate::app::tests::{pointer_events, test_ui};
+        let mut app = DesktopApp::empty(None);
+        app.preferences.current = None;
+        app.finish_preferences(Err("Future settings".into()), Change::Loaded);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        app.run_action(Action::Recovery, &ctx);
+        assert!(app.recovery.editing());
+        let mut button = None;
+        for _ in 0..4 {
+            let frame = test_ui(&ctx, egui::RawInput::default(), |_| {
+                app.recovery_dialog(&ctx)
+            });
+            for clipped in frame.shapes {
+                if let egui::epaint::Shape::Text(text) = clipped.shape
+                    && text.galley.text() == "Recover a copy…"
+                {
+                    button = Some(text.pos + 0.5 * text.galley.size());
+                }
+            }
+        }
+        let _ = test_ui(
+            &ctx,
+            egui::RawInput {
+                events: pointer_events(button.expect("visible recovery button")),
+                ..Default::default()
+            },
+            |_| app.recovery_dialog(&ctx),
+        );
+        assert!(!app.recovery.editing());
+        assert!(app.file_job.is_some());
+        assert!(!app.preferences.ready());
+        // Dropping the chooser disconnects its sender and cancels the job.
+        app.file_dialogs = Default::default();
+        let event = app
+            .file_job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(event, FileEvent::Recover(Ok(None))));
+    }
+
+    #[test]
     fn small_desktop_keeps_modal_actions_visible_with_long_paths_and_full_history() {
         use crate::app::tests::{keyboard_app, test_ui};
         for (dialog, required) in [

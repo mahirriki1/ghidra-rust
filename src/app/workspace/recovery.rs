@@ -133,6 +133,12 @@ fn recovery_root(path: &Path) -> Result<PathBuf, String> {
     builder
         .create(path)
         .map_err(|e| format!("Cannot create recovery directory: {e}"))?;
+    existing_directory(path)
+}
+
+fn existing_directory(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    crate::windows::validate_local_path(path).map_err(|e| e.to_string())?;
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err("Recovery directory must be a real local directory".into());
@@ -235,15 +241,17 @@ impl DesktopApp {
                     if pending.is_some() {
                         ui.label("Preparing a recovery copy. Close this dialog to continue.");
                     }
-                    if self.info.is_some() {
+                    if self.info.is_some() && dir.is_ok() {
                         self.recovery_options(ui, &mut options);
                     }
                     match &dir {
                         Ok(path) => ui.weak(format!("Recovery folder · {}", path.display())),
-                        Err(error) => ui.colored_label(theme::WARNING, error),
+                        Err(error) => ui.colored_label(theme::WARNING, format!(
+                            "{error}. Autosave is unavailable. Choose a recovery project manually."
+                        )),
                     };
                 });
-            if self.info.is_some() {
+            if self.info.is_some() && dir.is_ok() {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     apply = ui
@@ -263,7 +271,7 @@ impl DesktopApp {
             ui.horizontal_wrapped(|ui| {
                 recover = ui
                     .add_enabled(
-                        dir.is_ok() && self.can_open_program().is_ok(),
+                        self.can_open_program().is_ok(),
                         egui::Button::new("Recover a copy…"),
                     )
                     .on_hover_text("Open as an unsaved project")
@@ -275,14 +283,16 @@ impl DesktopApp {
             return;
         }
         if recover {
-            let Ok(path) = dir else { return };
             let sender = self.file_dialogs.sender();
             self.file_task(ctx, move || {
-                FileEvent::Recover(recovery_root(&path).and_then(|dir| {
-                    request_file(&sender, FileDialogKind::OpenProject, Some(dir))
+                // The folder is only a chooser hint. Reading never creates
+                // a directory and the selected file always gets its own guard.
+                let start = dir.and_then(|path| existing_directory(&path)).ok();
+                FileEvent::Recover(
+                    request_file(&sender, FileDialogKind::OpenProject, start)
                         .map(Source::open)
-                        .transpose()
-                }))
+                        .transpose(),
+                )
             });
         } else if apply || now || fresh {
             self.recovery.options = options;

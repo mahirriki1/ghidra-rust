@@ -205,7 +205,9 @@ impl DesktopApp {
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
             ImportGhidra => self.session.is_some() && self.binary_protection.is_some(),
             Open | OpenProject => return self.can_open_program(),
-            Recovery => self.preferences.ready(),
+            // A broken or newer settings file disables writes. Analysts
+            // must still be able to select a recovery copy explicitly.
+            Recovery => !self.preferences.loading(),
             Close => return self.program_switchable(),
             NextProgram | PreviousProgram | ComparePrograms => {
                 self.program_switchable()?;

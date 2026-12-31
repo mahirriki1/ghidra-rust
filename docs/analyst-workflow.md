@@ -82,8 +82,10 @@ you must locate the matching binary on recovery. Keep the original binary
 available for an external copy.
 
 **Recover a copy…** starts in the recovery folder beside desktop settings.
-Sort by **Modified** to find recent copies. Choose the project, then
-select the binary if prompted. Recovery opens an unsaved program. Use
+Sort by **Modified** to find recent copies. If desktop settings cannot be
+read or the folder is missing, choose a recovery project manually. This
+still works when automatic saves are disabled. Select the binary if prompted.
+Recovery opens an unsaved program. Use
 **Save project as…** to choose a new destination. The desktop retains a
 read handle to the chosen copy while this program is open. Moving it does
 not prevent Save As or make the moved file available for replacement.
