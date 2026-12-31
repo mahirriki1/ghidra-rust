@@ -171,6 +171,7 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeats", type=int, choices=range(1, 31), default=10)
     parser.add_argument("--large", action="store_true", help="also measure a 32 MiB mapped payload")
+    parser.add_argument("--scale", action="store_true", help="include both 8 and 32 MiB mapped payloads")
     parser.add_argument("--client", type=Path, help="trusted worker-profile example, required on Windows")
     args = parser.parse_args()
     desktop.require_native_platform()
@@ -181,7 +182,7 @@ def main():
     exes = [args.reference.resolve(strict=True), args.candidate.resolve(strict=True)]
     hashes = list(map(desktop.digest, exes))
     with tempfile.TemporaryDirectory() as tmp:
-        names = desktop.LARGE_CASES if args.large else desktop.CASES
+        names = desktop.SCALE_CASES if args.scale else desktop.LARGE_CASES if args.large else desktop.CASES
         cases = {case: compare(exes, args.repeats, Path(tmp), case, client) for case in names}
     require(hashes == list(map(desktop.digest, exes)), "executables changed")
     require(not client or desktop.digest(client) == driver_hash, "client changed")

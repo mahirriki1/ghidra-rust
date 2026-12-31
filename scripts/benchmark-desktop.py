@@ -22,6 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("sample", "expanded")
 LARGE_CASES = (*CASES, "large")
+SCALE_CASES = (*CASES, "medium", "large")
 WINDOWS = sys.platform == "win32"
 FRAMES = 60
 FRAME_BUDGET_MS = 1000 / 60
@@ -137,6 +138,16 @@ def open_costs(records, start, end, *, reopening):
     result = {prefix + "_worker_ms": launch["elapsed_us"] / 1000,
               prefix + "_spawn_ms": spawn["elapsed_us"] / 1000,
               prefix + "_worker_pid": launch["value"], prefix + "_open_ms": elapsed}
+    validations = [r for r in window if r["phase"] == "reply_reader_validation"
+                   and r["request"] == request["request"]]
+    require(len(validations) == 1 and validations[0]["peer"] == launch["value"],
+            "missing or ambiguous Open reader")
+    ready = validations[0]["start_us"] + validations[0]["elapsed_us"]
+    require(request["start_us"] <= validations[0]["start_us"] <= ready <= replies[0]["start_us"],
+            "invalid Open reader timing")
+    result[prefix + "_to_reader_ms"] = (ready - request["start_us"]) / 1000
+    result[prefix + "_adoption_wait_ms"] = (replies[0]["start_us"] - ready) / 1000
+    result[prefix + "_adoption_ms"] = replies[0]["elapsed_us"] / 1000
     if not reopening:
         return result
     require(not any(r["phase"] in ("graph", "prepare_decompile", "decompile") for r in window),
@@ -355,6 +366,19 @@ def resource_metrics(data, sampler):
                 and 0 < field(data, f"{second}_at_peak_{first}_kib") <= other
                 and 0 < at_other <= resident and (windows or other <= at_other),
                 "inconsistent memory peaks")
+    if sampler.get("process_split"):
+        require(windows and sampler["process_split"] is True, "invalid process split")
+        for phase in ("loaded", "peak_private", "peak_working_set"):
+            for metric in ("private", "working_set"):
+                key = f"{metric}_at_{phase}_kib"
+                root, children = (field(data, who + "_" + key) for who in ("desktop", "children"))
+                total = root + children
+                if phase == "loaded":
+                    expected = data["loaded_private_kib"] if metric == "private" else total
+                else:
+                    expected = data[phase + "_kib"] if phase == "peak_" + metric else data[key]
+                require(0 < root <= total == expected <= data[f"peak_{metric}_kib"]
+                        and (phase != "loaded" or children > 0), "invalid process split")
     require(2 <= field(data, "idle_processes") <= 64
             and 2 <= field(data, "active_samples") <= field(data, "samples") - 3
             and 0 < field(data, "collection_ns") < TIMEOUT * 10**9, "incomplete resource samples")
@@ -434,7 +458,9 @@ def validate(doc, *, comparison):
     require((3 if comparison else 1) <= repeats <= 20,
             "need 3–20 rounds for comparisons or 1–20 to record")
     inputs = doc.get("inputs")
-    cases = LARGE_CASES if not legacy and isinstance(inputs, dict) and "large" in inputs else CASES
+    cases = CASES
+    if not legacy and isinstance(inputs, dict) and "large" in inputs:
+        cases = SCALE_CASES if "medium" in inputs else LARGE_CASES
     require(isinstance(inputs, dict) and set(inputs) == set(cases), "incomplete input set")
     for identity in inputs.values():
         field(identity, "input_sha256")
@@ -474,6 +500,10 @@ def validate(doc, *, comparison):
                         and 0 < field(row, "reopen_worker_ms") <= row["reopen_before_open_ms"],
                         "invalid worker setup interval")
                 for phase in ("initial", "reopen"):
+                    if phase + "_to_reader_ms" in row:
+                        duration = sum(field(row, phase + key) for key in
+                                       ("_to_reader_ms", "_adoption_wait_ms", "_adoption_ms"))
+                        require(abs(duration - row[phase + "_open_ms"]) < 1e-6, "inconsistent Open phases")
                     require(field(row, phase + "_worker_pid") > 0, "missing worker identity")
                     require(0 < field(row, phase + "_spawn_ms") <= row[phase + "_worker_ms"],
                             "invalid process creation duration")
@@ -519,7 +549,20 @@ def build_info(source=ROOT, revision=None):
     }
 
 
-def stage(directory, revision=None):
+def build_hot_paths(source):
+    output = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/desktop-baseline/build")).resolve()
+    lines = command("cargo", "+1.98.1", "test", "--lib", "--no-run", "--release", "--locked",
+                    "--features", "capture,performance", "--target-dir", output,
+                    "--message-format=json-render-diagnostics", cwd=source)
+    tests = [r for r in map(json.loads, lines.splitlines()) if r.get("executable")
+             and r["target"]["name"] == "ghidra_rust" and r["profile"]["test"]]
+    require(len(tests) == 1 and sorted(tests[0]["features"]) == ["capture", "performance"]
+            and not tests[0]["profile"]["debug_assertions"]
+            and (source == ROOT or not tests[0]["fresh"]), "expected a fresh release library test")
+    return Path(tests[0]["executable"])
+
+
+def stage(directory, revision=None, *, hot_paths=False):
     """Freeze one instrumented executable for later alternating pairs."""
     require(not directory.exists(), "expected a new staging directory")
     if revision:
@@ -542,14 +585,27 @@ def stage(directory, revision=None):
             hook = "src/app/desktop_benchmark.rs"
             require(digest(source / hook) == digest(ROOT / hook), "different native measurement scenario")
             exe, build_meta = build_info(source, commit)
+            if hot_paths:
+                hook = "src/app/tests/performance.rs"
+                require(digest(source / hook) == digest(ROOT / hook), "different hot path scenario")
+                tests = build_hot_paths(source)
     else:
         exe, build_meta = build_info()
+        if hot_paths:
+            tests = build_hot_paths(ROOT)
     directory.mkdir(parents=True)
     copy = directory / exe.name
     shutil.copy2(exe, copy)
     require(digest(copy) == build_meta["executable_sha256"], "binary changed while staging")
     with (directory / "build.json").open("x", encoding="utf-8") as stream:
         json.dump(build_meta, stream, allow_nan=False)
+    if hot_paths:
+        probe = directory / ("hot-paths.exe" if WINDOWS else "hot-paths")
+        shutil.copy2(tests, probe)
+        require(digest(probe) == digest(tests), "library test changed while staging")
+        with (directory / "hot-paths.json").open("x", encoding="utf-8") as stream:
+            json.dump(dict(test_sha256=digest(probe), desktop_sha256=digest(copy),
+                           scenario_sha256=digest(ROOT / "src/app/tests/performance.rs")), stream)
 
 
 def staged(directory):
@@ -606,6 +662,8 @@ def record(repeats, sample_resources, cases, pair):
         common["sampler"] = {"period_ms": resources.PERIOD_MS, "tree": "toolhelp" if WINDOWS else "proc",
                              "ticks_per_second": 10**7 if WINDOWS else os.sysconf("SC_CLK_TCK"),
                              "peak_details": True}
+        if WINDOWS:
+            common["sampler"]["process_split"] = True
     reports = [dict(common, **meta, runs=[]) for _, meta in builds]
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
@@ -722,9 +780,22 @@ def summary(doc, baseline=None):
             for prefix, group in ([("", current), ("baseline_", reference)] if baseline else [("", current)]):
                 loads = [r["host_busy_percent"] for r in group]
                 case[prefix + "host_busy_percent"] = [min(loads), statistics.median(loads), max(loads)]
-                for key in ("initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"):
+                timings = ["initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"]
+                for phase in ("initial", "reopen"):
+                    if all(phase + "_to_reader_ms" in r for r in group):
+                        timings.extend(phase + suffix for suffix in
+                                       ("_to_reader_ms", "_adoption_wait_ms", "_adoption_ms"))
+                for key in timings:
                     median, mad = gate.median_mad([r[key] for r in group])
                     case[prefix + key] = {"median": median, "mad": mad}
+                rates = [r["evidence"]["memory_bytes"] * 1000 / (r["memory_ms"] * 2**20) for r in group]
+                median, mad = gate.median_mad(rates)
+                case[prefix + "memory_mib_per_s"] = {"median": median, "mad": mad}
+                if doc.get("sampler", {}).get("process_split"):
+                    for key in group[0]["resources"]:
+                        if key.startswith(("desktop_", "children_")):
+                            median, mad = gate.median_mad([r["resources"][key] for r in group])
+                            case[prefix + key] = {"median": median, "mad": mad}
                 if windows:
                     for key in ("initial_worker_open", "reopen_worker_open"):
                         case[prefix + key] = {k: statistics.median(r[key][k] for r in group) for k in group[0][key]}
@@ -824,7 +895,9 @@ def main():
     parser.add_argument("--repeats", type=int, help="rounds per fixture, default 3 (9+ recommended)")
     parser.add_argument("--resources", action="store_true", help="sample memory and idle CPU instead of gating time")
     parser.add_argument("--large", action="store_true", help="also scan, save and reopen a 32 MiB mapped payload")
+    parser.add_argument("--scale", action="store_true", help="include both 8 and 32 MiB mapped payloads")
     parser.add_argument("--revision", help="stage a trusted local Git revision using git archive")
+    parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release library probes")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--baseline", type=Path, help="check the new measurement against this report")
@@ -836,11 +909,12 @@ def main():
     try:
         require(args.revision is None or (args.stage_build and args.revision.strip()),
                 "--revision requires --stage-build and a trusted reference")
+        require(not args.with_hot_paths or args.stage_build, "--with-hot-paths requires --stage-build")
         if args.compare or args.stage_build:
-            require(args.repeats is None and not args.resources and not args.large,
+            require(args.repeats is None and not args.resources and not args.large and not args.scale,
                     "workload options apply only when recording")
             if args.stage_build:
-                stage(args.stage_build, args.revision)
+                stage(args.stage_build, args.revision, hot_paths=args.with_hot_paths)
                 return 0
             before, after = map(load, args.compare)
         else:
@@ -848,10 +922,12 @@ def main():
             repeats = args.repeats if args.repeats is not None else before["repeats"] if before else 3
             require(not before or repeats == before["repeats"], "incompatible repeats")
             require(not before or not args.resources or "sampler" in before, "expected a resource baseline")
-            large = args.large or bool(before and "large" in before["inputs"])
+            scale = args.scale or bool(before and "medium" in before["inputs"])
+            large = args.large or scale or bool(before and "large" in before["inputs"])
+            require(not before or scale == ("medium" in before["inputs"]), "incompatible scale fixtures")
             require(not before or large == ("large" in before["inputs"]), "incompatible large fixture")
             reports = record(repeats, args.resources or bool(before and "sampler" in before),
-                             LARGE_CASES if large else CASES, args.pair)
+                             SCALE_CASES if scale else LARGE_CASES if large else CASES, args.pair)
             if args.pair:
                 before = reports[0]
             after = reports[-1]

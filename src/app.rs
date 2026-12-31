@@ -12266,6 +12266,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "performance")]
+    mod performance;
     mod prototypes;
     use super::*;
 

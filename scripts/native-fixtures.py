@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PAYLOAD = {"sample": 0, "expanded": 2 << 20, "large": 32 << 20}
+PAYLOAD = {"sample": 0, "expanded": 2 << 20, "medium": 8 << 20, "large": 32 << 20}
 EXTRA_FUNCTIONS = 1024
 
 
