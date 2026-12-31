@@ -100,6 +100,7 @@ fn set_void_signatures(data: &mut ProjectData, helpers: [u64; 2]) {
     for function in helpers {
         data.session.signatures.push(FunctionSignature {
             convention: Default::default(),
+            arguments: Default::default(),
             type_context: String::new(),
             function,
             engine: SIGNATURE_FINGERPRINT.into(),

@@ -15,8 +15,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod windows_api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use windows_api::WindowsPrototype;
 
 use crate::model::{
     BinaryInfo, MAX_SYMBOL_DISPLAY_BYTES, MAX_SYMBOL_RAW_BYTES, SectionInfo, json_escaped_len,

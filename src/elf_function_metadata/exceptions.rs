@@ -121,10 +121,17 @@ fn read_sites(bytes: &[u8], entry: u64, end: u64, budget: &mut usize) -> Option<
         }
         _ => return None,
     };
-    if r.byte()? != 1 {
-        // ULEB128 call-site encoding
+    // DW_EH_PE_uleb128, udata2 and udata4. Only frame-relative
+    // unsigned offsets. Length and action retain their ULEB encoding.
+    let encoding = r.byte()?;
+    if !matches!(encoding, 1..=3) {
         return None;
     }
+    let field = |r: &mut Reader<'_>| match encoding {
+        1 => r.uleb(),
+        2 => Some(u64::from(u16::from_le_bytes([r.byte()?, r.byte()?]))),
+        _ => r.u32().map(u64::from),
+    };
     let length = usize::try_from(r.uleb()?).ok()?;
     let table_end = r.pos.checked_add(length).filter(|&n| n <= limit)?;
     r.bytes = bytes.get(..table_end)?;
@@ -132,9 +139,9 @@ fn read_sites(bytes: &[u8], entry: u64, end: u64, budget: &mut usize) -> Option<
     let mut sites = Vec::new();
     while r.pos < table_end {
         *budget = budget.checked_sub(1)?;
-        let start = entry.checked_add(r.uleb()?)?;
-        let high = start.checked_add(r.uleb()?)?;
-        let landing = r.uleb()?;
+        let start = entry.checked_add(field(&mut r)?)?;
+        let high = start.checked_add(field(&mut r)?)?;
+        let landing = field(&mut r)?;
         let action = r.uleb()?;
         if start < previous_end
             || high <= start
@@ -179,6 +186,23 @@ mod tests {
         assert_eq!(index.landing_pad(0x1001, 0x1004, 0x1009), None);
         assert!(read_sites(&bytes, 0x1000, 0x1020, &mut 1).is_none());
         assert!(read_sites(&bytes, u64::MAX - 5, u64::MAX, &mut 2).is_none());
+    }
+
+    #[test]
+    fn fixed_width_cleanup_offsets_preserve_uleb_actions() {
+        for (encoding, width) in [(2, 2), (3, 4)] {
+            let mut bytes = vec![0xff, 0xff, encoding, (width * 3 + 1) as u8];
+            for offset in [256u32, 5, 300] {
+                bytes.extend_from_slice(&offset.to_le_bytes()[..width]);
+            }
+            bytes.push(0);
+            let sites = read_sites(&bytes, 0x1000, 0x1200, &mut 1).unwrap();
+            let index = Exceptions(BTreeMap::from([(0x1000, sites)]));
+            assert_eq!(index.landing_pad(0x1000, 0x1100, 0x1105), Some(0x112c));
+            assert!(read_sites(&bytes, 0x1000, 0x112c, &mut 1).is_none());
+            bytes[3] -= 1;
+            assert!(read_sites(&bytes, 0x1000, 0x1200, &mut 1).is_none());
+        }
     }
 
     #[test]

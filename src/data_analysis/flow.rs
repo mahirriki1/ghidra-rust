@@ -33,10 +33,47 @@ pub(super) fn incoming(
     retained: &BTreeMap<u64, Retained>,
     operations: usize,
 ) -> Option<BTreeMap<u64, Values>> {
+    solve(
+        entry,
+        blocks,
+        edges,
+        retained.len() + operations,
+        Values::intersect,
+        |block, values, remaining| {
+            for instruction in &block.instructions {
+                let Some(code) = retained.get(&instruction.address) else {
+                    *values = Values::default();
+                    continue;
+                };
+                *remaining = remaining.checked_sub(code.operations.len())?;
+                for op in &code.operations {
+                    values.apply(op);
+                    if values.exhausted {
+                        return None;
+                    }
+                }
+                values.end_instruction();
+            }
+            Some(())
+        },
+    )
+}
+
+/// Shared by discovery data references and displayed indirect calls. Callers
+/// supply complete edges only, charge retained operations before evaluation,
+/// and return true from the intersection only when facts were lost.
+pub(crate) fn solve<V: Clone + Default>(
+    entry: u64,
+    blocks: &[BasicBlock],
+    edges: &[Edge],
+    retained_work: usize,
+    intersect: impl Fn(&mut V, &V) -> bool,
+    transfer: impl Fn(&BasicBlock, &mut V, &mut usize) -> Option<()>,
+) -> Option<BTreeMap<u64, V>> {
     if blocks.len() < 2 || edges.is_empty() {
         return Some(BTreeMap::new());
     }
-    let mut remaining = PASSES * (blocks.len() + edges.len() + retained.len() + operations);
+    let mut remaining = PASSES * (blocks.len() + edges.len() + retained_work);
     let mut successors = vec![Vec::new(); blocks.len()];
     let index = |address| blocks.binary_search_by_key(&address, |b| b.address).ok();
     let Some(start) = index(entry) else {
@@ -53,7 +90,7 @@ pub(super) fn incoming(
     }
     // Absence means not reached yet. Entry has an implicit caller with no
     // known registers, even when a back edge points directly to it.
-    let mut inputs = BTreeMap::from([(entry, Values::default())]);
+    let mut inputs = BTreeMap::from([(entry, V::default())]);
     let mut pending = VecDeque::from([start]);
     let mut queued = vec![false; blocks.len()];
     while let Some(i) = pending.pop_front() {
@@ -63,26 +100,13 @@ pub(super) fn incoming(
             continue;
         }
         let block = &blocks[i];
+        remaining = remaining.checked_sub(block.instructions.len())?;
         let mut values = inputs[&block.address].clone();
-        for instruction in &block.instructions {
-            remaining = remaining.checked_sub(1)?;
-            let Some(code) = retained.get(&instruction.address) else {
-                values = Values::default();
-                continue;
-            };
-            remaining = remaining.checked_sub(code.operations.len())?;
-            for op in &code.operations {
-                values.apply(op);
-                if values.exhausted {
-                    return None;
-                }
-            }
-            values.end_instruction();
-        }
+        transfer(block, &mut values, &mut remaining)?;
         for &next in &successors[i] {
             let address = blocks[next].address;
             let changed = if let Some(previous) = inputs.get_mut(&address) {
-                previous.intersect(&values)
+                intersect(previous, &values)
             } else {
                 inputs.insert(address, values.clone());
                 true

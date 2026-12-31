@@ -2,9 +2,13 @@
 #include <cstdlib>
 
 extern "C" {
-__attribute__((noinline)) void stop_now(int code) {
+[[noreturn]] __attribute__((noipa)) void stop_now(int code) {
     std::exit(code);
 }
+
+[[noreturn]] __attribute__((noipa)) void relay(int code) { stop_now(code); }
+[[noreturn]] __attribute__((noipa)) void via_relay(int code) { relay(code); }
+__attribute__((noipa)) void depth_limit(int code) { via_relay(code); }
 
 __attribute__((noinline)) int sometimes_stops(int code) {
     if (code == 7) std::abort();

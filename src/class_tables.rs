@@ -3,6 +3,7 @@
 use crate::model::BinaryInfo;
 use serde::{Deserialize, Serialize};
 
+pub(crate) const MAX_BASE_DEPTH: usize = 8;
 pub const MAX_TABLES: usize = 256;
 pub const MAX_METHODS: usize = 4096;
 pub const MAX_PER_TABLE: usize = 128;
@@ -40,8 +41,8 @@ pub struct VirtualTable {
     pub subobject_offset: u32,
     #[serde(deserialize_with = "crate::bounded::string::<_, MAX_CLASS_NAME>")]
     pub name: String,
-    /// Index of a separately verified primary table for a single root
-    /// base. Absent for ambiguous, virtual, multiple and deeper bases.
+    /// Index of a separately verified primary table for a single direct
+    /// base. Absent for ambiguous, virtual or multiple bases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_table: Option<usize>,
     /// Exclusive end of this table's range in the shared method list.
@@ -89,6 +90,30 @@ impl ClassReport {
             self.tables.get(index - 1)?.end
         };
         self.methods.get(start..self.tables.get(index)?.end)
+    }
+
+    /// Corresponding parent table and target, then whether both slots share
+    /// the same address. A different target may also be a thunk.
+    pub fn base_method(&self, index: usize, slot: usize) -> Option<(usize, u64, bool)> {
+        if self.truncated {
+            return None;
+        }
+        let base = self.tables.get(index)?.base_table?;
+        let target = *self.slots(base)?.get(slot)?;
+        Some((base, target, *self.slots(index)?.get(slot)? == target))
+    }
+
+    fn reaches_root(&self, mut index: usize) -> bool {
+        for _ in 0..MAX_BASE_DEPTH {
+            let Some(table) = self.tables.get(index) else {
+                return false;
+            };
+            let Some(base) = table.base_table else {
+                return true;
+            };
+            index = base;
+        }
+        false
     }
 
     /// Match a read-only indirect load to a scanned table only when its
@@ -144,7 +169,8 @@ impl ClassReport {
                 let root = self.tables.get(index).ok_or("Missing base table")?;
                 if self.truncated
                     || index == i
-                    || root.base_table.is_some()
+                    || (self.abi == Msvc && root.base_table.is_some())
+                    || !self.reaches_root(index)
                     || root.subobject_offset != 0
                     || table.subobject_offset != 0
                     || root.name == table.name

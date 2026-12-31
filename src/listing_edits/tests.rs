@@ -147,6 +147,36 @@ fn indirect_call_invalidation_covers_the_exact_pointer_span_and_target() {
 }
 
 #[test]
+fn restoring_an_entry_rechecks_unknown_calls_without_seeding_discovery() {
+    let mut image = info();
+    image.functions.push(FunctionInfo {
+        address: 0x1060,
+        name: "restored".into(),
+    });
+    let scope = Scope::changed(&Definitions::default(), &Change::Remove(0x1060), &[]).unwrap();
+    let mut caller = view(0x1000, vec![]);
+    caller.calls.push(crate::model::CallSite {
+        address: 0x1004,
+        target: None,
+        inferred: None,
+        no_return: None,
+    });
+    let impact = scope.impact(
+        &image,
+        &image.functions,
+        std::iter::once(&caller),
+        std::iter::empty(),
+        None,
+    );
+    assert!(impact.invalidates_graph(0x1000));
+    assert!(!impact.affects(0x1000));
+    assert_eq!(
+        impact.seeds(&image.functions, &Definitions::default()),
+        [0x1060]
+    );
+}
+
+#[test]
 fn edit_before_an_omitted_call_retires_its_partial_graph_and_evidence_only() {
     use crate::model::{CallReference, CallSite};
     let mut image = info();

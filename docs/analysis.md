@@ -202,14 +202,17 @@ reach subsequent code. Analyst labels never establish return behavior.
 [Name lists and policy](../data/no-return/README.md)
 
 For x86-64 ELF, a direct call can also show **[no return]** for a short
-wrapper. Hover the call for the terminal import address or slot.
+wrapper or a direct chain of two such wrappers. Hover the call for the terminal import address or slot.
 A supported unwind range must describe a single straight-line body ending in
 a call to an imported `exit`, `abort`, `stack_chk_fail`, `assert_fail`
 or `fortify_fail` after name normalization. The call can use a named stub
-or a verified import slot. Earlier transfers, extra calls,
+or a verified import slot. A second pass follows only direct calls to
+wrappers proven in the first pass. Earlier transfers, extra calls,
 exception personalities and unresolved targets disqualify the wrapper. The
 worker checks at most 128 bytes and 32 instructions per candidate, with a
-1,024-instruction budget per image. This inference never creates an entry.
+shared 1,024-instruction budget per image. This inference never creates an
+entry. Earlier x86-64 ELF projects recompute graphs, renders and discovery
+because both ordinary and exceptional reachability can change.
 
 For binaries compiled with `-fno-plt`, the worker recognizes selected
 terminal imports through an aligned, file-backed global offset table slot
@@ -221,13 +224,21 @@ call sites per image, including calls to wrappers that have no symbol
 yet. A slot never becomes a code entry. Writable
 pointers, unsupported relocations and weak symbols supply no such evidence.
 
+The x86-64 walk follows the ordinary successor of exact `F3 A4` (REP
+MOVSB) and `F3 AA` (REP STOSB) instructions. Their internal repetition
+does not add machine-level branches. The next instruction is still subject
+to all normal code and listing boundaries. Older x86-64 discovery and
+graphs containing these instructions are refreshed.
+
 ## ELF exception metadata
 
 The x86-64 ELF reader recognizes ordinary `zR` and common `zPLR` frame
 records with PC-relative four-byte code ranges. For `zPLR` it accepts the
 indirect PC-relative personality plus PC-relative LSDA used by PIE builds,
 or the four-byte absolute pair used by non-PIE GCC. It never executes a
-personality or resolves catch types.
+personality or resolves catch types. Call-site offsets may use ULEB128,
+unsigned two-byte or unsigned four-byte fields with an omitted LPStart.
+A truncated row or out-of-frame landing pad rejects the table.
 
 An orange **E** edge marks a possible exception transfer from a protected call
 to a decoded landing pad within the same frame. A throw can have an **E**
@@ -365,11 +376,22 @@ and indirect calls through loaded pointers can still be missed. Decompiler
 and Function Graph coverage can differ. The [correctness corpus](analysis-correctness.md)
 checks specific cases against source, symbols and decoded instruction addresses.
 
-Graph and Listing show an inferred indirect call with a question mark.
-The hint requires a constant path within one basic block and a known
-executable entry. A pointer load also requires a supported read-only slot.
-Only the displayed view gains a navigation hint. Discovery, direct references,
-no-return inference and prototype propagation still use their own evidence.
+Graph and Listing mark inferred indirect calls with a question mark.
+On x86-64 PE and ELF, a register constant can cross basic blocks when
+all incoming paths agree, including loop back edges. A loaded pointer also
+requires the same checked read-only slot. The destination must already be
+a known executable function entry. **X** can query references to that
+candidate. The hint adds no caller row and does not supply discovery,
+no-return or prototype evidence. A confirmed slot read stays a data reference.
+
+The worker reuses the displayed walk, retaining up to 8,192 p-code operations
+and tracking up to 128 values per state. It budgets four passes over blocks,
+edges, retained instructions and operations before replaying the final values.
+Incomplete or disconnected graphs and exhausted propagation budgets fall
+back to local evidence. Creating or restoring a function rechecks cached
+unresolved calls on demand. Older projects refresh affected multi-block
+graphs while retaining annotations. Discovery is recomputed on older x86-64
+projects because repeated byte operations can now reach more code.
 
 ## Per-function session results
 
@@ -469,8 +491,21 @@ signatures alone.
 | AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
 
 The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
-cleanup. For `__thiscall`, provide the object pointer first. Unsupported
-cases include variadics, custom register assignments, extended precision,
+cleanup. For `__thiscall`, provide the object pointer first.
+
+On x86-64 ELF and PE, select **Variadic (…)** for a named fixed prefix,
+or choose an explicit register in each argument row. These modes require
+integer or pointer arguments, a scalar or void result and a non-member ABI.
+Variadic tails use the engine's call analysis. No format-string inference or
+floating-point duplication is promised. Explicit arguments use distinct
+volatile GPRs (RCX, RDX, R8–R11, plus RDI and RSI for System V). **Reset
+argument storage** restores ABI allocation. The preview, worker, and Rust
+`StoragePlan` use the same checked locations. `ArgumentMode` is an optional
+extension to version 4 session signatures and version 9 projects.
+Omitting it retains the old fixed layout and digest. Older readers reject
+signatures using the extension.
+
+Unsupported cases include arbitrary custom stack slots, extended precision,
 by-value arrays, flexible or bitfield records, over-aligned objects beyond
 16 bytes and member-function aggregate returns. Use pointers for unsupported
 record layouts. The editor also rejects ambiguous x86 register conventions
@@ -1011,9 +1046,11 @@ dropped while annotations, type definitions and assignments are retained.
 Projects saved before the switch, no-return and symbol updates need new
 graphs, pseudocode and discovery results on all architectures. Inferred
 wrappers and exception paths use optional fields so earlier readers can
-skip them. For projects with those updates but without the x86-64 direct-call
-fix, the app refreshes only x86-64 pseudocode and its instruction links on
-demand. Validated graphs and discovery results stay available.
+skip them. Earlier x86-64 projects refresh discovery. ELF also refreshes all
+graphs and renders because of changes to exception and no-return paths.
+Other x86-64 images retire graphs containing the affected repeated byte
+operations and older PE graphs with unresolved calls in multiple blocks.
+Older direct-call fixes can also require a new pseudocode render.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
 back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or

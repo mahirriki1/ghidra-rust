@@ -51,9 +51,9 @@ impl FunctionSignature {
         let Some(Kind::FunctionDef(definition)) = types.store().get(id).map(|r| &r.kind) else {
             return Err("Choose a project function definition".into());
         };
-        if definition.varargs || definition.params.len() > MAX_PARAMETERS {
+        if definition.params.len() > MAX_PARAMETERS {
             return Err(format!(
-                "Choose a fixed prototype with at most {MAX_PARAMETERS} parameters"
+                "Choose a prototype with at most {MAX_PARAMETERS} parameters"
             ));
         }
         let convention = CallingConvention::declared(definition.convention, abi)?;
@@ -84,6 +84,11 @@ impl FunctionSignature {
             engine: SIGNATURE_FINGERPRINT.into(),
             abi: abi.language().into(),
             convention,
+            arguments: if definition.varargs {
+                super::ArgumentMode::Variadic
+            } else {
+                super::ArgumentMode::Standard
+            },
             type_context: String::new(),
             return_type: convert(&definition.ret, abi)?,
             parameters,

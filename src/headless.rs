@@ -926,6 +926,18 @@ impl Analyzer {
         Ok(analyzer)
     }
 
+    /// Scan the current image for bounded RTTI and virtual method evidence.
+    pub fn class_tables(&mut self) -> Result<crate::class_tables::ClassReport, Error> {
+        let Response::ClassTables { report } = self.request(Request::ClassTables)? else {
+            return self.unexpected();
+        };
+        if let Err(error) = report.validate(&self.data.info) {
+            self.stop();
+            return Err(Error::new(ErrorCode::WorkerFailed, error));
+        }
+        Ok(report)
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.options.cancellation.clone()
     }

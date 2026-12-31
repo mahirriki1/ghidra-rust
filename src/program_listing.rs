@@ -1188,7 +1188,7 @@ impl ListingCache {
     ) {
         self.epoch = self.epoch.wrapping_add(1);
         self.bodies.retain(|entry, body| {
-            if impact.graphs.contains(entry) {
+            if impact.invalidates_graph(*entry) {
                 self.bytes -= body.bytes;
                 return false;
             }

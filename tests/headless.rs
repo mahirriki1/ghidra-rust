@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "headless/indirect.rs"]
+mod indirect;
+#[path = "headless/insights.rs"]
+mod insights;
 #[path = "headless/type_import.rs"]
 mod type_import;
 
@@ -284,6 +288,11 @@ fn headless_scans_bytes_linkage_and_discovery_are_bounded_and_validated() {
     assert!(
         matches!(api.execute(ApiCommand::Crypto {}).unwrap(),Output::Crypto {matches,..} if matches.iter().any(|v|v.algorithm.contains("AES")))
     );
+    let Output::Info { info, .. } = api.execute(ApiCommand::Info {}).unwrap() else {
+        panic!()
+    };
+    let mut libraries = Vec::new();
+    let mut recognized = false;
     let (mut cursor, mut digest) = (0, None);
     loop {
         let Output::Linkage { summary, page } =
@@ -291,6 +300,21 @@ fn headless_scans_bytes_linkage_and_discovery_are_bounded_and_validated() {
         else {
             panic!()
         };
+        for entry in &page.entries {
+            use ghidra_rust::linkage::LinkageRecord;
+            match entry {
+                LinkageRecord::Library(lib) => libraries.push(lib.clone()),
+                LinkageRecord::Import(import)
+                    if import.raw.as_deref() == Some("GetCurrentProcessId") =>
+                {
+                    let prototype = import.windows_prototype(&info.format, &libraries).unwrap();
+                    assert_eq!(prototype.result, "DWORD");
+                    assert!(prototype.parameters.is_empty());
+                    recognized = true;
+                }
+                _ => {}
+            }
+        }
         assert_eq!(summary.digest, page.digest);
         assert_eq!(page.cursor, cursor);
         let Some(next) = page.next else {
@@ -299,6 +323,7 @@ fn headless_scans_bytes_linkage_and_discovery_are_bounded_and_validated() {
         cursor = next;
         digest = Some(page.digest);
     }
+    assert_eq!(recognized, info.format == "PE");
     assert_eq!(
         api.execute(ApiCommand::Linkage {
             cursor: 999,
@@ -606,6 +631,7 @@ fn headless_replays_saved_function_names_and_signatures_before_analysis() {
     };
     data.session.signatures.push(FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function: f.a,
         engine: SIGNATURE_FINGERPRINT.into(),

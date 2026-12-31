@@ -370,6 +370,7 @@ struct Rows {
 
 /// One binary generation's imports and exports in the Symbol Tree.
 pub(crate) struct LinkageTree {
+    pe: bool,
     generation: u64,
     state: State,
     selected: Option<LinkageItem>,
@@ -394,6 +395,7 @@ impl Default for LinkageTree {
     fn default() -> Self {
         Self {
             generation: 0,
+            pe: false,
             state: State::Idle,
             selected: None,
             expanded: BTreeSet::new(),
@@ -522,6 +524,7 @@ impl LinkageTree {
         if !current {
             return Ok(Received::Stale);
         }
+        self.pe = info.format == "PE";
         if page.cursor != cursor {
             return Err("Linkage page answers another cursor".into());
         }
@@ -810,13 +813,26 @@ fn flatten(
     }
 }
 
-fn import_hover(ui: &mut egui::Ui, linkage: &Linkage, import: &Import) {
+fn import_hover(ui: &mut egui::Ui, linkage: &Linkage, import: &Import, pe: bool) {
     let library = match (import.library, import.scope) {
         (Some(library), _) => linkage.libraries[library as usize].name.as_str(),
         (None, Some(scope)) => scope.label(),
         (None, None) => "Unknown library",
     };
     ui.label(RichText::new(raw_text(&import.raw, import.ordinal)).monospace());
+    if pe && let Some(proto) = import.windows_prototype("PE", &linkage.libraries) {
+        let params = if proto.parameters.is_empty() {
+            "void".into()
+        } else {
+            proto.parameters.join(", ")
+        };
+        ui.weak("Windows API · declaration hint");
+        ui.monospace(format!(
+            "{} WINAPI {}({params})",
+            proto.result,
+            import.raw.as_deref().unwrap_or_default()
+        ));
+    }
     let mut facts = vec![Cow::Borrowed(library)];
     if let Some(version) = &import.version {
         facts.push(Cow::Borrowed(version));
@@ -1409,7 +1425,7 @@ impl LinkageTree {
                 let response = match table {
                     Table::Imports => {
                         let import = &linkage.imports[id as usize];
-                        response.on_hover_ui(|ui| import_hover(ui, linkage, import))
+                        response.on_hover_ui(|ui| import_hover(ui, linkage, import, self.pe))
                     }
                     Table::Exports => {
                         let export = &linkage.exports[id as usize];
@@ -1540,7 +1556,7 @@ impl LinkageTree {
                                 &|| tsv_row([name.as_ref()]),
                                 action,
                             );
-                            response.on_hover_ui(|ui| import_hover(ui, linkage, import));
+                            response.on_hover_ui(|ui| import_hover(ui, linkage, import, self.pe));
                         }
                         Row::Location(index) => {
                             let location = &linkage.locations[index as usize];

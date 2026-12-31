@@ -1,5 +1,5 @@
-//! Small, block-local constant flow on the same p-code as the displayed
-//! graph. No values cross joins, calls or instructions with internal flow.
+//! Bounded constant flow on the displayed graph's p-code. Cross-block
+//! evidence is published only after all incoming paths agree.
 use super::*;
 use crate::data_analysis::{mask, supported, transfer};
 use ghidra_decompiler::opcodes::OpCode;
@@ -44,7 +44,7 @@ fn storage(vn: &PcodeVarnode) -> Option<Storage> {
 
 /// Registers and spills share a per-block budget. Stack displacements are
 /// relative to the block's incoming SP, never interpreted as image VAs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     Integer(u128),
     Loaded(IndirectTarget),
@@ -111,20 +111,47 @@ impl Value {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Values {
     registers: BTreeMap<Storage, (u32, Value)>,
     spills: BTreeMap<i64, Value>,
+    exhausted: bool,
 }
 
 impl Values {
+    fn begin_block(&mut self, stack: Option<(u64, u32)>) {
+        if let Some((offset, size)) = stack
+            && self.available()
+        {
+            self.registers
+                .insert((false, offset), (size, Value::Stack(0)));
+        }
+    }
+
+    fn end_block(&mut self) {
+        // Stack offsets use this block's incoming SP as their origin.
+        self.spills.clear();
+        self.registers
+            .retain(|&(unique, _), (_, value)| !unique && !matches!(value, Value::Stack(_)));
+    }
+
+    fn intersect(&mut self, other: &Self) -> bool {
+        let before = self.registers.len();
+        // Equality includes the full register width and source pointer slot.
+        self.registers
+            .retain(|key, fact| other.registers.get(key) == Some(fact));
+        self.registers.len() != before
+    }
+
     fn clear(&mut self) {
         self.registers.clear();
         self.spills.clear();
     }
 
-    fn available(&self) -> bool {
-        self.registers.len() + self.spills.len() < MAX_DATA_TRACKED_VALUES
+    fn available(&mut self) -> bool {
+        let available = self.registers.len() + self.spills.len() < MAX_DATA_TRACKED_VALUES;
+        self.exhausted |= !available;
+        available
     }
 
     fn write(&mut self, out: &PcodeVarnode, next: Option<Value>) {
@@ -279,6 +306,11 @@ impl Values {
         program: &LoadedProgram,
     ) -> Option<IndirectTarget> {
         for op in &code.operations {
+            // The walk already checked the machine successors. Branches
+            // preserve registers, but instruction temporaries still expire.
+            if matches!(op.opcode, OpCode::Branch | OpCode::Cbranch) {
+                break;
+            }
             if transfer(op.opcode) {
                 let result = if op.opcode == OpCode::Callind
                     && op.inputs.len() == 1
@@ -300,6 +332,53 @@ impl Values {
         }
         self.registers.retain(|&(unique, _), _| !unique);
         None
+    }
+}
+
+impl Trace {
+    fn incoming(
+        &self,
+        program: &LoadedProgram,
+        view: &FunctionView,
+        stack: Option<(u64, u32)>,
+    ) -> BTreeMap<u64, Values> {
+        if program.target.name != "x86-64"
+            || !matches!(
+                program.target.format,
+                object::BinaryFormat::Pe | object::BinaryFormat::Elf
+            )
+            || !view.warnings.is_empty()
+            || self.charged > MAX_TRACE_OPS
+        {
+            return BTreeMap::new();
+        }
+        crate::data_analysis::solve(
+            view.address,
+            &view.blocks,
+            &view.edges,
+            self.code.len() + self.charged,
+            Values::intersect,
+            |block, values, remaining| {
+                values.begin_block(stack);
+                for instruction in &block.instructions {
+                    let Some(code) = self.code.get(&instruction.address) else {
+                        values.clear();
+                        continue;
+                    };
+                    *remaining = remaining.checked_sub(code.operations.len())?;
+                    values.instruction(code, program);
+                    if values.exhausted {
+                        return None;
+                    }
+                }
+                values.end_block();
+                Some(())
+            },
+        )
+        // An edited body can have disconnected blocks, including another
+        // predecessor of a reachable join with no state from the entry.
+        .filter(|inputs| inputs.len() == view.blocks.len())
+        .unwrap_or_default()
     }
 }
 
@@ -326,7 +405,9 @@ impl LoadedProgram {
                     .as_ref()
                     .is_some_and(|s| s.get_name() == "register")
                     && sp.size == self.target.pointer_bytes as u32
-            });
+            })
+            .map(|sp| (sp.offset, sp.size));
+        let mut inputs = trace.incoming(self, view, stack);
         for block in &view.blocks {
             if !block
                 .instructions
@@ -335,12 +416,8 @@ impl LoadedProgram {
             {
                 continue;
             }
-            let mut values = Values::default();
-            if let Some(sp) = &stack {
-                values
-                    .registers
-                    .insert((false, sp.offset), (sp.size, Value::Stack(0)));
-            }
+            let mut values = inputs.remove(&block.address).unwrap_or_default();
+            values.begin_block(stack);
             for instruction in &block.instructions {
                 let Some(code) = trace.code.get(&instruction.address) else {
                     values.clear();

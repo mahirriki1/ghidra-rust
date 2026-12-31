@@ -326,9 +326,10 @@ impl Analyzer {
         if self
             .graph
             .as_ref()
-            .is_some_and(|g| proposed.impact.graphs.contains(&g.address()))
+            .is_some_and(|g| proposed.impact.invalidates_graph(g.address()))
         {
             self.graph = None;
+            self.code = None;
             self.data.selected_address = None;
         }
         if self

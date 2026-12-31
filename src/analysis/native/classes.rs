@@ -32,13 +32,28 @@ fn link_roots(report: &mut ClassReport, classes: BTreeMap<usize, ClassLink>) {
         if unique[&link.key] != Some(index) {
             continue;
         }
-        if let Some(key) = link.base
-            && let Some(&Some(root)) = unique.get(&key)
-            && classes[&root].base.is_none()
-            && report.tables[index].name != report.tables[root].name
-            && report.tables[index].rtti != report.tables[root].rtti
-        {
-            report.tables[index].base_table = Some(root);
+        let mut current = index;
+        let mut parent = None;
+        for _ in 0..MAX_BASE_DEPTH {
+            let Some(next) = classes[&current].base else {
+                break;
+            };
+            let Some(&Some(base)) = unique.get(&next) else {
+                break;
+            };
+            if report.tables[current].name == report.tables[base].name
+                || report.tables[current].rtti == report.tables[base].rtti
+                || (report.abi == TableAbi::Msvc && classes[&base].base.is_some())
+            {
+                break;
+            }
+            parent.get_or_insert(base);
+            current = base;
+            // A cycle, missing key or depth overflow never reaches a verified root.
+            if classes[&current].base.is_none() {
+                report.tables[index].base_table = parent;
+                break;
+            }
         }
     }
 }
@@ -125,5 +140,52 @@ fn pointer(data: &[u8], width: u64) -> Option<u64> {
         4 => Some(u64::from(word(data, 0)?)),
         8 => Some(u64::from_le_bytes(data.get(..8)?.try_into().ok()?)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn require_an_unambiguous_root_within_the_depth_limit() {
+        let mut report = ClassReport::empty(TableAbi::Itanium);
+        let mut links = BTreeMap::new();
+        for index in 0..=MAX_BASE_DEPTH + 1 {
+            let key = index as u64 + 1;
+            links.insert(
+                index,
+                ClassLink {
+                    key: (key, 0),
+                    base: (index > 0).then_some((key - 1, 0)),
+                },
+            );
+            report.tables.push(VirtualTable {
+                address: 0x1000 + key * 32,
+                rtti: 0x2000 + key * 32,
+                subobject_offset: 0,
+                name: format!("Node{index}"),
+                base_table: None,
+                end: index + 1,
+            });
+            report.methods.push(0x3000 + key);
+        }
+        let mut complete = report.clone();
+        link_roots(&mut complete, links.clone());
+        assert_eq!(
+            complete.tables[MAX_BASE_DEPTH].base_table,
+            Some(MAX_BASE_DEPTH - 1)
+        );
+        assert_eq!(complete.tables[MAX_BASE_DEPTH + 1].base_table, None);
+        let mut cyclic = links.clone();
+        cyclic.get_mut(&0).unwrap().base = Some((3, 0));
+        let mut duplicate = links.clone();
+        duplicate.get_mut(&(MAX_BASE_DEPTH + 1)).unwrap().key = (1, 0);
+        links.remove(&0);
+        for malformed in [cyclic, duplicate, links] {
+            let mut result = report.clone();
+            link_roots(&mut result, malformed);
+            assert!(result.tables.iter().all(|t| t.base_table.is_none()));
+        }
     }
 }

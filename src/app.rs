@@ -6467,13 +6467,25 @@ impl DesktopApp {
             .session
             .as_ref()
             .and_then(|s| s.signatures.iter().find(|s| s.function == function));
+        let arguments = saved.map(|s| &s.arguments).or_else(|| {
+            semantics_of(&self.code)
+                .prototype
+                .as_ref()
+                .map(|p| &p.arguments)
+        });
+        let register = |index: usize| match arguments {
+            Some(signatures::ArgumentMode::Registers(regs)) => regs.get(index).copied(),
+            _ => None,
+        };
         let (return_type, parameters, mut notes) = if let Some(saved) = saved {
             (
                 Some(saved.return_type),
                 saved
                     .parameters
                     .iter()
-                    .map(|p| DraftParameter {
+                    .enumerate()
+                    .map(|(index, p)| DraftParameter {
+                        register: register(index),
                         name: p.name.clone(),
                         ty: Some(p.ty),
                     })
@@ -6486,7 +6498,9 @@ impl DesktopApp {
                 inferred
                     .parameters
                     .iter()
-                    .map(|p| DraftParameter {
+                    .enumerate()
+                    .map(|(index, p)| DraftParameter {
+                        register: register(index),
                         name: p.name.clone(),
                         ty: p.ty,
                     })
@@ -6524,6 +6538,7 @@ impl DesktopApp {
             name: entry.name.clone(),
             abi,
             convention,
+            variadic: arguments == Some(&signatures::ArgumentMode::Variadic),
             preview: Default::default(),
             return_type,
             parameters,
@@ -12257,6 +12272,7 @@ mod tests {
     fn test_signature() -> FunctionSignature {
         FunctionSignature {
             convention: Default::default(),
+            arguments: Default::default(),
             type_context: String::new(),
             function: 0x1000,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
@@ -12750,6 +12766,7 @@ mod tests {
         let mut app = semantic_app();
         edit_semantics(&mut app, |semantics| {
             semantics.prototype = Some(signatures::InferredSignature {
+                arguments: Default::default(),
                 convention: Default::default(),
                 return_type: None,
                 abi: "x86:LE:64:default:gcc".into(),

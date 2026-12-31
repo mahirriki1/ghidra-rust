@@ -956,6 +956,7 @@ mod tests {
     fn prototype(name: &str) -> SemanticInfo {
         SemanticInfo {
             prototype: Some(signatures::InferredSignature {
+                arguments: Default::default(),
                 convention: Default::default(),
                 return_type: None,
                 abi: "x86:LE:64:default:gcc".into(),

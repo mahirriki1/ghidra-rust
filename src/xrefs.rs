@@ -21,6 +21,8 @@ pub enum TargetKind {
     Function,
     /// The decoded direct target of a call instruction.
     CallTarget,
+    /// A navigation hint can select a query, never supply a caller row.
+    InferredCallTarget,
     /// The start of a confirmed direct memory access by an instruction.
     DataAccess,
     /// An address an instruction materializes into a register or store.
@@ -36,6 +38,7 @@ impl TargetKind {
         match self {
             Self::Function => "function",
             Self::CallTarget => "call target",
+            Self::InferredCallTarget => "inferred call target?",
             Self::DataAccess => "data access target",
             Self::TakenAddress => "taken address",
             Self::StringStart => "string start",
@@ -95,7 +98,10 @@ impl TargetSet {
             .targets
             .binary_search_by_key(&target.address, |t| t.address)
         {
-            // One address answers one query; keep the first evidence kind.
+            // Prefer independent evidence to a hint about the same address.
+            Ok(at) if self.targets[at].kind == TargetKind::InferredCallTarget => {
+                self.targets[at] = target;
+            }
             Ok(_) => {}
             Err(_) if self.targets.len() >= MAX_TARGET_CHOICES => {
                 self.omitted.insert(target.address);
@@ -141,12 +147,20 @@ pub fn instruction_targets(
     };
     for pc in pcs {
         for call in calls.iter().filter(|call| call.address == pc) {
-            if let Some(target) = call.target
+            if let Some(target) = call.navigation_target()
                 && info.is_some_and(|info| crate::call_analysis::code_address(info, target))
             {
+                let kind = if call.inferred.is_some() {
+                    if !info.is_some_and(|info| function_at(&info.functions, target).is_some()) {
+                        continue;
+                    }
+                    TargetKind::InferredCallTarget
+                } else {
+                    TargetKind::CallTarget
+                };
                 set.push(XrefTarget {
                     address: target,
-                    kind: TargetKind::CallTarget,
+                    kind,
                 });
             }
         }
@@ -606,7 +620,7 @@ mod tests {
 
     #[test]
     fn displayed_call_sites_count_only_for_their_own_function() {
-        let info = BinaryInfo {
+        let mut info = BinaryInfo {
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -636,7 +650,7 @@ mod tests {
             functions_truncated: false,
             warnings: vec![],
         };
-        let view = FunctionView {
+        let mut view = FunctionView {
             address: 0x1000,
             blocks: vec![],
             edges: vec![],
@@ -672,6 +686,24 @@ mod tests {
         let pcs = [0x1020, 0x1024, 0x1028, 0x102c];
         let set = instruction_targets(Some((&info, &view)), None, 0x1000, pcs);
         assert_eq!(addresses(&set), [(0x10c0, TargetKind::CallTarget)]);
+        let index = index();
+        view.calls[1].inferred = Some(IndirectTarget {
+            target: 0x10d0,
+            pointer_slot: None,
+        });
+        let query = |info: &BinaryInfo| {
+            instruction_targets(Some((info, &view)), Some(&index), 0x1000, [0x1024])
+        };
+        assert!(query(&info).targets.is_empty());
+        info.functions.push(FunctionInfo {
+            address: 0x10d0,
+            name: "leaf".into(),
+        });
+        assert_eq!(
+            addresses(&query(&info)),
+            [(0x10d0, TargetKind::InferredCallTarget)]
+        );
+        assert_eq!(counts(&index, 0x10d0).calls, 0);
         assert!(
             instruction_targets(Some((&info, &view)), None, 0x1040, [0x1020])
                 .targets

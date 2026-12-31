@@ -51,8 +51,9 @@ These must preserve fallthrough at both the indirect call and its caller.
   The load after an agreeing join must reference the first word at the
   expected instruction. A conflicting join must yield no concrete read.
   The C update must read and write the expected four-byte slots.
-- **Exceptional flow.** A short wrapper around an imported exit ends the
-  caller's block. A conditional wrapper retains fallthrough. A protected
+- **Exceptional flow.** One or two short wrappers around an imported exit end the
+  caller's block. A third level receives no inference. A conditional wrapper
+  retains fallthrough. A protected
   call that may return has both normal and exception edges. A throw has only
   the exceptional edge. A helper called only by the handler must appear in
   discovery and in the graph at the same call site.
@@ -75,6 +76,43 @@ The [graph tests](../src/analysis/cfg/propagation_tests.rs) also cover
 retracting provisional loop values, register aliases, calls, loads, scaled
 indexes and bounded fallback. [Name tests](../tests/demangle_backend.rs)
 check compiler-generated Rust and C++ symbols with ELF version suffixes.
+
+## Indirect calls and references
+
+The separate [headless test](../tests/headless/indirect.rs) analyzes an
+[x86-64 caller](../tests/fixtures/correctness/indirect.S) linked with
+[two C callees](../tests/fixtures/correctness/indirect.c). The assembly
+keeps the six indirect sites fixed while the C callees vary by optimization
+level. The test reads relative operands from the image independently of
+worker output. Three sites should have hints, including two through the
+same read-only slot. Conflicting destinations, different source slots and
+a writable pointer should produce none. Only the two direct calls should
+appear as callers. The final indirect call must still read its slot.
+
+On x86-64 Linux, run
+`cargo test --locked --test headless cross_block_indirect_calls_and_references`
+with GCC and GNU strip for four static ELF variants. The Windows build
+script supplies eight PE and ELF variants via `GHIDRA_RUST_TEST_INDIRECT`,
+a platform-separated list of fixture paths. Both sets include unoptimized
+and optimized callees, with symbols and stripped. Each case checks live
+and saved references, refresh, function removal and undo. These checks
+are separate from the 40-image comparison below.
+
+[Optimized C callers](../tests/fixtures/correctness/optimized_calls.c)
+also exercise GCC's choice of instructions and registers at `-O2`. Only
+the fixed caller should have a candidate. The mutable one must remain
+unresolved. The same source includes a signed minimum. The
+[instruction evidence test](../tests/headless/insights.rs) checks
+[original x86-64 routines](../tests/fixtures/correctness/insights.S)
+before and after project replay, including a protected call with two-byte
+exception offsets, ambiguous layouts, changed flags, near matches for
+library routines and user-defined argument storage.
+
+Run `cargo test --locked --test headless` on x86-64 Linux with GCC. On
+Windows, `scripts/build-windows.ps1` supplies `GHIDRA_RUST_TEST_INSIGHTS`.
+The additional GCC caller test accepts a linked ELF path through
+`GHIDRA_RUST_TEST_OPTIMIZED_CALLS` on Windows. Build it with
+`gcc -O2 -static -nostdlib -fno-pie -Wl,-e,fixed_caller tests/fixtures/correctness/optimized_calls.c -o target/optimized.elf`.
 
 ## Compare the same 40 images with Ghidra
 
@@ -177,7 +215,7 @@ establish general accuracy, semantic equivalence or a speed advantage.
 - The [exception reader](analysis.md#elf-exception-metadata) covers local
   landing pads. Cross-frame unwinding, catch type selection and cleanup
   ordering still require manual inspection.
-- Multi-hop no-return chains, calls through loaded function pointers and
+- No-return chains beyond two wrappers, loaded function pointers and
   graphs with unresolved computed jumps can still lose references.
 - Extend the oracle with an independently compiled case whenever a mismatch
   is reproducible. Include a nearby negative example, check stripped and

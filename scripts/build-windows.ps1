@@ -26,6 +26,8 @@ $previousRecordsArm64 = $env:GHIDRA_RUST_TEST_RECORDS_ARM64
 $previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
 $previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
 $previousDecompilerFixtures = $env:GHIDRA_RUST_TEST_DECOMPILER_PE
+$previousIndirect = $env:GHIDRA_RUST_TEST_INDIRECT
+$previousInsights = $env:GHIDRA_RUST_TEST_INSIGHTS
 $previousPrototypeClang = $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG
 $previousPrototypeLink = $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK
 Push-Location $root
@@ -173,6 +175,37 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Linking the DWARF 5 ELF fixture failed.' }
         $env:GHIDRA_RUST_TEST_X64_MACHO = $darwin
         $env:GHIDRA_RUST_TEST_RECORDS_ELF = $elf
+        # Fixed caller joins, separately optimized callees. No fixture runs.
+        $indirect = @()
+        foreach ($abi in 'windows-msvc', 'linux-gnu') {
+            $base = Join-Path $fixtureDir "indirect-$abi"
+            & $clang "--target=x86_64-$abi" -c tests/fixtures/correctness/indirect.S -o "$base.obj"
+            if ($LASTEXITCODE -ne 0) { throw "Assembling indirect calls for $abi failed." }
+            foreach ($opt in 'O0', 'O2') {
+                & $clang "--target=x86_64-$abi" -ffreestanding "-$opt" -c tests/fixtures/correctness/indirect.c -o "$base-$opt.obj"
+                if ($LASTEXITCODE -ne 0) { throw "Compiling indirect callees for $abi failed." }
+                foreach ($symbols in 'symbols', 'stripped') {
+                    if ($abi -eq 'windows-msvc') {
+                        $image = "$base-$opt-$symbols.exe"
+                        $debugFlag = if ($symbols -eq 'symbols') { '/debug:dwarf' } else { '/debug:none' }
+                        & $lld /entry:probe /nodefaultlib /subsystem:console $debugFlag "/out:$image" "$base.obj" "$base-$opt.obj"
+                    } else {
+                        $image = "$base-$opt-$symbols.elf"
+                        $stripFlags = if ($symbols -eq 'stripped') { @('-s') } else { @() }
+                        & $rustLld -flavor gnu -e probe @stripFlags -o $image "$base.obj" "$base-$opt.obj"
+                    }
+                    if ($LASTEXITCODE -ne 0) { throw "Linking $image failed." }
+                    $indirect += $image
+                }
+            }
+        }
+        $insights = Join-Path $fixtureDir 'insights.elf'
+        & $clang --target=x86_64-linux-gnu -c tests/fixtures/correctness/insights.S -o "$insights.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Assembling instruction evidence failed.' }
+        & $rustLld -flavor gnu -e split_slots -o $insights "$insights.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Linking instruction evidence failed.' }
+        $env:GHIDRA_RUST_TEST_INSIGHTS = $insights
+        $env:GHIDRA_RUST_TEST_INDIRECT = $indirect -join [IO.Path]::PathSeparator
         & "$PSScriptRoot\build-decompiler-fixtures.ps1" -FixtureDirectory $fixtureDir -Vcvars $vcvars
         $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $fixtureDir
     }
@@ -242,6 +275,8 @@ try {
     $env:GHIDRA_RUST_TEST_X64_MACHO = $previousDarwin
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $previousDecompilerFixtures
+    $env:GHIDRA_RUST_TEST_INDIRECT = $previousIndirect
+    $env:GHIDRA_RUST_TEST_INSIGHTS = $previousInsights
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $previousPrototypeClang

@@ -570,7 +570,7 @@ impl Session {
         }
         if self.version < self.needed_version() {
             if self.needed_version() == 4 {
-                return Err("Project types, floating types and calling conventions require session version 4".into());
+                return Err("Extended prototypes require session version 4".into());
             }
             return Err(
                 "Session signatures and signature-context local names require version 3".into(),
@@ -912,6 +912,7 @@ mod tests {
         };
         FunctionSignature {
             convention: Default::default(),
+            arguments: Default::default(),
             type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),

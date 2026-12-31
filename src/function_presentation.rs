@@ -175,6 +175,7 @@ impl Retained for IndexedView {
 pub struct PreparedGraph {
     rows: Arc<IndexedView>,
     geometry: Arc<GraphGeometry>,
+    x64: Box<[crate::insights::Insight]>,
 }
 
 impl PreparedGraph {
@@ -201,6 +202,7 @@ impl PreparedGraph {
         }
         let empty = std::collections::BTreeMap::new();
         let prepared = Self {
+            x64: crate::insights::scan(rows.view()).into_boxed_slice(),
             geometry: Arc::new(GraphGeometry::prepare(
                 rows.view(),
                 &empty,
@@ -224,6 +226,9 @@ impl PreparedGraph {
             .unwrap_or(usize::MAX)
             .saturating_add(size_of::<Self>() + IndexedView::ALLOCATION)
             .saturating_add(instructions.saturating_mul(size_of::<(u32, u32)>()))
+            .saturating_add(
+                instructions.min(crate::insights::MAX_ROWS) * size_of::<crate::insights::Insight>(),
+            )
             .saturating_add(GraphGeometry::estimated_bytes(view, 0))
     }
 
@@ -243,6 +248,14 @@ impl PreparedGraph {
         self.rows.clone()
     }
 
+    pub fn insights(&self, architecture: &str) -> &[crate::insights::Insight] {
+        if architecture == "x86-64" {
+            &self.x64
+        } else {
+            &[]
+        }
+    }
+
     pub fn geometry(&self) -> Arc<GraphGeometry> {
         self.geometry.clone()
     }
@@ -252,6 +265,7 @@ impl Retained for PreparedGraph {
     fn retained_bytes(&self) -> Option<usize> {
         Bytes::of::<Self>()
             .add_total(self.rows.retained_bytes())
+            .slots::<crate::insights::Insight>(self.x64.len())
             .add_total(self.geometry.retained_bytes())
             .total()
     }
@@ -489,6 +503,9 @@ pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
             .slots::<crate::signatures::InferredParameter>(prototype.parameters.capacity())
             .slots::<String>(prototype.unsupported.capacity())
             .plus(prototype.abi.capacity());
+        if let crate::signatures::ArgumentMode::Registers(registers) = &prototype.arguments {
+            bytes = bytes.slots::<crate::signatures::ArgumentRegister>(registers.capacity());
+        }
         for parameter in &prototype.parameters {
             bytes = bytes.plus(parameter.name.capacity());
         }

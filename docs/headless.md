@@ -89,6 +89,10 @@ In a session started with `--output-project PATH`, send these lines after
   saved provenance. Use `refresh: true` to recompute both. Checkpoints retain
   existing annotations and track the last requested function. Opening and
   saving without a function request preserves the previous selection.
+  In `view.calls`, `target` is the decoded direct destination. An optional
+  `inferred` object supplies a candidate `target` and nullable `pointer_slot`.
+  On x86-64 PE and ELF this hint can span agreeing paths across blocks.
+  It leaves the direct destination null and adds no `call` row to `xrefs`.
 - **Discover** runs one step per call. Repeat until `complete` is true and
   check the snapshot for partial, failed, and capped work. Completion means
   the queue and scans are exhausted. An explicit run starts fresh from a
@@ -295,7 +299,10 @@ Saved function overrides replay before analysis of any direct caller.
 type bindings. Check `info.unapplied_signatures` for per-entry failures.
 The function result's `semantics.prototype` reports an applied override's
 formal parameter order and return type even when the ABI uses hidden storage.
-Refreshing callers reuses the same verified prototype set.
+Refreshing callers reuses the same verified prototype set. The optional
+`arguments` field of a signature or applied prototype is `"variadic"` for a
+fixed prefix or, for example, `{"registers":["R10","R11"]}` for two custom
+integer arguments. Omission uses the ordinary fixed ABI layout.
 
 Rust hosts editing a project offline can create a `FunctionSignature` from
 a project definition with `FunctionSignature::from_definition` or call
@@ -305,6 +312,18 @@ a project definition with `FunctionSignature::from_definition` or call
 The project drops affected analysis before saving. A worker independently
 checks the actual engine storage on reopen. Use `check_types` to verify a
 sidecar against a project without retargeting it.
+
+### Inspecting candidate evidence from Rust
+
+Use `analysis.view.insights(&info.architecture)` and
+`analysis.semantics.suggested_name(index, &session.local_renames)` on a
+function result. A saved view yields saved evidence until refreshed.
+`Analyzer::class_tables()` requests a fresh scan and
+`ClassReport::base_method` compares a child and parent slot. Pass a
+validated import's image format and library list to
+`Import::windows_prototype` for an optional Windows API declaration.
+These Rust helpers leave JSON command names, call references, annotations
+and project records unchanged. See [Decompiler evidence](decompiler.md).
 
 ### Looking up a memory object
 

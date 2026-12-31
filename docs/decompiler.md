@@ -46,7 +46,7 @@ uses. Multiple operations can contribute to one printed expression.
 | Stack definition, use or address taken | The final analysis identifies an exclusive stack slot. Offsets are signed in the engine's stack address space. A use can occur after the value was moved into a register. |
 | Field offset with a question mark | Constant offsets from one pointer input have non-overlapping accesses of different widths at distinct instructions, including a base access. A repeated width alone cannot distinguish an array. |
 | Possible table slot | An indirect call loads a constant slot through a second pointer loaded from the receiver. The runtime type and destination can still be unknown. |
-| Call target with a question mark | A constant in this basic block or a checked read-only pointer slot leads to a known executable entry. Hover for the source of the hint. |
+| Call target with a question mark | A constant register value or a checked read-only pointer slot leads to a known executable entry. Hover for the source of the hint. |
 
 The panel shows one witness per access kind and offset. A candidate layout
 can omit padding, tail members and paths the engine did not recover. Access
@@ -92,10 +92,16 @@ call and choose **Go to inferred target**. **Back** returns to that exact
 call, even when the expression has other mapped addresses. This action
 does not add a direct cross-reference or a discovered function.
 
-The bounded pass resets at basic-block boundaries, calls, unsupported
-instructions and internal branches. Partial register writes invalidate the
-overlapping value. An exact, pointer-sized stack spill can survive a reload
-in that block. Unknown memory writes and overlapping stores invalidate it.
+In x86-64 PE and ELF functions, a register value can cross a branch on a
+complete graph. All paths into a join must agree on its width, value and
+source slot. An invariant can survive a loop. A changing value, a missing
+definition on one path or two different slots suppress the hint. Other
+targets and partial walks use only evidence in the current block.
+
+Calls, unsupported instructions and internal branches clear tracked values.
+Partial register writes invalidate the overlapping value. An exact,
+pointer-sized stack spill can survive a reload within one block. Unknown
+memory writes and overlapping stores invalidate it.
 A constant table index can be followed only if the
 loaded pointer and final slot both come from checked read-only storage.
 Writable and imported slots do not supply targets. PE import and
@@ -119,10 +125,14 @@ while you scroll. A shared method name or a slot number alone cannot
 establish that link.
 
 **Base candidate** links a primary table to another primary table when
-metadata verifies one non-virtual root base at offset zero. MSVC needs
-matching type and hierarchy descriptors. ELF needs the appropriate
+metadata verifies one non-virtual direct base at offset zero. MSVC needs
+matching type and hierarchy descriptors for a root base. ELF needs the appropriate
 class and single-inheritance type-info relocations and an exact base
-pointer. Ambiguity or a limited scan suppresses the link.
+pointer through at most eight links to a root. Ambiguity, cycles and
+limited scans suppress links. Select **Shared target** or **Possible override**
+to compare the same slot in the parent. Different addresses can include
+thunks. Rust clients can use `Analyzer::class_tables` and
+`ClassReport::base_method` to inspect the same freshly scanned evidence.
 
 - For MSVC PE images, the worker checks a read-only address point, complete
   object locator, self-reference where applicable, hierarchy and base-class
@@ -207,3 +217,58 @@ following Ghidra 12.2 sources informed the evidence rules and interactions.
 
 The supported subset and limits above apply independently of the Java
 tools. Neither Java nor Python is required to use the features.
+
+## Instruction evidence
+
+The Function evidence panel and Rust `FunctionView::insights("x86-64")`
+show up to 64 candidates from complete blocks within the first 2,048
+instructions. The two addresses select the first and last instructions.
+These observations are recomputed from the displayed graph, including
+saved graphs, and share its provenance. They do not change the engine's
+symbols or analyst annotations.
+
+- A stack range spans a full RSP-relative MOV store to the last observed
+  matching read. Another store starts a fresh range, even at the same offset.
+  Width changes, other memory accesses, SP changes, address calculations,
+  control flow and unsupported instructions end tracking. These are local
+  storage lifetimes, not proof of separate source variables.
+- Consecutive ascending loads through one stable register can suggest a
+  mixed-width record with a minimum extent or a dense array of at least
+  three elements. An eight-byte load immediately used as a memory base
+  suggests a pointer field. Overlaps veto the layout. Padding, true array
+  bounds, and object ownership remain unknown.
+
+**Suggest** opens the local rename dialog with a role derived from the
+current semantic accesses. Read-only and updated records, dispatch receivers
+and address-taken stack values have separate suggestions. Conflicting roles,
+owned parameters, manual edits, debug prototypes and name collisions suppress
+the suggestion. Refresh saved code first. Rust clients can pass their current
+local renames to `SemanticInfo::suggested_name`.
+
+Adjacent register CMP and SETcc or CMOVcc instructions also show a Boolean
+or conditional assignment in Function evidence. Signedness comes from the
+condition code and register names retain operand width. A register copy
+setting up the other arm of a conditional move can reveal a minimum or
+maximum when both inputs agree with the comparison and remain intact. Values on the right
+are the inputs to the sequence. Memory operands and intervening flag writes
+do not qualify. This supplemental expression leaves printer text and
+semantic token positions unchanged.
+
+The same panel identifies short, complete x86-64 leaf implementations
+consistent with System V `memcpy` or `memset` and Microsoft x64 `memcpy`.
+These signatures use original byte-copy and fill routines. They include
+argument moves, the byte-string operation, register restoration and the
+return. The shown ABI describes the pattern. A match cannot identify a
+specific library build or distinguish an equivalent handwritten helper.
+No function is renamed.
+
+## Windows import declarations
+
+Hover over an import in the tree or Imports list for a Windows API
+declaration hint. Rust callers can use `Import::windows_prototype` with the
+image format and declared library table. The catalog covers 14 Kernel32
+functions for files, handles, process/thread identity, modules and process
+control plus User32 MessageBoxA/W. Matching requires a named PE slot, exact
+export spelling and the declared DLL. Ordinal-only, unknown-owner and weak
+imports are excluded. The hint describes a declaration, including for a
+delay-loaded slot. It never installs a prototype or resolves a runtime call.

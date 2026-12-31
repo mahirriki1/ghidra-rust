@@ -8,7 +8,7 @@ mod tests;
 pub use install::apply;
 pub(crate) use install::apply_replay;
 pub(crate) use storage::Planner;
-pub use storage::{CallingConvention, StoragePlan};
+pub use storage::{ArgumentMode, ArgumentRegister, CallingConvention, StoragePlan};
 
 use crate::model::BinaryInfo;
 pub use crate::semantic::{SIGNATURE_LOCAL_FINGERPRINT, local_fingerprint};
@@ -162,6 +162,8 @@ pub struct SignatureParameter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionSignature {
+    #[serde(default, skip_serializing_if = "ArgumentMode::is_standard")]
+    pub arguments: ArgumentMode,
     pub function: u64,
     #[serde(deserialize_with = "short_string")]
     pub engine: String,
@@ -203,7 +205,8 @@ impl FunctionSignature {
     }
 
     pub(crate) fn extended(&self) -> bool {
-        !self.convention.is_default()
+        !self.arguments.is_standard()
+            || !self.convention.is_default()
             || self.types().any(|ty| {
                 matches!(
                     ty.base,
@@ -254,6 +257,7 @@ impl FunctionSignature {
     pub fn validate(&self) -> Result<(), String> {
         validate_context(&self.engine)?;
         validate_context(&self.abi)?;
+        self.arguments.validate(self.parameters.len())?;
         self.return_type.validate()?;
         if self.parameters.len() > MAX_PARAMETERS {
             return Err("Signature has too many parameters".into());
@@ -391,6 +395,8 @@ pub struct InferredParameter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InferredSignature {
+    #[serde(default, skip_serializing_if = "ArgumentMode::is_standard")]
+    pub arguments: ArgumentMode,
     #[serde(default, skip_serializing_if = "CallingConvention::is_default")]
     pub convention: CallingConvention,
     pub return_type: Option<SignatureType>,
@@ -404,6 +410,7 @@ pub struct InferredSignature {
 impl InferredSignature {
     pub(crate) fn formal(signature: &FunctionSignature) -> Self {
         Self {
+            arguments: signature.arguments.clone(),
             convention: signature.convention,
             abi: signature.abi.clone(),
             return_type: Some(signature.return_type),
@@ -421,6 +428,7 @@ impl InferredSignature {
 
     pub fn validate(&self) -> Result<(), String> {
         validate_context(&self.abi)?;
+        self.arguments.validate(self.parameters.len())?;
         if self.parameters.len() > MAX_PARAMETERS
             || self.unsupported.len() > MAX_INFERRED_NOTES
             || self.unsupported.iter().any(|s| s.len() > 256)
@@ -533,6 +541,7 @@ pub(crate) fn capture(
 ) -> InferredSignature {
     let proto = data.get_func_proto_mut();
     let mut result = InferredSignature {
+        arguments: ArgumentMode::Standard,
         convention: CallingConvention::Default,
         return_type: None,
         parameters: Vec::new(),
@@ -540,9 +549,13 @@ pub(crate) fn capture(
         unsupported: Vec::new(),
     };
     if proto.is_dotdotdot() {
-        result
-            .unsupported
-            .push("Variadic prototypes are unsupported".into());
+        if proto.num_params(architecture) > 0 {
+            result.arguments = ArgumentMode::Variadic;
+        } else {
+            result
+                .unsupported
+                .push("Variadic prototype has no known fixed prefix".into());
+        }
     }
     if proto.has_input_errors() || proto.has_output_errors() {
         result

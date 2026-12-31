@@ -714,6 +714,7 @@ fn real_x64_macho_verifies_companion_and_replays_lp64() {
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: current_abi(&loaded.data.info).unwrap(),
         convention: CallingConvention::SystemV,
+        arguments: Default::default(),
         type_context: String::new(),
         return_type: SignatureType {
             base: SignatureBase::I64,
@@ -827,6 +828,7 @@ fn real_pdb_project_pointer_prototype_replays_during_import_and_without_the_comp
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: current_abi(&data.info).unwrap(),
         convention: CallingConvention::MicrosoftX64,
+        arguments: Default::default(),
         type_context: String::new(),
         return_type: SignatureType {
             base: SignatureBase::U32,
@@ -971,6 +973,7 @@ fn explicit_signature_keeps_priority_over_pdb_and_debug_type_review() {
         engine: SIGNATURE_FINGERPRINT.into(),
         abi: current_abi(&info).unwrap(),
         convention: CallingConvention::Default,
+        arguments: Default::default(),
         type_context: String::new(),
         return_type: ty,
         parameters: ["manual_amount", "manual_scale"]

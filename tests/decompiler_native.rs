@@ -174,6 +174,25 @@ impl Sample {
         );
         assert_eq!(writes, BTreeSet::from([4, 8]));
         assert_eq!(bases.len(), 1);
+        let base = *bases.first().unwrap();
+        assert_eq!(code.suggested_name(base, &[]), Some("updated_record"));
+        let manual = ghidra_rust::semantic::LocalRename {
+            identity: code.locals[base].identity.clone(),
+            name: "reading".into(),
+        };
+        assert_eq!(code.suggested_name(base, &[manual]), None);
+        let mut ambiguous = code.clone();
+        ambiguous.locals[base].signature_parameter = Some(0);
+        assert_eq!(ambiguous.suggested_name(base, &[]), None);
+        ambiguous.locals[base].signature_parameter = None;
+        ambiguous.locals[base].name = "updated_record".into();
+        assert_eq!(ambiguous.suggested_name(base, &[]), None);
+        let mut mixed = code.clone();
+        let mut table = *mixed.recovery.iter().find(|f| f.local == base).unwrap();
+        table.kind = AccessKind::TableCall;
+        mixed.recovery.push(table);
+        mixed.recovery.sort();
+        assert_eq!(mixed.suggested_name(base, &[]), None);
         for name in ["sum_words", "indexed_word", "inspect_words"] {
             let (text, code) = self.decompile(name);
             assert!(
@@ -327,6 +346,20 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
                 .expect("missing single-base connection");
             assert_eq!(report.tables[root].name, "sample::Meter");
             assert!(report.tables[root].base_table.is_none());
+            let parent = report.slots(root).unwrap();
+            assert_eq!(report.base_method(index, 0), Some((root, parent[0], false)));
+            assert_eq!(report.base_method(index, 2), Some((root, parent[2], true)));
+            assert_eq!(report.base_method(root, 0), None);
+            assert_eq!(report.base_method(index, usize::MAX), None);
+            if abi == TableAbi::Itanium {
+                let leaf = report
+                    .tables
+                    .iter()
+                    .position(|t| t.name == "sample::Counter")
+                    .unwrap();
+                assert_eq!(report.base_method(leaf, 0), Some((index, slots[0], false)));
+                assert_eq!(report.base_method(leaf, 1), Some((index, slots[1], true)));
+            }
         }
         assert!(slots.len() >= 2, "{name} lost methods: {slots:x?}");
         // The original fixture exports these exact implementations. A
@@ -612,6 +645,7 @@ fn check_manual_comparison(path: &Path) {
     };
     let signatures = vec![FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function: sample.entry("compare_samples"),
         engine: signatures::SIGNATURE_FINGERPRINT.into(),

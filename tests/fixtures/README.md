@@ -227,7 +227,7 @@ cargo test --release --locked --target x86_64-pc-windows-msvc --test windows_wor
 ### Static analysis correctness
 
 The [correctness corpus](../../docs/analysis-correctness.md) exercises
-cross-block data references, nested switch tables, exception metadata and
+cross-block indirect calls and data references, nested switch tables, exception metadata and
 no-return inference using [original C, C++ and assembly](correctness/).
 The worker reads the compiled binaries without running them.
 

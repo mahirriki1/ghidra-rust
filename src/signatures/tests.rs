@@ -163,6 +163,7 @@ impl Fixture {
             engine: SIGNATURE_FINGERPRINT.into(),
             abi: self.abi.language().into(),
             convention,
+            arguments: ArgumentMode::Standard,
             type_context: String::new(),
             return_type: ty(ret),
             parameters: args
@@ -900,4 +901,80 @@ fn incompatible_models_and_ambiguous_objects_never_silently_change_abi() {
     );
     statuses.push(statuses[0].clone());
     assert!(!valid_statuses(&batch, &statuses));
+}
+
+#[test]
+fn explicit_registers_and_variadic_prefixes_reach_engine_storage() {
+    use ArgumentRegister::*;
+    for abi in [Abi::X64Gcc, Abi::X64Windows] {
+        // mov rax,r10; sub rax,r11; ret
+        let mut program = Program::from_raw_bytes(
+            vec![0x4c, 0x89, 0xd0, 0x4c, 0x29, 0xd8, 0xc3],
+            abi.language(),
+            0x1000,
+        )
+        .unwrap();
+        program.set_function_name(0x1000, "difference").unwrap();
+        let mut sig = FunctionSignature {
+            function: 0x1000,
+            engine: SIGNATURE_FINGERPRINT.into(),
+            abi: abi.language().into(),
+            arguments: ArgumentMode::Registers(vec![R10, R11]),
+            convention: CallingConvention::Default,
+            type_context: String::new(),
+            return_type: ty(I64),
+            parameters: ["total", "deduction"]
+                .map(|name| SignatureParameter {
+                    name: name.into(),
+                    ty: ty(I64),
+                })
+                .into(),
+        };
+        let types = ProjectTypes::default();
+        let plan = StoragePlan::for_signature(&sig, &types, abi).unwrap();
+        assert_eq!(plan.parameter_storage(1).as_deref(), Some("R11:8"));
+        apply(&mut program, std::slice::from_ref(&sig), abi.language()).unwrap();
+        let arch = program.architecture();
+        let symbol = function_symbol(arch, 0x1000).unwrap();
+        arch.with_function(symbol, |data, arch| {
+            let proto = data.get_func_proto_mut();
+            for (index, reg) in ["R10:8", "R11:8"].iter().enumerate() {
+                check_piece(arch, proto.get_param(index as i32, arch).unwrap(), reg);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut semantics = crate::semantic::SemanticInfo {
+            prototype: Some(InferredSignature::formal(&sig)),
+            ..std::default::Default::default()
+        };
+        let custom_bytes = crate::function_presentation::semantic_bytes(&semantics).unwrap();
+        semantics.prototype.as_mut().unwrap().arguments = ArgumentMode::Standard;
+        assert!(custom_bytes > crate::function_presentation::semantic_bytes(&semantics).unwrap());
+        assert!(ArgumentRegister::choices(abi, Thiscall).is_empty());
+        let original = state_digest(std::slice::from_ref(&sig));
+        for bad in [vec![R10], vec![R10, R10], vec![]] {
+            sig.arguments = ArgumentMode::Registers(bad);
+            assert!(StoragePlan::for_signature(&sig, &types, abi).is_err());
+        }
+        sig.arguments = ArgumentMode::Registers(vec![Rdi, Rsi]);
+        assert_eq!(
+            StoragePlan::for_signature(&sig, &types, abi).is_ok(),
+            abi == Abi::X64Gcc
+        );
+        sig.arguments = ArgumentMode::Variadic;
+        assert_ne!(original, state_digest(std::slice::from_ref(&sig)));
+        apply(&mut program, std::slice::from_ref(&sig), abi.language()).unwrap();
+        program
+            .architecture()
+            .with_function(symbol, |data, _| {
+                assert!(data.get_func_proto().is_dotdotdot());
+                Ok(())
+            })
+            .unwrap();
+        sig.parameters[0].ty = ty(F64);
+        assert!(StoragePlan::for_signature(&sig, &types, abi).is_err());
+        sig.parameters.clear();
+        assert!(sig.validate().is_err());
+    }
 }

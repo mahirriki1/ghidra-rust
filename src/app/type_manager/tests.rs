@@ -177,6 +177,7 @@ fn prototype_dependencies_are_checked_before_type_history_or_callers_change() {
             pointer_depth: 0,
         },
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         parameters: vec![],
     };

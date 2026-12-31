@@ -81,6 +81,7 @@ impl Choice {
                 engine: SIGNATURE_FINGERPRINT.into(),
                 abi: current_abi(&data.info).unwrap(),
                 convention: CallingConvention::Aapcs64,
+                arguments: Default::default(),
                 type_context: String::new(),
                 return_type: count,
                 parameters: vec![SignatureParameter {

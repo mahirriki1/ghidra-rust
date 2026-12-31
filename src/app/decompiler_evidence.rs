@@ -49,6 +49,7 @@ enum Action {
     Inspect(u64, u64, Option<usize>),
     Site(u64),
     Local(usize),
+    Suggest(usize),
     Draft(usize, u64),
 }
 
@@ -118,6 +119,17 @@ impl DesktopApp {
                 self.inspect_table_bytes(address, width, &context);
             }
             Some(Action::Local(local)) => self.select_evidence_local(local),
+            Some(Action::Suggest(local)) if !self.saved_analysis => {
+                if let Some(name) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| self.semantics().suggested_name(local, &s.local_renames))
+                    && self.begin_local_rename(local)
+                    && let Some(dialog) = self.browser_dialog.as_mut()
+                {
+                    dialog.text = name.to_owned();
+                }
+            }
             Some(Action::Draft(local, revision)) => self.begin_recovered_structure(local, revision),
             Some(Action::Site(pc)) if self.listing().contains(pc) => {
                 self.select_instruction(pc);
@@ -188,10 +200,14 @@ impl DesktopApp {
         let width = crate::architecture::properties(&self.info.as_ref()?.architecture)?.0;
         let indirect: Vec<_> = view.calls.iter().filter(|c| c.target.is_none()).collect();
         let facts = &semantics.recovery;
+        let insights = self
+            .graph
+            .as_ref()?
+            .insights(&self.info.as_ref()?.architecture);
         if self.cached_graph || self.saved_analysis {
             ui.weak("Saved analysis · Refresh to recompute");
         }
-        if indirect.is_empty() && facts.is_empty() {
+        if indirect.is_empty() && facts.is_empty() && insights.is_empty() {
             ui.weak("No recovered accesses or indirect calls");
             return None;
         }
@@ -201,7 +217,7 @@ impl DesktopApp {
         let row = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
-        let count = indirect.len() + facts.len();
+        let count = indirect.len() + facts.len() + insights.len();
         egui::ScrollArea::vertical()
             .id_salt((
                 "function-evidence",
@@ -213,6 +229,20 @@ impl DesktopApp {
             .show_rows(ui, row, count, |ui, rows| {
                 for index in rows {
                     ui.horizontal(|ui| {
+                        if index >= indirect.len() + facts.len() {
+                            let hint = insights[index - indirect.len() - facts.len()];
+                            for pc in [hint.first, hint.last] {
+                                if ui
+                                    .small_button(format!("{pc:#x}"))
+                                    .on_hover_text("Select the exact instruction")
+                                    .clicked()
+                                {
+                                    action = Some(Action::Site(pc));
+                                }
+                            }
+                            ui.label(hint.kind.to_string());
+                            return;
+                        }
                         let call = indirect.get(index).copied();
                         let pc =
                             call.map_or_else(|| facts[index - indirect.len()].pc, |c| c.address);
@@ -261,6 +291,19 @@ impl DesktopApp {
                         let Some(local) = semantics.locals.get(fact.local) else {
                             return;
                         };
+                        if !self.saved_analysis
+                            && (index == indirect.len()
+                                || facts[index - indirect.len() - 1].local != fact.local)
+                            && let Some(session) = self.session.as_ref()
+                            && let Some(name) =
+                                semantics.suggested_name(fact.local, &session.local_renames)
+                            && ui
+                                .small_button(format!("Suggest {name}…"))
+                                .on_hover_text("Review a role-based name in the rename dialog")
+                                .clicked()
+                        {
+                            action = Some(Action::Suggest(fact.local));
+                        }
                         let storage = local.identity.storage_description(width as u32);
                         if fact.kind.field()
                             && fact.offset == 0
@@ -423,6 +466,23 @@ impl DesktopApp {
                             .clicked()
                         {
                             action = Some(Action::Inspect(address, width, Some(slot)));
+                        }
+                        if let Some((base, address, shared)) = report.base_method(index, slot) {
+                            let label = if shared {
+                                "Shared target"
+                            } else {
+                                "Possible override"
+                            };
+                            if ui
+                                .small_button(label)
+                                .on_hover_text(format!(
+                                    "Compare {} slot {slot} at {address:#x}",
+                                    report.tables[base].name
+                                ))
+                                .clicked()
+                            {
+                                action = Some(Action::Select(base, Some(slot)));
+                            }
                         }
                         if let Some(name) = self.reference_name(target) {
                             if ui

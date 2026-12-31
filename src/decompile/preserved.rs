@@ -358,6 +358,7 @@ mod tests {
         );
         let signature = signatures::FunctionSignature {
             convention: Default::default(),
+            arguments: Default::default(),
             type_context: String::new(),
             function: ENTRY,
             engine: signatures::SIGNATURE_FINGERPRINT.into(),

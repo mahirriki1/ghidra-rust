@@ -72,6 +72,45 @@ pub(crate) fn plausible_layout(facts: &[RecoveryFact]) -> bool {
 }
 
 impl SemanticInfo {
+    /// Suggest a role for one exact local in a validated render. Never
+    /// supersede a manual name, signature parameter, or debug prototype.
+    pub fn suggested_name(
+        &self,
+        index: usize,
+        renames: &[super::LocalRename],
+    ) -> Option<&'static str> {
+        use AccessKind::*;
+        let local = self.locals.get(index)?;
+        if local.signature_parameter.is_some()
+            || self.prototype_source == super::PrototypeSource::DebugInfo
+            || renames.iter().any(|r| r.identity == local.identity)
+        {
+            return None;
+        }
+        let start = self.recovery.partition_point(|f| f.local < index);
+        let facts = &self.recovery[start..];
+        let facts = &facts[..facts.partition_point(|f| f.local == index)];
+        let has = |kind| facts.iter().any(|f| f.kind == kind);
+        let fields = has(FieldRead) || has(FieldWrite);
+        let name = match (fields, has(TableCall), has(StackAddress)) {
+            (true, false, false) if plausible_layout(facts) => {
+                if has(FieldWrite) {
+                    "updated_record"
+                } else {
+                    "input_record"
+                }
+            }
+            (false, true, false) => "dispatch_receiver",
+            (false, false, true) if has(StackUse) && has(StackDefinition) => "addressed_local",
+            _ => return None,
+        };
+        (!self.locals.iter().any(|v| v.name == name)
+            && !renames
+                .iter()
+                .any(|r| r.identity.function == local.identity.function && r.name == name))
+        .then_some(name)
+    }
+
     pub(super) fn validate_recovery(
         &self,
         executable: &ExecutableRanges,
