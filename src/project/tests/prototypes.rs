@@ -460,3 +460,47 @@ fn analyst_v5_preserves_split_prototypes_and_both_v4_dialects() {
     assert_eq!(reopened.annotations, notes.annotations);
     assert_eq!(reopened.version, 5);
 }
+
+#[test]
+fn mixed_v4_preserves_pre_comments_and_bound_signatures_without_weakening_split_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("mixed.grproj");
+    let sidecar = directory.path().join("mixed.json");
+    let (mut data, guard) = sample(directory.path());
+    add(&mut data);
+    let pc = 0x1000;
+    data.session.annotations.get_mut(&pc).unwrap().pre_comment = "Check returned reading".into();
+
+    // Test an input assembled with both historical v4 fields. A sidecar
+    // carries the whole signature. A v9 project must still split it.
+    assert_eq!(data.session.version, 4);
+    std::fs::write(&sidecar, serde_json::to_vec(&data.session).unwrap()).unwrap();
+    let imported = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(imported.version, 5);
+    assert_eq!(imported.signatures, data.session.signatures);
+    assert_eq!(imported.annotations, data.session.annotations);
+    data.session = imported;
+    data.save(&project, &guard, false).unwrap();
+    let db = Connection::open(&project).unwrap();
+    rewrite_json(&db, "annotations", |v| {
+        v["version"] = 4.into();
+        assert_eq!(v["signatures"], serde_json::json!([]));
+    });
+    drop(db);
+    let reopened = ProjectData::load(&project).unwrap().data;
+    assert_eq!(reopened.session.version, 5);
+    assert_eq!(reopened.session.annotations, data.session.annotations);
+    assert_eq!(reopened.session.signatures, data.session.signatures);
+    reopened.session.signatures[0]
+        .check_types(&reopened.types)
+        .unwrap();
+
+    let db = Connection::open(&project).unwrap();
+    db.execute_batch("DELETE FROM project_data WHERE key='prototypes'")
+        .unwrap();
+    rewrite_json(&db, "annotations", |v| {
+        v["signatures"] = serde_json::to_value(&data.session.signatures).unwrap();
+    });
+    drop(db);
+    assert!(ProjectData::load(&project).is_err());
+}
