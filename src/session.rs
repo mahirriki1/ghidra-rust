@@ -109,7 +109,18 @@ impl BinaryProtection {
         if source.identity != Some(guard.identity) {
             return Err("Debug companion replaced while opening".into());
         }
-        guard.verify_sha256(&source.sha256)?;
+        // Companion admission is independent of the user's executable budget.
+        let length = guard
+            .retained_file()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len();
+        if length > crate::resources::COMPANION_BYTES {
+            return Err("Debug companion exceeds its size limit".into());
+        }
+        if guard.hash_snapshot_into(&mut std::io::sink(), length)? != source.sha256 {
+            return Err("Debug companion changed while opening (SHA-256 mismatch)".into());
+        }
         self.add_debug_guard(guard)
     }
 
@@ -188,7 +199,10 @@ impl BinaryProtection {
     /// Reject concurrent changes if the bytes no longer match the analyzed image.
     pub fn verified_snapshot(&self) -> Result<Vec<u8>, String> {
         let length = self.snapshot_len()?;
-        let mut bytes = Vec::with_capacity(length as usize);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length as usize)
+            .map_err(|_| "Insufficient memory for the retained image snapshot")?;
         self.copy_verified_snapshot(&mut bytes, length)?;
         Ok(bytes)
     }
@@ -200,6 +214,7 @@ impl BinaryProtection {
         destination: &mut impl Write,
         length: u64,
     ) -> Result<(), String> {
+        crate::resources::budgets().check_image(length)?;
         let expected = self
             .snapshot_sha256
             .as_deref()
@@ -243,12 +258,14 @@ impl BinaryProtection {
         Ok(length)
     }
 
+    /// Callers have already admitted the exact length against either the
+    /// image or the companion limit. Never read beyond that length plus
+    /// the fixed buffer needed to detect a concurrent file growth.
     fn hash_snapshot_into(
         &self,
         destination: &mut impl Write,
         length: u64,
     ) -> Result<String, String> {
-        crate::resources::budgets().check_image(length)?;
         let mut hash = Sha256::new();
         let mut offset = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
@@ -897,6 +914,30 @@ pub fn fingerprint(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_companions_keep_their_own_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("input.bin");
+        fs::write(&binary, b"example").unwrap();
+        let guard = BinaryProtection::open(&binary).unwrap();
+        let path = dir.path().join("metadata.pdb");
+        let file = File::create_new(&path).unwrap();
+        file.set_len(crate::resources::COMPANION_BYTES + 1).unwrap();
+        let source = crate::debug_info::companion::DebugSource {
+            path: path.to_string_lossy().into_owned(),
+            uuid: "1".repeat(32),
+            pdb_age: Some(1),
+            sha256: "a".repeat(64),
+            identity: FileIdentity::from_file(&file),
+        };
+        assert!(
+            guard
+                .retain_debug_file(&source, &file)
+                .unwrap_err()
+                .contains("size limit")
+        );
+    }
 
     fn fixture_hash() -> String {
         format!("{:x}", Sha256::digest(b"\x7fELFexample program"))

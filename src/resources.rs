@@ -14,6 +14,7 @@ const OPEN_COPIES: u64 = 3;
 pub(crate) const IMAGE_BYTES: u64 = (WORKER_BYTES - RESERVED_BYTES) / OPEN_COPIES;
 pub(crate) const PROJECT_BYTES: u64 = IMAGE_BYTES + 96 * MIB;
 pub(crate) const IMAGE_SETTING: &str = "GHIDRA_RUST_IMAGE_MIB";
+pub(crate) const RESULTS_SETTING: &str = "GHIDRA_RUST_RESULTS_MIB";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Budgets {
@@ -34,13 +35,17 @@ impl Budgets {
         let defaults = crate::result_store::RESULT_STORE_BUDGET as u64 / MIB;
         Self {
             image: setting(get(IMAGE_SETTING), IMAGE_BYTES / MIB, 1, IMAGE_BYTES / MIB) * MIB,
-            results: (setting(get("GHIDRA_RUST_RESULTS_MIB"), defaults, 8, 256) * MIB) as usize,
+            results: (setting(get(RESULTS_SETTING), defaults, 8, 256) * MIB) as usize,
             index: setting(get("GHIDRA_RUST_INDEX_MIB"), 512, 16, 4096) * MIB,
         }
     }
 
     pub fn listing(&self) -> usize {
         (self.results / 8).min(crate::program_listing::LISTING_CACHE_BUDGET)
+    }
+
+    pub fn worker_results(&self) -> usize {
+        (self.results / 8).min(crate::analysis::RESULT_CACHE_BYTES)
     }
 
     pub fn check_image(self, length: u64) -> Result<(), String> {
@@ -88,6 +93,7 @@ mod tests {
         });
         assert!(constrained.check_image(32 * MIB + 1).is_err());
         assert_eq!(constrained.listing(), MIB as usize);
+        assert_eq!(constrained.worker_results(), MIB as usize);
         assert_eq!(constrained.index, 4096 * MIB);
         assert_eq!(
             Budgets::read(|_| Some("invalid".into())).image,

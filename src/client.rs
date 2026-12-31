@@ -1093,10 +1093,16 @@ fn worker_command(
         "/usr",
         "/usr",
     ]);
-    // Forward only the validated numerical limit through the clean sandbox.
-    command
-        .args(["--setenv", crate::resources::IMAGE_SETTING])
-        .arg((crate::resources::budgets().image / (1024 * 1024)).to_string());
+    // Forward only the validated numerical limits through the clean sandbox.
+    let budgets = crate::resources::budgets();
+    for (name, bytes) in [
+        (crate::resources::IMAGE_SETTING, budgets.image),
+        (crate::resources::RESULTS_SETTING, budgets.results as u64),
+    ] {
+        command
+            .args(["--setenv", name])
+            .arg((bytes / (1024 * 1024)).to_string());
+    }
     // Preserve the host's loader layout: Arch's /lib64 resolves to /usr/lib,
     // whereas Ubuntu's resolves to /usr/lib64. Pointing both at /usr/lib makes
     // an Ubuntu-built worker fail before its first instruction executes.

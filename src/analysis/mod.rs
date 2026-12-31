@@ -631,8 +631,14 @@ impl ResultCache {
         self.entries.clear();
         self.bytes = 0;
     }
+    fn entry_fits(bytes: usize, budget: usize) -> bool {
+        bytes <= RESULT_CACHE_MAX_ENTRY.min(budget)
+    }
     fn insert(&mut self, entry: CachedResult) {
-        if entry.bytes > RESULT_CACHE_MAX_ENTRY {
+        self.insert_bounded(entry, crate::resources::budgets().worker_results());
+    }
+    fn insert_bounded(&mut self, entry: CachedResult, budget: usize) {
+        if !Self::entry_fits(entry.bytes, budget) {
             return;
         }
         if let Some(index) = self.entries.iter().position(|e| {
@@ -642,7 +648,7 @@ impl ResultCache {
             self.bytes -= old.bytes;
         }
         while self.entries.len() >= RESULT_CACHE_ENTRIES
-            || self.bytes.saturating_add(entry.bytes) > RESULT_CACHE_BYTES
+            || self.bytes.saturating_add(entry.bytes) > budget
         {
             let Some(old) = self.entries.pop_front() else {
                 break;
@@ -2630,6 +2636,11 @@ impl LoadedProgram {
                 bool,
             )>()))
             .saturating_add(context.len() + 256);
+        // A reduced session budget can be smaller than the entry ceiling.
+        // Avoid cloning a render that the cache cannot retain.
+        if !ResultCache::entry_fits(bytes, crate::resources::budgets().worker_results()) {
+            return;
+        }
         self.results.insert(CachedResult {
             address,
             renames: renames.to_vec(),
@@ -6966,5 +6977,18 @@ pub(crate) mod tests {
         );
         cache.clear();
         assert_eq!((cache.entries.len(), cache.bytes), (0, 0));
+    }
+
+    #[test]
+    fn reduced_worker_budget_rejects_oversize_before_eviction() {
+        let mut cache = ResultCache::default();
+        let budget = 1024 * 1024;
+        cache.insert_bounded(cached(1, budget), budget);
+        cache.insert_bounded(cached(2, budget + 1), budget);
+        assert_eq!(cache.entries.front().unwrap().address, 1);
+        assert_eq!(cache.bytes, budget);
+        cache.insert_bounded(cached(3, 64), budget);
+        assert_eq!(cache.entries.front().unwrap().address, 3);
+        assert_eq!(cache.bytes, 64);
     }
 }
