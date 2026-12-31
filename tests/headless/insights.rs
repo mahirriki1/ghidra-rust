@@ -68,6 +68,15 @@ fn instruction_evidence_survives_replay() {
         assert_eq!(slots[0].last, file.entry() + 8);
         assert!(slots[1].first > slots[0].last);
         assert!(rows("uncertain_slots").is_empty());
+        for (symbol, name, abi) in [
+            ("copy_bytes", "memcpy", "System V"),
+            ("fill_bytes", "memset", "System V"),
+            ("win_copy", "memcpy", "Microsoft x64"),
+        ] {
+            assert_eq!(rows(symbol)[0].kind, Kind::Library { name, abi });
+        }
+        assert!(rows("copy_words").is_empty());
+        assert!(rows("return_source").is_empty());
         assert_eq!(
             rows("signed_select")[0].kind.to_string(),
             "EAX = (EDI < signed ESI) ? ECX : EAX"

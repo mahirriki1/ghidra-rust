@@ -251,3 +251,11 @@ condition code and register names retain operand width. Values on the right
 are the inputs to the sequence. Memory operands and intervening flag writes
 do not qualify. This supplemental expression leaves printer text and
 semantic token positions unchanged.
+
+The same panel identifies short, complete x86-64 leaf implementations
+consistent with System V `memcpy` or `memset` and Microsoft x64 `memcpy`.
+These signatures use original byte-copy and fill routines. They include
+argument moves, the byte-string operation, register restoration and the
+return. The shown ABI describes the pattern. A match cannot identify a
+specific library build or distinguish an equivalent handwritten helper.
+No function is renamed.

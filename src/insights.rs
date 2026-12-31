@@ -16,6 +16,10 @@ pub struct Insight {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Library {
+        name: &'static str,
+        abi: &'static str,
+    },
     Compare {
         left: Register,
         right: Register,
@@ -46,6 +50,7 @@ pub enum Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Library { name, abi } => write!(f, "Possible {name} implementation · {abi}"),
             Self::Compare {
                 left,
                 right,
@@ -112,6 +117,7 @@ fn decode(pc: u64, bytes: &[u8]) -> Option<Instruction> {
 
 pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
     let mut out = Vec::new();
+    out.extend(library(view));
     let mut remaining = MAX_INSNS;
     for block in &view.blocks {
         if block.instructions.len() > remaining {
@@ -360,4 +366,66 @@ fn comparisons(run: &[Instruction], out: &mut Vec<Insight>) {
             },
         });
     }
+}
+
+// Full leaf bodies only. REP is intentional here, unlike ordinary scalar
+// evidence. Match each instruction boundary and the pointer return, not
+// just a byte search for the string instruction.
+fn library(view: &FunctionView) -> Option<Insight> {
+    let [block] = view.blocks.as_slice() else {
+        return None;
+    };
+    if block.address != view.address
+        || !view.edges.is_empty()
+        || !view.calls.is_empty()
+        || !view.warnings.is_empty()
+        || block.instructions.len() > 10
+    {
+        return None;
+    }
+    let mut pc = view.address;
+    let mut ops = Vec::new();
+    for row in &block.instructions {
+        if row.address != pc {
+            return None;
+        }
+        pc = pc.checked_add(row.bytes.len() as u64)?;
+        ops.push(row.bytes.as_slice());
+    }
+    let body = ops
+        .strip_prefix(&[&[0xf3, 0x0f, 0x1e, 0xfa][..]])
+        .unwrap_or(&ops);
+    let (name, abi) = match body {
+        // Save destination, move byte count to RCX, copy and return.
+        [[0x48, 0x89, 0xf8], [0x48, 0x89, 0xd1], [0xf3, 0xa4], [0xc3]]
+        | [[0x48, 0x89, 0xd1], [0x48, 0x89, 0xf8], [0xf3, 0xa4], [0xc3]] => ("memcpy", "System V"),
+        // Preserve destination in R8 while AL holds the fill byte.
+        [
+            [0x49, 0x89, 0xf8],
+            [0x48, 0x89, 0xd1],
+            [0x89, 0xf0],
+            [0xf3, 0xaa],
+            [0x4c, 0x89, 0xc0],
+            [0xc3],
+        ] => ("memset", "System V"),
+        // Windows also preserves the two nonvolatile index registers.
+        [
+            [0x57],
+            [0x56],
+            [0x48, 0x89, 0xc8],
+            [0x48, 0x89, 0xcf],
+            [0x48, 0x89, 0xd6],
+            [0x4c, 0x89, 0xc1],
+            [0xf3, 0xa4],
+            [0x5e],
+            [0x5f],
+            [0xc3],
+        ] => ("memcpy", "Microsoft x64"),
+        _ => return None,
+    };
+    Some(Insight {
+        first: view.address,
+        last: block.instructions.last()?.address,
+        kind: Kind::Library { name, abi },
+    })
 }

@@ -14,3 +14,5 @@
 - Follow a second verified straight-line ELF wrapper to a terminal import
   and read two- and four-byte unsigned exception call-site offsets. Older
   x86-64 ELF projects refresh flow-dependent results and preserve edits.
+- Identify whole-function byte-copy and fill patterns as possible library
+  routines. The evidence names the matching ABI and keeps user names intact.
