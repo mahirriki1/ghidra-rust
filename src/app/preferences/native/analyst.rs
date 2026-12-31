@@ -11,6 +11,9 @@ pub(super) enum Workflow {
     Type(u64),
     Apply(u64),
     Note(u64),
+    HexPage(u64),
+    HexClick(u64, Option<u64>),
+    HexComment(u64),
     Mark(usize),
     Detached,
     History,
@@ -209,6 +212,51 @@ impl Run {
                 {
                     return Err("Pre comment was not applied to the clicked anchor".into());
                 }
+                let section = self
+                    .app
+                    .info
+                    .as_ref()
+                    .and_then(|info| {
+                        info.sections
+                            .iter()
+                            .position(|s| s.file_offset_at(self.entry).is_some())
+                    })
+                    .ok_or("Missing section for the selected entry")?;
+                self.app.annotations_open = false;
+                ctx.memory_mut(|m| m.stop_text_input());
+                self.app.open_hex_section(section, ctx);
+                HexPage(pc)
+            }
+            HexPage(pc) => {
+                if self.app.hex.is_loading() {
+                    return Ok(wait);
+                }
+                if self.app.current_comment_address() != Some(pc) {
+                    return Err("The Hex page read stole the pseudocode target".into());
+                }
+                let (base, bytes) = self.app.hex.loaded_page().ok_or("Missing Hex page")?;
+                let first = format!("{:02x}", bytes.first().ok_or("Empty Hex page")?);
+                self.click_control(ctx, &first)?;
+                HexClick(base, self.app.selected)
+            }
+            HexClick(base, selection) => {
+                if self.app.hex.focused_span() != Some((base, 1))
+                    || self.app.current_comment_address() != Some(base)
+                    || self.app.selected != selection
+                {
+                    return Err("Hex click did not change only the annotation target".into());
+                }
+                self.tap(Key::Semicolon, Modifiers::NONE);
+                HexComment(base)
+            }
+            HexComment(base) => {
+                if !self.app.annotations_open
+                    || self.app.current_comment_address() != Some(base)
+                    || self.app.analyst.kind != CommentKind::EndOfLine
+                {
+                    return Err("The comment shortcut did not follow the clicked byte".into());
+                }
+                self.app.tab = Tab::Listing;
                 self.app.open_comment(self.entry);
                 Mark(0)
             }

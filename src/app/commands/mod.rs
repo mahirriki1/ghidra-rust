@@ -233,8 +233,8 @@ impl DesktopApp {
             Rename => self.selected.is_some(),
             EditMarks => self.current_comment_address().is_some(),
             Comment | PreComment | PostComment | PlateComment => {
-                self.selected.is_some()
-                    || matches!(self.comment_origin, super::CommentOrigin::CodeLine(_))
+                self.current_comment_address().is_some()
+                    || self.comment_origin == super::CommentOrigin::CodeLine(None)
             }
             GoTo | Xrefs => true,
             ApplyType => return self.type_action_available(true),

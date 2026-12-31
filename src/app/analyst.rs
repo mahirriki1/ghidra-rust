@@ -540,6 +540,81 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_hex_click_reclaims_the_same_byte_from_a_pseudocode_line() {
+        use crate::app::commands::Action;
+        use crate::app::tests::{pointer_events, test_ui};
+        let mut app = semantic_app();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let frame = |app: &mut DesktopApp, events, modifiers| {
+            test_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1260., 760.),
+                    )),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ui| app.main_panel(ui),
+            )
+        };
+        app.tab = Tab::Hex;
+        app.select_decompiled_line(0, None);
+        let entry = app.selected;
+        let sections = &app.info.as_ref().unwrap().sections;
+        let Some(HexAction::Read {
+            token,
+            address,
+            length,
+        }) = app.hex.go_to(0x1008, sections)
+        else {
+            panic!("Expected a fresh byte page");
+        };
+        let mut bytes = vec![0; length];
+        bytes[8] = 0x7e;
+        bytes[3] = 0x41;
+        app.hex.accept(token, address, bytes).unwrap();
+        for _ in 0..2 {
+            frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        }
+        let output = frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+        assert_eq!(app.current_comment_address(), Some(0x1004));
+        let cell = |value: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == value => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("visible hex or ASCII cell")
+        };
+        for value in ["7e", "~"] {
+            app.select_decompiled_line(0, None);
+            frame(&mut app, Vec::new(), egui::Modifiers::NONE);
+            assert_eq!(app.current_comment_address(), Some(0x1004));
+            frame(&mut app, pointer_events(cell(value)), egui::Modifiers::NONE);
+            assert_eq!(app.current_comment_address(), Some(0x1008));
+            assert_eq!(app.selected, entry);
+        }
+        frame(&mut app, pointer_events(cell("41")), egui::Modifiers::SHIFT);
+        assert_eq!(app.hex.focused_span(), Some((0x1003, 6)));
+        app.run_action(Action::EditMarks, &ctx);
+        assert_eq!(app.analyst.focus_marks, Some(0x1003));
+        app.run_action(Action::PreComment, &ctx);
+        assert_eq!(app.current_comment_address(), Some(0x1003));
+        assert!(app.focus_comment);
+        assert!(!app.dirty());
+        app.select_instruction(0x1000);
+        assert_eq!(app.current_comment_address(), Some(0x1000));
+    }
+
+    #[test]
     fn transferred_colors_and_tags_do_not_discard_a_pending_bookmark() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();

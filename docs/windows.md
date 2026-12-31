@@ -36,8 +36,9 @@ program isolation, an unsaved-close cancellation, and a rejected save over a
 hard link to the other open input. It checks embedded and external projects,
 a reviewed extension search, image, section and open-function comparison,
 and on-disk desktop settings. The analyst portion clicks a mapped
-pseudocode glyph, edits comment kinds and markings, renders detached
-Decompiler and Annotations viewports, opens history and saves a named
+pseudocode glyph, verifies the comment shortcut on a Hex byte, edits
+comment kinds and markings, renders detached Decompiler and
+Annotations viewports, opens history and saves a named
 syntax palette. It reviews and undoes a structural transfer, imports a
 comment from an original XML fixture, then advances the recovery timer
 and reopens an embedded copy as an unsaved program. The test then opens

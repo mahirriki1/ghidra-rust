@@ -156,6 +156,9 @@ enum CommentOrigin {
     /// The address whose comment renders above the clicked decompiler line;
     /// `None` forbids falling back to the selected address.
     CodeLine(Option<u64>),
+    /// A deliberate Hex byte click. Only an actual span can own the edit,
+    /// never the page's default address or the previous instruction.
+    HexSelection,
 }
 
 const FUNCTION_DOCK_TABS: [(FunctionDock, &str); 3] = [
@@ -2988,6 +2991,7 @@ impl DesktopApp {
         match self.comment_origin {
             CommentOrigin::AddressSelection => self.selected,
             CommentOrigin::CodeLine(target) => target,
+            CommentOrigin::HexSelection => self.hex.focused_span().map(|(start, _)| start),
         }
     }
 
@@ -10970,6 +10974,10 @@ impl DesktopApp {
                         .unwrap_or(&[]);
                     self.hex.show(ui, sections, &self.definitions)
                 };
+                if self.hex.byte_clicked() {
+                    self.comment_origin = CommentOrigin::HexSelection;
+                    self.program.follow = None;
+                }
                 if let Some(action) = action {
                     self.handle_hex_action(action, &context);
                 }

@@ -205,6 +205,8 @@ struct Version {
     generation: u64,
     selection: u64,
     address: Option<u64>,
+    comment: CommentOrigin,
+    hex: Option<(u64, u64)>,
     revision: u64,
     inventory: u64,
     graphs: u64,
@@ -219,6 +221,10 @@ impl Version {
             generation: app.generation,
             selection: app.selection_generation,
             address: app.selected,
+            // A click on whitespace or in Hex may move the annotation
+            // target without changing the selected listing instruction.
+            comment: app.comment_origin,
+            hex: app.hex.focused_span(),
             revision: app.revision,
             inventory: app.source_epochs.inventory,
             graphs: app.results.graph_epoch(),

@@ -34,6 +34,12 @@ instructions. Blank lines and repeated-only mappings cannot borrow an old
 selection. Navigation or a new instruction selection returns editing to
 that address. Replacing the pseudocode invalidates the old line target.
 
+Click a hex or ASCII byte in **Hex** to edit comments and markings at that
+byte while keeping the instruction selection. For a Shift-selected range,
+the edit uses the lowest address. Clicking an already selected byte returns
+editing to Hex after a pseudocode click. Scrolling and passive page loads
+do not change the target.
+
 Use **Bookmark** to assign a category and description at an address. The
 address color overrides a function color on that instruction. Select a
 known entry to assign a function color or up to 16 distinct comma-separated

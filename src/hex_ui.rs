@@ -71,6 +71,7 @@ pub(crate) struct HexPanel {
     loaded: Option<Page>,
     // Both endpoints are offsets in the single page; the anchor survives Shift.
     selection: Option<(usize, usize)>,
+    byte_clicked: bool,
     scroll_row: Option<usize>,
     error: Option<String>,
     navigation_error: Option<String>,
@@ -83,6 +84,7 @@ impl HexPanel {
         sections: &[SectionInfo],
         definitions: &crate::listing_edits::Definitions,
     ) -> Option<HexAction> {
+        self.byte_clicked = false;
         let mut action = self.initialize(sections);
         if sections.is_empty() {
             ui.weak("No mapped sections");
@@ -300,6 +302,12 @@ impl HexPanel {
                 None
             }
         }
+    }
+
+    /// An intentional click on a hex or ASCII cell in the last show pass,
+    /// even if that cell was already selected. Reads and scrolling never count.
+    pub(crate) fn byte_clicked(&self) -> bool {
+        self.byte_clicked
     }
 
     /// The selected byte span of the current page target, as start and length.
@@ -796,6 +804,7 @@ impl HexPanel {
         );
         if let Some((offset, shift)) = click {
             self.select_offset(offset, shift);
+            self.byte_clicked = true;
             ui.ctx().request_repaint();
         }
     }

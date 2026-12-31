@@ -205,6 +205,28 @@ fn changes_at_the_same_address_refresh_clean_fields_and_preserve_independent_dra
 }
 
 #[test]
+fn a_changed_line_or_byte_span_expires_the_review_without_moving_the_listing() {
+    let mut app = crate::app::tests::semantic_app();
+    let selected = app.selected;
+    let before = Binding::capture(&app, None).unwrap();
+    app.select_decompiled_line(0, None);
+    assert_eq!(app.selected, selected);
+    assert!(!before.current(&app));
+
+    let sections = &app.info.as_ref().unwrap().sections;
+    let _ = app.hex.go_to_span(0x1004, 2, sections);
+    app.comment_origin = CommentOrigin::HexSelection;
+    let before = Binding::capture(&app, None).unwrap();
+    assert!(before.current(&app));
+    let _ = app
+        .hex
+        .go_to_span(0x1004, 3, &app.info.as_ref().unwrap().sections);
+    assert_eq!(app.selected, selected);
+    assert_eq!(app.current_comment_address(), Some(0x1004));
+    assert!(!before.current(&app));
+}
+
+#[test]
 fn a_stale_or_oversized_batch_never_partially_changes_the_program() {
     let mut app = keyboard_app();
     let mut proposals = Candidates::default();
