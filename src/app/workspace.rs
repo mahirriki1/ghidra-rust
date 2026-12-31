@@ -406,6 +406,9 @@ impl DesktopApp {
         if self.file_job.is_some() || self.opening.is_some() {
             return;
         }
+        if self.opening_project.is_none() {
+            self.recovery.finish_open_attempt();
+        }
         if let Some(id) = self.workspace.fallback.take()
             && self.info.is_none()
         {

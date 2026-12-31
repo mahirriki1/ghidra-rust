@@ -50,6 +50,12 @@ impl Recovery {
         };
     }
 
+    pub(super) fn finish_open_attempt(&mut self) {
+        // The marker belongs to just one chooser/worker transaction. A
+        // later ordinary open of the same path must remain a normal project.
+        self.opening = None;
+    }
+
     pub(in crate::app) fn editing(&self) -> bool {
         self.draft.is_some()
     }
@@ -131,7 +137,7 @@ fn save(
     // and again immediately before publishing the verified snapshot.
     guards.require_destination(path.clone(), stamp);
     data.save_with_guards(&path, &protection, embedded, &guards)?;
-    let stamp = FileStamp::read(&path)?;
+    let stamp = guards.published_stamp(&path)?;
     Ok(CopyFile {
         path,
         stamp,
@@ -560,6 +566,27 @@ mod tests {
         });
         assert!(app.recovery.latest.is_none());
         assert!(app.program_by_id(5).unwrap().recovery.latest.is_some());
+    }
+
+    #[test]
+    fn canceled_recovery_cannot_convert_a_later_open_of_the_same_file() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.grproj");
+        let mut app = DesktopApp::empty(None);
+        app.recover_selected(Ok(Some(path.clone())), &ctx);
+        assert_eq!(app.recovery.opening.as_ref(), Some(&path));
+        let event = app
+            .file_job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        app.apply_file_event(event, &ctx);
+        app.settle_program_open(&ctx);
+        assert!(app.recovery.opening.is_none());
+        app.recovery.begin_program(Some(&path));
+        assert!(app.recovery.source.is_none());
     }
 
     #[test]

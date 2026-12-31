@@ -767,6 +767,7 @@ impl ProjectData {
             session::safe_destination(&destination, protection)?;
             protect_binary_destination(&destination, &self.info)?;
             guards.check(&destination)?;
+            guards.observe_publication(&temporary)?;
             session::atomic_replace(&temporary, &destination)
                 .map_err(|e| format!("Cannot replace project: {e}"))?;
             if let Ok(file) = File::open(directory) {

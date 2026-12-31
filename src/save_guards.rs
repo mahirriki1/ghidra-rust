@@ -22,7 +22,7 @@ pub(crate) struct Capture {
 
 #[derive(Default)]
 pub(crate) struct Guards {
-    destination: Option<(PathBuf, Option<FileStamp>)>,
+    destination: Option<RecoveryDestination>,
     files: Vec<BinaryProtection>,
     originals: Vec<Original>,
 }
@@ -78,18 +78,55 @@ impl FileStamp {
     }
 }
 
+struct RecoveryDestination {
+    path: PathBuf,
+    expected: Option<FileStamp>,
+    prepared: std::sync::OnceLock<FileStamp>,
+}
+
 impl Guards {
     pub(crate) fn require_destination(&mut self, path: PathBuf, expected: Option<FileStamp>) {
-        self.destination = Some((path, expected));
+        self.destination = Some(RecoveryDestination {
+            path,
+            expected,
+            prepared: Default::default(),
+        });
+    }
+
+    /// Identify the file we actually wrote. A foreign file substituted just
+    /// after publication must not become the target of the next autosave.
+    pub(crate) fn observe_publication(&self, temporary: &Path) -> Result<(), String> {
+        if let Some(destination) = &self.destination {
+            destination
+                .prepared
+                .set(FileStamp::read(temporary)?)
+                .map_err(|_| "Recovery save has already been prepared")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn published_stamp(&self, path: &Path) -> Result<FileStamp, String> {
+        let stamp = self
+            .destination
+            .as_ref()
+            .filter(|d| d.path == path)
+            .and_then(|d| d.prepared.get())
+            .ok_or("Missing recovery publication identity")?;
+        if FileStamp::read(path)? != *stamp {
+            return Err("Recovery copy changed during publication. Create a fresh copy.".into());
+        }
+        Ok(*stamp)
     }
 
     pub fn check(&self, destination: &Path) -> Result<(), String> {
-        if let Some((path, stamp)) = &self.destination {
-            let unchanged = path == destination
-                && match stamp {
-                    Some(previous) => FileStamp::read(path)? == *previous,
-                    None => matches!(std::fs::symlink_metadata(path),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        if let Some(recovery) = &self.destination {
+            let unchanged = recovery.path == destination
+                && match recovery.expected {
+                    Some(previous) => FileStamp::read(destination)? == previous,
+                    None => matches!(
+                        std::fs::symlink_metadata(destination),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ),
                 };
             if !unchanged {
                 return Err("Recovery destination changed. Create a fresh copy.".into());
@@ -116,6 +153,27 @@ impl Guards {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_the_prepared_file_can_become_the_next_autosave_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.grproj");
+        let temp = dir.path().join("prepared");
+        fs::write(&temp, b"original").unwrap();
+        let mut guards = Guards::default();
+        guards.require_destination(path.clone(), None);
+        guards.check(&path).unwrap();
+        guards.observe_publication(&temp).unwrap();
+        assert!(guards.published_stamp(&path).is_err());
+        fs::rename(&temp, &path).unwrap();
+        let stamp = guards.published_stamp(&path).unwrap();
+        assert_eq!(FileStamp::read(&path).unwrap(), stamp);
+        fs::rename(&path, &temp).unwrap();
+        fs::write(&path, b"stranger").unwrap();
+        assert!(guards.published_stamp(&path).is_err());
+        assert!(guards.observe_publication(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"stranger");
+    }
 
     #[test]
     fn background_save_rechecks_the_named_destination_and_never_adopts_a_replacement() {
