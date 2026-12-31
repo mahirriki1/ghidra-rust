@@ -206,6 +206,7 @@ mod tests {
 
     fn info() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
             path: "fixture".into(),

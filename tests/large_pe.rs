@@ -46,6 +46,7 @@ fn large_pe_metadata_analysis_and_project_round_trip() {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },

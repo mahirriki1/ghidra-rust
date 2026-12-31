@@ -1251,6 +1251,7 @@ mod tests {
 
     fn info(format: &str, architecture: &str, sections: Vec<SectionInfo>) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: architecture.into(),
             format: format.into(),

@@ -307,6 +307,7 @@ mod tests {
 
     fn fixture() -> (BinaryInfo, CallAnalysis) {
         let info = BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "AArch64".into(),
             format: "ELF".into(),

@@ -32,6 +32,7 @@ fn exchange(
 fn run(worker: &mut WorkerClient, entry: u64) -> Result<String, String> {
     let mut hash = Sha256::new();
     let open = Request::Open {
+        loader: Default::default(),
         path: worker
             .protection()
             .path()

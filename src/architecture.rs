@@ -70,7 +70,7 @@ pub(crate) fn arm_instruction(mode: Option<ArmMode>, pc: u64, bytes: &[u8]) -> b
 }
 
 pub(crate) fn expanded(info: &BinaryInfo) -> bool {
-    is_arm(&info.architecture)
+    is_arm(&info.architecture) || !info.loader.automatic()
 }
 
 /// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
@@ -136,6 +136,34 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// Raw targets explicitly select the ELF/SysV family of compiler models.
+    /// This is an ABI choice only. Never run an ELF parser for firmware.
+    pub(crate) fn raw(key: &str) -> Result<Self, String> {
+        let (name, language) = match key {
+            "x86" => ("x86", "x86:LE:32:default:gcc"),
+            "x86-64" => ("x86-64", "x86:LE:64:default:gcc"),
+            "aarch64" => ("AArch64", "AARCH64:LE:64:v8A:default"),
+            "arm" => (ARM, ARM_LANGUAGE),
+            "armhf" => (ARM_HF, ARM_LANGUAGE),
+            "rv32d" => (RV32, RV32_LANGUAGE),
+            "rv64d" => (RV64, RV64_LANGUAGE),
+            _ => {
+                return Err(format!(
+                    "Unknown firmware architecture. Choose {}",
+                    crate::loader::RAW_TARGETS.join(", ")
+                ));
+            }
+        };
+        let (width, instruction_alignment) = properties(name).ok_or("Unknown firmware CPU")?;
+        Ok(Self {
+            name,
+            language,
+            pointer_bytes: width as i32,
+            instruction_alignment,
+            format: BinaryFormat::Elf,
+        })
+    }
+
     pub fn for_image(image: &object::File<'_>) -> Result<Self, String> {
         if !image.is_little_endian() {
             return Err("Only little-endian executables are supported.".into());

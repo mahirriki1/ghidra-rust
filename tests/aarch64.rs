@@ -56,6 +56,7 @@ fn legacy_macho_projects_migrate_exact_stub_additions_and_keep_annotations() {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -150,6 +151,7 @@ fn legacy_macho_projects_migrate_exact_stub_additions_and_keep_annotations() {
         } = request(
             &mut reopened_worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: selected.to_string_lossy().into_owned(),
             },
@@ -204,6 +206,7 @@ fn macho_instruction_attributes_cannot_override_non_executable_segment() {
     let response = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -240,6 +243,7 @@ fn macho_instruction_and_stub_sections_survive_worker_and_project_validation() {
         let Response::Opened { info, .. } = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
             },
@@ -323,6 +327,7 @@ fn contained_data_accesses_use_literal_reads_and_block_local_propagation() {
         let Response::Opened { info, .. } = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
             },
@@ -512,6 +517,7 @@ fn contained_aarch64_workers_analyze_elf_pe_macho_and_reopen_projects() {
         let response = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
             },
@@ -682,6 +688,7 @@ fn contained_aarch64_workers_analyze_elf_pe_macho_and_reopen_projects() {
         let Response::Opened { info: fresh, .. } = request(
             &mut reopened,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: extracted.to_string_lossy().into_owned(),
             },
@@ -731,6 +738,7 @@ fn stripped_aarch64_discovery_follows_real_calls_in_all_containers() {
         let response = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
             },
@@ -787,6 +795,7 @@ fn aarch64_rejects_unaligned_entries_and_truncated_instructions() {
     let response = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -844,6 +853,7 @@ fn arm64_pe_named_noreturn_veneer_ends_its_callers_block() {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -893,6 +903,7 @@ fn stripped_arm64_pe_recovers_unwind_entries_and_names_confirmed_import_veneers(
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -998,6 +1009,7 @@ fn memory_search_is_architecture_and_container_neutral() {
         let Response::Opened { info, .. } = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
             },

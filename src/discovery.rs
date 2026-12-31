@@ -1270,6 +1270,7 @@ mod tests {
 
     fn info(count: u64) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "test".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),

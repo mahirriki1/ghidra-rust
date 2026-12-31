@@ -48,6 +48,7 @@ pub mod linkage;
 mod linkage_ui;
 pub mod listing_edits;
 pub mod listing_evidence;
+pub mod loader;
 mod local_symbols;
 pub mod model;
 mod no_return;

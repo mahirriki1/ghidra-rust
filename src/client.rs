@@ -780,7 +780,7 @@ impl WorkerClient {
                 context.clone()
             });
         }
-        if let Request::Open { path, debug } = &mut request {
+        if let Request::Open { path, debug, .. } = &mut request {
             debug.companion_path = self
                 .companion_path
                 .as_ref()

@@ -731,6 +731,7 @@ mod tests {
         .unwrap();
         // Executable file-backed x86-64 code covering every test address.
         let info = BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),

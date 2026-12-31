@@ -245,6 +245,7 @@ fn worker_cache_case(path: &std::path::Path, a: u64, b: u64) {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: path.to_string_lossy().into_owned(),
         },

@@ -216,6 +216,7 @@ fn open(
     enabled: bool,
 ) -> ghidra_rust::model::BinaryInfo {
     let response = worker.request(Request::Open {
+        loader: Default::default(),
         path: path.to_string_lossy().into(),
         debug: ghidra_rust::debug_info::DebugOptions {
             enabled,
@@ -563,6 +564,7 @@ fn sandboxed_macho_companions_are_bound_verified_and_protected() {
         let response = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 path: binary.to_string_lossy().into_owned(),
                 debug: Default::default(),
             },
@@ -695,6 +697,7 @@ fn hostile_abbreviation_tables_return_partial_before_open_deadline() {
             &WorkerRequest {
                 id: worker.id,
                 request: Request::Open {
+                    loader: Default::default(),
                     path: path.to_string_lossy().into_owned(),
                     debug: Default::default(),
                 },
@@ -1310,6 +1313,7 @@ fn msvc_pe_and_its_pdb_keep_inferred_prototypes() {
     .unwrap();
     let id = worker
         .send(Request::Open {
+            loader: Default::default(),
             path: path.to_string_lossy().into_owned(),
             debug: Default::default(),
         })
@@ -1409,6 +1413,7 @@ fn shared_line_headers_cannot_make_open_slow() {
         &WorkerRequest {
             id: worker.id,
             request: Request::Open {
+                loader: Default::default(),
                 path: path.to_string_lossy().into_owned(),
                 debug: Default::default(),
             },
@@ -1511,6 +1516,7 @@ fn hostile_image_stays_fast(image: Vec<u8>, address: u64, indexed_functions: usi
     let mut worker = Process::start();
     let reply = worker.request_with_timeout(
         Request::Open {
+            loader: Default::default(),
             path: path.to_string_lossy().into_owned(),
             debug: Default::default(),
         },
@@ -4320,6 +4326,7 @@ fn managed_scheduler_windows_prepare_exit_is_the_cpu_limit_and_recovers() {
     drop(off);
     let fault = |kind: &str| format!("{}{kind}@{main:#x}", ghidra_rust::worker::FAULT_ARGUMENT);
     let open = |path: &std::path::Path| Request::Open {
+        loader: Default::default(),
         path: path.to_str().unwrap().into(),
         debug: ghidra_rust::debug_info::DebugOptions {
             enabled: true,

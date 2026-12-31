@@ -5,6 +5,7 @@ use crate::type_store::{BuiltinId, Ty, history::ProjectTypes};
 
 pub(super) fn info() -> BinaryInfo {
     BinaryInfo {
+        loader: Default::default(),
         architecture: "x86-64".into(),
         format: "ELF".into(),
         path: "listing fixture".into(),

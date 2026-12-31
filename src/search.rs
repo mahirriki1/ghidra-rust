@@ -821,6 +821,7 @@ mod tests {
     }
     fn info(length: usize) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: String::new(),
             architecture: "x86".into(),
             format: "ELF".into(),

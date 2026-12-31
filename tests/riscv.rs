@@ -68,6 +68,7 @@ fn open(worker: &mut WorkerClient, path: &Path, target: Target) -> BinaryInfo {
     let reply = request(
         worker,
         Request::Open {
+            loader: Default::default(),
             path: path.to_str().unwrap().into(),
             debug: Default::default(),
         },
@@ -445,6 +446,7 @@ fn reject_other_flags(target: Target) {
         let reply = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 path: path.to_str().unwrap().into(),
                 debug: Default::default(),
             },
@@ -468,6 +470,7 @@ fn rv32_rejects_a_section_that_crosses_the_top_of_memory() {
     let response = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             path: path.to_str().unwrap().into(),
             debug: Default::default(),
         },

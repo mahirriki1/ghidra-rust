@@ -21,6 +21,7 @@ pub(crate) mod linkage;
 mod listing;
 #[doc(hidden)]
 pub mod managed;
+mod mapped;
 mod native;
 mod patterns;
 mod pointers;
@@ -672,12 +673,6 @@ fn warning(warnings: &mut Vec<String>, message: impl Into<String>) {
     }
 }
 
-/// Whether `address` is in the section's virtual extent, including any
-/// zero-filled tail beyond its file-backed bytes.
-fn mapped(section: &SectionInfo, address: u64) -> bool {
-    address >= section.address && address - section.address < section.size
-}
-
 /// Whether `length` bytes (at least one) at `address` are file-backed code.
 fn executable(sections: &[SectionInfo], address: u64, length: usize) -> bool {
     let length = (length as u64).max(1);
@@ -903,6 +898,7 @@ fn metadata_with_migration(
         object.entry()
     };
     let mut info = BinaryInfo {
+        loader: Default::default(),
         path: path.to_string_lossy().into_owned(),
         architecture: target.name.into(),
         format: format.into(),
@@ -1035,12 +1031,13 @@ impl LoadedProgram {
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
     ) -> Result<Self, String> {
-        Self::open_with_companion_policy(path, debug_options, true, true)
+        Self::open_with_companion_policy(path, debug_options, &Default::default(), true, true)
     }
 
     pub(crate) fn open_with_companion_policy(
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
+        loader: &crate::loader::Loader,
         automatic_companion: bool,
         allow_pdb: bool,
     ) -> Result<Self, String> {
@@ -1079,7 +1076,10 @@ impl LoadedProgram {
         }
         reading.finish(bytes.len() as u64);
         let metadata_time = crate::performance::span("open_metadata_hash");
-        let (mut info, target, macho_legacy) = metadata_with_migration(path, &bytes)?;
+        let (mut info, target, macho_legacy) = match loader {
+            crate::loader::Loader::Automatic => metadata_with_migration(path, &bytes)?,
+            crate::loader::Loader::Raw { .. } => mapped::raw(path, &bytes, loader)?,
+        };
         metadata_time.finish(0);
         // This flag comes only from the freshly parsed immutable image, never a
         // saved project's warnings or cached analysis.
@@ -1114,13 +1114,20 @@ impl LoadedProgram {
         let snapshot = Arc::from(bytes.as_slice());
         snapshot_time.finish(bytes.len() as u64);
         let pe_time = crate::performance::span("open_pe_parse");
-        let pe = crate::pe::parse(&bytes, &info.sections)?;
+        let pe = if info.format == "PE" {
+            crate::pe::parse(&bytes, &info.sections)?
+        } else {
+            None
+        };
         pe_time.finish(0);
         let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
-        let mut program =
+        let mut program = if info.format == "Raw" {
+            mapped::program(bytes, &info, target)?
+        } else {
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
-                .map_err(engine_error)?;
+                .map_err(engine_error)?
+        };
         engine_load.finish(0);
         if program.language_id() != target.language {
             return Err(
@@ -1243,8 +1250,9 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let mut pdb_rejection = None;
-        let read_debug =
-            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
+        let read_debug = debug_options.enabled
+            && info.loader.automatic()
+            && crate::architecture::supports_debug_info(target.name);
         let debug = if read_debug {
             if info.format == "PE"
                 && allow_pdb
@@ -4299,9 +4307,7 @@ fn read_virtual(
     let mut written = 0;
     while written < length {
         let current = address + written as u64;
-        let section = sections
-            .iter()
-            .find(|s| mapped(s, current))
+        let section = crate::architecture::section_at(sections, current)
             .ok_or_else(|| format!("Unmapped address {current:#x}; selection crosses a gap."))?;
         let offset = current - section.address;
         let count = (section.size - offset).min((length - written) as u64) as usize;
@@ -5567,6 +5573,7 @@ pub(crate) mod tests {
             executable: true,
         }];
         let mut info = BinaryInfo {
+            loader: Default::default(),
             path: "synthetic".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),

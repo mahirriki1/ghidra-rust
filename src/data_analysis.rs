@@ -1181,8 +1181,8 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         "x86-64" => Ok((1, 8)),
         "AArch64" => Ok((4, 8)),
         name if crate::architecture::is_arm(name) => Ok((2, 4)),
-        crate::architecture::RV32 if info.format == "ELF" => Ok((2, 4)),
-        crate::architecture::RV64 if info.format == "ELF" => Ok((2, 8)),
+        crate::architecture::RV32 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 4)),
+        crate::architecture::RV64 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 8)),
         _ => Err("Unsupported data analysis architecture".into()),
     }
 }
@@ -1889,6 +1889,7 @@ mod tests {
 
     fn binary() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "AArch64".into(),
             format: "ELF".into(),

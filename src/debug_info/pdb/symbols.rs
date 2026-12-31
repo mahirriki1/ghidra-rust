@@ -439,6 +439,7 @@ mod tests {
 
     fn image() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "sample.dll".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),

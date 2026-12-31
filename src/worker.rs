@@ -279,7 +279,11 @@ fn protocol<R: Read>(
         let execution = crate::performance::span(crate::performance::operation(&request.request));
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request.request {
-                Request::Open { path, debug } => {
+                Request::Open {
+                    path,
+                    debug,
+                    loader,
+                } => {
                     // An unsuccessful replacement must never leave a previous image active.
                     loaded = None;
                     #[cfg(worker_sla)]
@@ -289,6 +293,7 @@ fn protocol<R: Read>(
                     let mut program = LoadedProgram::open_with_companion_policy(
                         &path,
                         &debug,
+                        &loader,
                         role == Role::Primary && inputs == Inputs::Standalone,
                         inputs != Inputs::Bound,
                     )?;
@@ -604,6 +609,7 @@ mod tests {
                 entry: u64::MAX,
             }),
             info: BinaryInfo {
+                loader: Default::default(),
                 path: "\u{1}".repeat(32 * 1024),
                 architecture: "AArch64".into(),
                 format: "Mach-O".into(),
@@ -698,6 +704,7 @@ mod tests {
             WorkerRequest {
                 id: 1,
                 request: Request::Open {
+                    loader: Default::default(),
                     debug: Default::default(),
                     path: binary.to_string_lossy().into_owned(),
                 },
@@ -797,6 +804,7 @@ mod tests {
             WorkerRequest {
                 id: 1,
                 request: Request::Open {
+                    loader: Default::default(),
                     debug: Default::default(),
                     path: path.to_string_lossy().into_owned(),
                 },
@@ -804,6 +812,7 @@ mod tests {
             WorkerRequest {
                 id: 2,
                 request: Request::Open {
+                    loader: Default::default(),
                     debug: Default::default(),
                     path: "/nonexistent/ghidra-rust-state-test".into(),
                 },

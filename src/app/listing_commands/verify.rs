@@ -151,6 +151,7 @@ mod tests {
         let pending = Pending::new(
             1,
             Request::Open {
+                loader: Default::default(),
                 path: info.path.clone(),
                 debug: Default::default(),
             },

@@ -124,6 +124,7 @@ mod graph_preparation;
 mod listing_commands;
 mod listing_cursor;
 mod listing_destinations;
+mod loader_dialog;
 mod managed_upgrade;
 mod program_cursor;
 mod program_listing;
@@ -223,6 +224,7 @@ fn adjacent_entry(functions: &[FunctionInfo], address: u64, forward: bool) -> Op
 
 fn info_without_functions(info: &BinaryInfo) -> BinaryInfo {
     BinaryInfo {
+        loader: info.loader.clone(),
         path: String::new(),
         architecture: info.architecture.clone(),
         format: info.format.clone(),
@@ -836,6 +838,7 @@ enum FileEvent {
         path: Option<PathBuf>,
     },
     Chosen(Option<PathBuf>),
+    LoaderChosen(Option<(PathBuf, Option<u64>)>),
     ProjectChosen(Option<PathBuf>),
     Saved {
         generation: u64,
@@ -946,6 +949,7 @@ pub struct DesktopApp {
     project_path: Option<PathBuf>,
     project_binary: Option<EmbeddedBinary>,
     opening_project: Option<Box<ProjectOpen>>,
+    loader_dialog: Option<loader_dialog::Dialog>,
     embed_binary: bool,
     generation: u64,
     selection_generation: u64,
@@ -1243,6 +1247,7 @@ impl DesktopApp {
             project_path: None,
             project_binary: None,
             opening_project: None,
+            loader_dialog: None,
             embed_binary: true,
             generation: 0,
             selection_generation: 0,
@@ -1781,9 +1786,29 @@ impl DesktopApp {
         &mut self,
         path: PathBuf,
         preserve: bool,
+        follow: Option<Queued>,
+        follow_origin: RequestOrigin,
+        context: &egui::Context,
+    ) {
+        let loader = if preserve {
+            self.info.as_ref().map(|i| i.loader.clone())
+        } else {
+            self.opening_project
+                .as_ref()
+                .map(|p| p.project.data.info.loader.clone())
+        }
+        .unwrap_or_default();
+        self.start_loaded_at(path, preserve, follow, follow_origin, context, loader);
+    }
+
+    fn start_loaded_at(
+        &mut self,
+        path: PathBuf,
+        preserve: bool,
         mut follow: Option<Queued>,
         follow_origin: RequestOrigin,
         context: &egui::Context,
+        loader: crate::loader::Loader,
     ) {
         if self.file_job.is_some() {
             self.status = FILE_BUSY.into();
@@ -1805,6 +1830,7 @@ impl DesktopApp {
                     .is_none_or(|p| p.project.data.use_debug_info)
             }
         });
+        let enabled = enabled && loader.automatic();
         let skip = if preserve {
             self.debug_skip.clone()
         } else {
@@ -1898,6 +1924,7 @@ impl DesktopApp {
                     // cancelled job drops both the worker and its private
                     // response queue. The deadline starts at dispatch.
                     let request = Request::Open {
+                        loader,
                         path: path.to_string_lossy().into_owned(),
                         debug: options,
                     };
@@ -1920,9 +1947,9 @@ impl DesktopApp {
     }
 
     fn debug_info_supported(&self) -> bool {
-        self.info
-            .as_ref()
-            .is_some_and(|i| crate::architecture::supports_debug_info(&i.architecture))
+        self.info.as_ref().is_some_and(|i| {
+            i.loader.automatic() && crate::architecture::supports_debug_info(&i.architecture)
+        })
     }
 
     fn debug_actions_enabled(&self) -> bool {
@@ -4016,7 +4043,9 @@ impl DesktopApp {
         match (pending.request, response) {
             (
                 Request::Open {
-                    debug: open_debug, ..
+                    debug: open_debug,
+                    loader,
+                    ..
                 },
                 Response::Opened {
                     debug,
@@ -4028,6 +4057,11 @@ impl DesktopApp {
                 let Some(opening) = self.opening.take() else {
                     return;
                 };
+                if loader != info.loader {
+                    self.stop_worker();
+                    self.status = "Worker opened a different image interpretation".into();
+                    return;
+                }
                 if !self.listing_install_current() {
                     self.stop_worker();
                     self.listing_error(
@@ -5727,6 +5761,10 @@ impl DesktopApp {
     }
 
     fn save_annotations(&mut self, context: &egui::Context) {
+        if !self.sidecar_supported() {
+            self.status = loader_dialog::PROJECT_REQUIRED.into();
+            return;
+        }
         let (Some(session), Some(protection)) =
             (self.session.clone(), self.binary_protection.clone())
         else {
@@ -5759,6 +5797,10 @@ impl DesktopApp {
     }
 
     fn load_annotations(&mut self, context: &egui::Context) {
+        if !self.sidecar_supported() {
+            self.status = loader_dialog::PROJECT_REQUIRED.into();
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -5869,6 +5911,10 @@ impl DesktopApp {
                     self.debug_path = Some(path);
                     self.set_debug_info(true, context);
                 }
+            }
+            FileEvent::LoaderChosen(selection) => {
+                self.loader_dialog =
+                    selection.map(|(path, length)| loader_dialog::Dialog::new(path, length));
             }
             FileEvent::Chosen(Some(path)) => self.open_program(path, false, context),
             FileEvent::ProjectChosen(Some(path)) => self.open_program(path, true, context),
@@ -11008,6 +11054,7 @@ impl DesktopApp {
         self.analyze_window(&context);
         self.file_dialogs.show(&context);
 
+        self.show_loader_dialog(&context);
         self.browser_dialog(&context);
         self.search_dialog_window(&context);
         self.signature_window(&context);
@@ -13119,6 +13166,7 @@ mod tests {
         let mut app = DesktopApp::empty(None);
         app.program.scope = program_listing::ListingScope::Function;
         app.info = Some(BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -21356,6 +21404,7 @@ mod tests {
                 follow_origin: app.request_origin(),
             });
             app.send_direct(Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: path.to_string_lossy().into_owned(),
             });
@@ -21526,6 +21575,7 @@ mod tests {
                 follow_origin: app.request_origin(),
             });
             app.send_direct(Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: path.to_string_lossy().into_owned(),
             });
@@ -21736,6 +21786,7 @@ mod tests {
             follow_origin: app.request_origin(),
         });
         app.send_direct(Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         });
@@ -23747,6 +23798,7 @@ mod tests {
         app.pending = Some(Pending {
             id: 1,
             request: Request::Open {
+                loader: Default::default(),
                 path: "fixture".into(),
                 debug: Default::default(),
             },

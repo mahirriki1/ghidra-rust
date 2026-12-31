@@ -7,8 +7,11 @@ use ghidra_rust::model::{ArmMode, BinaryInfo};
 use std::path::{Path, PathBuf};
 
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").expect("Set GHIDRA_RUST_TEST_ARCHITECTURES"))
-        .join(name)
+    PathBuf::from(
+        std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES")
+            .expect("Set GHIDRA_RUST_TEST_ARCHITECTURES"),
+    )
+    .join(name)
 }
 
 fn open(input: Input, options: Options) -> Analyzer {
@@ -16,37 +19,174 @@ fn open(input: Input, options: Options) -> Analyzer {
 }
 
 fn info(api: &mut Analyzer) -> Box<BinaryInfo> {
-    let Output::Info { info, .. } = api.execute(Command::Info {}).unwrap() else { unreachable!() };
+    let Output::Info { info, .. } = api.execute(Command::Info {}).unwrap() else {
+        unreachable!()
+    };
     info
 }
 
 fn function(api: &mut Analyzer, address: u64) -> Box<FunctionAnalysis> {
-    let Output::Function { analysis } = api.execute(Command::Function { address, refresh: false }).unwrap() else { unreachable!() };
+    let Output::Function { analysis } = api
+        .execute(Command::Function {
+            address,
+            refresh: false,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
     analysis
 }
 
 fn exact_mapping(analysis: &FunctionAnalysis) {
-    let pcs: Vec<_> = analysis.view.blocks.iter().flat_map(|b| &b.instructions).map(|i| i.address).collect();
+    let pcs: Vec<_> = analysis
+        .view
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .map(|i| i.address)
+        .collect();
     assert!(!analysis.text.is_empty());
     assert!(!analysis.mappings.is_empty(), "{}", analysis.text);
     for m in &analysis.mappings {
         assert!(analysis.text.get(m.start..m.end).is_some());
-        assert!(m.addresses.iter().all(|pc| pcs.contains(pc)), "{m:?} outside {pcs:x?}");
+        assert!(
+            m.addresses.iter().all(|pc| pcs.contains(pc)),
+            "{m:?} outside {pcs:x?}"
+        );
     }
+}
+
+#[test]
+fn sparse_firmware_uses_selected_bytes_and_rejects_same_hash_other_map() {
+    use ghidra_rust::loader::Loader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flash.bin");
+    let project = dir.path().join("mapped.grproj");
+    // Header, original x86-64 "lea eax,[rdi+7] / ret", RAM initializer.
+    let bytes = [1, 2, 3, 4, 0x8d, 0x47, 7, 0xc3, 0xa5, 0xb6];
+    std::fs::write(&path, bytes).unwrap();
+    let loader = Loader::raw(
+        "x86-64",
+        "0x1000",
+        "code rom 4 0x1000 4\ndata ram 8 0x700000000000 2 0x1000",
+    )
+    .unwrap();
+    let mut api = open(
+        Input::Binary(path.clone()),
+        Options {
+            loader,
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    );
+    let meta = info(&mut api);
+    assert_eq!(meta.file_len, bytes.len() as u64);
+    let entry = function(&mut api, 0x1000);
+    exact_mapping(&entry);
+    assert_eq!(entry.view.blocks[0].instructions[0].bytes, &bytes[4..7]);
+    let Output::Bytes { bytes: ram, .. } = api
+        .execute(Command::Bytes {
+            address: 0x700000000000,
+            length: 6,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(ram, [0xa5, 0xb6, 0, 0, 0, 0]);
+    assert!(
+        api.execute(Command::Bytes {
+            address: 0x1003,
+            length: 2
+        })
+        .is_err()
+    );
+    round_trip(api, project.clone(), 0x1000, false);
+    let other = Loader::raw(
+        "x86-64",
+        "0x1000",
+        "code rom 4 0x1000 4\ndata ram 8 0x600000000000 2 0x1000",
+    )
+    .unwrap();
+    let mut alias = open(
+        Input::Binary(path.clone()),
+        Options {
+            loader: other,
+            ..Default::default()
+        },
+    );
+    let other_meta = info(&mut alias);
+    assert_eq!(meta.sha256, other_meta.sha256);
+    let mut saved = ghidra_rust::project::ProjectData::load(&project).unwrap();
+    assert!(saved.accept_opened(&other_meta, None).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+#[ignore = "requires Clang 20 and LLD Thumb fixture output"]
+fn mapped_thumb_uses_a_normalized_entry_and_compiler_bytes() {
+    use ghidra_rust::loader::Loader;
+    use object::{Object, ObjectSection};
+    let dir = tempfile::tempdir().unwrap();
+    let source = std::fs::read(fixture("thumb.elf")).unwrap();
+    let file = object::File::parse(source.as_slice()).unwrap();
+    let text = file.section_by_name(".text").unwrap().data().unwrap();
+    let path = dir.path().join("thumb.bin");
+    std::fs::write(&path, text).unwrap();
+    let project = dir.path().join("thumb.grproj");
+    let loader = Loader::raw(
+        "armhf",
+        "0x8000",
+        &format!("thumb rom 0 0x8000 {}", text.len()),
+    )
+    .unwrap();
+    let mut api = open(
+        Input::Binary(path),
+        Options {
+            loader,
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    );
+    let leaf = function(&mut api, 0x8000);
+    exact_mapping(&leaf);
+    assert_eq!(leaf.view.blocks[0].instructions[0].bytes, &text[..4]);
+    round_trip(api, project, 0x8000, true);
 }
 
 fn round_trip(mut api: Analyzer, project: PathBuf, entry: u64, embedded: bool) {
     let before = info(&mut api);
     let cached = function(&mut api, entry);
-    api.execute(Command::SaveProject { embed_binary: embedded }).unwrap();
+    api.execute(Command::SaveProject {
+        embed_binary: embedded,
+    })
+    .unwrap();
     drop(api);
-    let mut reopened = open(Input::Project { path: project, external_binary: (!embedded).then(|| PathBuf::from(&before.path)) }, Options::default());
-    assert!(ghidra_rust::project::same_image(&before, &info(&mut reopened)));
+    let mut reopened = open(
+        Input::Project {
+            path: project,
+            external_binary: (!embedded).then(|| PathBuf::from(&before.path)),
+        },
+        Options::default(),
+    );
+    assert!(ghidra_rust::project::same_image(
+        &before,
+        &info(&mut reopened)
+    ));
     let saved = function(&mut reopened, entry);
     assert_eq!(saved.graph_origin, Origin::Saved);
     assert_eq!(saved.decompiled_origin, Origin::Saved);
     assert_eq!(saved.text, cached.text);
-    let Output::Function { analysis } = reopened.execute(Command::Function { address: entry, refresh: true }).unwrap() else { unreachable!() };
+    let Output::Function { analysis } = reopened
+        .execute(Command::Function {
+            address: entry,
+            refresh: true,
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
     assert_eq!(analysis.graph_origin, Origin::Computed);
     assert_eq!(analysis.text, cached.text);
 }
@@ -56,17 +196,36 @@ fn round_trip(mut api: Analyzer, project: PathBuf, entry: u64, embedded: bool) {
 fn arm_thumb_and_interworking() {
     for (name, entry, call, leaf, caller) in [
         ("arm.elf", 0x1000c, 0x1001c, ArmMode::Arm, ArmMode::Arm),
-        ("thumb.elf", 0x10008, 0x10012, ArmMode::Thumb, ArmMode::Thumb),
+        (
+            "thumb.elf",
+            0x10008,
+            0x10012,
+            ArmMode::Thumb,
+            ArmMode::Thumb,
+        ),
         ("mixed.elf", 0x10008, 0x10018, ArmMode::Thumb, ArmMode::Arm),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("arm.grproj");
-        let mut api = open(Input::Binary(fixture(name)), Options { output_project: Some(project.clone()), ..Default::default() });
+        let mut api = open(
+            Input::Binary(fixture(name)),
+            Options {
+                output_project: Some(project.clone()),
+                ..Default::default()
+            },
+        );
         let meta = info(&mut api);
         assert_eq!(meta.architecture, "ARM32 hard-float");
         assert_eq!(meta.entry, entry);
         for (pc, mode) in [(0x10000, leaf), (entry, caller)] {
-            assert_eq!(meta.sections.iter().find(|s| s.backs(pc,1)).unwrap().arm_mode, Some(mode));
+            assert_eq!(
+                meta.sections
+                    .iter()
+                    .find(|s| s.backs(pc, 1))
+                    .unwrap()
+                    .arm_mode,
+                Some(mode)
+            );
             assert!(meta.functions.iter().any(|f| f.address == pc));
             assert!(!ghidra_rust::call_analysis::code_address(&meta, pc + 1));
             if mode == ArmMode::Arm {
@@ -75,11 +234,27 @@ fn arm_thumb_and_interworking() {
         }
         let callee = function(&mut api, 0x10000);
         exact_mapping(&callee);
-        let pcs: Vec<_> = callee.view.blocks.iter().flat_map(|b| &b.instructions).map(|i| i.address).collect();
-        let last = if leaf == ArmMode::Thumb { 0x10006 } else { 0x10008 };
-        assert_eq!(pcs, [0x10000,0x10004,last]);
+        let pcs: Vec<_> = callee
+            .view
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .map(|i| i.address)
+            .collect();
+        let last = if leaf == ArmMode::Thumb {
+            0x10006
+        } else {
+            0x10008
+        };
+        assert_eq!(pcs, [0x10000, 0x10004, last]);
         let code = function(&mut api, entry);
-        assert!(code.view.calls.iter().any(|c| c.address == call && c.target == Some(0x10000)), "{name}: {code:#?}");
+        assert!(
+            code.view
+                .calls
+                .iter()
+                .any(|c| c.address == call && c.target == Some(0x10000)),
+            "{name}: {code:#?}"
+        );
         api.execute(Command::Discover {}).unwrap();
         round_trip(api, project, 0x10000, name != "mixed.elf");
     }

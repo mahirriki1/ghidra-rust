@@ -231,6 +231,7 @@ mod tests {
             pe_imports: BTreeMap::new(),
             upx_packed: false,
             info: BinaryInfo {
+                loader: Default::default(),
                 path: "synthetic".into(),
                 architecture: "x86-64".into(),
                 format: "ELF".into(),

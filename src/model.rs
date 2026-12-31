@@ -721,7 +721,7 @@ impl ArmMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_mode: Option<ArmMode>,
@@ -786,6 +786,8 @@ impl FileIdentity {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BinaryInfo {
+    #[serde(default, skip_serializing_if = "crate::loader::Loader::automatic")]
+    pub loader: crate::loader::Loader,
     pub path: String,
     pub architecture: String,
     pub format: String,
@@ -1160,6 +1162,8 @@ pub enum Request {
         binding: crate::debug_info::recovery::Binding,
     },
     Open {
+        #[serde(default, skip_serializing_if = "crate::loader::Loader::automatic")]
+        loader: crate::loader::Loader,
         #[serde(default)]
         debug: crate::debug_info::DebugOptions,
         path: String,

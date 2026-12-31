@@ -317,6 +317,7 @@ mod tests {
             bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
         }
         let info = crate::model::BinaryInfo {
+            loader: Default::default(),
             path: "original PE declarations".into(),
             architecture: if is64 { "x86-64" } else { "x86" }.into(),
             format: "PE".into(),

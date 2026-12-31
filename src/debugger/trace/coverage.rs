@@ -198,6 +198,7 @@ fn collect(
         exchange_until(worker, message, deadline, &options).map_err(|e| e.message)
     };
     let Response::Opened { mut info, .. } = request(Request::Open {
+        loader: Default::default(),
         path: opened
             .path()
             .to_str()
@@ -562,6 +563,7 @@ mod tests {
         let mut file = vec![0; trace.header.image_size as usize];
         file[OFFSET as usize..][..code.len()].copy_from_slice(&code);
         let info = BinaryInfo {
+            loader: Default::default(),
             path: String::new(),
             architecture: "x86-64".into(),
             format: "ELF".into(),

@@ -1719,6 +1719,7 @@ pub(crate) mod fixture {
 
     pub(crate) fn info(sha256: &str) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),

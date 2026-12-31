@@ -252,6 +252,7 @@ fn sandboxed_linux_worker_and_embedded_project_round_trip() {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -399,6 +400,7 @@ fn sandboxed_linux_worker_and_embedded_project_round_trip() {
     let Response::Opened { info: fresh, .. } = request(
         &mut reopened,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: extracted.to_string_lossy().into_owned(),
         },
@@ -463,6 +465,7 @@ fn semantic_local_rename_survives_sandboxed_worker_restart() {
         request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned()
             }
@@ -523,6 +526,7 @@ fn semantic_local_rename_survives_sandboxed_worker_restart() {
         request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 debug: Default::default(),
                 path: binary.to_string_lossy().into_owned()
             }
@@ -592,6 +596,7 @@ fn open(binary: &Path) -> (WorkerClient, ghidra_rust::model::BinaryInfo) {
     let response = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -1115,6 +1120,7 @@ fn open_with_names(
     let response = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },
@@ -1313,6 +1319,7 @@ fn demangled_cpp_names_keep_raw_identities_through_worker_and_project() {
     } = request(
         &mut reopened,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: extracted.to_string_lossy().into_owned(),
         },
@@ -1559,6 +1566,7 @@ fn sandboxed_memory_search_validates_pages_and_immutable_markers() {
     let Response::Opened { info, .. } = request(
         &mut worker,
         Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: binary.to_string_lossy().into_owned(),
         },

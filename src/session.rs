@@ -1157,6 +1157,7 @@ mod tests {
 
     fn reported_info(protection: &BinaryProtection, hash: &str) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: protection.path().to_string_lossy().into_owned(),
             architecture: "x86-64".into(),
             format: "ELF".into(),

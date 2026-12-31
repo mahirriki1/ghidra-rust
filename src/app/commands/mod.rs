@@ -43,6 +43,7 @@ actions! {
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…", Chord::ctrl(Key::O);
+    OpenMapped, "File", "Open with loader…";
     OpenProject, "File", "Open project…", Chord::ctrl(Key::O).shifted();
     Save, "File", "Save project…", Chord::ctrl(Key::S);
     SaveAs, "File", "Save project as…";
@@ -182,6 +183,7 @@ impl DesktopApp {
                     | Layouts
                     | ClassicLayout
                     | Open
+                    | OpenMapped
                     | OpenProject
                     | Help
                     | About
@@ -196,8 +198,11 @@ impl DesktopApp {
             return Err("Open a binary or project first".into());
         }
         let enabled = match action {
+            ExportAnnotations | LoadAnnotations if !self.sidecar_supported() => {
+                return Err(loader_dialog::PROJECT_REQUIRED.into());
+            }
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
-            Open | OpenProject => return self.can_open_program(),
+            Open | OpenMapped | OpenProject => return self.can_open_program(),
             Close => return self.program_switchable(),
             NextProgram | PreviousProgram | ComparePrograms => {
                 self.program_switchable()?;
@@ -275,6 +280,7 @@ impl DesktopApp {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
             }
             Open => self.request_intent(Intent::OpenDialog, context),
+            OpenMapped => self.choose_loader_input(context),
             OpenProject => self.request_intent(Intent::OpenProjectDialog, context),
             Save | SaveAs => self.save_project(action == SaveAs, context),
             ExportAnnotations => self.save_annotations(context),
@@ -437,7 +443,7 @@ impl DesktopApp {
     pub(super) fn command_menus(&mut self, ui: &mut egui::Ui) {
         use Action::*;
         ui.menu_button("File", |ui| {
-            self.items(ui, &[Open, OpenProject]);
+            self.items(ui, &[Open, OpenMapped, OpenProject]);
             ui.separator();
             self.items(ui, &[Save, SaveAs]);
             ui.add_enabled_ui(self.info.is_some() && self.file_job.is_none(), |ui| {

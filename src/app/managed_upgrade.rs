@@ -401,6 +401,7 @@ impl DesktopApp {
             }
         };
         let image = BinaryInfo {
+            loader: info.loader.clone(),
             path: info.path.clone(),
             architecture: info.architecture.clone(),
             format: info.format.clone(),
@@ -1703,6 +1704,7 @@ mod tests {
             follow_origin: app.request_origin(),
         });
         app.send_direct(Request::Open {
+            loader: Default::default(),
             path: binary.to_str().unwrap().into(),
             debug: crate::debug_info::DebugOptions {
                 enabled: true,
@@ -1903,6 +1905,7 @@ mod tests {
             follow_origin: app.request_origin(),
         });
         app.send_direct(Request::Open {
+            loader: Default::default(),
             path: image.to_str().unwrap().into(),
             debug: crate::debug_info::DebugOptions {
                 enabled,

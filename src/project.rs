@@ -355,7 +355,7 @@ pub(crate) fn validate_macho_legacy(
 
 pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     let format = match info.format.as_str() {
-        "ELF" => object::BinaryFormat::Elf,
+        "ELF" | "Raw" => object::BinaryFormat::Elf,
         "PE" => object::BinaryFormat::Pe,
         "Mach-O" => object::BinaryFormat::MachO,
         _ => return Err("Unsupported project type layout".into()),
@@ -1191,6 +1191,7 @@ fn image_engine(info: &BinaryInfo) -> Result<String, String> {
     let mut digest = Sha256::new();
     digest.update(b"ghidra-rust/mapped-image/v1\0");
     let layout = (
+        &info.loader,
         &info.architecture,
         &info.format,
         info.entry,
@@ -1211,16 +1212,8 @@ pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
         && a.architecture == b.architecture
         && a.format == b.format
         && a.entry == b.entry
-        && a.sections.len() == b.sections.len()
-        && a.sections.iter().zip(&b.sections).all(|(a, b)| {
-            a.name == b.name
-                && a.address == b.address
-                && a.size == b.size
-                && a.file_offset == b.file_offset
-                && a.file_size == b.file_size
-                && a.executable == b.executable
-                && a.arm_mode == b.arm_mode
-        })
+        && a.loader == b.loader
+        && a.sections == b.sections
 }
 
 fn validate_function(
@@ -1442,14 +1435,21 @@ pub(crate) fn validate_info(
     }
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
-    if crate::architecture::is_riscv(&info.architecture) && info.format != "ELF" {
+    info.loader.validate(info)?;
+    if crate::architecture::is_riscv(&info.architecture)
+        && !matches!(info.format.as_str(), "ELF" | "Raw")
+    {
         return Err("RISC-V metadata requires an ELF image".into());
     }
     if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
         return Err("RV32 entry exceeds the 32-bit address space".into());
     }
     let arm = crate::architecture::is_arm(&info.architecture);
-    if arm && (info.format != "ELF" || info.entry > u64::from(u32::MAX) || info.entry & 1 != 0) {
+    if arm
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || info.entry > u64::from(u32::MAX)
+            || info.entry & 1 != 0)
+    {
         return Err("Invalid ARM image format or entry address".into());
     }
     bounded(info.format.len(), 128, "Binary format")?;

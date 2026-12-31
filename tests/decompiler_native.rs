@@ -64,6 +64,7 @@ impl Sample {
         let Response::Opened { info, .. } = request(
             &mut worker,
             Request::Open {
+                loader: Default::default(),
                 path: path.to_string_lossy().into_owned(),
                 debug: Default::default(),
             },

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n\
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
 Options: --no-debug-info, --use-debug-info, --debug-info PATH, --listing-edits, --allow-debug-type-imports\n\
+--raw CPU --entry ADDRESS --region \"KIND NAME OFFSET ADDRESS LENGTH [MEMORY_SIZE]\" (repeat --region)\n\
 --debug-info selects a matching local PDB or dSYM file. No automatic PDB lookup.\n\
 --listing-edits enables API v2 for listing previews and in-memory edits.\n\
 --allow-debug-type-imports enables API v2 for copying reviewed declarations into this session.\n\
@@ -40,6 +41,9 @@ fn main() -> std::process::ExitCode {
     }
     let result = (|| {
         let mut binary = None;
+        let mut cpu = None;
+        let mut entry = None;
+        let mut map = String::new();
         let mut project = None;
         let mut output = None;
         let mut debug_info = None;
@@ -47,6 +51,25 @@ fn main() -> std::process::ExitCode {
         let mut allow_listing_edits = false;
         let mut use_debug_info = None;
         while let Some(arg) = args.next() {
+            if arg == "--raw" || arg == "--entry" || arg == "--region" {
+                let value = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .ok_or_else(|| invalid("Missing UTF-8 loader argument"))?;
+                if arg == "--region" {
+                    if map.len() + value.len() + 1 > ghidra_rust::loader::MAX_MAP_TEXT {
+                        return Err(invalid("Firmware map text exceeds its limit"));
+                    }
+                    map.push_str(&value);
+                    map.push('\n');
+                } else if (if arg == "--raw" { &mut cpu } else { &mut entry })
+                    .replace(value)
+                    .is_some()
+                {
+                    return Err(invalid("Options may be specified only once"));
+                }
+                continue;
+            }
             if arg == "--listing-edits" {
                 if allow_listing_edits {
                     return Err(invalid("Options may be specified only once"));
@@ -83,6 +106,17 @@ fn main() -> std::process::ExitCode {
                     .ok_or_else(|| invalid("Option requires a path"))?,
             ));
         }
+        let loader = match (cpu, entry) {
+            (None, None) if map.is_empty() => Default::default(),
+            (Some(cpu), Some(entry)) => {
+                ghidra_rust::loader::Loader::raw(&cpu, &entry, &map).map_err(|e| invalid(&e))?
+            }
+            _ => {
+                return Err(invalid(
+                    "Firmware requires --raw CPU --entry ADDRESS and one or more --region values",
+                ));
+            }
+        };
         let input = match (project, binary) {
             (Some(path), external_binary) => Input::Project {
                 path,
@@ -96,6 +130,7 @@ fn main() -> std::process::ExitCode {
             input,
             &executable,
             Options {
+                loader,
                 output_project: output,
                 use_debug_info,
                 debug_info,

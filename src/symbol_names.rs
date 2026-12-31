@@ -793,6 +793,7 @@ mod tests {
     /// Executable file-backed x86-64 code covering every test address.
     fn code() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -1008,6 +1009,7 @@ mod tests {
             executable,
         };
         let info = BinaryInfo {
+            loader: Default::default(),
             architecture: "AArch64".into(),
             sections: vec![
                 section(".text", 0x1000, 0x1000, 0x1000, true),
