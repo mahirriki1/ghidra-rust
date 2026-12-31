@@ -231,6 +231,7 @@ mod tests {
             discovery: None,
         };
         ProjectOpen {
+            project_writer: Default::default(),
             cached_listing: Default::default(),
             function_results: Vec::new(),
             project: LoadedProject {

@@ -88,6 +88,7 @@ actions! {
     UnloadPdb, "Analysis", "Unload PDB";
     UseDebugInfo, "Analysis", "Use debug info";
     Analyze, "Analysis", "Auto analyze…";
+    ProjectIndex, "Analysis", "Project index…";
     Refresh, "Analysis", "Refresh function";
     Discover, "Analysis", "Discover functions";
     FindStrings, "Analysis", "Find strings";
@@ -341,6 +342,7 @@ impl DesktopApp {
                     first_open: false,
                 })
             }
+            ProjectIndex => self.project_index.open = true,
             Refresh => self.refresh_function(context),
             Discover => self.request(Request::Discover, context),
             FindStrings => self.request(self.string_request(), context),
@@ -526,7 +528,7 @@ impl DesktopApp {
             } else {
                 self.items(ui, &[DebugInfo]);
             }
-            self.items(ui, &[UseDebugInfo, Analyze, ComparePrograms]);
+            self.items(ui, &[UseDebugInfo, Analyze, ProjectIndex, ComparePrograms]);
             ui.separator();
             self.items(
                 ui,

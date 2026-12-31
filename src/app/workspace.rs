@@ -248,9 +248,10 @@ impl DesktopApp {
             .chain(self.queue.iter().map(|q| &q.request));
         if self.graph.is_none()
             && self.data_location.is_none()
-            && requests
-                .clone()
-                .any(|r| matches!(r, Request::Graph { address } if *address == entry))
+            && (self.index_tasks.reading(self.active_program_id(), entry)
+                || requests
+                    .clone()
+                    .any(|r| matches!(r, Request::Graph { address } if *address == entry)))
         {
             return Some(Request::Graph { address: entry });
         }
@@ -282,7 +283,9 @@ impl DesktopApp {
             .resume
             .take()
             .or_else(|| self.interrupted_view());
-        let canceled = self.discovery_running || self.analysis_plan.is_some();
+        let canceled =
+            self.discovery_running || self.analysis_plan.is_some() || self.index_tasks.busy();
+        self.cancel_project_index();
         self.cancel_search();
         self.stop_worker();
         self.program.follow = None;
@@ -306,6 +309,7 @@ impl DesktopApp {
         // These are the only application-wide fields. All analysis channels,
         // history, saved/dirty revisions and pin lists stay with their owner.
         swap(&mut self.workspace, &mut other.workspace);
+        swap(&mut self.index_tasks, &mut other.index_tasks);
         swap(&mut self.commands, &mut other.commands);
         swap(&mut self.docks, &mut other.docks);
         swap(&mut self.preferences, &mut other.preferences);
