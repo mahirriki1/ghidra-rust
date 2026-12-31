@@ -7,7 +7,8 @@
 //! Only reconstructible analysis is stored; annotations never enter the store.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,7 +20,8 @@ pub const RESULT_STORE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Fixed bookkeeping charged per stored component: the index slot, the shared
 /// allocation header, and its key.
-// Includes sparse B-tree node slack, Arc headers, context and key storage.
+// Includes sparse B-tree node slack, Arc headers, context and key storage,
+// and up to one (last use, address) pair per record during eviction.
 const COMPONENT_OVERHEAD: usize = 2048;
 
 /// Allocation bytes a value retains, including its own size. `None` means the
@@ -229,21 +231,26 @@ impl<G, D> Record<G, D> {
         (total, pinned)
     }
 
-    /// Drops components no snapshot retains; returns the bytes released.
-    fn evict_unpinned(&mut self) -> usize {
+    /// Release only as much as necessary at this address. Prefer retaining
+    /// the graph (usable by itself for navigation) if either component fits.
+    fn evict_unpinned(&mut self, needed: usize) -> usize {
         let mut released = 0;
-        if self.graph.as_ref().is_some_and(|graph| !graph.pinned()) {
-            released += self.graph.take().map_or(0, |graph| graph.value.bytes);
-        }
-        if self
-            .decompiled
+        let graph = self
+            .graph
             .as_ref()
-            .is_some_and(|(_, code)| !code.pinned())
-        {
+            .filter(|v| !v.pinned())
+            .map_or(0, |v| v.value.bytes);
+        if self.decompiled.as_ref().is_some_and(|(_, code)| {
+            !code.pinned() && (code.value.bytes >= needed || graph < needed)
+        }) {
             released += self
                 .decompiled
                 .take()
                 .map_or(0, |(_, code)| code.value.bytes);
+        }
+        if released < needed && graph != 0 {
+            self.graph = None;
+            released += graph;
         }
         released
     }
@@ -469,6 +476,9 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         };
         if let Some(record) = self.records.get_mut(&key.address) {
             record.graph = None;
+            if record.is_empty() {
+                self.records.remove(&key.address);
+            }
         }
         if !self.make_room(bytes, &[key.address, protect.unwrap_or(key.address)]) {
             return Admission::Uncached(self.uncached(value));
@@ -498,6 +508,9 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         };
         if let Some(record) = self.records.get_mut(&address) {
             record.decompiled = None;
+            if record.is_empty() {
+                self.records.remove(&address);
+            }
         }
         if !self.make_room(bytes, &[address, protect.unwrap_or(address)]) {
             return Admission::Uncached(self.uncached(value));
@@ -816,38 +829,51 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
     /// `bytes` more fit. Pinned components stay: evicting them frees nothing.
     fn make_room(&mut self, bytes: usize, protect: &[u64]) -> bool {
         self.reap_external();
-        loop {
-            let charged = self.ledger.charged().saturating_add(self.metadata());
-            if charged
-                .checked_add(bytes)
-                .is_some_and(|total| total <= self.budget)
-            {
+        let Some(limit) = self
+            .budget
+            .checked_sub(self.metadata())
+            .and_then(|n| n.checked_sub(bytes))
+        else {
+            return false;
+        };
+        if self.ledger.charged() <= limit {
+            return true;
+        }
+        // First establish that the request can succeed. A pinned snapshot
+        // or a protected foreground view must not flush the rest of the
+        // cache for a reservation which will be refused anyway. The owner
+        // is the only source of new leases on unpinned records.
+        let mut available = 0;
+        let mut victims = Vec::with_capacity(self.records.len());
+        for (&address, record) in &self.records {
+            if protect.contains(&address) {
+                continue;
+            }
+            let (indexed, pinned) = record.indexed();
+            if indexed > pinned {
+                available += indexed - pinned;
+                victims.push(Reverse((record.used, address)));
+            }
+        }
+        if self.ledger.charged().saturating_sub(limit) > available {
+            return false;
+        }
+        // Heapify once instead of rescanning the entire index per victim.
+        let mut victims = BinaryHeap::from(victims);
+        while let Some(Reverse((_, address))) = victims.pop() {
+            let needed = self.ledger.charged().saturating_sub(limit);
+            if needed == 0 {
                 return true;
             }
-            let victim = self
-                .records
-                .iter()
-                .filter(|(address, record)| {
-                    !protect.contains(address)
-                        && (record.graph.as_ref().is_some_and(|graph| !graph.pinned())
-                            || record
-                                .decompiled
-                                .as_ref()
-                                .is_some_and(|(_, code)| !code.pinned()))
-                })
-                .min_by_key(|(_, record)| record.used)
-                .map(|(&address, _)| address);
-            let Some(address) = victim else {
-                return false;
-            };
             let record = self.records.get_mut(&address).expect("victim exists");
-            let released = record.evict_unpinned();
+            let released = record.evict_unpinned(needed);
             self.counters.evicted += 1;
             self.counters.evicted_bytes += released as u64;
             if record.is_empty() {
                 self.records.remove(&address);
             }
         }
+        self.ledger.charged() <= limit
     }
 
     /// Charges a displayable result to the uncached-current slot without
@@ -978,6 +1004,53 @@ mod tests {
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(store.usage().charged, 0);
         assert!(store.reserve_transient(8000, &[]).is_some());
+    }
+
+    #[test]
+    fn an_infeasible_reservation_preserves_the_working_set() {
+        let mut store = Store::new(unit() * 4);
+        let current = context("one");
+        store.set_context(current.clone());
+        for address in 1..=4 {
+            store.admit_graph(
+                &key(&current, address),
+                Blob(UNIT),
+                ResultOrigin::Computed,
+                None,
+            );
+        }
+        let pinned = store.lookup(&key(&current, 1), "").graph.unwrap();
+        // Two eligible entries cannot cover this request including its header.
+        assert!(store.reserve_transient(unit() * 2, &[4]).is_none());
+        assert_eq!(store.counters().evicted, 0);
+        for address in 1..=4 {
+            assert!(store.lookup(&key(&current, address), "").graph.is_some());
+        }
+        let lease = store.reserve_transient(unit(), &[4]).unwrap();
+        assert!(store.lookup(&key(&current, 2), "").graph.is_none());
+        assert!(store.lookup(&key(&current, 3), "").graph.is_none());
+        assert!(store.lookup(&key(&current, 4), "").graph.is_some());
+        assert!(store.usage().charged <= store.usage().budget);
+        drop((lease, pinned));
+    }
+
+    #[test]
+    fn a_small_reservation_keeps_the_graph_at_the_oldest_address() {
+        let mut store = Store::new(unit() * 2);
+        let current = context("one");
+        store.set_context(current.clone());
+        store.admit_graph(&key(&current, 1), Blob(UNIT), ResultOrigin::Computed, None);
+        store.admit_decompilation(
+            &code_key(&current, 1, ""),
+            Blob(UNIT),
+            ResultOrigin::Computed,
+            None,
+        );
+        let _lease = store.reserve_transient(100, &[]).unwrap();
+        let hit = store.lookup(&key(&current, 1), "");
+        assert!(hit.graph.is_some());
+        assert!(hit.decompiled.is_none());
+        assert_eq!(store.counters().evicted_bytes, unit() as u64);
     }
 
     #[test]
