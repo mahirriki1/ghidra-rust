@@ -82,9 +82,16 @@ Opening a file for static analysis never executes it.
 
 | Input | Supported architectures |
 | --- | --- |
-| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, experimental RV32 ILP32D and RV64 LP64D with RVC |
+| ELF | x86, x86-64 and little-endian AArch64 with a 64-bit ABI. Experimental ARM EABI5 and Thumb, RV32 ILP32D and RV64 LP64D with RVC, MIPS32 O32 in either byte order, PowerPC32 BE SysV and PowerPC64 LE ELFv2 |
 | PE | x86, x86-64, Windows ARM64 PE32+ |
-| Mach-O | Thin x86, x86-64, and baseline Apple Silicon arm64 |
+| Mach-O | x86, x86-64, arm64, arm64v8 and selected arm64e images, including individual universal slices |
+| Relocatable ELF or COFF | Little-endian x86, x86-64 and AArch64 objects with supported relocations |
+| Raw firmware | Explicit code and data regions using a supported ELF processor model |
+| Managed inspection | JVM class files and IL-only .NET PE, read-only bytecode and metadata |
+
+Choose **File > Open with loader** to configure a firmware map, pick a
+universal slice or inspect a managed file. Save a project to preserve an
+explicit map or slice. Managed inspection has no pseudocode or project editor.
 
 See the architecture guide for exclusions and platform validation.
 [Architecture coverage](docs/architectures.md)

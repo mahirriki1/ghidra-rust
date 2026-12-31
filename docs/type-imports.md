@@ -287,7 +287,7 @@ eight imports. The 4 MiB history budget is separate from definitions.
 Exports that cannot retain that history fail. Header contents and source
 paths are unnecessary after import.
 
-Projects retain this metadata in the version 9 `type_sources` record,
+Projects retain this metadata in the version 9 or 10 `type_sources` record,
 using a version 1 document bound to `types` by the project's type context.
 Older projects need no conversion before import. The desktop rejects
 extensions it cannot preserve. [Project format rules](analysis.md#project-formats-and-saved-analysis)

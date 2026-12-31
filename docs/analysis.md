@@ -51,7 +51,9 @@ covers four bytes. Edits change the project and leave the input untouched.
 
 - **Disassemble…** decodes one instruction or the exact range in address
   order. An undefined gap defaults to one instruction. A range must fit in
-  one executable, file-backed section. AArch64 needs four-byte alignment.
+  one executable, file-backed section. ARM, AArch64, MIPS32 and PowerPC
+  need four-byte alignment. Thumb and RISC-V with RVC accept two-byte
+  alignment. A region's processor mode determines its instruction widths.
   An invalid opcode, clipped final instruction or overlap rejects the whole
   edit. The worker never invents a function for a standalone instruction.
 - **Define data…** creates a scalar or an array of the selected element type.
@@ -489,6 +491,7 @@ signatures alone.
 | x86 PE | `__stdcall`, `__cdecl`, `__fastcall` and explicit-object `__thiscall` |
 | x86 Mach-O | C convention with Darwin layout |
 | AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
+| RV32 and RV64 ELF with RVC | [RISC-V psABI](architectures.md#risc-v-elf-and-signatures) ILP32D or LP64D with FP arguments, split values, indirect records and named variadic prefixes |
 
 The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
 cleanup. For `__thiscall`, provide the object pointer first.
@@ -501,7 +504,7 @@ floating-point duplication is promised. Explicit arguments use distinct
 volatile GPRs (RCX, RDX, R8–R11, plus RDI and RSI for System V). **Reset
 argument storage** restores ABI allocation. The preview, worker, and Rust
 `StoragePlan` use the same checked locations. `ArgumentMode` is an optional
-extension to version 4 session signatures and version 9 projects.
+extension to version 4 session signatures and version 9 or 10 projects.
 Omitting it retains the old fixed layout and digest. Older readers reject
 signatures using the extension.
 
@@ -1010,7 +1013,16 @@ session-only UI state are outside the snapshot.
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
 source paths are display hints. The desktop reads versions 1–8 and the
-supported version 9 records described below.
+supported version 9 and 10 records described below.
+
+[Expanded native images](architectures.md#projects-discovery-and-fixtures)
+use version 10 even without extensions. It retains the version 9 record
+vocabulary and binds the image interpretation to the cache fingerprint.
+A fresh worker must confirm the same format, architecture, entry, section
+ranges, ARM modes and loader options. A different raw map or universal
+slice does not match even with identical input bytes. The original file
+is embedded or explicitly selected on reopen. Version 10 does not change
+the version 9 requirement for an extension record.
 
 Version 9 requires at least one of three independent extension records.
 This build supports all three and their combinations. Unknown records
@@ -1036,8 +1048,8 @@ manual listing decisions.
 If any signature uses an extended type or convention, the project stores
 all overrides together in `prototypes` and uses version 4 annotations.
 Otherwise scalar overrides stay inline, even when another extension requires
-version 9. Removing the last extended override lets project saves use the
-older formats again. Without extensions, assignments select version 8,
+version 9. On images that do not require version 10, removing the last extended
+override lets project saves use the older formats again. Without extensions, assignments select version 8,
 including assignments of built-ins. Without assignments, saves use version 7
 if the project has ever issued a type or category ID and version 6 otherwise.
 Old IDs stay reserved.
