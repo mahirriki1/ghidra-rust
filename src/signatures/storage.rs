@@ -38,11 +38,12 @@ impl ArgumentRegister {
     }
     pub fn choices(abi: Abi, convention: CallingConvention) -> &'static [Self] {
         use ArgumentRegister::*;
-        match abi {
-            Abi::X64Gcc if convention != CallingConvention::MicrosoftX64 => {
-                &[Rdi, Rsi, Rdx, Rcx, R8, R9, R10, R11]
+        use CallingConvention::{Default, MicrosoftX64, SystemV};
+        match (abi, convention) {
+            (Abi::X64Gcc, Default | SystemV) => &[Rdi, Rsi, Rdx, Rcx, R8, R9, R10, R11],
+            (Abi::X64Gcc, MicrosoftX64) | (Abi::X64Windows, Default | MicrosoftX64) => {
+                &[Rcx, Rdx, R8, R9, R10, R11]
             }
-            Abi::X64Gcc | Abi::X64Windows => &[Rcx, Rdx, R8, R9, R10, R11],
             _ => &[],
         }
     }
@@ -333,7 +334,6 @@ impl<'a> Planner<'a> {
         if !signature.arguments.is_standard() {
             let allowed = ArgumentRegister::choices(abi, convention);
             if allowed.is_empty()
-                || convention == CallingConvention::Thiscall
                 || output.aggregate()
                 || inputs
                     .iter()

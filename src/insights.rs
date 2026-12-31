@@ -1,10 +1,9 @@
 //! Supplemental x86-64 evidence. Derive from complete instruction encodings
 //! in one graph, never from displayed operands or unverified pseudocode.
-use crate::model::FunctionView;
+use crate::model::{FunctionView, MAX_GRAPH_INSTRUCTIONS};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::fmt;
 
-const MAX_INSNS: usize = 2048;
 pub(crate) const MAX_ROWS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +143,7 @@ fn decode(pc: u64, bytes: &[u8]) -> Option<Instruction> {
 pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
     let mut out = Vec::new();
     out.extend(library(view));
-    let mut remaining = MAX_INSNS;
+    let mut remaining = MAX_GRAPH_INSTRUCTIONS;
     for block in &view.blocks {
         if block.instructions.len() > remaining {
             break;
@@ -156,6 +155,9 @@ pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
             let decoded = decode(row.address, &row.bytes);
             if decoded.is_none() || row.address != next {
                 collect(&run, &mut out);
+                if out.len() >= MAX_ROWS {
+                    return out;
+                }
                 run.clear();
             }
             if let Some(i) = decoded {
@@ -168,7 +170,6 @@ pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
             break;
         }
     }
-    out.truncate(MAX_ROWS);
     out
 }
 
@@ -240,6 +241,10 @@ fn stack_ranges(run: &[Instruction], out: &mut Vec<Insight>) {
                 },
             };
             if *reads == 1 {
+                // A full page can still extend the last range on later reads.
+                if out.len() >= MAX_ROWS {
+                    return;
+                }
                 out.push(row);
             } else {
                 *out.last_mut().unwrap() = row;
@@ -281,6 +286,9 @@ fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
         }
     }
     for pair in run.windows(2) {
+        if out.len() >= MAX_ROWS {
+            return;
+        }
         if let Some((base, offset, 8)) = load(&pair[0])
             && let Some((via, inner, bytes)) = load(&pair[1])
             && pair[0].op0_register() == via
@@ -298,6 +306,9 @@ fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
         }
     }
     while let Some((first, rest)) = run.split_first() {
+        if out.len() >= MAX_ROWS {
+            return;
+        }
         run = rest;
         let Some((base, 0, stride)) = load(first) else {
             continue;
@@ -411,6 +422,9 @@ fn extremum(ops: &[Instruction]) -> Option<Insight> {
 fn comparisons(run: &[Instruction], out: &mut Vec<Insight>) {
     use Mnemonic::*;
     for (index, pair) in run.windows(2).enumerate() {
+        if out.len() >= MAX_ROWS {
+            return;
+        }
         if index > 0
             && let Some(row) = extremum(&run[index - 1..=index + 1])
         {
@@ -521,4 +535,28 @@ fn library(view: &FunctionView) -> Option<Insight> {
         last: block.instructions.last()?.address,
         kind: Kind::Library { name, abi },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_stack_range_can_grow_without_admitting_more_rows() {
+        let mut bytes = [0x89, 0x04, 0x24, 0x8b, 0x14, 0x24].repeat(MAX_ROWS);
+        bytes.extend_from_slice(&[
+            0x8b, 0x0c, 0x24, // another read of the final slot
+            0x89, 0x04, 0x24, 0x8b, 0x14, 0x24, // new lifetime
+            0x39, 0xf8, 0x0f, 0x94, 0xc0, // cmp and sete
+        ]);
+        let run: Vec<_> = Decoder::new(64, &bytes, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let mut rows = Vec::new();
+        collect(&run, &mut rows);
+        assert_eq!(rows.len(), MAX_ROWS);
+        let last = rows.last().unwrap();
+        assert_eq!(last.last, (MAX_ROWS * 6) as u64);
+        assert!(matches!(last.kind, Kind::Stack { reads: 2, .. }));
+    }
 }

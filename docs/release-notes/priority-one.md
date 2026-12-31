@@ -22,5 +22,9 @@
   volatile registers for integer and pointer inputs. Review storage before
   applying. Project replay verifies each register with the pinned engine.
   Older readers reject signatures that use these new argument modes.
+- Bound instruction evidence to 64 rows during collection. Count explicit
+  register lists in cached results and hide unsupported register choices
+  for member functions.
+- Close the headless worker session if a class table reply fails validation.
 - Continue x86-64 analysis past the two-byte REP MOVSB and STOSB encodings.
   Refresh earlier x86-64 discovery that could have stopped there.

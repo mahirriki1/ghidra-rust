@@ -944,6 +944,14 @@ fn explicit_registers_and_variadic_prefixes_reach_engine_storage() {
             Ok(())
         })
         .unwrap();
+        let mut semantics = crate::semantic::SemanticInfo {
+            prototype: Some(InferredSignature::formal(&sig)),
+            ..std::default::Default::default()
+        };
+        let custom_bytes = crate::function_presentation::semantic_bytes(&semantics).unwrap();
+        semantics.prototype.as_mut().unwrap().arguments = ArgumentMode::Standard;
+        assert!(custom_bytes > crate::function_presentation::semantic_bytes(&semantics).unwrap());
+        assert!(ArgumentRegister::choices(abi, Thiscall).is_empty());
         let original = state_digest(std::slice::from_ref(&sig));
         for bad in [vec![R10], vec![R10, R10], vec![]] {
             sig.arguments = ArgumentMode::Registers(bad);

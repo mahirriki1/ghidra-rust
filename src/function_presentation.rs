@@ -503,6 +503,9 @@ pub(crate) fn semantic_bytes(semantics: &SemanticInfo) -> Option<usize> {
             .slots::<crate::signatures::InferredParameter>(prototype.parameters.capacity())
             .slots::<String>(prototype.unsupported.capacity())
             .plus(prototype.abi.capacity());
+        if let crate::signatures::ArgumentMode::Registers(registers) = &prototype.arguments {
+            bytes = bytes.slots::<crate::signatures::ArgumentRegister>(registers.capacity());
+        }
         for parameter in &prototype.parameters {
             bytes = bytes.plus(parameter.name.capacity());
         }

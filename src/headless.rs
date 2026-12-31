@@ -931,9 +931,10 @@ impl Analyzer {
         let Response::ClassTables { report } = self.request(Request::ClassTables)? else {
             return self.unexpected();
         };
-        report
-            .validate(&self.data.info)
-            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        if let Err(error) = report.validate(&self.data.info) {
+            self.stop();
+            return Err(Error::new(ErrorCode::WorkerFailed, error));
+        }
         Ok(report)
     }
 
