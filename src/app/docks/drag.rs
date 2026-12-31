@@ -2,7 +2,6 @@
 //! saves it explicitly. Render the targets after all docks so they never
 //! change panel measurements or consume a click on a different control.
 use super::*;
-use crate::theme::DockPane;
 use egui::{DragAndDrop, Rect, pos2};
 
 #[derive(Clone, Copy)]
@@ -10,6 +9,8 @@ enum Edge {
     Left,
     Right,
     Bottom,
+    Top,
+    Detach,
 }
 
 impl Edge {
@@ -18,6 +19,8 @@ impl Edge {
             Self::Left => "Dock left",
             Self::Right => "Dock right",
             Self::Bottom => "Dock below",
+            Self::Top => "Dock above",
+            Self::Detach => "Detach",
         }
     }
 
@@ -30,6 +33,17 @@ impl Edge {
             Self::Right => {
                 Rect::from_min_max(pos2(bounds.right() - width, bounds.top()), bounds.max)
             }
+            Self::Top => Rect::from_min_max(
+                pos2(bounds.left() + width, bounds.top()),
+                pos2(
+                    bounds.right() - width,
+                    bounds.top() + bounds.height() * 0.25,
+                ),
+            ),
+            Self::Detach => Rect::from_center_size(
+                pos2(bounds.center().x, bounds.top() + bounds.height() * 0.36),
+                egui::vec2(bounds.width() * 0.25, bounds.height() * 0.14),
+            ),
             Self::Bottom => Rect::from_min_max(
                 pos2(
                     bounds.left() + width,
@@ -47,7 +61,8 @@ impl DesktopApp {
         ctx: &egui::Context,
         pane: DockPane,
     ) -> Option<DockPane> {
-        (!self.navigation_commands_blocked()
+        (ctx.viewport_id() == egui::ViewportId::ROOT
+            && !self.navigation_commands_blocked()
             && !self.updater.installing()
             && !self.menu_owns_input(ctx)
             && !egui::Popup::is_any_open(ctx)
@@ -81,10 +96,13 @@ impl DesktopApp {
             egui::Id::unique("pane-targets"),
         ));
         let mut destination = None;
-        for edge in [Edge::Left, Edge::Right, Edge::Bottom] {
-            if matches!((*pane, edge), (DockPane::Sidebar, Edge::Bottom)) {
-                continue;
-            }
+        for edge in [
+            Edge::Left,
+            Edge::Right,
+            Edge::Top,
+            Edge::Bottom,
+            Edge::Detach,
+        ] {
             let region = edge.region(bounds);
             let hovered = pointer.is_some_and(|pos| region.contains(pos));
             if hovered {
@@ -131,15 +149,14 @@ impl DesktopApp {
         }
         DragAndDrop::clear_payload(ctx);
         let Some(edge) = destination else { return };
-        let layout = &mut self.docks.current;
-        match (*pane, edge) {
-            (DockPane::Sidebar, Edge::Left) => layout.sidebar = Sidebar::Left,
-            (DockPane::Sidebar, Edge::Right) => layout.sidebar = Sidebar::Right,
-            (DockPane::Sidebar, Edge::Bottom) => return,
-            (DockPane::Decompiler, Edge::Left) => layout.decompiler = Decompiler::Left,
-            (DockPane::Decompiler, Edge::Right) => layout.decompiler = Decompiler::Right,
-            (DockPane::Decompiler, Edge::Bottom) => layout.decompiler = Decompiler::Bottom,
-        }
+        let dock = match edge {
+            Edge::Left => Dock::Left,
+            Edge::Right => Dock::Right,
+            Edge::Bottom => Dock::Bottom,
+            Edge::Top => Dock::Top,
+            Edge::Detach => Dock::Floating,
+        };
+        self.docks.current.place(*pane, Some(dock));
         self.docks.reapply();
         ctx.request_repaint();
     }

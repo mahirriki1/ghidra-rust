@@ -585,6 +585,7 @@ impl GraphCanvas {
         }
         accents.sort_unstable();
         accents.dedup();
+        let palette = theme::syntax::Appearance::get(ui);
         let mut clicked = None;
         let secondary = response.secondary_clicked();
         if secondary {
@@ -723,6 +724,7 @@ impl GraphCanvas {
                             },
                         );
                     }
+                    palette.tint(&mut job);
                     let galley = node_painter.layout_job(job);
                     node_painter.galley(
                         area.left_center() + vec2(8.0 * zoom, -galley.size().y * 0.5),

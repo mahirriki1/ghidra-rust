@@ -154,6 +154,7 @@ impl DesktopApp {
         }
         let Ok(abi) = self.manager_abi() else { return };
         response.clone().on_hover_ui(|ui| {
+            self.variable_preview(ui, byte);
             let store = self.types.store();
             let ty = if let Some(var) = local {
                 let id = &var.identity;
@@ -180,7 +181,9 @@ impl DesktopApp {
             if let Some(ty) = ty {
                 let name = store.describe_type(ty);
                 ui.colored_label(
-                    crate::theme::SYNTAX_TYPE,
+                    self.preferences
+                        .appearance()
+                        .color(crate::theme::SYNTAX_TYPE),
                     crate::app::crop(&name, crate::app::MAX_HOVER_NAME),
                 );
             }

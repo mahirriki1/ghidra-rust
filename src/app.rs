@@ -110,7 +110,9 @@ mod extensions;
 #[cfg(feature = "capture")]
 mod fixture_capture;
 mod launch_graph;
+mod navigation_trail;
 mod preferences;
+mod previews;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
@@ -1085,6 +1087,7 @@ pub struct DesktopApp {
     sent_decompiles: Vec<SentDecompile>,
     selected: Option<u64>,
     history: Vec<crate::linkage_ui::Place>,
+    history_dialog: Option<navigation_trail::Journal>,
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
@@ -1114,6 +1117,7 @@ pub struct DesktopApp {
     crypto: Vec<CryptoMatch>,
     crypto_truncated: bool,
     tab: Tab,
+    split_tabs: [Tab; 2],
     address: String,
     name_edit: String,
     comment_edit: String,
@@ -1355,6 +1359,7 @@ impl DesktopApp {
             sent_decompiles: Vec::new(),
             selected: None,
             history: Vec::new(),
+            history_dialog: None,
             data_location: None,
             code_selection: None,
             history_index: 0,
@@ -1380,6 +1385,7 @@ impl DesktopApp {
             crypto: Vec::new(),
             crypto_truncated: false,
             tab: Tab::Listing,
+            split_tabs: [Tab::Listing, Tab::Strings],
             address: String::new(),
             name_edit: String::new(),
             comment_edit: String::new(),
@@ -7433,44 +7439,8 @@ impl DesktopApp {
             #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
             let reserve = 0.;
             let width = ui.available_size_before_wrap().x - reserve - 12.;
-            if width > 85.
-                && let Some(view) = self.view()
-            {
-                let entry = view.address;
-                let section = self.info.as_ref().and_then(|info| {
-                    info.sections.iter().take(512).find(|s| {
-                        entry
-                            .checked_sub(s.address)
-                            .is_some_and(|offset| offset < s.size)
-                    })
-                });
-                let name = self
-                    .function_names(entry)
-                    .map_or_else(|| format!("{entry:08x}"), |(label, _)| crop(label, 64));
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, 22.), egui::Sense::hover());
-                let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                let mut start = rect.left_center() + egui::vec2(8., 0.);
-                if width > 150.
-                    && let Some(section) = section
-                {
-                    start.x = p
-                        .text(
-                            start,
-                            egui::Align2::LEFT_CENTER,
-                            format!("{} / ", crop(&section.name, 12)),
-                            egui::TextStyle::Body.resolve(ui.style()),
-                            theme::MUTED,
-                        )
-                        .right();
-                }
-                p.text(
-                    start,
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    egui::TextStyle::Monospace.resolve(ui.style()),
-                    theme::TEXT,
-                );
+            if width > 85. && self.preferences.appearance().breadcrumbs {
+                self.breadcrumbs(ui, width);
             }
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             self.live_debugger
@@ -7486,7 +7456,9 @@ impl DesktopApp {
         {
             return;
         }
-        self.tree_dock(ui);
+        if !self.docks.separate_tree() {
+            self.tree_dock(ui);
+        }
         self.function_panel(ui);
     }
 
@@ -7965,19 +7937,21 @@ impl DesktopApp {
                     RichText::new(label).monospace(),
                     theme::TEXT,
                 );
-                let mut detail = witness
-                    .map(|w| format!("\n{}", w.hover_text()))
-                    .unwrap_or_default();
-                if let Some(name) = self.pdb_name(function.address) {
-                    detail.push_str("\nPDB · ");
-                    detail.push_str(name);
-                }
-                let response = response.on_hover_text(format!(
-                    "{:x}  {}{}",
-                    function.address,
-                    name_hover(label, raw),
-                    detail
-                ));
+                let response = response.on_hover_ui(|ui| {
+                    ui.set_max_width(460.);
+                    ui.monospace(format!(
+                        "{:x}  {}",
+                        function.address,
+                        name_hover(label, raw)
+                    ));
+                    if let Some(witness) = witness {
+                        ui.weak(witness.hover_text());
+                    }
+                    if let Some(name) = self.pdb_name(function.address) {
+                        ui.label(format!("PDB · {}", crop(name, MAX_HOVER_NAME)));
+                    }
+                    self.function_preview(ui, function.address);
+                });
                 if response.clicked() {
                     navigate = Some(function.address);
                 }
@@ -8333,6 +8307,9 @@ impl DesktopApp {
             .map(|p| format!("{} {}", describe(p.ty), p.name))
             .collect::<Vec<_>>()
             .join(", ");
+        if sig.arguments == signatures::ArgumentMode::Variadic {
+            params.push_str(", ...");
+        }
         if params.is_empty() {
             params = "void".into();
         }
@@ -8654,6 +8631,7 @@ impl DesktopApp {
                         &self.variable_uses.ranges,
                     );
                     let projection = self.integer_formats.layout(code, start, &mut job);
+                    self.preferences.appearance().tint(&mut job);
                     let display_len = job.text.len();
                     if visible < line.len() {
                         job.append(
@@ -8708,7 +8686,7 @@ impl DesktopApp {
                                 .clone()
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_ui(|ui| {
-                                    self.signature_hover(ui, target);
+                                    self.function_preview(ui, target);
                                     ui.label(hover);
                                 });
                             if clicked {
@@ -9775,12 +9753,15 @@ impl DesktopApp {
                     false,
                     false,
                 )
-                .on_hover_text(match (over_kind, propagated, size) {
-                    (true, true, _) => {
-                        "* Address from register constants carried from earlier instructions."
-                    }
-                    (true, false, None) => "Address taken",
-                    _ => "Click to open the source instruction",
+                .on_hover_ui(|ui| {
+                    self.reference_preview(ui, function, pc, destination, false);
+                    ui.label(match (over_kind, propagated, size) {
+                        (true, true, _) => {
+                            "* Address from register constants carried from earlier instructions."
+                        }
+                        (true, false, None) => "Address taken",
+                        _ => "Click to open the source instruction",
+                    });
                 });
                 let cell = |x: f32, width: f32| {
                     egui::Rect::from_x_y_ranges(
@@ -10108,9 +10089,18 @@ impl DesktopApp {
                     false,
                     false,
                 )
-                .on_hover_text(match raw {
-                    Some(raw) => format!("{}\n{action}", crop(raw, MAX_HOVER_NAME)),
-                    None => action.to_owned(),
+                .on_hover_ui(|ui| {
+                    self.reference_preview(
+                        ui,
+                        reference.caller,
+                        reference.address,
+                        reference.target,
+                        true,
+                    );
+                    if let Some(raw) = raw {
+                        ui.monospace(crop(raw, MAX_HOVER_NAME));
+                    }
+                    ui.label(action);
                 });
                 let cell = |x: f32, width: f32| {
                     egui::Rect::from_x_y_ranges(
@@ -10204,21 +10194,33 @@ impl DesktopApp {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
-        self.main_tabs(ui);
+        self.main_tabs(ui, false);
     }
 
-    fn main_tabs(&mut self, ui: &mut egui::Ui) {
+    fn main_tabs(&mut self, ui: &mut egui::Ui, analysis: bool) {
         self.update_comment_rows();
-        let saved_search = self.tab == Tab::Search
+        let split = self.docks.split_analysis();
+        let group = usize::from(analysis);
+        let active_group = usize::from(!matches!(self.tab, Tab::Listing | Tab::Graph));
+        self.split_tabs[active_group] = self.tab;
+        if self.split_tabs[1] == Tab::Search && self.searches.current.is_none() {
+            self.split_tabs[1] = Tab::Strings;
+        }
+        let mut tab = if split {
+            self.split_tabs[group]
+        } else {
+            self.tab
+        };
+        let saved_search = tab == Tab::Search
             && matches!(
                 &self.searches.current,
                 Some(SearchView { kind: SearchKind::Text(text), .. }) if text.saved()
             );
-        let saved = (matches!(self.tab, Tab::Graph | Tab::Listing) && self.cached_graph)
-            || (self.tab == Tab::Strings && self.cached_strings)
-            || (self.tab == Tab::Crypto && self.cached_crypto)
+        let saved = (matches!(tab, Tab::Graph | Tab::Listing) && self.cached_graph)
+            || (tab == Tab::Strings && self.cached_strings)
+            || (tab == Tab::Crypto && self.cached_crypto)
             || saved_search;
-        let saved_tooltip = if matches!(self.tab, Tab::Graph | Tab::Listing) {
+        let saved_tooltip = if matches!(tab, Tab::Graph | Tab::Listing) {
             "Saved graph/listing; Refresh to recompute."
         } else if saved_search {
             "Includes saved names or strings."
@@ -10237,19 +10239,38 @@ impl DesktopApp {
         if self.searches.current.is_some() {
             tabs.push((Tab::Search, "Search"));
         }
-        let previous_tab = self.tab;
-        if theme::dock_tabs(
+        if split {
+            tabs.retain(|(key, _)| matches!(key, Tab::Listing | Tab::Graph) != analysis);
+        }
+        let previous_tab = tab;
+        let pane = if analysis {
+            self.draggable_pane(ui.ctx(), theme::DockPane::Analysis)
+        } else {
+            None
+        };
+        let changed = theme::pane_tabs(
             ui,
-            &mut self.tab,
+            &mut tab,
             &tabs,
             saved.then_some(("Saved analysis", saved_tooltip)),
+            pane,
             |_| {},
-        ) && matches!(self.tab, Tab::Listing | Tab::Graph)
+        );
+        if changed
+            || (split
+                && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+                && ui.input(|i| i.pointer.primary_pressed()))
         {
-            self.comment_origin = CommentOrigin::AddressSelection;
+            self.tab = tab;
+            if split {
+                self.split_tabs[group] = tab;
+            }
+            if changed && matches!(tab, Tab::Listing | Tab::Graph) {
+                self.comment_origin = CommentOrigin::AddressSelection;
+            }
         }
         let context = ui.ctx().clone();
-        match self.tab {
+        match tab {
             Tab::References => self.references_panel(ui),
             Tab::Search => self.search_panel(ui),
             Tab::Graph => {
@@ -11098,6 +11119,7 @@ impl DesktopApp {
         let redraw_deadline = Instant::now() + cache_redraw::DRAW_BUDGET;
         let context = ui.ctx().clone();
         self.poll_preferences();
+        self.preferences.install_appearance(&context);
         if let Some(path) = self.initial_path.take() {
             self.request_intent(Intent::OpenPath(path), &context);
         }
@@ -11161,6 +11183,8 @@ impl DesktopApp {
             self.help_dialog = None;
         }
         self.layout_dialog(&context);
+        self.appearance_dialog(&context);
+        self.history_window(&context);
         self.extension_dialog(&context);
         self.comparison_dialog(&context);
         self.unsaved_window(&context);

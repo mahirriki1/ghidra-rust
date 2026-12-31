@@ -209,9 +209,11 @@ impl DesktopApp {
         let response = ui
             .add(
                 egui::Label::new(
-                    egui::RichText::new(text)
-                        .monospace()
-                        .color(crate::theme::SYNTAX_COMMENT),
+                    egui::RichText::new(text).monospace().color(
+                        self.preferences
+                            .appearance()
+                            .color(crate::theme::SYNTAX_COMMENT),
+                    ),
                 )
                 .sense(egui::Sense::click())
                 .wrap_mode(egui::TextWrapMode::Extend),

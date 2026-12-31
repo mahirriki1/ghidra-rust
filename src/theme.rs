@@ -4,6 +4,7 @@
 //! tabs and the syntax colors follow One Dark. Controls remain native egui
 //! widgets.
 pub(crate) mod icons;
+pub(crate) mod syntax;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui,
 };
@@ -472,6 +473,8 @@ pub fn dock_header_actions<A: Copy>(
 pub(crate) enum DockPane {
     Sidebar,
     Decompiler,
+    Tree,
+    Analysis,
 }
 
 pub(crate) fn pane_header<A: Copy>(
@@ -878,10 +881,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
             if tab_response.drag_started_by(egui::PointerButton::Primary) {
                 egui::DragAndDrop::set_payload(ui.ctx(), pane);
             }
-            let hint = match pane {
-                DockPane::Sidebar => "Drag to move the sidebar left or right",
-                DockPane::Decompiler => "Drag to dock the decompiler left, right or below",
-            };
+            let hint = "Drag to an edge to dock this pane, or to Detach for a separate window";
             tab_response
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text(hint)
@@ -1367,6 +1367,7 @@ fn paint_listing_cell(
         return !job.text.is_empty();
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(cell.width());
+    syntax::Appearance::get(ui).tint(&mut job);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let truncated = galley.elided;
     ui.painter()

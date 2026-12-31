@@ -50,14 +50,16 @@ change key bindings.
 The first launch uses the classic dark layout with trees and functions on
 the left, a central listing and analysis tabs, and a full-height decompiler
 on the right. Drag the splitters to resize. Drag a tree or function-list tab
-onto **Dock left** or **Dock right** to move the entire sidebar. Drag the
-**Decompiler** title to either side or **Dock below**. A highlighted area
-shows the destination. Escape or release outside a target to cancel.
-A regular click still selects a tab.
+or the **Decompiler** title to **Dock left**, **Dock right**, **Dock above**,
+**Dock below** or **Detach**. A highlighted area shows the destination.
+Escape or release outside a target to cancel. A regular click selects a tab.
 
-**View → Desktop layouts…** opens with the current arrangement. Use the
-dialog to choose the same positions, hide either pane, or swap the order
-of the tree and function list.
+**View → Desktop layouts…** opens with the current arrangement. Choose an
+edge or a detached window for each group. Choose **Group** for Trees to
+bring them back above or below the function list. Use **Group** for Analysis
+tabs to put them alongside Listing and Graph. The sidebar and decompiler
+can also be hidden. Detached panels have their own docking controls. Closing
+a detached window brings its group back into the main window.
 
 - **Apply and save** remembers the active arrangement, including divider
   positions as fractions of the available area. Dragging alone changes the
@@ -72,8 +74,33 @@ of the tree and function list.
 - In the palette, type `layout` and part of a saved preset's name. Run
   **Apply layout** to make it the active arrangement across all programs.
 
-Pane placement uses fixed docking areas. Individual tabs stay in their
-group. There are no separate floating windows.
+Listing and Graph share the center. Strings, FindCrypt, Decode, Hex,
+References and Search stay together when moved. Each window follows the
+active program and selection. The desktop saves the dock edge or detached
+state. The operating system controls detached window placement.
+
+## Appearance and navigation
+
+**View → Appearance…** sets the desktop scale (75–200%) and seven syntax
+colors. Choose Carbon, Ocean or High contrast, or edit each color using
+the swatches. The preview shows how the colors work together. Apply to all
+open programs with **Apply and save**. Semantic highlights and symbol-use
+underlines remain visible. Use **Restore defaults** to reset the draft.
+
+Function rows and call targets preview short excerpts from resident results.
+Reference rows show the exact source instruction when available. Hovering
+over a verified variable in pseudocode shows its line and up to three
+other lines from a bounded scan of matching symbol uses. These previews
+do not run analysis. Saved results retain a provenance label. Disable
+expanded previews in Appearance to keep the shorter tooltips.
+
+The toolbar shows a breadcrumb trail when space permits. Select the
+section to open its first byte in Hex, the function to revisit its entry,
+or the address to open **Navigation history…**. The history dialog also
+opens from the navigation menu. It searches up to 256 recorded destinations
+by address, view or symbol and distinguishes code, listing rows and Hex
+spans. Selecting an earlier row keeps the forward entries available.
+Turn off breadcrumbs in Appearance to hide the trail.
 
 ## Open and switch programs
 
@@ -246,8 +273,10 @@ Comparison makes no annotation transfers and does not rewrite either image.
 
 ## Where settings live
 
-The desktop stores shortcuts, layout presets, active placement and installed
-search definitions together in a versioned JSON file.
+The desktop stores shortcuts, layout presets, active placement, appearance and
+installed search definitions together in a versioned JSON file. Version 1
+settings keep their bindings and layouts and receive default colors. The
+next explicit settings save writes version 2.
 
 - Windows uses `%LOCALAPPDATA%\ghidra-rust\desktop.json`.
 - Linux uses `$XDG_CONFIG_HOME/ghidra-rust/desktop.json` or

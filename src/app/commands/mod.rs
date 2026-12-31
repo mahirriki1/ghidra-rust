@@ -40,6 +40,7 @@ actions! {
     ConfigureKeys, "View", "Configure shortcuts…";
     Extensions, "Search", "Search extensions…";
     ComparePrograms, "Analysis", "Compare programs…";
+    Appearance, "View", "Appearance…";
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…", Chord::ctrl(Key::O);
@@ -59,6 +60,7 @@ actions! {
     Comment, "Edit", "Edit comment…", Chord::plain(Key::Semicolon);
     PreComment, "Edit", "Edit pre comment…", Chord::plain(Key::Semicolon).shifted();
     GoTo, "Navigation", "Go to…", Chord::plain(Key::G);
+    History, "Navigation", "Navigation history…";
     Back, "Navigation", "Back", Chord::alt(Key::ArrowLeft);
     Forward, "Navigation", "Forward", Chord::alt(Key::ArrowRight);
     PreviousFunction, "Navigation", "Previous function", Chord::ctrl(Key::ArrowUp);
@@ -180,6 +182,7 @@ impl DesktopApp {
                 Palette
                     | ConfigureKeys
                     | Extensions
+                    | Appearance
                     | Layouts
                     | ClassicLayout
                     | Open
@@ -226,6 +229,7 @@ impl DesktopApp {
             GoTo | Xrefs => true,
             ApplyType => return self.type_action_available(true),
             Types => return self.type_action_available(false),
+            History => !self.history.is_empty(),
             Back => self.history_index > 0,
             Forward => self.history_index + 1 < self.history.len(),
             NextFunction | PreviousFunction => {
@@ -257,7 +261,9 @@ impl DesktopApp {
             Refresh => self.graph.is_some(),
             Rediscover => self.discovery.is_some() || self.call_index.is_some(),
             Cancel => self.analysis_cancellable(),
-            ConfigureKeys | Layouts | ClassicLayout | Extensions => self.preferences.ready(),
+            ConfigureKeys | Appearance | Layouts | ClassicLayout | Extensions => {
+                self.preferences.ready()
+            }
             _ => true,
         };
         enabled
@@ -275,6 +281,7 @@ impl DesktopApp {
         match action {
             Palette => self.commands.dialog = Some(dialogs::Dialog::palette()),
             Extensions => self.extensions.open = true,
+            Appearance => self.preferences.edit_appearance(),
             ComparePrograms => self.open_comparison(),
             ConfigureKeys => {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
@@ -303,6 +310,7 @@ impl DesktopApp {
                 self.switch_comment_kind(crate::session::CommentKind::Pre);
             }
             GoTo => self.begin_go_to(),
+            History => self.show_history(),
             Back | Forward => self.history_step(action == Forward, context),
             PreviousFunction | NextFunction => self.step_function(action == NextFunction, context),
             Xrefs => self.show_selection_xrefs(),
@@ -467,7 +475,7 @@ impl DesktopApp {
             self.items(ui, &[ApplyType, Comment, PreComment]);
         });
         ui.menu_button("Navigation", |ui| {
-            self.items(ui, &[GoTo, Back, Forward, Xrefs, FollowPointer]);
+            self.items(ui, &[GoTo, Back, Forward, History, Xrefs, FollowPointer]);
             ui.separator();
             self.items(ui, &[PreviousFunction, NextFunction]);
             self.items(ui, &[PreviousProgram, NextProgram]);
@@ -478,7 +486,14 @@ impl DesktopApp {
         ui.menu_button("View", |ui| {
             self.items(
                 ui,
-                &[Palette, ConfigureKeys, Layouts, ClassicLayout, Sidebar],
+                &[
+                    Palette,
+                    ConfigureKeys,
+                    Appearance,
+                    Layouts,
+                    ClassicLayout,
+                    Sidebar,
+                ],
             );
             ui.separator();
             self.items(

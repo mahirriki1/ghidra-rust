@@ -1,0 +1,143 @@
+//! Each detached group renders the same live program and command bindings.
+//! Closing its viewport restores the group in the main window.
+use super::*;
+
+pub(super) const PANES: [(DockPane, &str); 4] = [
+    (DockPane::Sidebar, "Sidebar"),
+    (DockPane::Decompiler, "Decompiler"),
+    (DockPane::Tree, "Trees"),
+    (DockPane::Analysis, "Analysis tabs"),
+];
+
+pub(super) fn placement(ui: &mut egui::Ui, pane: DockPane, layout: &mut Layout) {
+    let grouped = matches!(pane, DockPane::Tree | DockPane::Analysis);
+    if grouped
+        && ui
+            .selectable_label(layout.dock(pane).is_none(), "Group")
+            .clicked()
+    {
+        layout.place(pane, None);
+    }
+    for position in POSITIONS
+        .into_iter()
+        .chain((!grouped).then_some(Dock::Hidden))
+    {
+        if ui
+            .selectable_label(layout.dock(pane) == Some(position), position.label())
+            .clicked()
+        {
+            layout.place(pane, Some(position));
+        }
+    }
+}
+
+impl DesktopApp {
+    pub(super) fn separate_dock(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane: DockPane,
+        slot: usize,
+        id: &'static str,
+    ) {
+        let Some(dock) = self.docks.current.dock(pane) else {
+            return;
+        };
+        let Some(panel) = dock.panel(id) else { return };
+        let horizontal = dock.horizontal();
+        let span = if horizontal {
+            ui.available_height()
+        } else {
+            ui.available_width()
+        }
+        .max(0.);
+        let fraction = if pane == DockPane::Tree {
+            self.docks.current.tree_size
+        } else {
+            self.docks.current.analysis_size
+        };
+        let range = egui::Rangef::new((span * 0.24).min(150.), span * 0.55);
+        let size = fraction.unwrap_or(0.36) * span;
+        let frame = divided(panel, size, range, &mut self.docks.restore_separate[slot])
+            .frame(theme::view_frame())
+            .show(ui, |ui| {
+                if horizontal {
+                    ui.set_min_height(ui.available_height());
+                }
+                self.pane_contents(ui, pane);
+            });
+        let rect = frame.response.rect;
+        let field = if pane == DockPane::Tree {
+            &mut self.docks.current.tree_size
+        } else {
+            &mut self.docks.current.analysis_size
+        };
+        record(
+            field,
+            if horizontal {
+                rect.height()
+            } else {
+                rect.width()
+            },
+            span,
+        );
+    }
+
+    fn pane_contents(&mut self, ui: &mut egui::Ui, pane: DockPane) {
+        match pane {
+            DockPane::Sidebar => self.navigation_panel(ui),
+            DockPane::Decompiler => self.side_panel(ui),
+            DockPane::Tree => self.tree_contents(ui),
+            DockPane::Analysis => self.main_tabs(ui, true),
+        }
+    }
+
+    pub(super) fn floating_panes(&mut self, ctx: &egui::Context) {
+        let layout = self.docks.current;
+        for (pane, title) in PANES {
+            if layout.dock(pane) != Some(Dock::Floating) {
+                continue;
+            }
+            let id = egui::ViewportId::from_hash_of(("analyst-pane", title));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("{title} · Ghidra Rust"))
+                .with_inner_size(if matches!(pane, DockPane::Tree | DockPane::Sidebar) {
+                    [370., 610.]
+                } else {
+                    [760., 610.]
+                })
+                .with_min_inner_size([260., 180.]);
+            let blocked = self.navigation_commands_blocked()
+                || self.updater.installing()
+                || ctx.memory(|m| m.top_modal_layer().is_some());
+            let mut target = Some(Dock::Floating);
+            ctx.show_viewport_immediate(id, builder, |ui, class| {
+                let native = class != egui::ViewportClass::EmbeddedWindow;
+                if native && ui.input(|i| i.viewport().close_requested()) {
+                    target = None;
+                    return;
+                }
+                if blocked {
+                    ui.disable();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Dock");
+                    let mut next = layout;
+                    placement(ui, pane, &mut next);
+                    target = next.dock(pane);
+                });
+                ui.separator();
+                egui::CentralPanel::default()
+                    .frame(theme::view_frame())
+                    .show(ui, |ui| self.pane_contents(ui, pane));
+                if native && !blocked && ui.input(|i| i.focused) && !self.commands.open() {
+                    self.handle_shortcuts(ui.ctx());
+                }
+            });
+            if target != Some(Dock::Floating) {
+                self.docks.current.place(pane, target);
+                self.docks.reapply();
+                ctx.request_repaint();
+            }
+        }
+    }
+}

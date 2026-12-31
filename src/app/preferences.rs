@@ -7,12 +7,13 @@ use std::{
     fs,
     io::{Read, Write},
 };
+use theme::syntax::Appearance;
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod native;
 
 const MAX_BYTES: u64 = 64 * 1024;
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const MAX_SHORTCUTS: usize = commands::Action::COUNT;
 
 #[derive(Deserialize, Serialize)]
@@ -21,6 +22,8 @@ struct Settings {
     version: u16,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_SHORTCUTS>")]
     shortcuts: Vec<Override>,
+    #[serde(default)]
+    appearance: Option<Appearance>,
     #[serde(default)]
     layouts: docks::Layouts,
     #[serde(default)]
@@ -32,6 +35,7 @@ pub(super) struct Snapshot {
     path: Option<PathBuf>,
     previous: Option<Vec<u8>>,
     bindings: Bindings,
+    appearance: Appearance,
     layouts: docks::Layouts,
     extensions: extensions::Catalog,
 }
@@ -40,6 +44,7 @@ type Job = Result<Box<Snapshot>, String>;
 
 pub(super) enum Change {
     Loaded,
+    Appearance,
     Layouts,
     Shortcuts,
     Extensions,
@@ -47,6 +52,8 @@ pub(super) enum Change {
 
 pub(super) struct Preferences {
     current: Option<Box<Snapshot>>,
+    editor: Option<Appearance>,
+    apply_scale: bool,
     loading: Option<Receiver<Job>>,
 }
 
@@ -55,12 +62,37 @@ impl Default for Preferences {
         // Tests and benchmark instances start with isolated in-memory defaults.
         Self {
             current: Some(Box::default()),
+            editor: None,
+            apply_scale: false,
             loading: None,
         }
     }
 }
 
 impl Preferences {
+    pub fn appearance(&self) -> Appearance {
+        self.current
+            .as_ref()
+            .map(|s| s.appearance)
+            .unwrap_or_default()
+    }
+
+    pub fn install_appearance(&mut self, ctx: &egui::Context) {
+        let current = self.appearance();
+        current.install(ctx);
+        if std::mem::take(&mut self.apply_scale) {
+            ctx.set_zoom_factor(f32::from(current.zoom) / 100.);
+        }
+    }
+
+    pub fn edit_appearance(&mut self) {
+        self.editor = Some(self.appearance());
+    }
+
+    pub fn editing_appearance(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub fn layout_names(&self) -> impl Iterator<Item = &str> {
         self.current
             .iter()
@@ -186,11 +218,18 @@ impl Snapshot {
             // subtrees before serde rejects their fields.
             crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)?;
             let data: Settings = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-            if data.version != VERSION {
-                return Err(format!(
-                    "Unsupported desktop settings version {}",
-                    data.version
-                ));
+            match (data.version, data.appearance) {
+                (1, None) => {}
+                (VERSION, Some(appearance)) => {
+                    appearance.validate()?;
+                    settings.appearance = appearance;
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid or unsupported desktop settings version {}",
+                        data.version
+                    ));
+                }
             }
             settings.bindings = Bindings::from_overrides(&data.shortcuts)?;
             data.layouts.validate()?;
@@ -207,6 +246,7 @@ impl Snapshot {
         };
         let contents = serde_json::to_vec_pretty(&Settings {
             version: VERSION,
+            appearance: Some(self.appearance),
             shortcuts: self.bindings.overrides(),
             layouts: self.layouts.clone(),
             extensions: self.extensions.clone(),
@@ -284,6 +324,11 @@ impl DesktopApp {
                 if matches!(change, Change::Loaded | Change::Layouts) {
                     self.docks.restore(&settings.layouts);
                 }
+                if matches!(change, Change::Appearance)
+                    || matches!(change, Change::Loaded) && settings.appearance.zoom != 100
+                {
+                    self.preferences.apply_scale = true;
+                }
                 self.commands.bindings = settings.bindings.clone();
                 self.preferences.current = Some(settings);
                 if !matches!(change, Change::Loaded) {
@@ -312,6 +357,40 @@ impl DesktopApp {
         };
         settings.extensions = extensions;
         self.save_preferences(settings, Change::Extensions, context);
+    }
+
+    pub(super) fn appearance_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.preferences.editor.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("appearance")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(250., 445.));
+            ui.heading("Appearance");
+            ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 160.).max(110.))
+                .show(ui, |ui| editor.editor(ui));
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                save = ui.button("Apply and save").clicked();
+                cancel = ui.button("Cancel").clicked();
+                if ui.button("Restore defaults").clicked() {
+                    editor = Appearance::default();
+                }
+            });
+        });
+        if !cancel && !modal.should_close() {
+            if save {
+                if let Some(mut next) = self.preferences.current.clone() {
+                    next.appearance = editor;
+                    self.save_preferences(next, Change::Appearance, ctx);
+                    ctx.request_repaint();
+                }
+            } else {
+                self.preferences.editor = Some(editor);
+            }
+        }
     }
 
     pub(super) fn edit_layouts(&mut self) {
@@ -383,6 +462,31 @@ impl DesktopApp {
 mod tests {
     use super::*;
     use commands::Action;
+
+    #[test]
+    fn old_bindings_survive_appearance_upgrade_and_invalid_scales_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"shortcuts":[{"action":"save","key":"unbound"}]}"#,
+        )
+        .unwrap();
+        let mut next = Snapshot::load(path.clone()).unwrap();
+        assert_eq!(next.appearance, Appearance::default());
+        next.appearance.zoom = 130;
+        next.appearance.previews = false;
+        next.save(&Default::default()).unwrap();
+        let restored = Snapshot::load(path.clone()).unwrap();
+        assert_eq!(restored.bindings.get(Action::Save), None);
+        assert_eq!(restored.appearance.zoom, 130);
+        assert!(!restored.appearance.previews);
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        contents["appearance"]["zoom"] = 0.into();
+        fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert!(Snapshot::load(path).is_err());
+    }
 
     #[test]
     fn preferences_reopen_and_refuse_stale_writes_or_an_input_alias() {

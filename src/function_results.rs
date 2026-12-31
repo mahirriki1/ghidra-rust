@@ -411,6 +411,15 @@ impl FunctionResults {
         }
     }
 
+    pub(crate) fn preview(&self, address: u64) -> Option<FunctionHit> {
+        let state = self.local_states.get(&address).map_or("", String::as_str);
+        let hit = self.store.preview(&self.key(address)?, state)?;
+        Some(FunctionHit {
+            graph: hit.graph,
+            decompiled: hit.decompiled,
+        })
+    }
+
     /// Listing conflicts must include every resident instruction, even in a
     /// graph older than the most recent functions selected for a project save.
     pub(crate) fn resident_graphs(&self) -> Vec<Shared<PreparedGraph>> {

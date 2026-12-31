@@ -5,3 +5,9 @@
   without its own mapping reports the missing target.
 - Preserve both historical version 4 annotation formats and save new markup
   as version 5 while retaining the project’s separate extended prototypes.
+- Move trees, sidebar, analysis tabs and decompiler to any edge or a
+  detached window. Save placements in named presets and group the panels
+  again from Desktop layouts.
+- Choose syntax colors and scale in Appearance. Browse exact navigation
+  history with a filter, jump from breadcrumbs and preview cached functions,
+  variables and reference sites without starting new analysis.

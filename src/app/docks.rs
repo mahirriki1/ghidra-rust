@@ -1,55 +1,135 @@
-//! A fixed set of panes with user-controlled edges and split positions.
+//! Docked and native detached pane groups with per-layout split positions.
 //! Fractions of the available area adapt the saved layout to a new viewport.
 use super::*;
 use serde::{Deserialize, Serialize};
 
 mod drag;
+mod floating;
+use floating::{PANES, placement};
 
 const MAX_LAYOUTS: usize = 12;
 const MAX_NAME: usize = 40;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Sidebar {
-    #[default]
-    Left,
-    Right,
-    Hidden,
-}
+use crate::theme::DockPane;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Decompiler {
-    Left,
+enum Dock {
     #[default]
+    Left,
     Right,
+    Top,
     Bottom,
+    Floating,
     Hidden,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+impl Dock {
+    fn panel(self, id: &'static str) -> Option<egui::Panel> {
+        Some(match self {
+            Self::Top => egui::Panel::top(id),
+            Self::Bottom => egui::Panel::bottom(id),
+            Self::Left => egui::Panel::left(id),
+            Self::Right => egui::Panel::right(id),
+            Self::Floating | Self::Hidden => return None,
+        })
+    }
+
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Floating => "Detach",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+const POSITIONS: [Dock; 5] = [
+    Dock::Left,
+    Dock::Right,
+    Dock::Top,
+    Dock::Bottom,
+    Dock::Floating,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
-    sidebar: Sidebar,
-    decompiler: Decompiler,
+    sidebar: Dock,
+    decompiler: Dock,
     tree_below: bool,
     sidebar_width: Option<f32>,
     tree_height: Option<f32>,
     code_width: Option<f32>,
     code_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<Dock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis: Option<Dock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis_size: Option<f32>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            sidebar: Dock::Left,
+            decompiler: Dock::Right,
+            tree_below: false,
+            sidebar_width: None,
+            tree_height: None,
+            code_width: None,
+            code_height: None,
+            tree: None,
+            analysis: None,
+            tree_size: None,
+            analysis_size: None,
+        }
+    }
 }
 
 impl Layout {
+    fn dock(&self, pane: DockPane) -> Option<Dock> {
+        match pane {
+            DockPane::Sidebar => Some(self.sidebar),
+            DockPane::Decompiler => Some(self.decompiler),
+            DockPane::Tree => self.tree,
+            DockPane::Analysis => self.analysis,
+        }
+    }
+
+    fn place(&mut self, pane: DockPane, target: Option<Dock>) {
+        match pane {
+            DockPane::Sidebar => self.sidebar = target.unwrap_or(Dock::Left),
+            DockPane::Decompiler => self.decompiler = target.unwrap_or(Dock::Right),
+            DockPane::Tree => self.tree = target,
+            DockPane::Analysis => self.analysis = target,
+        }
+    }
+
     fn valid(self) -> bool {
         [
             self.sidebar_width,
             self.tree_height,
             self.code_width,
             self.code_height,
+            self.analysis_size,
+            self.tree_size,
         ]
         .into_iter()
         .flatten()
         .all(|v| v.is_finite() && v > 0. && v < 1.)
+            && self.analysis != Some(Dock::Hidden)
+            && self.tree != Some(Dock::Hidden)
     }
 }
 
@@ -146,10 +226,19 @@ pub(super) struct Docks {
     restore_sidebar: bool,
     restore_tree: bool,
     restore_code: bool,
-    last_sidebar: Sidebar,
+    last_sidebar: Dock,
+    restore_separate: [bool; 2],
 }
 
 impl Docks {
+    pub fn separate_tree(&self) -> bool {
+        self.current.tree.is_some()
+    }
+
+    pub fn split_analysis(&self) -> bool {
+        self.current.analysis.is_some()
+    }
+
     pub fn dialog_open(&self) -> bool {
         self.editor.is_some()
     }
@@ -163,17 +252,18 @@ impl Docks {
         self.restore_sidebar = true;
         self.restore_tree = true;
         self.restore_code = true;
+        self.restore_separate = [true; 2];
         if !self.sidebar_hidden() {
             self.last_sidebar = self.current.sidebar;
         }
     }
 
     pub(super) fn decompiler_hidden(&self) -> bool {
-        self.current.decompiler == Decompiler::Hidden
+        self.current.decompiler == Dock::Hidden
     }
 
     pub fn sidebar_hidden(&self) -> bool {
-        self.current.sidebar == Sidebar::Hidden
+        self.current.sidebar == Dock::Hidden
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -181,7 +271,7 @@ impl Docks {
             self.last_sidebar
         } else {
             self.last_sidebar = self.current.sidebar;
-            Sidebar::Hidden
+            Dock::Hidden
         }
     }
 
@@ -224,20 +314,17 @@ impl DesktopApp {
             ui.weak("Drag pane edges in the desktop, then apply here to keep their sizes.");
             ui.separator();
             let layout = &mut editor.draft.active;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Sidebar");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Left, "Left");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Right, "Right");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Hidden, "Hidden");
-            });
-            ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Decompiler");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Left, "Left");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Right, "Right");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Bottom, "Bottom");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Hidden, "Hidden");
-            });
+            for (pane, title) in PANES {
+                ui.push_id(title, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(title);
+                        placement(ui, pane, layout);
+                    });
+                });
+            }
+            if layout.tree.is_none() {
+                ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Classic").clicked() {
@@ -333,11 +420,8 @@ impl DesktopApp {
 
         // Preserve the debugger's full-height decompiler and its lower
         // inspector spanning navigation + listing. Bottom code stacks above it.
-        let full_height = debugging
-            && matches!(
-                self.docks.current.decompiler,
-                Decompiler::Left | Decompiler::Right
-            );
+        let full_height =
+            debugging && matches!(self.docks.current.decompiler, Dock::Left | Dock::Right);
         if full_height {
             let remaining = width
                 - if self.docks.sidebar_hidden() {
@@ -355,45 +439,59 @@ impl DesktopApp {
                 self.browse_live_address(address, revision);
             }
         }
-        if !self.docks.sidebar_hidden() {
-            let panel = if self.docks.current.sidebar == Sidebar::Left {
-                egui::Panel::left("navigation-dock-v2")
+        let sidebar = self.docks.current.sidebar;
+        if let Some(panel) = sidebar.panel("navigation-dock-v2") {
+            let horizontal = sidebar.horizontal();
+            let (span, sidebar_range) = if horizontal {
+                let height = ui.available_height().max(0.);
+                (
+                    height,
+                    egui::Rangef::new(120f32.min(height * 0.3), height * 0.5),
+                )
             } else {
-                egui::Panel::right("navigation-dock-v2")
+                (width, sidebar_range)
             };
             let size = self
                 .docks
                 .current
                 .sidebar_width
-                .map_or(260., |ratio| width * ratio);
+                .map_or(260., |ratio| span * ratio);
             let response = divided(panel, size, sidebar_range, &mut self.docks.restore_sidebar)
                 .frame(theme::view_frame())
                 .show(ui, |ui| self.navigation_panel(ui))
                 .response;
             record(
                 &mut self.docks.current.sidebar_width,
-                response.rect.width(),
-                width,
+                if horizontal {
+                    response.rect.height()
+                } else {
+                    response.rect.width()
+                },
+                span,
             );
         }
         if !full_height {
             self.decompiler_dock(ui, code_range(ui.available_width()), ui.available_width());
         }
+        self.separate_dock(ui, DockPane::Tree, 0, "tree-only");
+        self.separate_dock(ui, DockPane::Analysis, 1, "analysis-only");
         egui::CentralPanel::default()
             .frame(theme::view_frame())
             .show(ui, |ui| self.main_panel(ui));
         self.pane_targets(ui.ctx(), bounds);
+        self.floating_panes(ui.ctx());
     }
 
     fn decompiler_dock(&mut self, ui: &mut egui::Ui, range: egui::Rangef, width: f32) {
         let layout = self.docks.current;
-        let panel = match layout.decompiler {
-            Decompiler::Left => egui::Panel::left("decompiler-dock-v2"),
-            Decompiler::Right => egui::Panel::right("decompiler-dock-v2"),
-            Decompiler::Bottom => egui::Panel::bottom("decompiler-below"),
-            Decompiler::Hidden => return,
+        let Some(panel) = layout.decompiler.panel(if layout.decompiler.horizontal() {
+            "decompiler-below"
+        } else {
+            "decompiler-dock-v2"
+        }) else {
+            return;
         };
-        let bottom = layout.decompiler == Decompiler::Bottom;
+        let bottom = layout.decompiler.horizontal();
         let (range, size, span) = if bottom {
             let height = ui.available_height();
             (
@@ -428,6 +526,23 @@ impl DesktopApp {
         }
     }
 
+    fn tree_contents(&mut self, ui: &mut egui::Ui) {
+        let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
+        let pane = self.draggable_pane(ui.ctx(), DockPane::Tree);
+        theme::pane_tabs(
+            ui,
+            &mut self.program_tree,
+            &[(false, "Symbol Tree"), (true, "Program Trees")],
+            cached.then_some((
+                "Saved",
+                "Saved tree results; recompute each analysis to verify.",
+            )),
+            pane,
+            |_| {},
+        );
+        self.symbol_tree(ui);
+    }
+
     pub(super) fn tree_dock(&mut self, ui: &mut egui::Ui) {
         let height = ui.available_height();
         let panel = if self.docks.current.tree_below {
@@ -445,20 +560,7 @@ impl DesktopApp {
             .frame(theme::inner_frame())
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
-                let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Sidebar);
-                theme::pane_tabs(
-                    ui,
-                    &mut self.program_tree,
-                    &[(false, "Symbol Tree"), (true, "Program Trees")],
-                    cached.then_some((
-                        "Saved",
-                        "Saved tree results; recompute each analysis to verify.",
-                    )),
-                    pane,
-                    |_| {},
-                );
-                self.symbol_tree(ui);
+                self.tree_contents(ui);
             })
             .response;
         record(
@@ -505,8 +607,8 @@ mod tests {
         let mut app = keyboard_app();
         let mut book = Layouts {
             active: Layout {
-                sidebar: Sidebar::Right,
-                decompiler: Decompiler::Bottom,
+                sidebar: Dock::Right,
+                decompiler: Dock::Bottom,
                 tree_below: true,
                 code_height: Some(0.4),
                 tree_height: Some(0.45),
@@ -570,7 +672,7 @@ mod tests {
 
         let right = pos2(1360., 410.);
         let overlay = drag_title(&mut app, &ctx, "Functions", right);
-        assert!(!rendered_text(&overlay).iter().any(|s| s == "Dock below"));
+        assert!(rendered_text(&overlay).iter().any(|s| s == "Dock below"));
         position(&overlay, "Dock right");
         assert!(app.navigation_shortcuts_blocked(&ctx));
         frame(&mut app, &ctx, vec![pointer(right, false)]);
@@ -616,18 +718,18 @@ mod tests {
             vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         frame(&mut app, &ctx, vec![pointer(target, false)]);
-        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+        assert_eq!(app.docks.current.sidebar, Dock::Left);
 
         let center = pos2(680., 430.);
         drag_title(&mut app, &ctx, "Decompiler", center);
         frame(&mut app, &ctx, vec![pointer(center, false)]);
-        assert_eq!(app.docks.current.decompiler, Decompiler::Right);
+        assert_eq!(app.docks.current.decompiler, Dock::Right);
 
         drag_title(&mut app, &ctx, "Symbol Tree", target);
         let (_sender, receiver) = mpsc::channel();
         app.file_job = Some(receiver);
         frame(&mut app, &ctx, vec![pointer(target, false)]);
-        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+        assert_eq!(app.docks.current.sidebar, Dock::Left);
         assert!(!egui::DragAndDrop::has_any_payload(&ctx));
         app.file_job = None;
         assert!(!app.dirty());
@@ -658,6 +760,40 @@ mod tests {
     }
 
     #[test]
+    fn detached_and_split_groups_keep_their_program_and_restore_from_presets() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let address = app.selected;
+        let mut settings = Layouts::default();
+        settings.active.place(DockPane::Tree, Some(Dock::Top));
+        settings
+            .active
+            .place(DockPane::Analysis, Some(Dock::Bottom));
+        settings
+            .active
+            .place(DockPane::Decompiler, Some(Dock::Floating));
+        settings.remember("Split").unwrap();
+        app.save_layouts(settings, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(position(&output, "Symbol Tree").y < position(&output, "Listing").y);
+        assert!(position(&output, "Listing").y < position(&output, "Strings").y);
+        assert_eq!(app.selected, address);
+        assert!(!app.dirty());
+        app.restore_classic_layout(&ctx);
+        assert!(!app.docks.separate_tree());
+        app.apply_named_layout("Split", &ctx);
+        assert!(app.docks.separate_tree());
+        assert_eq!(app.docks.current.decompiler, Dock::Floating);
+        app.docks.current.place(DockPane::Decompiler, None);
+        assert_eq!(app.docks.current.decompiler, Dock::Right);
+        app.docks.current.place(DockPane::Analysis, None);
+        assert!(!app.docks.split_analysis());
+    }
+
+    #[test]
     fn presets_are_bounded_and_do_not_replace_classic() {
         let mut layouts = Layouts::default();
         assert!(layouts.remember("classic").is_err());
@@ -667,9 +803,9 @@ mod tests {
             layouts.remember(&format!("preset {n}")).unwrap();
         }
         assert!(layouts.remember("one more").is_err());
-        layouts.active.decompiler = Decompiler::Hidden;
+        layouts.active.decompiler = Dock::Hidden;
         layouts.remember("PRESET 0").unwrap();
-        assert_eq!(layouts.saved[0].layout.decompiler, Decompiler::Hidden);
+        assert_eq!(layouts.saved[0].layout.decompiler, Dock::Hidden);
         layouts.validate().unwrap();
         let mut oversized = layouts.clone();
         oversized.saved.push(layouts.saved[0].clone());
