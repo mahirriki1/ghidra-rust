@@ -186,11 +186,11 @@ fn protocol<R: Read>(
     #[cfg(worker_sla)]
     let languages = std::cell::OnceCell::new();
     let mut loaded: Option<LoadedProgram> = None;
+    let mut replies = ResponseBuffer::default();
+    let mut line = Vec::new();
     let mut peer = PeerState::default();
     let mut last_id = 0;
     const MAX_REQUEST_BYTES: u64 = 64 * 1024;
-    let mut replies = ResponseBuffer::default();
-    let mut line = Vec::new();
     loop {
         line.clear();
         let length = (&mut input)
