@@ -2,7 +2,8 @@
 //! Include the harness and every live descendant in each observed sum.
 //! Working sets may double-count shared pages. Samples can miss short peaks.
 use serde::Serialize;
-use std::sync::mpsc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -103,59 +104,118 @@ pub struct Peaks {
     workers_private_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Observation {
+    processes: usize,
+    working_set: usize,
+    controller: usize,
+    workers: usize,
+}
+
+fn observe() -> Option<Observation> {
+    let pids = descendants();
+    let (mut working_set, controller) = sample(pids[0])?;
+    let mut workers = 0;
+    for &child in &pids[1..] {
+        let (working, private) = sample(child)?;
+        workers += private;
+        working_set += working;
+    }
+    Some(Observation {
+        processes: pids.len(),
+        working_set,
+        controller,
+        workers,
+    })
+}
+
 impl Peaks {
-    fn observe(&mut self) {
-        let pids = descendants();
-        let Some((mut working_set, controller)) = sample(pids[0]) else {
+    fn record(&mut self, sample: Option<Observation>) {
+        let Some(observed) = sample else {
             self.incomplete += 1;
             return;
         };
-        let mut workers = 0;
-        for &child in &pids[1..] {
-            let Some((working, private)) = sample(child) else {
-                self.incomplete += 1;
-                return;
-            };
-            workers += private;
-            working_set += working;
-        }
         self.samples += 1;
-        self.with_workers += usize::from(pids.len() > 1);
-        self.process_count = self.process_count.max(pids.len());
-        self.sum_working_set_bytes = self.sum_working_set_bytes.max(working_set);
-        self.sum_private_bytes = self.sum_private_bytes.max(controller + workers);
-        self.controller_private_bytes = self.controller_private_bytes.max(controller);
-        self.workers_private_bytes = self.workers_private_bytes.max(workers);
+        self.with_workers += usize::from(observed.processes > 1);
+        self.process_count = self.process_count.max(observed.processes);
+        self.sum_working_set_bytes = self.sum_working_set_bytes.max(observed.working_set);
+        self.sum_private_bytes = self
+            .sum_private_bytes
+            .max(observed.controller + observed.workers);
+        self.controller_private_bytes = self.controller_private_bytes.max(observed.controller);
+        self.workers_private_bytes = self.workers_private_bytes.max(observed.workers);
     }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Open,
+    SaveAndRender,
+    Build,
+    Reopen,
+    AttachAndQuery,
+}
+
+#[derive(Default, Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    overall: Peaks,
+    phases: BTreeMap<Phase, Peaks>,
+    crossed_boundary: usize,
 }
 
 pub struct Sampler {
     stop: mpsc::Sender<()>,
-    handle: JoinHandle<Peaks>,
+    phase: Arc<Mutex<Phase>>,
+    handle: JoinHandle<Report>,
 }
 
 impl Sampler {
     pub fn start() -> Self {
         let (stop, receive) = mpsc::channel();
+        let phase = Arc::new(Mutex::new(Phase::Open));
+        let observed_phase = phase.clone();
         let handle = std::thread::spawn(move || {
-            let mut peaks = Peaks::default();
+            let mut report = Report::default();
             loop {
-                peaks.observe();
+                // Don't attribute an observation that spans a phase change to
+                // either phase. Keep it in the full tree's overall counters.
+                let before = *observed_phase.lock().unwrap();
+                let sample = observe();
+                let after = *observed_phase.lock().unwrap();
+                report.overall.record(sample);
+                if before == after {
+                    report.phases.entry(before).or_default().record(sample);
+                } else {
+                    report.crossed_boundary += 1;
+                }
                 if !matches!(
                     receive.recv_timeout(Duration::from_millis(20)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    break peaks;
+                    break report;
                 }
             }
         });
-        Self { stop, handle }
+        Self {
+            stop,
+            phase,
+            handle,
+        }
     }
 
-    pub fn stop(self) -> Peaks {
+    pub fn phase(&self, phase: Phase) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    pub fn stop(self) -> Report {
         self.stop.send(()).unwrap();
         let peaks = self.handle.join().unwrap();
-        assert!(peaks.with_workers != 0, "no complete worker samples");
+        assert!(
+            peaks.overall.with_workers != 0,
+            "no complete worker samples"
+        );
         peaks
     }
 }

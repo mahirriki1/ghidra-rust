@@ -788,6 +788,7 @@ fn measure_index_windows() {
     let time = Instant::now();
     let mut session = open(&binary, &project);
     let opened = time.elapsed();
+    observations.phase(memory::Phase::SaveAndRender);
     let time = Instant::now();
     save(&mut session, true);
     let saved = time.elapsed();
@@ -807,6 +808,7 @@ fn measure_index_windows() {
     // separately isolated session processes the saved project.
     let concurrent = std::env::var_os("GHIDRA_RUST_INDEX_KEEP_SESSION").is_some();
     let active = concurrent.then_some(session);
+    observations.phase(memory::Phase::Build);
     let time = Instant::now();
     let mode = Mode::ListingAndCode;
     let index = Analyzer::index_project(&project, None, worker(), options(), mode, |_| {}).unwrap();
@@ -814,9 +816,11 @@ fn measure_index_windows() {
     let status = index.progress();
     drop(index);
     drop(active);
+    observations.phase(memory::Phase::Reopen);
     let time = Instant::now();
     let mut reader = reopen(&project, None);
     let reopened = time.elapsed();
+    observations.phase(memory::Phase::AttachAndQuery);
     let time = Instant::now();
     let restored = reader.read_index(&project, mode, |_| {}).unwrap();
     let attached = time.elapsed();

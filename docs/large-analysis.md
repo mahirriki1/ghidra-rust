@@ -232,7 +232,9 @@ project reopen, reference attachment and a cold record read. It also times
 paging all callers of the helper, searching both fields for an absent
 literal and searching pseudocode for `return`. Set `GHIDRA_RUST_INDEX_KEEP_SESSION=1` to retain the first worker
 during the separate pass. An unset variable closes it first. The sampler
-sums the test process and live descendants at each observation. The 20 ms
+sums the test process and live descendants at each observation. Per-phase
+figures omit samples that cross a phase boundary. The overall figures
+retain them. A short phase may have no complete samples. The 20 ms
 sampling interval plus enumeration time can miss short peaks. Summed
 working sets can count shared pages more than once.
 
