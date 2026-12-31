@@ -351,6 +351,32 @@ mod tests {
     }
 
     #[test]
+    fn call_only_inventory_uses_the_mode_and_backing_of_each_arm_region() {
+        let (mut info, _) = fixture();
+        info.architecture = crate::architecture::ARM.into();
+        info.sections[0].arm_mode = Some(ArmMode::Arm);
+        info.sections[0].size = 8;
+        info.sections[0].file_size = 6;
+        info.sections.push(SectionInfo {
+            arm_mode: Some(ArmMode::Thumb),
+            address: 0x1008,
+            size: 4,
+            file_size: 4,
+            file_offset: 8,
+            name: ".thumb".into(),
+            executable: true,
+        });
+        // Neither the global 2-byte minimum alignment nor the in-memory
+        // size proves that an entire A32 instruction is present on disk.
+        info.functions[1].address = 0x100a;
+        validate_inventory(&info, &info.functions, false).unwrap();
+        for invalid in [0x1002, 0x1004] {
+            info.functions[0].address = invalid;
+            assert!(validate_inventory(&info, &info.functions, false).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unmapped_unaligned_duplicate_or_inconsistent_call_evidence() {
         let (info, report) = fixture();
         report.validate(&info, &info.functions).unwrap();
