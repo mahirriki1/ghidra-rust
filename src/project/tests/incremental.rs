@@ -124,6 +124,54 @@ fn opening_is_observed_but_only_locally_published_records_are_reused() {
 }
 
 #[test]
+fn first_save_rejects_an_in_place_edit_with_the_original_timestamp_but_save_as_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, protection) = sample(dir.path());
+    let path = dir.path().join("original.grproj");
+    let other = dir.path().join("mine.grproj");
+    data.save(&path, &protection, true).unwrap();
+    let (_, writer) = ProjectWriter::load(&path).unwrap();
+    let before = File::open(&path).unwrap();
+    let identity = FileIdentity::from_file(&before).unwrap();
+    let modified = before.metadata().unwrap().modified().unwrap();
+    drop(before);
+
+    let mut concurrent = fs::read(&path).unwrap();
+    let at = concurrent
+        .windows(b"saved note".len())
+        .position(|s| s == b"saved note")
+        .unwrap();
+    concurrent[at..at + 10].copy_from_slice(b"other note");
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all(&concurrent).unwrap();
+    file.sync_all().unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    drop(file);
+    let after = File::open(&path).unwrap();
+    assert_eq!(FileIdentity::from_file(&after), Some(identity));
+    assert_eq!(after.metadata().unwrap().modified().unwrap(), modified);
+    assert_eq!(after.metadata().unwrap().len(), concurrent.len() as u64);
+    drop(after);
+    assert_eq!(
+        ProjectData::load(&path).unwrap().data.session.annotations[&0x1000].comment,
+        "other note"
+    );
+
+    data.session.annotations.get_mut(&0x1000).unwrap().comment = "my new note".into();
+    let error = writer.save(&data, &path, &protection, true).unwrap_err();
+    assert!(error.contains("changed on disk"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), concurrent);
+    let stats = writer.save(&data, &other, &protection, true).unwrap();
+    assert_eq!(stats.reused, 0);
+    assert_eq!(
+        ProjectData::load(&other).unwrap().data.session.annotations[&0x1000].comment,
+        "my new note"
+    );
+    assert_eq!(fs::read(&path).unwrap(), concurrent);
+}
+
+#[test]
 fn abrupt_exit_after_sync_keeps_the_last_published_project_and_annotations() {
     const CHILD: &str = "GHIDRA_RUST_TEST_CHECKPOINT_CRASH_PARENT";
     const STOP: i32 = 74;

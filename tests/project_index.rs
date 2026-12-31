@@ -588,17 +588,49 @@ fn measure_index_checkpoint_windows() {
             }
         }
     }
-    for path in [&full, &checkpoint] {
-        let project = ProjectData::load(path).unwrap();
-        assert!(project.binary.is_some());
-        assert_eq!(project.data.session.annotations, data.session.annotations);
-        assert_eq!(project.data.info.sha256, data.info.sha256);
+    let full_bytes = full.metadata().unwrap().len();
+    let checkpoint_bytes = checkpoint.metadata().unwrap().len();
+    // Separately measure opening an existing embedded project as a writer
+    // and making the first guarded replacement. Neither path may reuse rows
+    // from an externally supplied database.
+    let mut load_ms = Vec::new();
+    let mut guarded_ms = Vec::new();
+    let mut first_ms = Vec::new();
+    for (round, path) in [&full, &checkpoint].into_iter().enumerate() {
+        let mut observed = None;
+        for guarded in [round == 1, round == 0] {
+            let started = Instant::now();
+            let project = if guarded {
+                let (project, saving) = ProjectWriter::load(path).unwrap();
+                guarded_ms.push(started.elapsed().as_millis());
+                observed = Some(saving);
+                project
+            } else {
+                let project = ProjectData::load(path).unwrap();
+                load_ms.push(started.elapsed().as_millis());
+                project
+            };
+            assert!(project.binary.is_some());
+            assert_eq!(project.data.session.annotations, data.session.annotations);
+            assert_eq!(project.data.info.sha256, data.info.sha256);
+        }
+        let note = &mut data.session.annotations.get_mut(&ENTRY).unwrap().comment;
+        let saved = std::mem::replace(note, "after reopen".into());
+        let saving = observed.unwrap();
+        let started = Instant::now();
+        let stats = saving.save(&data, path, &protection, true).unwrap();
+        first_ms.push(started.elapsed().as_millis());
+        assert_eq!(stats.reused, 0);
+        let check = ProjectData::load(path).unwrap();
+        assert_eq!(check.data.session.annotations, data.session.annotations);
+        data.session.annotations.get_mut(&ENTRY).unwrap().comment = saved;
     }
     println!(
         "SAVE_SAMPLE {}",
         serde_json::json!({
             "image_mib": mib, "full_ms": full_ms, "checkpoint_ms": checkpoint_ms,
-            "full_bytes": full.metadata().unwrap().len(), "checkpoint_bytes": checkpoint.metadata().unwrap().len()
+            "full_bytes": full_bytes, "checkpoint_bytes": checkpoint_bytes,
+            "load_ms": load_ms, "guarded_ms": guarded_ms, "first_ms": first_ms
         })
     );
 }

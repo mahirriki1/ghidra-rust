@@ -30,7 +30,7 @@ pub(super) struct Basis {
 }
 
 enum Origin {
-    Opened(Witness),
+    Opened(Witness, Seal),
     Published(Published),
 }
 
@@ -66,14 +66,18 @@ impl ProjectWriter {
             .canonicalize()
             .map_err(|e| e.to_string())?
             .join(path.file_name().ok_or("Missing project filename")?);
-        let project = ProjectData::load_snapshot(file, cancelled)?;
+        // Bind the first replacement to exactly what SQLite will parse. An
+        // in-place edit can preserve length, modified time and file identity.
+        let mut snapshot = ProjectData::private_snapshot()?;
+        let seal = copy_and_hash(&file, snapshot.as_file_mut(), cancelled)?;
+        let project = ProjectData::load_snapshot(snapshot, cancelled)?;
         let current = session::open_regular_file(&path, MAX_PROJECT)?;
         if witness != Witness::inspect(&current)? {
             return Err("Project changed while opening. Reopen the project.".into());
         }
         let basis = Basis {
             path,
-            origin: Origin::Opened(witness),
+            origin: Origin::Opened(witness, seal),
         };
         Ok((project, Self(Arc::new(Mutex::new(Some(basis))))))
     }
@@ -151,11 +155,18 @@ impl Staged<'_> {
     }
 }
 
-fn copy_and_hash(source: &File, output: &mut impl Write) -> Result<Seal, String> {
+fn copy_and_hash(
+    source: &File,
+    output: &mut impl Write,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<Seal, String> {
     let mut input = source.take(MAX_PROJECT + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
+        if cancelled.is_some_and(|stop| stop()) {
+            return Err("Project open cancelled".into());
+        }
         let n = input
             .read(&mut buffer)
             .map_err(|e| format!("Cannot read checkpoint: {e}"))?;
@@ -182,7 +193,7 @@ impl Basis {
         Ok(Self {
             path: path.to_owned(),
             origin: Origin::Published(Published {
-                seal: copy_and_hash(temporary, &mut std::io::sink())?,
+                seal: copy_and_hash(temporary, &mut std::io::sink(), None)?,
                 records,
                 image: image.map(str::to_owned),
             }),
@@ -212,8 +223,10 @@ impl Batch<'_> {
         let previous = session::open_regular_file(path, MAX_PROJECT)?;
         let witness = Witness::inspect(&previous)?;
         let saved = match &saved.origin {
-            Origin::Opened(expected) => {
-                if &witness != expected {
+            Origin::Opened(expected, seal) => {
+                if &witness != expected
+                    || copy_and_hash(&previous, &mut std::io::sink(), None)? != *seal
+                {
                     return Err(CHANGED.into());
                 }
                 return Ok(Staged {
@@ -225,11 +238,11 @@ impl Batch<'_> {
         };
         let reusable = saved.image.as_deref() == self.image;
         let seal = if reusable {
-            copy_and_hash(&previous, file)?
+            copy_and_hash(&previous, file, None)?
         } else {
             // Changing the embed mode forces a fresh schema but must still
             // detect another writer's checkpoint before replacement.
-            copy_and_hash(&previous, &mut std::io::sink())?
+            copy_and_hash(&previous, &mut std::io::sink(), None)?
         };
         if seal != saved.seal {
             return Err(CHANGED.into());

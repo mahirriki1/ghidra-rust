@@ -800,12 +800,37 @@ impl ProjectData {
         Ok(stats)
     }
 
+    fn private_snapshot() -> Result<tempfile::NamedTempFile, String> {
+        // SQLite must not follow attacker-controlled journals, race concurrent
+        // edits, or open a FIFO through a replaced path.
+        tempfile::NamedTempFile::new()
+            .map_err(|e| format!("Cannot create private project snapshot: {e}"))
+    }
+
     pub fn load(path: &Path) -> Result<LoadedProject, String> {
-        Self::load_snapshot(session::open_regular_file(path, MAX_PROJECT)?, None)
+        let file = session::open_regular_file(path, MAX_PROJECT)?;
+        let mut snapshot = Self::private_snapshot()?;
+        let limited_file = file.take(MAX_PROJECT + 1);
+        // Batch Windows reads and writes for large embedded projects. Keep
+        // the length cap inside the reader and Linux's file-copy fast path.
+        #[cfg(windows)]
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
+        #[cfg(not(windows))]
+        let mut reader = limited_file;
+        let copied = std::io::copy(&mut reader, snapshot.as_file_mut())
+            .map_err(|e| format!("Cannot snapshot project: {e}"))?;
+        drop(reader);
+        if copied > MAX_PROJECT {
+            return Err(format!(
+                "Project exceeds the {} MiB size limit",
+                MAX_PROJECT / (1024 * 1024)
+            ));
+        }
+        Self::load_snapshot(snapshot, None)
     }
 
     fn load_snapshot(
-        file: File,
+        mut snapshot: tempfile::NamedTempFile,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<LoadedProject, String> {
         let check = || -> Result<(), String> {
@@ -815,42 +840,6 @@ impl ProjectData {
             Ok(())
         };
         check()?;
-        // Read a private bounded copy: SQLite must not follow attacker-controlled
-        // journals, race concurrent edits, or open a FIFO through a replaced path.
-        let mut snapshot = tempfile::NamedTempFile::new()
-            .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
-        let limited_file = file.take(MAX_PROJECT + 1);
-        // Batch Windows reads and writes for large embedded projects. Keep
-        // the length cap inside the reader and Linux's file-copy fast path.
-        #[cfg(windows)]
-        let mut reader = std::io::BufReader::with_capacity(128 * 1024, limited_file);
-        #[cfg(not(windows))]
-        let mut reader = limited_file;
-        let copy_error = |e: std::io::Error| format!("Cannot snapshot project: {e}");
-        let copied = if cancelled.is_some() {
-            // Index cancellation must also interrupt the copy before SQLite
-            // is opened. Keep the ordinary platform fast path otherwise.
-            const BLOCK: u64 = 1024 * 1024;
-            let mut copied = 0;
-            loop {
-                let n = std::io::copy(&mut (&mut reader).take(BLOCK), snapshot.as_file_mut())
-                    .map_err(copy_error)?;
-                check()?;
-                copied += n;
-                if n < BLOCK {
-                    break copied;
-                }
-            }
-        } else {
-            std::io::copy(&mut reader, snapshot.as_file_mut()).map_err(copy_error)?
-        };
-        drop(reader);
-        if copied > MAX_PROJECT {
-            return Err(format!(
-                "Project exceeds the {} MiB size limit",
-                MAX_PROJECT / (1024 * 1024)
-            ));
-        }
         snapshot
             .flush()
             .map_err(|e| format!("Cannot flush project snapshot: {e}"))?;
