@@ -8293,8 +8293,8 @@ impl DesktopApp {
         let row = ui.text_style_height(&egui::TextStyle::Monospace) + 5.0;
         ScrollArea::both()
             .id_salt("annotation-browser")
-            .max_height(200.0)
-            .auto_shrink([false, false])
+            .max_height((ui.ctx().content_rect().height() * 0.24).clamp(52., 200.))
+            .auto_shrink([false, true])
             .show_rows(
                 ui,
                 row,
@@ -8837,6 +8837,7 @@ impl DesktopApp {
             && self.editor_address != Some(address)
         {
             self.editor_address = Some(address);
+            analyst::clear_input(&context, analyst::name_id());
             self.name_edit = self
                 .view()
                 .and_then(|view| function_at(&self.info.as_ref()?.functions, view.address))
@@ -8844,6 +8845,7 @@ impl DesktopApp {
                 .unwrap_or_default();
         }
         if self.comment_draft_address != target {
+            analyst::clear_address_inputs(&context);
             self.comment_draft_address = target;
             let note = target.and_then(|address| self.session.as_ref()?.annotations.get(&address));
             self.analyst.load(note, &mut self.comment_edit);
@@ -8855,6 +8857,7 @@ impl DesktopApp {
             ui.label(format!("Function {function:#x}"));
             ui.add(
                 TextEdit::singleline(&mut self.name_edit)
+                    .id(analyst::name_id())
                     .hint_text("Function name")
                     .char_limit(256),
             );
@@ -8882,6 +8885,7 @@ impl DesktopApp {
                 .show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut self.comment_edit)
+                            .id(analyst::comment_id(self.analyst.kind))
                             .hint_text(hint)
                             .desired_rows(4)
                             .char_limit(crate::session::MAX_COMMENT_BYTES),
@@ -8890,6 +8894,7 @@ impl DesktopApp {
                 .inner;
             if self.focus_comment {
                 comment.request_focus();
+                comment.scroll_to_me(Some(egui::Align::Center));
                 self.focus_comment = false;
             }
             if ui.button("Apply comment").clicked() {
@@ -11260,7 +11265,7 @@ impl DesktopApp {
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
             .open(&mut annotations_open)
-            .default_width(520.0)
+            .default_size(egui::vec2(540., 670.))
             .vscroll(true)
             .resizable(true)
             .show(&context, |ui| {

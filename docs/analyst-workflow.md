@@ -5,9 +5,9 @@
 Use **View → Annotations** to browse or edit notes for the current program.
 Select an instruction, function entry or mapped data address. The editor
 shows the comment address separately if it differs from the selection.
-You can keep a separate draft for each comment kind at that address.
-**Apply comment** changes only the displayed kind. Apply drafts before
-changing address. An empty comment clears that kind.
+Each comment kind has a separate draft and text undo history at that
+address. **Apply comment** changes only the displayed kind. Apply drafts
+before changing address. An empty comment clears that kind.
 
 - **End of line** (`;`) follows the printed statement. If several
   instructions on one statement have end-of-line notes, they appear above

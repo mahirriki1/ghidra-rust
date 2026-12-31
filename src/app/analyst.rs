@@ -3,6 +3,35 @@ use super::{Annotation, CommentKind, DesktopApp, function_at};
 use crate::session::{Bookmark, MAX_MARK_NAME, MAX_TAGS, Markings};
 use eframe::egui;
 
+const CATEGORY: &str = "annotation-bookmark-category";
+const DESCRIPTION: &str = "annotation-bookmark-description";
+const TAGS: &str = "annotation-function-tags";
+
+pub(super) fn comment_id(kind: CommentKind) -> egui::Id {
+    egui::Id::unique(("annotation-comment", kind as usize))
+}
+
+pub(super) fn name_id() -> egui::Id {
+    egui::Id::unique("annotation-function-name")
+}
+
+pub(super) fn clear_input(ctx: &egui::Context, id: egui::Id) {
+    ctx.memory_mut(|m| m.surrender_focus(id));
+    egui::TextEdit::store_state(ctx, id, Default::default());
+}
+
+/// Reuse a fixed set of widgets per program. Field-local Undo can revisit a
+/// draft of this kind, but must never reinsert text from a different address.
+pub(super) fn clear_address_inputs(ctx: &egui::Context) {
+    for id in CommentKind::ALL
+        .into_iter()
+        .map(comment_id)
+        .chain([CATEGORY, DESCRIPTION, TAGS].map(egui::Id::unique))
+    {
+        clear_input(ctx, id);
+    }
+}
+
 pub(super) struct Editor {
     pub kind: CommentKind,
     drafts: [String; 4],
@@ -103,6 +132,7 @@ impl DesktopApp {
                 ui.label("Category");
                 ui.add(
                     egui::TextEdit::singleline(&mut bookmark.category)
+                        .id(egui::Id::unique(CATEGORY))
                         .desired_width(125.)
                         .char_limit(MAX_MARK_NAME),
                 );
@@ -112,6 +142,7 @@ impl DesktopApp {
         if let Some(bookmark) = &mut marks.bookmark {
             ui.add(
                 egui::TextEdit::singleline(&mut bookmark.text)
+                    .id(egui::Id::unique(DESCRIPTION))
                     .hint_text("Bookmark description")
                     .char_limit(1024)
                     .desired_width(f32::INFINITY),
@@ -123,6 +154,7 @@ impl DesktopApp {
                 ui.label("Tags");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.analyst.tags)
+                        .id(egui::Id::unique(TAGS))
                         .hint_text("reviewed, parser")
                         .char_limit((MAX_MARK_NAME + 2) * MAX_TAGS),
                 );
@@ -353,6 +385,60 @@ mod tests {
         assert_eq!(app.comment_edit, "after");
         app.switch_comment_kind(CommentKind::EndOfLine);
         assert_eq!(app.comment_edit, "beside draft");
+    }
+
+    #[test]
+    fn text_undo_is_local_to_the_comment_kind_and_address() {
+        use crate::app::tests::{key_event, keyboard_app, test_ui};
+        use egui::{Event, Key, Modifiers};
+        let mut app = keyboard_app();
+        app.session.as_mut().unwrap().annotations.insert(
+            0x1040,
+            Annotation {
+                comment: "second note".into(),
+                ..Default::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.;
+        let mut frame = |app: &mut DesktopApp, events| {
+            time += 1.;
+            test_ui(
+                &ctx,
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.annotation_editor(ui));
+                },
+            );
+        };
+        let undo = || vec![key_event(Key::Z, Modifiers::COMMAND)];
+        app.begin_comment_edit();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::Text("first draft".into())]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.comment_edit, "first draft");
+        app.switch_comment_kind(CommentKind::Pre);
+        app.focus_comment = true;
+        frame(&mut app, vec![]);
+        frame(&mut app, undo());
+        assert_eq!(app.comment_edit, "");
+        app.begin_comment_edit();
+        frame(&mut app, vec![]);
+        assert_eq!(app.comment_edit, "first draft");
+        frame(&mut app, undo());
+        assert_eq!(app.comment_edit, "");
+        frame(&mut app, vec![Event::Text("another draft".into())]);
+        frame(&mut app, vec![]);
+        app.open_comment(0x1040);
+        frame(&mut app, vec![]);
+        frame(&mut app, undo());
+        assert_eq!(app.comment_edit, "second note");
+        assert!(!app.dirty());
     }
 
     #[test]
