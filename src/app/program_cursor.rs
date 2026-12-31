@@ -2104,6 +2104,40 @@ mod tests {
     }
 
     #[test]
+    fn a_color_alone_splits_the_listing_gap_across_rebuild_undo_and_redo() {
+        let ctx = egui::Context::default();
+        let mut h = Harness::new(evidence_app());
+        let address = 0x2030;
+        let marked = Some(undefined(address, 0x2040));
+        assert_eq!(at(&h, address), None);
+        h.app
+            .edit_annotation(
+                address,
+                crate::session::Annotation {
+                    marks: crate::session::Markings {
+                        address_color: Some([24, 128, 250]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.frame(vec![]);
+        assert_eq!(at(&h, address), marked);
+        h.app.program.evidence.replace_annotations();
+        h.frame(vec![]);
+        assert_eq!(at(&h, address), marked);
+        let builds = h.app.program.evidence.builds;
+        h.app.undo(&ctx);
+        h.frame(vec![]);
+        assert_eq!(at(&h, address), None);
+        h.app.redo(&ctx);
+        h.frame(vec![]);
+        assert_eq!(at(&h, address), marked);
+        assert_eq!(h.app.program.evidence.builds, builds);
+    }
+
+    #[test]
     fn a_binary_change_clears_the_evidence() {
         let mut h = Harness::new(evidence_app());
         assert!(h.app.program.evidence.index.covering(0x2000).is_some());

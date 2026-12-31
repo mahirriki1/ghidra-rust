@@ -383,11 +383,13 @@ impl Annotation {
         !self.post_comment.is_empty() || !self.plate_comment.is_empty() || !self.marks.is_empty()
     }
 
+    /// Decoded buffers alone do not mark a new address in Program Listing.
+    pub(crate) fn has_listing_mark(&self) -> bool {
+        !self.label.is_empty() || !self.comment.is_empty() || self.has_markup()
+    }
+
     pub(crate) fn empty(&self) -> bool {
-        self.label.is_empty()
-            && self.comment.is_empty()
-            && !self.has_markup()
-            && self.decoded.is_empty()
+        !self.has_listing_mark() && self.decoded.is_empty()
     }
 }
 

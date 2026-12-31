@@ -43,7 +43,8 @@ mark rows. The decompiler shows up to three different address colors beside
 a shared statement, using only the first genuine print mark of each
 instruction. The graph marks readable instruction rows separately from the
 debugger location. Hover and the annotation browser also identify markings
-in text.
+in text. Screen readers can read the four comment previews, bookmark,
+tags and RGB values on instruction rows in both listing modes.
 
 Use the browser filter for an address, label, comment, bookmark category,
 description or tag. Expand **Category and tag filters** to require exact,

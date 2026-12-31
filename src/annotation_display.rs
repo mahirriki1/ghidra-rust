@@ -407,7 +407,7 @@ pub(crate) fn mark_summary(note: &Annotation) -> String {
     let mut parts = Vec::new();
     if let Some(bookmark) = &marks.bookmark {
         parts.push(format!(
-            "★ {}  {}",
+            "★ Bookmark · {}  {}",
             bookmark.category,
             preview(&bookmark.text, 160)
         ));

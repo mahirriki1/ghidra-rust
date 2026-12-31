@@ -560,7 +560,7 @@ impl DesktopApp {
         evidence.epoch = evidence.epoch.wrapping_add(1);
     }
 
-    /// The label or comment at `address` changed. A current index updates
+    /// A visible annotation at `address` changed. A current index updates
     /// the address's mark in place; a stale one is rebuilt anyway.
     pub(super) fn program_evidence_annotation(&mut self, address: u64) {
         if !self.program_evidence_current() {
@@ -570,9 +570,7 @@ impl DesktopApp {
             .session
             .as_ref()
             .and_then(|session| session.annotations.get(&address))
-            .is_some_and(|note| {
-                !note.label.is_empty() || note.has_comment() || !note.marks.is_empty()
-            });
+            .is_some_and(crate::session::Annotation::has_listing_mark);
         let evidence = &mut self.program.evidence;
         if marked {
             evidence.index.add_mark(address);
@@ -2053,7 +2051,7 @@ pub(super) struct InstructionHover<'a> {
 /// Attaches an instruction row's hover. Each frame decides presence from
 /// flags and emptiness only; names, bytes and comment text are formatted
 /// inside the callback, which egui runs only while the tooltip is open.
-/// Bytes of each comment kept in a row's accessible description.
+/// Characters of each comment kept in a row's accessible description.
 const ACCESSIBLE_PREVIEW: usize = 400;
 
 pub(super) fn instruction_hover(
@@ -2100,6 +2098,9 @@ pub(super) fn instruction_hover(
                 if !text.is_empty() {
                     parts.push(format!("{mark}{}", preview(text, ACCESSIBLE_PREVIEW)));
                 }
+            }
+            if !note.marks.is_empty() {
+                parts.push(crate::annotation_display::mark_summary(note));
             }
         }
         if hover.manual {
@@ -2434,17 +2435,28 @@ mod tests {
     }
 
     #[test]
-    fn instruction_rows_describe_both_comments_to_screen_readers_without_a_tooltip() {
+    fn instruction_rows_describe_comments_and_markings_to_screen_readers_without_a_tooltip() {
         use crate::annotation_display::HOVER_TEXT_CALLS;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
         for scope in [ListingScope::Function, ListingScope::Program] {
             let mut app = program_app();
             app.set_listing_scope(scope);
             app.edit_annotation(
-                0x1004,
+                0x1000,
                 crate::session::Annotation {
                     comment: format!("eol note {}", "x".repeat(5000)),
                     pre_comment: "pre note".into(),
+                    post_comment: "post note".into(),
+                    plate_comment: "plate note".into(),
+                    marks: crate::session::Markings {
+                        bookmark: Some(crate::session::Bookmark {
+                            category: "Check".into(),
+                            text: format!("next\u{202e}row {}", "z".repeat(900)),
+                        }),
+                        tags: vec!["loop".into()],
+                        address_color: Some([0x12, 0x34, 0x56]),
+                        function_color: Some([0xAB, 0xCD, 0xEF]),
+                    },
                     ..Default::default()
                 },
             )
@@ -2478,11 +2490,19 @@ mod tests {
                 .filter_map(|(_, node)| node.description())
                 .find(|text| text.contains("; eol note"))
                 .unwrap_or_else(|| panic!("{scope:?}: the commented row is described"));
-            assert!(row.contains("↑ pre note"), "{scope:?} {row}");
-            assert!(
-                row.len() <= 2 * ACCESSIBLE_PREVIEW + 64,
-                "{scope:?} bounded"
-            );
+            for phrase in [
+                "↑ pre note",
+                "↓ post note",
+                "Plate plate note",
+                "Bookmark · Check  next row",
+                "Tags · loop",
+                "Address #123456",
+                "Function #ABCDEF",
+            ] {
+                assert!(row.contains(phrase), "{scope:?} missing {phrase} in {row}");
+            }
+            assert!(!row.contains('\u{202e}'));
+            assert!(row.len() < 1_024, "{scope:?} bounded");
             assert!(
                 HOVER_TEXT_CALLS.with(|calls| calls.borrow().is_empty()),
                 "{scope:?}: no tooltip text is formatted without a hover"
