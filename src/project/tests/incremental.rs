@@ -203,6 +203,36 @@ fn renames_and_aliases_cannot_bypass_the_checkpoint_conflict_guard() {
 }
 
 #[test]
+fn a_byte_identical_replacement_is_a_conflict_but_a_rename_preserves_the_basis() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, guard) = sample(dir.path());
+    let path = dir.path().join("published.grproj");
+    let renamed = dir.path().join("moved.grproj");
+    let writer = ProjectWriter::default();
+    writer.save(&data, &path, &guard, true).unwrap();
+    fs::rename(&path, &renamed).unwrap();
+    fs::copy(&renamed, &path).unwrap();
+
+    data.session.annotations.get_mut(&0x1000).unwrap().comment = "edit".into();
+    let error = writer.save(&data, &path, &guard, true).unwrap_err();
+    assert!(error.contains("changed on disk"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&renamed).unwrap());
+
+    let stats = writer.save(&data, &renamed, &guard, true).unwrap();
+    assert!(stats.reused_image);
+    assert_eq!(stats.written, 1);
+    assert_eq!(
+        ProjectData::load(&renamed)
+            .unwrap()
+            .data
+            .session
+            .annotations[&0x1000]
+            .comment,
+        "edit"
+    );
+}
+
+#[test]
 fn abrupt_exit_after_sync_keeps_the_last_published_project_and_annotations() {
     const CHILD: &str = "GHIDRA_RUST_TEST_CHECKPOINT_CRASH_PARENT";
     const STOP: i32 = 74;

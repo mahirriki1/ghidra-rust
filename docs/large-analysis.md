@@ -161,15 +161,16 @@ Opening a project records its file identity, length, modification time
 and a digest of the exact bytes copied for validation. The first manual
 save checks all four values and stops on a mismatch. The first save builds
 a new database from validated records.
+
 Repeated manual saves by the same writer can reuse unchanged records in
 a private copy of the last successful snapshot. The writer checks the
 copy against a digest retained in this session before using it as a
-writable database. An unexpected change to that checkpoint stops the
-save. A renamed checkpoint or a hard link to it still receives the
-conflict checks. Use Save As with a separate file to preserve both
-versions. Changing the destination file or embedding mode starts a
-complete snapshot. The input
-is independently verified even when reusing an embedded image.
+writable database. A different file at the checkpoint path stops the
+save even if its contents are identical. A renamed checkpoint or a hard
+link to it still receives the conflict checks. Use Save As with a separate
+file to preserve both versions. Changing the destination file or embedding
+mode starts a complete snapshot. The input is independently verified even
+when reusing an embedded image.
 
 Every save still stages a complete file, checks the schema and record
 sizes, syncs the file, repeats the protected-destination checks and

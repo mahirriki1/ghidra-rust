@@ -267,7 +267,10 @@ impl Batch<'_> {
                     source: Some((previous, witness)),
                 });
             }
-            Origin::Published(checkpoint) => checkpoint,
+            // A byte-identical copy at this name is a different checkpoint.
+            // Renames and hard links to the actual publication still match.
+            Origin::Published(checkpoint) if checkpoint.identity == witness.identity => checkpoint,
+            Origin::Published(_) => return Err(CHANGED.into()),
         };
         let reusable = saved.image.as_deref() == self.image;
         let seal = if reusable {
