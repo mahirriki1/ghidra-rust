@@ -632,7 +632,8 @@ fn measure_index_checkpoint_windows() {
     println!(
         "SAVE_SAMPLE {}",
         serde_json::json!({
-            "image_mib": mib, "full_ms": full_ms, "checkpoint_ms": checkpoint_ms,
+            "image_mib": mib, "sha256": data.info.sha256,
+            "full_ms": full_ms, "checkpoint_ms": checkpoint_ms,
             "full_bytes": full_bytes, "checkpoint_bytes": checkpoint_bytes,
             "load_ms": load_ms, "guarded_ms": guarded_ms, "first_ms": first_ms
         })
@@ -687,7 +688,7 @@ fn measure_index_windows() {
     drop(index);
     drop(active);
     let time = Instant::now();
-    let reader = reopen(&project, None);
+    let mut reader = reopen(&project, None);
     let reopened = time.elapsed();
     let time = Instant::now();
     let restored = reader.read_index(&project, mode, |_| {}).unwrap();
@@ -734,11 +735,15 @@ fn measure_index_windows() {
     let search = time.elapsed();
     assert!(!matches.hits.is_empty());
     let peaks = observations.stop();
+    let Output::Info { info, .. } = reader.execute(Command::Info {}).unwrap() else {
+        panic!("missing reopened image identity")
+    };
     verify(&restored, count as usize, mode);
     println!(
         "INDEX_SAMPLE {}",
         serde_json::json!({
-            "image_mib": mib, "functions": count, "graphs": status.graphs, "code": status.decompiled,
+            "image_mib": mib, "functions": count, "sha256": info.sha256,
+            "graphs": status.graphs, "code": status.decompiled,
             "kept_open": concurrent,
             "refs": status.references, "bytes": status.bytes, "project_bytes": project.metadata().unwrap().len(),
             "open_ms": opened.as_millis(), "save_ms": saved.as_millis(), "function_ms": function.as_millis(),
