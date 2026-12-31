@@ -49,7 +49,22 @@ class MatchedFunctions(unittest.TestCase):
     def test_same_instructions_can_have_different_block_order_and_decompiler_text(self):
         rows = self.runs()
         self.assertNotEqual(rows[0]["evidence"][0]["c_sha256"], rows[1]["evidence"][0]["c_sha256"])
-        self.assertEqual(matched.compare(rows)["ghidra"]["wall_ms"]["median"], 90)
+        summary = matched.compare(rows)
+        self.assertEqual(summary["ghidra"]["wall_ms"]["median"], 90)
+        self.assertEqual(summary["rust"]["functions"], 1)
+        self.assertEqual(summary["ghidra"]["instructions"], 2)
+        self.assertEqual(summary["rust"]["functions_per_second"]["median"], 10)
+
+    def test_rates_require_valid_elapsed_time_and_matched_work(self):
+        rows = self.runs()
+        for invalid in (0, -0.1, float("nan"), float("inf"), True):
+            rows[0]["wall_ms"] = invalid
+            with self.subTest(ms=invalid), self.assertRaisesRegex(ValueError, "duration"):
+                matched.compare(rows)
+        for row in rows:
+            row["evidence"] = []
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            matched.compare(rows)
 
     def test_equal_counts_with_changed_bytes_or_addresses_cannot_compare(self):
         for altered in (["12", "90"], ["13", "c3"]):
@@ -125,6 +140,16 @@ class MatchedFunctions(unittest.TestCase):
         self.assertEqual((entries, kind), (replay, fmt))
         self.assertFalse(binary.samefile(staged))
         self.assertEqual(matched.desktop.digest(staged), matched.desktop.digest(binary))
+
+    @unittest.skipUnless(os.environ.get("GHIDRA_RUST_TEST_PERF_FIXTURES") == "1",
+                         "opt in to compiling the generated x86-64 fixtures")
+    def test_sparse_and_dense_have_the_same_eight_targets_and_different_payloads(self):
+        args = SimpleNamespace(input=None, case="medium", kind=None, addresses=None, eight_functions=True)
+        sparse, entries, kind = matched.stage_input(args, self.path.parent)
+        args.case = "dense"
+        dense, targets, fmt = matched.stage_input(args, self.path.parent)
+        self.assertEqual((entries, kind, sparse.stat().st_size), (targets, fmt, dense.stat().st_size))
+        self.assertNotEqual(matched.desktop.digest(sparse), matched.desktop.digest(dense))
 
     def test_both_tools_receive_the_same_ordered_entries_without_auto_analysis(self):
         base = self.path.parent
