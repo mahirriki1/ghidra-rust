@@ -1458,7 +1458,7 @@ mod tests {
         for opening in [false, true] {
             let mut client =
                 WorkerClient::start_using_executable(Default::default(), &binary, &exe).unwrap();
-            let paths = client.child.as_ref().unwrap().language_paths();
+            let path = client.child.as_ref().unwrap().language_path();
             if opening {
                 client
                     .send(Request::Open {
@@ -1468,15 +1468,15 @@ mod tests {
                     .unwrap();
                 // Simulate closing a tab as soon as the worker has staged files.
                 let start = Instant::now();
-                while !paths.iter().any(|dir| dir.join("x86-64.sla").is_file()) {
+                while !path.join("x86-64.sla").is_file() {
                     assert!(start.elapsed() < Duration::from_secs(15));
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
             drop(client);
             let start = Instant::now();
-            while paths.iter().any(|dir| dir.try_exists().unwrap_or(true)) {
-                assert!(start.elapsed() < Duration::from_secs(10), "{paths:?}");
+            while path.try_exists().unwrap_or(true) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{path:?}");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }

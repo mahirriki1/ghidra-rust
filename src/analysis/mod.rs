@@ -1119,6 +1119,10 @@ impl LoadedProgram {
         let pe = crate::pe::parse(&bytes, &info.sections)?;
         pe_time.finish(0);
         let native = native::Image::new(&bytes, &info, pe.as_ref());
+        // Only a bound worker enables this scoped registry. Wait for the
+        // validated language including its compiler, even on a second Open.
+        #[cfg(all(worker_sla, windows))]
+        let registry = crate::worker::install_worker_language(target.language);
         let engine_load = crate::performance::span("open_engine_image");
         let mut program =
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
@@ -1139,6 +1143,8 @@ impl LoadedProgram {
             return Err("Engine image initialization is incomplete.".into());
         }
         arch.builder = None;
+        #[cfg(all(worker_sla, windows))]
+        drop(registry);
         // Logical payloads, excluding allocator capacity and temporary copies.
         #[cfg(feature = "performance")]
         {

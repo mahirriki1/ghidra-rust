@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg(worker_sla)]
 mod languages;
 #[cfg(all(worker_sla, windows))]
-pub(crate) use languages::Leases as LanguageLeases;
+pub(crate) use languages::{Lease as LanguageLease, install_for as install_worker_language};
 
 /// The decoder reports every completed function. A fast batch can fill
 /// the bounded reply queue many times before one GUI poll, delaying its
@@ -185,7 +185,7 @@ fn protocol<R: Read>(
     role: Role,
     inputs: Inputs,
 ) -> Result<(), String> {
-    #[cfg(worker_sla)]
+    #[cfg(all(worker_sla, target_os = "linux"))]
     let languages = std::cell::OnceCell::new();
     let mut loaded: Option<LoadedProgram> = None;
     let mut replies = ResponseBuffer::default();
@@ -286,10 +286,13 @@ fn protocol<R: Read>(
                 Request::Open { path, debug } => {
                     // An unsuccessful replacement must never leave a previous image active.
                     loaded = None;
-                    #[cfg(worker_sla)]
+                    #[cfg(all(worker_sla, target_os = "linux"))]
                     if inputs != Inputs::Standalone && enforce_limits {
                         languages.get_or_init(languages::install);
                     }
+                    #[cfg(all(worker_sla, windows))]
+                    let _bound = (inputs != Inputs::Standalone && enforce_limits)
+                        .then(languages::bound_open);
                     let mut program = LoadedProgram::open_with_companion_policy(
                         &path,
                         &debug,

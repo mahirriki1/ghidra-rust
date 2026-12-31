@@ -585,19 +585,29 @@ This trades additional build work, executable size and per-worker tmpfs
 space. The data is private to each worker. There is no persistent cache or
 new host mount.
 
-On Windows, the launcher pins fresh local temporary directories and
-their ancestors until the worker exits. Only the three pipe handles are
-inherited. The private environment block for each worker includes random
-directory names under its temporary root. The worker rejects reparse
-points and unexpected entries, creates resources exclusively and holds
-them against replacement with delete-on-close handles. It checks the
-complete registry before publishing it. When a job is killed, the files
-close before the launcher releases the directories. Neither side
-recursively deletes a tree by name.
-If staging or validation fails, it keeps the embedded registry. No analyzed
-bytes are written to those directories. Windows jobs still provide no
-filesystem or network sandbox. Unbound workers and direct in-process
-analysis keep the embedded registry on either platform.
+On Windows, the launcher pins a fresh local temporary directory and
+its ancestors until the worker exits. Only the three pipe handles are
+inherited. Each worker's private environment block includes a random
+directory name under its temporary root. The worker rejects reparse
+points and unexpected entries, creates files exclusively and holds
+them against replacement with delete-on-close handles.
+
+On each bound Open, the Windows worker uses the validated target to
+select four bundled files. These are the language index, SLEIGH
+description, processor specification and compiler specification. It
+checks the bytes through the engine and requires the same full language
+and compiler IDs as the embedded registry. The temporary registry is
+active only during engine construction. The previous registry is restored
+and the files close even if initialization fails. Another Open can select
+a different target. If staging or verification fails, the worker keeps
+the embedded registry. The `open_language_registry` span reports the
+staged payload separately from `open_engine_image`.
+
+When a job is killed, the files close before the launcher releases the
+directory. Neither side recursively deletes a tree by name. No analyzed
+bytes are written there. Windows jobs still provide no filesystem or
+network sandbox. Unbound workers and direct in-process analysis keep the
+embedded registry on either platform.
 
 ### Cold worker measurements
 

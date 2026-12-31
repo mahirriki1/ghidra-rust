@@ -22,7 +22,7 @@ pub(crate) struct WorkerProcess {
     pub(crate) stdout: Option<PipeReader>,
     pub(crate) stderr: Option<PipeReader>,
     #[cfg(worker_sla)]
-    languages: Option<crate::worker::LanguageLeases>,
+    language: Option<crate::worker::LanguageLease>,
 }
 
 impl WorkerProcess {
@@ -75,9 +75,9 @@ impl WorkerProcess {
         };
         let mut process = PROCESS_INFORMATION::default();
         #[cfg(worker_sla)]
-        let languages = crate::worker::LanguageLeases::reserve();
+        let language = crate::worker::LanguageLease::reserve();
         #[cfg(worker_sla)]
-        let environment = crate::worker::LanguageLeases::environment(languages.as_ref());
+        let environment = crate::worker::LanguageLease::environment(language.as_ref());
         let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
         #[cfg(worker_sla)]
         let (block, flags) = (
@@ -118,7 +118,7 @@ impl WorkerProcess {
             stdout: Some(stdout),
             stderr: Some(stderr),
             #[cfg(worker_sla)]
-            languages,
+            language,
         })
     }
 
@@ -127,8 +127,8 @@ impl WorkerProcess {
     }
 
     #[cfg(all(test, worker_sla))]
-    pub(crate) fn language_paths(&self) -> Vec<std::path::PathBuf> {
-        self.languages.as_ref().unwrap().paths()
+    pub(crate) fn language_path(&self) -> std::path::PathBuf {
+        self.language.as_ref().unwrap().path()
     }
 
     pub(crate) fn kill(&mut self) -> io::Result<()> {
@@ -153,7 +153,7 @@ impl WorkerProcess {
         let status = wait_for_exit(&self.process, timeout)?;
         #[cfg(worker_sla)]
         if status.is_some() {
-            self.languages = None;
+            self.language = None;
         }
         Ok(status)
     }
@@ -316,54 +316,94 @@ mod tests {
     use std::io::{IsTerminal, Read, Write};
 
     #[cfg(worker_sla)]
-    #[test]
-    fn language_directories_live_until_normal_or_forced_worker_exit() {
+    fn open_image(child: &mut WorkerProcess, id: u64, binary: &Path, architecture: &str) {
         use crate::model::{MAX_REPLY_BYTES, Request, Response, WorkerRequest, WorkerResponse};
         use std::io::{BufRead, BufReader};
-        let root = tempfile::tempdir().unwrap();
-        let binary = root.path().join("original.elf");
-        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
         let open = WorkerRequest {
-            id: 1,
+            id,
             request: Request::Open {
                 path: binary.to_str().unwrap().into(),
                 debug: Default::default(),
             },
         };
+        let stdin = child.stdin.as_mut().unwrap();
+        serde_json::to_writer(&mut *stdin, &open).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        let mut line = Vec::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .take(MAX_REPLY_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .unwrap();
+        let reply: WorkerResponse = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply.id, id);
+        assert!(
+            matches!(&reply.response, Response::Opened { info, .. } if info.architecture == architecture),
+            "{:?}",
+            reply.response
+        );
+        assert!(child.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(worker_sla)]
+    #[test]
+    fn language_directories_live_until_normal_or_forced_worker_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("original.elf");
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
         let launch = || {
             let mut child = WorkerProcess::spawn(
                 &crate::app::test_worker().unwrap(),
                 ["--analysis-worker", crate::worker::BOUND_ARGUMENT].map(OsStr::new),
             )
             .unwrap();
-            let paths = child.language_paths();
-            let stdin = child.stdin.as_mut().unwrap();
-            serde_json::to_writer(&mut *stdin, &open).unwrap();
-            stdin.write_all(b"\n").unwrap();
-            let mut line = Vec::new();
-            BufReader::new(child.stdout.as_mut().unwrap())
-                .take(MAX_REPLY_BYTES as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .unwrap();
-            let reply: WorkerResponse = serde_json::from_slice(&line).unwrap();
-            assert!(matches!(reply.response, Response::Opened { .. }));
-            assert!(paths.iter().any(|path| path.join("x86-64.sla").is_file()));
-            assert!(child.try_wait().unwrap().is_none());
-            (child, paths)
+            let path = child.language_path();
+            open_image(&mut child, 1, &binary, "x86-64");
+            assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+            (child, path)
         };
         let (mut normal, first) = launch();
         let (mut killed, second) = launch();
-        assert!(!first.iter().any(|p| second.contains(p)));
+        assert_ne!(first, second);
         killed.kill().unwrap();
         let start = std::time::Instant::now();
         while killed.try_wait().unwrap().is_none() {
             assert!(start.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(second.iter().all(|dir| !dir.exists()));
-        assert!(first.iter().all(|dir| dir.is_dir()));
+        assert!(!second.exists());
+        assert!(first.is_dir());
         assert!(normal.wait().unwrap().success());
-        assert!(first.iter().all(|dir| !dir.exists()));
+        assert!(!first.exists());
+    }
+
+    #[cfg(worker_sla)]
+    #[test]
+    fn replacement_open_resolves_a_new_target_even_when_staging_is_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let x86 = root.path().join("original.elf");
+        let arm = root.path().join("arm.elf");
+        let apple = root.path().join("apple");
+        std::fs::write(&x86, crate::analysis::tests::elf_fixture()).unwrap();
+        std::fs::write(&arm, crate::architecture::fixtures::elf(true).0).unwrap();
+        std::fs::write(&apple, crate::architecture::fixtures::macho().0).unwrap();
+        let mut child = WorkerProcess::spawn(
+            &crate::app::test_worker().unwrap(),
+            ["--analysis-worker", crate::worker::BOUND_ARGUMENT].map(OsStr::new),
+        )
+        .unwrap();
+        let dir = child.language_path();
+        open_image(&mut child, 1, &x86, "x86-64");
+        // Force the next load to require the restored embedded registry.
+        let blocked = dir.join("other.ldefs");
+        std::fs::write(&blocked, b"foreign").unwrap();
+        open_image(&mut child, 2, &arm, "AArch64");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"foreign");
+        std::fs::remove_file(blocked).unwrap();
+        open_image(&mut child, 3, &arm, "AArch64");
+        open_image(&mut child, 4, &apple, "AArch64");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(child.wait().unwrap().success());
+        assert!(!dir.exists());
     }
 
     #[test]

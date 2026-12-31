@@ -13,46 +13,29 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE,
 };
 
-const VARIABLE: &str = "GHIDRA_RUST_WORKER_SLA_DIRS";
+const VARIABLE: &str = "GHIDRA_RUST_WORKER_SLA_DIR";
 const PREFIX: &str = "gr-sla-";
 const RANDOM: usize = 24;
 
 /// Parent side only. A terminated process can close a directory handle
 /// before its children, leaving an empty directory. Keep the sole handles
 /// requesting directory deletion in the host until the worker is reaped.
-pub(crate) struct Leases(Vec<Directory>);
+pub(crate) struct Lease(Directory);
 
-fn count() -> usize {
-    let mut last = None;
-    1 + super::EMBEDDED_FILES
-        .iter()
-        .filter(|f| super::split_before(&mut last, f.path.rsplit('/').next().unwrap_or("")))
-        .count()
-}
-
-impl Leases {
+impl Lease {
     pub(crate) fn reserve() -> Option<Self> {
-        let root = std::env::temp_dir();
-        (0..count())
-            .map(|_| Directory::new(&root))
-            .collect::<Option<Vec<_>>>()
-            .map(Self)
+        Directory::new(&std::env::temp_dir()).map(Self)
     }
 
-    /// Supply only random leaf names, never paths from a binary or project.
+    /// Supply only a random leaf name, never paths from a binary or project.
     /// Build a private Unicode block so concurrent launches cannot observe
     /// each other's setting. Clear any inherited value even on fallback.
-    pub(crate) fn environment(leases: Option<&Self>) -> Vec<u16> {
-        let names = leases
-            .into_iter()
-            .flat_map(|s| &s.0)
-            .filter_map(|dir| dir.path.file_name()?.to_str())
-            .collect::<Vec<_>>()
-            .join(";");
+    pub(crate) fn environment(lease: Option<&Self>) -> Vec<u16> {
+        let name = lease.and_then(|s| s.0.path.file_name()).unwrap_or_default();
         let mut vars: Vec<_> = std::env::vars_os()
             .filter(|(key, _)| !key.eq_ignore_ascii_case(OsStr::new(VARIABLE)))
             .collect();
-        vars.push((VARIABLE.into(), names.into()));
+        vars.push((VARIABLE.into(), name.into()));
         vars.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
         let mut block = Vec::new();
         for (key, value) in vars {
@@ -66,40 +49,29 @@ impl Leases {
     }
 
     #[cfg(test)]
-    pub(crate) fn paths(&self) -> Vec<PathBuf> {
-        self.0.iter().map(|dir| dir.path.clone()).collect()
+    pub(crate) fn path(&self) -> PathBuf {
+        self.0.path.clone()
     }
 }
 
-pub(super) fn leased_directories() -> Option<impl FnMut() -> Option<Directory>> {
-    let names = std::env::var(VARIABLE).ok()?;
-    let parent = std::env::temp_dir();
-    let mut dirs = open_leases(&parent, &names)?.into_iter();
-    Some(move || dirs.next())
+pub(super) fn leased_directory() -> Option<Directory> {
+    open_lease(&std::env::temp_dir(), &std::env::var(VARIABLE).ok()?)
 }
 
-fn open_leases(parent: &Path, names: &str) -> Option<Vec<Directory>> {
-    if names.split(';').count() != count() {
+fn open_lease(parent: &Path, leaf: &str) -> Option<Directory> {
+    let suffix = leaf.strip_prefix(PREFIX)?;
+    if suffix.len() != RANDOM || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    names
-        .split(';')
-        .map(|leaf| {
-            let suffix = leaf.strip_prefix(PREFIX)?;
-            if suffix.len() != RANDOM || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return None;
-            }
-            let (parent, parents) = ancestors(parent)?;
-            let path = parent.join(leaf);
-            let dir = Directory {
-                files: Vec::new(),
-                _directory: pin(&path, Pin::Leased)?,
-                _parents: parents,
-                path,
-            };
-            dir.complete().then_some(dir)
-        })
-        .collect()
+    let (parent, parents) = ancestors(parent)?;
+    let path = parent.join(leaf);
+    let dir = Directory {
+        files: Vec::new(),
+        _directory: pin(&path, Pin::Leased)?,
+        _parents: parents,
+        path,
+    };
+    dir.complete().then_some(dir)
 }
 
 pub(super) struct Directory {
@@ -220,22 +192,16 @@ mod tests {
     #[test]
     fn leased_directories_reject_other_locations_and_nonempty_trees() {
         let parent = tempfile::tempdir().unwrap();
-        let dirs: Vec<_> = (0..count())
-            .map(|_| Directory::new(parent.path()).unwrap())
-            .collect();
-        let names = dirs
-            .iter()
-            .map(|dir| dir.path.file_name().unwrap().to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(";");
-        assert!(open_leases(parent.path(), &names).is_some());
+        let dir = Directory::new(parent.path()).unwrap();
+        let name = dir.path.file_name().unwrap().to_str().unwrap();
+        assert!(open_lease(parent.path(), name).is_some());
         for invalid in ["", "..", "C:\\other", "gr-sla-../wrong", "gr-sla-short"] {
-            assert!(open_leases(parent.path(), invalid).is_none());
+            assert!(open_lease(parent.path(), invalid).is_none());
         }
-        let foreign = dirs[0].path.join("other.ldefs");
+        let foreign = dir.path.join("other.ldefs");
         fs::write(&foreign, b"foreign").unwrap();
-        assert!(open_leases(parent.path(), &names).is_none());
-        drop(dirs);
+        assert!(open_lease(parent.path(), name).is_none());
+        drop(dir);
         assert_eq!(fs::read(foreign).unwrap(), b"foreign");
     }
 

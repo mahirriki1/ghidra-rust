@@ -1,7 +1,7 @@
 //! Install only in the dedicated worker. The engine reads the files lazily
-//! by path. Linux has a private tmpfs. On Windows the host owns the temporary
-//! directories through worker exit and the worker owns the files. Any staging
-//! failure leaves the embedded registry in place.
+//! by path. Linux has a private tmpfs. On Windows the host holds one
+//! directory through worker exit. Its four files live only during engine
+//! construction. Any staging failure leaves the embedded registry in place.
 use ghidra_decompiler::{
     embedded_languages::EMBEDDED_FILES,
     sleigh_arch::{LanguageRegistry, global_language_registry, set_global_language_registry},
@@ -17,7 +17,7 @@ mod windows;
 #[cfg(windows)]
 use windows::Directory;
 #[cfg(windows)]
-pub(crate) use windows::Leases;
+pub(crate) use windows::Lease;
 
 #[cfg(target_os = "linux")]
 struct Directory(tempfile::TempDir);
@@ -47,9 +47,24 @@ impl Directory {
 
 static REPACKED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/worker_sla.rs"));
 
-pub(super) struct Installation {
+pub(crate) struct Installation {
     _directories: Vec<Directory>,
     previous: Arc<LanguageRegistry>,
+}
+
+impl Installation {
+    fn publish(
+        previous: Arc<LanguageRegistry>,
+        directories: Vec<Directory>,
+        registry: LanguageRegistry,
+    ) -> Self {
+        let installation = Self {
+            _directories: directories,
+            previous,
+        };
+        set_global_language_registry(registry);
+        installation
+    }
 }
 
 impl Drop for Installation {
@@ -126,6 +141,7 @@ fn load_staged<'a>(
     Some((directories, registry))
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn prepare(
     next_directory: impl FnMut() -> Option<Directory>,
     previous: &LanguageRegistry,
@@ -143,26 +159,166 @@ fn prepare(
     Some((directories, registry))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn install() -> Option<Installation> {
     let span = crate::performance::span("open_language_registry");
     let previous = global_language_registry();
-    #[cfg(target_os = "linux")]
     let next = || Directory::new(Path::new("/tmp"));
-    #[cfg(windows)]
-    let next = windows::leased_directories()?;
     let (directories, registry) = prepare(next, &previous)?;
-    set_global_language_registry(registry);
+    let installation = Installation::publish(previous, directories, registry);
     span.finish(files().map(|(_, bytes)| bytes.len() as u64).sum());
-    Some(Installation {
-        _directories: directories,
-        previous,
+    Some(installation)
+}
+
+// Program::from_image is also used in-process by libraries and tests.
+// An environment variable alone must never authorize a global registry
+// change there. Only the protocol thread in a dedicated bound worker may
+// enter this scope. Drop resets it on errors and unwinding too.
+#[cfg(windows)]
+thread_local! {
+    static BOUND_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+pub(super) struct BoundOpen(bool);
+
+#[cfg(windows)]
+pub(super) fn bound_open() -> BoundOpen {
+    BoundOpen(BOUND_OPEN.replace(true))
+}
+
+#[cfg(windows)]
+impl Drop for BoundOpen {
+    fn drop(&mut self) {
+        BOUND_OPEN.set(self.0);
+    }
+}
+
+#[cfg(windows)]
+fn specs<'a>(registry: &'a LanguageRegistry, target: &str) -> Option<[&'a str; 3]> {
+    let (index, id, warnings) = registry.resolve_architecture(target).ok()?;
+    if id != target || !warnings.is_empty() {
+        return None;
+    }
+    let description = registry.get_descriptions().get(index)?;
+    let (language, compiler) = id.rsplit_once(':')?;
+    let tag = description.get_compiler(compiler).ok()?;
+    // The engine permits a missing compiler to resolve to a default tag.
+    // A subset is usable only for an exact language and compiler match.
+    (description.get_id() == language && tag.get_id() == compiler).then(|| {
+        [
+            description.get_sla_file(),
+            description.get_processor_spec(),
+            tag.get_spec(),
+        ]
     })
+}
+
+#[cfg(windows)]
+fn prepare_target(
+    directory: Directory,
+    previous: &LanguageRegistry,
+    target: &str,
+) -> Option<(Vec<Directory>, LanguageRegistry, u64)> {
+    let names = specs(previous, target)?;
+    if !REPACKED.iter().any(|(path, _)| *path == names[0]) {
+        return None;
+    }
+    // Find a candidate index among bundled bytes only. The processor
+    // name need not match its filename (e.g. AppleSilicon.ldefs). The
+    // engine must independently resolve it to the exact same three files.
+    let id = format!(r#""{}""#, target.rsplit_once(':')?.0);
+    let selected: Vec<_> = files()
+        .filter(|(path, data)| {
+            names.contains(path)
+                || (path.ends_with(".ldefs") && memchr::memmem::find(data, id.as_bytes()).is_some())
+        })
+        .collect();
+    if selected.len() != 4 {
+        return None;
+    }
+    let bytes = selected.iter().map(|(_, data)| data.len() as u64).sum();
+    let mut directory = Some(directory);
+    let (dirs, registry) = load_staged(|| directory.take(), selected)?;
+    if !registry.get_warnings().is_empty() || specs(&registry, target)? != names {
+        return None;
+    }
+    Some((dirs, registry, bytes))
+}
+
+#[cfg(windows)]
+pub(crate) fn install_for(target: &str) -> Option<Installation> {
+    if !BOUND_OPEN.get() {
+        return None;
+    }
+    let span = crate::performance::span("open_language_registry");
+    let previous = global_language_registry();
+    let (directories, registry, bytes) =
+        prepare_target(windows::leased_directory()?, &previous, target)?;
+    let installation = Installation::publish(previous, directories, registry);
+    span.finish(bytes);
+    Some(installation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ghidra_decompiler::slaformat::decompress_sla;
+
+    #[cfg(windows)]
+    #[test]
+    fn each_target_keeps_its_exact_language_and_compiler_and_only_four_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let embedded = LanguageRegistry::embedded();
+        for target in [
+            "x86:LE:64:default:gcc",
+            "x86:LE:64:default:windows",
+            "x86:LE:32:default:windows",
+            "x86:LE:32:default:gcc",
+            "AARCH64:LE:64:v8A:windows",
+            "AARCH64:LE:64:v8A:default",
+            "AARCH64:LE:64:AppleSilicon:default",
+            "RISCV:LE:32:default:gcc",
+            "RISCV:LE:64:default:gcc",
+        ] {
+            let dir = Directory::new(parent.path()).unwrap();
+            let (directories, registry, bytes) = prepare_target(dir, &embedded, target)
+                .unwrap_or_else(|| panic!("cannot stage {target}"));
+            assert_eq!(directories.len(), 1);
+            let files: Vec<_> = fs::read_dir(directories[0].path())
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .collect();
+            assert_eq!(files.len(), 4, "{target}");
+            assert_eq!(files.iter().sum::<u64>(), bytes);
+            let [sla, processor, compiler] = specs(&embedded, target).unwrap();
+            assert!(
+                registry.find_file(sla) != embedded.find_file(sla),
+                "{target}"
+            );
+            for name in [processor, compiler] {
+                assert!(
+                    registry.find_file(name) == embedded.find_file(name),
+                    "{target}"
+                );
+            }
+            drop(directories);
+            assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unknown_compilers_cannot_silently_use_the_first_tag() {
+        let parent = tempfile::tempdir().unwrap();
+        let embedded = LanguageRegistry::embedded();
+        for target in ["x86:LE:64:default:unknown", "invalid"] {
+            let dir = Directory::new(parent.path()).unwrap();
+            assert!(prepare_target(dir, &embedded, target).is_none());
+            assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+        }
+        assert!(install_for("x86:LE:64:default:gcc").is_none());
+    }
 
     #[test]
     fn nested_resources_cannot_escape_or_replace_a_staged_file() {
