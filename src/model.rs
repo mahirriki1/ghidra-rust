@@ -1158,6 +1158,9 @@ pub struct CryptoMatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    InspectFormat {
+        path: String,
+    },
     DebugTypes {
         binding: crate::debug_info::recovery::Binding,
     },
@@ -1340,6 +1343,10 @@ pub struct SignatureStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    Inspected {
+        report: Box<crate::inspection::Report>,
+        identity: FileIdentity,
+    },
     DebugTypes {
         recovered: crate::debug_info::recovery::Recovered,
     },

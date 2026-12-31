@@ -653,3 +653,103 @@ fn powerpc64le_global_entry_and_direct_call() {
     .expect("PPC64 ELFv1 was interpreted as ELFv2");
     assert!(error.to_string().contains("ELFv2"), "{error}");
 }
+
+#[test]
+#[ignore = "requires the original Clang/LLD Mach-O container pairs"]
+fn universal_slices_share_container_identity_but_never_analysis() {
+    use ghidra_rust::inspection::Details;
+    let exe = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    for name in ["fat.macho", "fat64.macho"] {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join(name);
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        std::fs::write(&binary, &bytes).unwrap();
+        assert!(Analyzer::open(Input::Binary(binary.clone()), exe, Options::default()).is_err());
+        let inspection = ghidra_rust::headless::inspect(&binary, exe).unwrap();
+        let Details::Universal { slices, wide } = &inspection.details else {
+            unreachable!()
+        };
+        assert_eq!(*wide, name == "fat64.macho");
+        assert_eq!(slices.len(), 2);
+        assert_eq!((slices[0].offset, slices[1].offset), (4096, 16384));
+        let mut prior = None;
+        for (i, arch, entry, leaf, call) in [
+            (0, "x86-64", 0x1000002a0, 0x100000290, 0x1000002aa),
+            (1, "AArch64", 0x1000002ac, 0x1000002a0, 0x1000002c4),
+        ] {
+            let loader = inspection.slice(i).unwrap();
+            let project = dir.path().join(format!("arch{i}.grproj"));
+            let mut api = open(
+                Input::Binary(binary.clone()),
+                Options {
+                    loader,
+                    output_project: Some(project.clone()),
+                    ..Default::default()
+                },
+            );
+            let meta = info(&mut api);
+            assert_eq!(meta.entry, entry);
+            assert_eq!(meta.architecture, arch);
+            assert_eq!(meta.sha256, inspection.sha256);
+            assert_eq!(meta.file_len, bytes.len() as u64);
+            let code = function(&mut api, entry);
+            exact_mapping(&code);
+            assert!(
+                code.view
+                    .calls
+                    .iter()
+                    .any(|c| c.address == call && c.target == Some(leaf))
+            );
+            for unit in code.view.blocks.iter().flat_map(|b| &b.instructions) {
+                let at = meta
+                    .sections
+                    .iter()
+                    .find_map(|s| s.file_offset_at(unit.address))
+                    .unwrap() as usize;
+                assert!(at >= slices[i].offset as usize);
+                assert_eq!(unit.bytes, bytes[at..at + unit.bytes.len()]);
+            }
+            api.execute(Command::Linkage {
+                cursor: 0,
+                digest: None,
+            })
+            .unwrap();
+            if let Some(old) = prior.as_mut() {
+                let old: &mut ghidra_rust::project::LoadedProject = old;
+                assert!(old.accept_opened(&meta, None).is_err());
+            }
+            round_trip(api, project.clone(), entry, i == 1);
+            prior = Some(ghidra_rust::project::ProjectData::load(&project).unwrap());
+        }
+        // A change outside the selected slice still changes input identity.
+        let mut changed = bytes.clone();
+        changed[4095] ^= 1;
+        std::fs::write(&binary, &changed).unwrap();
+        let e = Analyzer::open(
+            Input::Binary(binary),
+            exe,
+            Options {
+                loader: inspection.slice(1).unwrap(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("stale slice inventory accepted");
+        assert!(e.to_string().contains("changed after selection"), "{e}");
+    }
+}
+
+#[test]
+fn incomplete_firmware_options_do_not_mix_inspection_help_into_errors() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ghidra-rust-headless"))
+        .args(["--binary", "unused.bin", "--raw", "x86-64"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let message = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        message.contains("Firmware requires --raw CPU --entry ADDRESS"),
+        "{message}"
+    );
+    assert!(!message.contains("--inspect"));
+}

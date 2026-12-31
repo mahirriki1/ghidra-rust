@@ -279,6 +279,19 @@ fn protocol<R: Read>(
         let execution = crate::performance::span(crate::performance::operation(&request.request));
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request.request {
+                Request::InspectFormat { path } => {
+                    if loaded.is_some() {
+                        return Err("Format inspection requires a fresh worker".into());
+                    }
+                    let (file, bytes) = crate::analysis::read_input(std::path::Path::new(&path))?;
+                    let identity = crate::model::FileIdentity::from_file(&file)
+                        .ok_or("Missing inspection input identity")?;
+                    let report = crate::inspection::inspect(&bytes)?;
+                    Ok(Response::Inspected {
+                        report: Box::new(report),
+                        identity,
+                    })
+                }
                 Request::Open {
                     path,
                     debug,

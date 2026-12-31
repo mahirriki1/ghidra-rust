@@ -1027,6 +1027,44 @@ pub(crate) fn debug_return_pop(
 #[cfg(test)]
 std::thread_local! {static DEBUG_HINT_FAILURE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
 
+/// A single bounded read for native loading and worker-only inspection.
+pub(crate) fn read_input(path: &Path) -> Result<(std::fs::File, Vec<u8>), String> {
+    #[cfg(windows)]
+    crate::windows::validate_local_path(path)
+        .map_err(|e| format!("Unsupported input binary path: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    crate::windows::configure_read(&mut options);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    crate::windows::verify_regular_file(&file)
+        .map_err(|e| format!("Cannot inspect input binary: {e}"))?;
+    let file_metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !file_metadata.is_file() {
+        return Err("Choose a regular executable file.".into());
+    }
+    if file_metadata.len() > MAX_IMAGE_BYTES {
+        return Err("This prototype limits executable files to 128 MiB.".into());
+    }
+    // Reserve once. One extra byte detects growth without letting a
+    // changing file double the allocation at the end of a large read.
+    let reading = crate::performance::span("open_read");
+    let length = file_metadata.len();
+    let mut bytes = Vec::with_capacity(length as usize + 1);
+    (&mut file)
+        .take(length + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read executable: {e}"))?;
+    if bytes.len() as u64 != length {
+        return Err("Executable length changed while reading. Reopen the file.".into());
+    }
+    reading.finish(bytes.len() as u64);
+    Ok((file, bytes))
+}
+
 impl LoadedProgram {
     pub fn open(path: &str) -> Result<Self, String> {
         Self::open_debug(path, &Default::default())
@@ -1047,44 +1085,57 @@ impl LoadedProgram {
         allow_pdb: bool,
     ) -> Result<Self, String> {
         let path = Path::new(path);
-        #[cfg(windows)]
-        crate::windows::validate_local_path(path)
-            .map_err(|e| format!("Unsupported input binary path: {e}"))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        crate::windows::configure_read(&mut options);
-        let mut file = options
-            .open(path)
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        #[cfg(windows)]
-        crate::windows::verify_regular_file(&file)
-            .map_err(|e| format!("Cannot inspect input binary: {e}"))?;
-        let file_metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !file_metadata.is_file() {
-            return Err("Choose a regular executable file.".into());
-        }
-        if file_metadata.len() > MAX_IMAGE_BYTES {
-            return Err("This prototype limits executable files to 128 MiB.".into());
-        }
-        // Reserve once. One extra byte detects growth without letting a
-        // changing file double the allocation at the end of a large read.
-        let reading = crate::performance::span("open_read");
-        let length = file_metadata.len();
-        let mut bytes = Vec::with_capacity(length as usize + 1);
-        (&mut file)
-            .take(length + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Cannot read executable: {e}"))?;
-        if bytes.len() as u64 != length {
-            return Err("Executable length changed while reading. Reopen the file.".into());
-        }
-        reading.finish(bytes.len() as u64);
+        let (file, mut bytes) = read_input(path)?;
         let metadata_time = crate::performance::span("open_metadata_hash");
         let mut object_plan = None;
+        let mut selected = None;
         let (mut info, target, macho_legacy) = match loader {
             crate::loader::Loader::Automatic => {
+                if let Some(slices) = crate::inspection::universal(&bytes)? {
+                    return Err(format!(
+                        "Universal Mach-O contains {} slices. Choose File > Open with loader or use --inspect and --slice.",
+                        slices.len()
+                    ));
+                }
                 metadata_with_migration(path, &bytes, &mut object_plan)?
+            }
+            crate::loader::Loader::MachSlice { index, sha256 } => {
+                let slices =
+                    crate::inspection::universal(&bytes)?.ok_or("Expected universal Mach-O")?;
+                let slice = *slices
+                    .get(*index as usize)
+                    .ok_or("Invalid universal slice index")?;
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                if hash != *sha256 {
+                    return Err(
+                        "Universal Mach-O changed after selection. Inspect it again.".into(),
+                    );
+                }
+                let (mut info, target, _) =
+                    metadata_with_migration(path, &bytes[slice.range()], &mut None)?;
+                if info.format != "Mach-O" {
+                    return Err("Expected a linked Mach-O slice".into());
+                }
+                for section in &mut info.sections {
+                    section.file_offset = section
+                        .file_offset
+                        .checked_add(slice.offset)
+                        .ok_or("Mach-O container offset overflow")?;
+                }
+                info.loader = loader.clone();
+                info.sha256 = hash;
+                info.file_len = bytes.len() as u64;
+                warning(
+                    &mut info.warnings,
+                    format!(
+                        "Universal Mach-O slice {} of {} ({}). Offsets and file identity refer to the full container.",
+                        index + 1,
+                        slices.len(),
+                        slice.label()
+                    ),
+                );
+                selected = Some(slice);
+                (info, target, None)
             }
             crate::loader::Loader::Raw { .. } => mapped::raw(path, &bytes, loader)?,
         };
@@ -1153,6 +1204,12 @@ impl LoadedProgram {
         pe_time.finish(0);
         let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
+        if let Some(slice) = selected {
+            // SLEIGH's container loader uses LC_MAIN and section offsets
+            // relative to the thin image. The scan snapshot stays whole.
+            bytes.copy_within(slice.range(), 0);
+            bytes.truncate(slice.size as usize);
+        }
         let mut program = if info.format == "Raw" || object_plan.is_some() {
             mapped::program(bytes, &info, target)?
         } else {
@@ -3420,7 +3477,22 @@ impl LoadedProgram {
             }),
             Request::Linkage { cursor, digest } => {
                 if self.linkage.is_none() {
-                    let pe = crate::pe::linkage(&self.snapshot, &self.info.sections)?;
+                    let pe = if self.info.format == "PE" {
+                        crate::pe::linkage(&self.snapshot, &self.info.sections)?
+                    } else {
+                        None
+                    };
+                    let linked =
+                        if let crate::loader::Loader::MachSlice { index, .. } = &self.info.loader {
+                            let slices = crate::inspection::universal(&self.snapshot)?
+                                .ok_or("Missing universal table")?;
+                            let slice = slices
+                                .get(*index as usize)
+                                .ok_or("Missing selected slice")?;
+                            &self.snapshot[slice.range()]
+                        } else {
+                            &self.snapshot[..]
+                        };
                     let entries = self.program.functions().map_err(engine_error)?;
                     let stubs: Vec<_> = entries
                         .iter()
@@ -3437,7 +3509,7 @@ impl LoadedProgram {
                             raw: entry.symbol.as_deref().unwrap_or(&entry.name),
                         })
                         .collect();
-                    self.linkage = Some(linkage::table(&self.snapshot, &self.info, pe, &stubs));
+                    self.linkage = Some(linkage::table(linked, &self.info, pe, &stubs));
                 }
                 let table = self.linkage.as_ref().expect("table prepared");
                 if (cursor != 0 && digest.is_none())
@@ -3452,7 +3524,9 @@ impl LoadedProgram {
                     page: table.page(cursor)?,
                 })
             }
-            Request::Open { .. } => Err("Open is handled by the worker.".into()),
+            Request::InspectFormat { .. } | Request::Open { .. } => {
+                Err("Open and inspection are handled by the worker.".into())
+            }
         }
     }
 

@@ -111,6 +111,7 @@ impl SentSearch {
 #[derive(Clone, Copy)]
 enum ReplyPurpose {
     Ordinary,
+    Inspection,
     Discovery,
     Prepare {
         logical_id: u64,
@@ -123,6 +124,7 @@ enum ReplyPurpose {
 impl ReplyPurpose {
     fn for_request(request: &Request) -> Self {
         match request {
+            Request::InspectFormat { .. } => Self::Inspection,
             Request::Discover | Request::DiscoverBatch { .. } => Self::Discovery,
             Request::PrepareDecompile {
                 logical_id,
@@ -143,7 +145,14 @@ impl ReplyPurpose {
 
     fn admits(self, response: &crate::model::Response, started: bool) -> bool {
         use crate::model::Response;
+        if matches!(self, Self::Inspection) {
+            return matches!(
+                response,
+                Response::Inspected { .. } | Response::Error { .. }
+            );
+        }
         match response {
+            Response::Inspected { .. } => false,
             Response::Progress { .. } => matches!(self, Self::Discovery),
             Response::PreparedDecompile { address, offer, .. } => {
                 matches!(self, Self::Prepare { logical_id, address: sent, inference_only: false }
@@ -779,6 +788,15 @@ impl WorkerClient {
             } else {
                 context.clone()
             });
+        }
+        if let Request::InspectFormat { path } = &mut request {
+            if Path::new(path) != self.binary_path {
+                return Err("Inspection requires the retained binary path".into());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                *path = "/input/binary".into();
+            }
         }
         if let Request::Open { path, debug, .. } = &mut request {
             debug.companion_path = self

@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "tests" / "fixtures" / "architectures"
@@ -10,6 +11,24 @@ SOURCES = ROOT / "tests" / "fixtures" / "architectures"
 def run(*argv):
     print(subprocess.list2cmdline([str(arg) for arg in argv]), flush=True)
     subprocess.run(argv, check=True)
+
+
+def universal(out, wide):
+    # Original Clang/LLD images and Apple's big-endian fat table.
+    # The FAT32 bytes are also checked against LLVM lipo.
+    data = bytearray(8 + 2 * (32 if wide else 20))
+    struct.pack_into(">II", data, 0, 0xcafebabf if wide else 0xcafebabe, 2)
+    for index, (name, power) in enumerate([("x86_64", 12), ("arm64", 14)]):
+        thin = (out / f"{name}.macho").read_bytes()
+        cpu, subtype = struct.unpack_from("<II", thin, 4)
+        offset = (len(data) + (1 << power) - 1) & -(1 << power)
+        data.extend(bytes(offset - len(data)))
+        data.extend(thin)
+        if wide:
+            struct.pack_into(">IIQQII", data, 8 + index*32, cpu, subtype, offset, len(thin), power, 0)
+        else:
+            struct.pack_into(">IIIII", data, 8 + index*20, cpu, subtype, offset, len(thin), power)
+    (out / ("fat64.macho" if wide else "fat.macho")).write_bytes(data)
 
 
 def main():
@@ -66,6 +85,15 @@ def main():
             run(args.rust_lld, "-flavor", "gnu", "-m", emulation, "--lto-O1",
                 "-r", "-o", obj, bc)
         run(*link, "-m", emulation, "--image-base=0", "--lto-O1", "-o", bc.with_suffix(".elf"), obj)
+
+    for cpu in ["x86_64", "arm64"]:
+        obj = out / f"{cpu}.macho.o"
+        run(args.clang, "--no-default-config", f"--target={cpu}-apple-macos11", "-O1",
+            "-ffreestanding", "-fno-stack-protector", "-c", source, "-o", obj)
+        run(args.rust_lld, "-flavor", "darwin", "-arch", cpu, "-platform_version",
+            "macos", "11.0", "11.0", "-e", "_total_readings", "-o", out / f"{cpu}.macho", obj)
+    for wide in [False, True]:
+        universal(out, wide)
 
 
 if __name__ == "__main__":

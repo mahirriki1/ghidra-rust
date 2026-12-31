@@ -469,6 +469,45 @@ enum Prepared {
     Failed(Error),
 }
 
+/// Inspect one retained input in a disposable worker. An ordinary Open
+/// does not need to run this operation.
+pub fn inspect(path: &Path, executable: &Path) -> Result<crate::inspection::Report, Error> {
+    let mut worker = ReapingWorker::start(path, executable, None, false, &[])?;
+    let protection = worker.protection();
+    let path = protection
+        .path()
+        .to_str()
+        .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "The binary path must be UTF-8"))?
+        .to_owned();
+    let Response::Inspected { report, identity } = exchange(
+        &mut worker,
+        Request::InspectFormat { path },
+        &Options::default(),
+    )
+    .map_err(fatal)?
+    else {
+        return Err(Error::new(
+            ErrorCode::WorkerFailed,
+            "Unexpected inspection response",
+        ));
+    };
+    report
+        .validate()
+        .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+    if FileIdentity::from_file(protection.retained_file()) != Some(identity)
+        || protection.retained_file().metadata().map(|m| m.len()).ok() != Some(report.file_len)
+    {
+        return Err(Error::new(
+            ErrorCode::WorkerFailed,
+            "Inspection input was replaced",
+        ));
+    }
+    protection
+        .verify_sha256(&report.sha256)
+        .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+    Ok(*report)
+}
+
 /// A verified worker `Open` reply and the protection bound to its snapshot.
 struct Opened {
     info: BinaryInfo,

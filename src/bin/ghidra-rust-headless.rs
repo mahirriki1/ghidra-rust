@@ -5,6 +5,7 @@ use std::path::PathBuf;
 const HELP: &str = "ghidra-rust-headless --binary PATH [--output-project PATH]\n\
   ghidra-rust-headless --project PATH [--binary EXTERNAL_BINARY] [--output-project PATH]\n\n\
 Options: --no-debug-info, --use-debug-info, --debug-info PATH, --listing-edits, --allow-debug-type-imports\n\
+--inspect writes one format report. --slice INDEX opens a zero-based Mach-O slice.\n\
 --raw CPU --entry ADDRESS --region \"KIND NAME OFFSET ADDRESS LENGTH [MEMORY_SIZE]\" (repeat --region)\n\
 --debug-info selects a matching local PDB or dSYM file. No automatic PDB lookup.\n\
 --listing-edits enables API v2 for listing previews and in-memory edits.\n\
@@ -42,6 +43,8 @@ fn main() -> std::process::ExitCode {
     let result = (|| {
         let mut binary = None;
         let mut cpu = None;
+        let mut slice = None;
+        let mut inspect = false;
         let mut entry = None;
         let mut map = String::new();
         let mut project = None;
@@ -51,6 +54,24 @@ fn main() -> std::process::ExitCode {
         let mut allow_listing_edits = false;
         let mut use_debug_info = None;
         while let Some(arg) = args.next() {
+            if arg == "--inspect" {
+                if inspect {
+                    return Err(invalid("Duplicate --inspect"));
+                }
+                inspect = true;
+                continue;
+            }
+            if arg == "--slice" {
+                let index = args
+                    .next()
+                    .and_then(|a| a.into_string().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| invalid("--slice requires a zero-based index"))?;
+                if slice.replace(index).is_some() {
+                    return Err(invalid("Duplicate --slice"));
+                }
+                continue;
+            }
             if arg == "--raw" || arg == "--entry" || arg == "--region" {
                 let value = args
                     .next()
@@ -106,7 +127,7 @@ fn main() -> std::process::ExitCode {
                     .ok_or_else(|| invalid("Option requires a path"))?,
             ));
         }
-        let loader = match (cpu, entry) {
+        let mut loader: ghidra_rust::loader::Loader = match (cpu, entry) {
             (None, None) if map.is_empty() => Default::default(),
             (Some(cpu), Some(entry)) => {
                 ghidra_rust::loader::Loader::raw(&cpu, &entry, &map).map_err(|e| invalid(&e))?
@@ -126,6 +147,37 @@ fn main() -> std::process::ExitCode {
             (None, None) => return Err(invalid("Select --binary or --project; use --help")),
         };
         let executable = std::env::current_exe().map_err(|e| invalid(&e.to_string()))?;
+        if inspect || slice.is_some() {
+            if !loader.automatic()
+                || debug_info.is_some()
+                || inspect
+                    && (slice.is_some()
+                        || output.is_some()
+                        || use_debug_info.is_some()
+                        || allow_debug_type_imports
+                        || allow_listing_edits)
+            {
+                return Err(invalid(
+                    "Use --inspect with --binary alone. --slice cannot be combined with firmware or a debug companion.",
+                ));
+            }
+            let Input::Binary(path) = &input else {
+                return Err(invalid(
+                    "Inspect or select a slice of a binary, not a project",
+                ));
+            };
+            let report = headless::inspect(path, &executable)?;
+            if inspect {
+                let mut stdout = std::io::stdout().lock();
+                serde_json::to_writer(&mut stdout, &report).map_err(|e| invalid(&e.to_string()))?;
+                std::io::Write::write_all(&mut stdout, b"\n")
+                    .map_err(|e| invalid(&e.to_string()))?;
+                return Ok(None);
+            }
+            if let Some(index) = slice {
+                loader = report.slice(index).map_err(|e| invalid(&e))?;
+            }
+        }
         Analyzer::open(
             input,
             &executable,
@@ -139,9 +191,11 @@ fn main() -> std::process::ExitCode {
                 ..Default::default()
             },
         )
+        .map(Some)
     })();
     match result {
-        Ok(mut analyzer) => match headless::protocol::serve(
+        Ok(None) => std::process::ExitCode::SUCCESS,
+        Ok(Some(mut analyzer)) => match headless::protocol::serve(
             std::io::stdin().lock(),
             std::io::stdout().lock(),
             &mut analyzer,

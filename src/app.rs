@@ -772,6 +772,7 @@ fn function_display<'a>(
 fn request_task(request: &Request) -> &'static str {
     match request {
         Request::Open { .. } => "Opening binary",
+        Request::InspectFormat { .. } => "Inspecting file format",
         Request::DebugTypes { .. } => "Reading debug types",
         Request::Graph { .. } => "Building graph",
         Request::Decompile { .. }
@@ -838,7 +839,7 @@ enum FileEvent {
         path: Option<PathBuf>,
     },
     Chosen(Option<PathBuf>),
-    LoaderChosen(Option<(PathBuf, Option<u64>)>),
+    LoaderChosen(Option<Box<loader_dialog::Dialog>>),
     ProjectChosen(Option<PathBuf>),
     Saved {
         generation: u64,
@@ -4920,6 +4921,7 @@ impl DesktopApp {
             crate::selection::MappedRanges::new(&info.sections)
         };
         match response {
+            Response::Inspected { .. } => Err("Unexpected format inspection reply".into()),
             Response::Opened {
                 info,
                 macho_legacy,
@@ -5913,8 +5915,7 @@ impl DesktopApp {
                 }
             }
             FileEvent::LoaderChosen(selection) => {
-                self.loader_dialog =
-                    selection.map(|(path, length)| loader_dialog::Dialog::new(path, length));
+                self.loader_dialog = selection.map(|dialog| *dialog);
             }
             FileEvent::Chosen(Some(path)) => self.open_program(path, false, context),
             FileEvent::ProjectChosen(Some(path)) => self.open_program(path, true, context),

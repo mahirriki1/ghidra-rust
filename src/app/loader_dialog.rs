@@ -5,7 +5,17 @@ use crate::loader::{Loader, MAX_MAP_TEXT, RAW_TARGETS};
 
 pub(super) const PROJECT_REQUIRED: &str = "Use Save project for this image. JSON annotations cannot identify the selected memory map or slice.";
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Firmware,
+    Universal,
+}
+
 pub(super) struct Dialog {
+    mode: Mode,
+    inspection: Option<crate::inspection::Report>,
+    error: Option<String>,
+    index: usize,
     path: PathBuf,
     cpu: &'static str,
     entry: String,
@@ -16,10 +26,74 @@ impl Dialog {
     pub(super) fn new(path: PathBuf, length: Option<u64>) -> Self {
         Self {
             path,
+            mode: Mode::Firmware,
+            inspection: None,
+            error: None,
+            index: 0,
             cpu: "x86-64",
             entry: "0x10000".into(),
             map: format!("code rom 0 0x10000 {:#x}", length.unwrap_or(0)),
         }
+    }
+
+    fn inspect(path: PathBuf) -> Self {
+        let result = worker_executable()
+            .map_err(|e| e.to_string())
+            .and_then(|executable| {
+                crate::headless::inspect(&path, &executable).map_err(|e| e.to_string())
+            });
+        let mut dialog = Self::new(path, result.as_ref().ok().map(|r| r.file_len));
+        match result {
+            Ok(report) => {
+                if matches!(
+                    &report.details,
+                    crate::inspection::Details::Universal { .. }
+                ) {
+                    dialog.mode = Mode::Universal;
+                }
+                dialog.inspection = Some(report);
+            }
+            Err(error) => dialog.error = Some(error),
+        }
+        dialog
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) -> Result<Loader, String> {
+        if let Some(error) = &self.error {
+            ui.colored_label(theme::WARNING, theme::display_label(&crop(error, 512)));
+        }
+        if let Some(report) = &self.inspection
+            && let crate::inspection::Details::Universal { slices, .. } = &report.details
+        {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.mode, Mode::Universal, "Universal Mach-O");
+                ui.selectable_value(&mut self.mode, Mode::Firmware, "Raw firmware");
+            });
+            if self.mode == Mode::Universal {
+                ui.label("Choose a slice. Processor support is checked on open.");
+                egui::ScrollArea::vertical()
+                    .max_height(220.)
+                    .show(ui, |ui| {
+                        for (i, slice) in slices.iter().enumerate() {
+                            ui.radio_value(
+                                &mut self.index,
+                                i,
+                                format!(
+                                    "#{i}   {}    subtype {:#x}    offset {:#x}    {} bytes",
+                                    slice.label(),
+                                    slice.subtype,
+                                    slice.offset,
+                                    slice.size
+                                ),
+                            );
+                        }
+                    });
+                return report.slice(self.index);
+            }
+        } else {
+            ui.strong("Raw firmware");
+        }
+        self.raw(ui)
     }
 
     fn raw(&mut self, ui: &mut egui::Ui) -> Result<Loader, String> {
@@ -67,13 +141,7 @@ impl DesktopApp {
         let initial_dir = self.dialog_directory();
         self.file_task(context, move || {
             let chosen = request_file(&sender, FileDialogKind::OpenBinary, initial_dir);
-            FileEvent::LoaderChosen(chosen.map(|path| {
-                let len = std::fs::metadata(&path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len());
-                (path, len)
-            }))
+            FileEvent::LoaderChosen(chosen.map(|path| Box::new(Dialog::inspect(path))))
         });
     }
 
@@ -91,8 +159,7 @@ impl DesktopApp {
                 512,
             )));
             ui.separator();
-            ui.strong("Raw firmware");
-            let result = dialog.raw(ui);
+            let result = dialog.settings(ui);
             if let Err(message) = &result {
                 ui.colored_label(theme::WARNING, message);
             }

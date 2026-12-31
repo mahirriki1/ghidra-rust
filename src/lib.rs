@@ -42,6 +42,7 @@ mod help;
 mod hex_ui;
 pub mod highlight;
 pub mod insights;
+pub mod inspection;
 mod inventory;
 pub mod limits;
 pub mod linkage;

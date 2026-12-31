@@ -13,6 +13,11 @@ pub const MAX_MAP_TEXT: usize = 16 * 1024;
 pub enum Loader {
     #[default]
     Automatic,
+    MachSlice {
+        index: u32,
+        #[serde(deserialize_with = "crate::bounded::string::<_,64>")]
+        sha256: String,
+    },
     Raw {
         #[serde(deserialize_with = "crate::bounded::string::<_, 48>")]
         architecture: String,
@@ -217,6 +222,16 @@ impl Loader {
                 Err("Raw image is missing its memory map".into())
             }
             Self::Automatic => Ok(()),
+            Self::MachSlice { index, sha256 } => {
+                if info.format != "Mach-O"
+                    || *index as usize >= crate::inspection::MAX_SLICES
+                    || !crate::search::valid_digest(sha256)
+                    || *sha256 != info.sha256
+                {
+                    return Err("Invalid Mach-O slice identity".into());
+                }
+                Ok(())
+            }
             Self::Raw { .. } => {
                 let (target, entry, sections) = self.raw_layout(info.file_len)?;
                 if info.format != "Raw"
