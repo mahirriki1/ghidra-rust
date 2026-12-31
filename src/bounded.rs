@@ -145,7 +145,9 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         + 11 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
-        "inspected" => 11 * crate::inspection::MAX_SLICES + 24,
+        "inspected" => {
+            (11 * crate::inspection::MAX_SLICES + 24).max(crate::inspection::managed::REPLY_NODES)
+        }
         "opened" => {
             13 * crate::loader::MAX_REGIONS
                 + FUNCTION * (MAX_FUNCTIONS + crate::debug_info::MAX_DEBUG_NAMES)
@@ -289,6 +291,8 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "inspected" {
+                    crate::inspection::managed::MAX_NAME
                 } else if kind == "data_preview" {
                     crate::listing_edits::data::MAX_PREVIEW
                 } else if kind == "debug_types" {

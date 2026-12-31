@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const MAX_SLICES: usize = 32;
+pub mod managed;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,9 @@ pub struct Report {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Details {
     Ordinary,
+    Managed {
+        inventory: managed::Managed,
+    },
     Universal {
         wide: bool,
         #[serde(deserialize_with = "crate::bounded::vec::<_,_,MAX_SLICES>")]
@@ -81,6 +85,7 @@ impl Report {
         }
         match &self.details {
             Details::Ordinary => Ok(()),
+            Details::Managed { inventory } => inventory.validate(self.file_len),
             Details::Universal { slices, wide } => check_slices(
                 slices,
                 self.file_len,
@@ -200,7 +205,9 @@ pub(crate) fn universal(bytes: &[u8]) -> Result<Option<Vec<Slice>>, String> {
 }
 
 pub(crate) fn inspect(bytes: &[u8]) -> Result<Report, String> {
-    let details = if let Some(slices) = universal(bytes)? {
+    let details = if let Some(inventory) = managed::inspect(bytes)? {
+        Details::Managed { inventory }
+    } else if let Some(slices) = universal(bytes)? {
         let wide = matches!(
             u32::from_be_bytes(bytes[..4].try_into().unwrap()),
             object::macho::FAT_MAGIC_64 | object::macho::FAT_CIGAM_64

@@ -35,10 +35,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clang", required=True)
     parser.add_argument("--rust-lld", required=True)
+    parser.add_argument("--javac", help="also build the JVM class with this JDK")
+    parser.add_argument("--csc", help="also build the managed library with this C# compiler")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(exist_ok=False, parents=True)
+    if args.javac:
+        run(args.javac, "--release", "17", "-g:none", "-proc:none", "-d", out,
+            SOURCES / "Readings.java")
+    if args.csc:
+        run(args.csc, "/nologo", "/target:library", "/optimize+", "/debug-",
+            f"/out:{out / 'Readings.dll'}", SOURCES / "Readings.cs")
     clang = [args.clang, "--no-default-config", "-O1", "-ffreestanding",
              "-fno-stack-protector", "-fno-pic"]
     link = [args.rust_lld, "-flavor", "gnu", "-e", "total_readings", "-Ttext=0x10000"]

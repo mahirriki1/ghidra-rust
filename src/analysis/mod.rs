@@ -764,6 +764,12 @@ fn metadata_with_migration(
     String,
 > {
     let object = object::File::parse(bytes).map_err(|e| format!("Cannot parse executable: {e}"))?;
+    if crate::inspection::managed::is_cli(&object) {
+        return Err(
+            "Managed PE requires inspection. Choose File > Open with loader or use --inspect."
+                .into(),
+        );
+    }
     if object.kind() == object::ObjectKind::Relocatable {
         return relocatable::prepare(path, bytes, &object, plan);
     }
@@ -1053,7 +1059,10 @@ pub(crate) fn read_input(path: &Path) -> Result<(std::fs::File, Vec<u8>), String
     // changing file double the allocation at the end of a large read.
     let reading = crate::performance::span("open_read");
     let length = file_metadata.len();
-    let mut bytes = Vec::with_capacity(length as usize + 1);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length as usize + 1)
+        .map_err(|_| "Insufficient memory to read input")?;
     (&mut file)
         .take(length + 1)
         .read_to_end(&mut bytes)
@@ -1091,6 +1100,9 @@ impl LoadedProgram {
         let mut selected = None;
         let (mut info, target, macho_legacy) = match loader {
             crate::loader::Loader::Automatic => {
+                if crate::inspection::managed::is_class(&bytes) {
+                    return Err("JVM classes require inspection. Choose File > Open with loader or use --inspect.".into());
+                }
                 if let Some(slices) = crate::inspection::universal(&bytes)? {
                     return Err(format!(
                         "Universal Mach-O contains {} slices. Choose File > Open with loader or use --inspect and --slice.",

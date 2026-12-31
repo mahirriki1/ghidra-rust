@@ -7,6 +7,7 @@ pub(super) const PROJECT_REQUIRED: &str = "Use Save project for this image. JSON
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
+    Managed,
     Firmware,
     Universal,
 }
@@ -45,12 +46,11 @@ impl Dialog {
         let mut dialog = Self::new(path, result.as_ref().ok().map(|r| r.file_len));
         match result {
             Ok(report) => {
-                if matches!(
-                    &report.details,
-                    crate::inspection::Details::Universal { .. }
-                ) {
-                    dialog.mode = Mode::Universal;
-                }
+                dialog.mode = match &report.details {
+                    crate::inspection::Details::Managed { .. } => Mode::Managed,
+                    crate::inspection::Details::Universal { .. } => Mode::Universal,
+                    crate::inspection::Details::Ordinary => Mode::Firmware,
+                };
                 dialog.inspection = Some(report);
             }
             Err(error) => dialog.error = Some(error),
@@ -58,11 +58,22 @@ impl Dialog {
         dialog
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui) -> Result<Loader, String> {
+    fn settings(&mut self, ui: &mut egui::Ui) -> Option<Result<Loader, String>> {
         if let Some(error) = &self.error {
             ui.colored_label(theme::WARNING, theme::display_label(&crop(error, 512)));
         }
         if let Some(report) = &self.inspection
+            && let crate::inspection::Details::Managed { inventory } = &report.details
+        {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.mode, Mode::Managed, "Managed bytecode");
+                ui.selectable_value(&mut self.mode, Mode::Firmware, "Raw firmware");
+            });
+            if self.mode == Mode::Managed {
+                managed_methods(ui, inventory, &mut self.index);
+                return None;
+            }
+        } else if let Some(report) = &self.inspection
             && let crate::inspection::Details::Universal { slices, .. } = &report.details
         {
             ui.horizontal(|ui| {
@@ -88,12 +99,12 @@ impl Dialog {
                             );
                         }
                     });
-                return report.slice(self.index);
+                return Some(report.slice(self.index));
             }
         } else {
             ui.strong("Raw firmware");
         }
-        self.raw(ui)
+        Some(self.raw(ui))
     }
 
     fn raw(&mut self, ui: &mut egui::Ui) -> Result<Loader, String> {
@@ -131,6 +142,106 @@ impl Dialog {
     }
 }
 
+fn managed_methods(
+    ui: &mut egui::Ui,
+    inventory: &crate::inspection::managed::Managed,
+    selected: &mut usize,
+) {
+    use crate::inspection::managed::Runtime;
+    let runtime = match inventory.runtime {
+        Runtime::Jvm => "JVM",
+        Runtime::Dotnet => ".NET",
+    };
+    let module = theme::display_label(&inventory.module);
+    let version = theme::display_label(&inventory.version);
+    ui.add(
+        egui::Label::new(format!(
+            "{runtime} {version}   ·   {module}   ·   {} methods",
+            inventory.methods.len()
+        ))
+        .truncate(),
+    );
+    ui.weak("Read-only inspection. References identify declarations. Runtime dispatch and decompilation are unavailable.");
+    let row = theme::ROW_HEIGHT.max(ui.spacing().interact_size.y);
+    let height = (ui.ctx().content_rect().height() - 300.).clamp(100., 430.);
+    egui::ScrollArea::vertical()
+        .id_salt("managed-methods")
+        .max_height(height * 0.4)
+        .show_rows(ui, row, inventory.methods.len(), |ui, rows| {
+            for i in rows {
+                let method = &inventory.methods[i];
+                let label = theme::display_label(&format!(
+                    "{:08x}   {}   {}",
+                    method.id, method.name, method.signature
+                ));
+                if ui
+                    .add_sized(
+                        [ui.available_width(), row],
+                        egui::Button::selectable(*selected == i, &label).truncate(),
+                    )
+                    .on_hover_text(&label)
+                    .clicked()
+                {
+                    *selected = i;
+                }
+            }
+        });
+    let Some(method) = inventory.methods.get(*selected) else {
+        return;
+    };
+    ui.separator();
+    let Some(start) = method.file_offset else {
+        ui.weak("Declaration without a bytecode body.");
+        return;
+    };
+    ui.label(format!(
+        "File {start:#x}   ·   {} bytes   ·   max stack {}   ·   {} handlers",
+        method.length,
+        method.max_stack,
+        method.handlers.len()
+    ));
+    ui.weak("Offsets and branch destinations are relative to the start of this method.");
+    egui::ScrollArea::vertical()
+        .id_salt(("managed-code", method.id))
+        .max_height(height * 0.6)
+        .show_rows(ui, row, method.instructions.len(), |ui, rows| {
+            use std::fmt::Write;
+            for i in rows {
+                let op = &method.instructions[i];
+                let mut line = format!("{:04x}   {}", op.offset, op.mnemonic);
+                if let Some(value) = op.operand {
+                    if op.reference.is_empty() {
+                        let _ = write!(line, "  {value}");
+                    } else {
+                        let _ = write!(
+                            line,
+                            "  {value:#x}  {}",
+                            theme::display_label(&op.reference)
+                        );
+                    }
+                }
+                if let Some(extra) = op.extra {
+                    let _ = write!(line, ", {extra}");
+                }
+                for (n, target) in op.targets.iter().take(12).enumerate() {
+                    let _ = write!(line, "  {}{target:04x}", if n == 0 { "→ " } else { "" });
+                }
+                if op.targets.len() > 12 {
+                    let _ = write!(line, "  … ({} targets)", op.targets.len());
+                }
+                ui.add_sized(
+                    [ui.available_width(), row],
+                    egui::Label::new(egui::RichText::new(&line).monospace()).truncate(),
+                )
+                .on_hover_text(format!(
+                    "File {:#x}, {} bytes\n{line}",
+                    start + u64::from(op.offset),
+                    op.length
+                ));
+            }
+        });
+}
+
 impl DesktopApp {
     pub(super) fn sidecar_supported(&self) -> bool {
         self.info.as_ref().is_none_or(|i| i.loader.automatic())
@@ -160,18 +271,22 @@ impl DesktopApp {
             )));
             ui.separator();
             let result = dialog.settings(ui);
-            if let Err(message) = &result {
+            if let Some(Err(message)) = &result {
                 ui.colored_label(theme::WARNING, message);
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(result.is_ok(), egui::Button::new("Open image"))
-                    .clicked()
-                {
-                    open = result.ok();
+                if let Some(result) = result {
+                    if ui
+                        .add_enabled(result.is_ok(), egui::Button::new("Open image"))
+                        .clicked()
+                    {
+                        open = result.ok();
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                } else {
+                    cancel = ui.button("Close").clicked();
                 }
-                cancel = ui.button("Cancel").clicked();
             });
         });
         if let Some(loader) = open {

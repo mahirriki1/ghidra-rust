@@ -915,3 +915,167 @@ fn big_endian_firmware_strings_keep_unaligned_virtual_addresses() {
     };
     assert_eq!(read, &bytes[5..13]);
 }
+
+#[test]
+#[ignore = "requires javac --release 17 and .NET Framework csc fixture outputs"]
+fn managed_methods_match_independent_metadata_and_disassembly() {
+    use ghidra_rust::inspection::{Details, managed::Runtime};
+    let worker = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    for (
+        file,
+        runtime,
+        ordinal,
+        signature,
+        expected,
+        branch,
+        call,
+        token,
+        symbol,
+        switch_targets,
+    ) in [
+        (
+            "Readings.class",
+            Runtime::Jvm,
+            2,
+            "(IZ)I",
+            &[
+                0x1b, 0x99, 0x00, 0x0a, 0x1a, 0xb8, 0x00, 0x07, 0xa7, 0x00, 0x04, 0x03, 0xac,
+            ][..],
+            11,
+            5,
+            7,
+            "Readings.scale (I)I",
+            &[45, 36, 39, 42][..],
+        ),
+        (
+            "Readings.dll",
+            Runtime::Dotnet,
+            1,
+            "i32 (i32, bool)",
+            &[
+                0x03, 0x2d, 0x02, 0x16, 0x2a, 0x02, 0x28, 0x01, 0x00, 0x00, 0x06, 0x2a,
+            ][..],
+            5,
+            6,
+            0x0600_0001,
+            "Sensors.Readings.Scale i32 (i32)",
+            &[28, 31, 34, 37][..],
+        ),
+    ] {
+        let path = fixture(file);
+        let bytes = std::fs::read(&path).unwrap();
+        let inspection = ghidra_rust::headless::inspect(&path, worker).unwrap();
+        assert_eq!(inspection.file_len, bytes.len() as u64);
+        assert!(inspection.slice(0).is_err());
+        let Details::Managed { inventory } = &inspection.details else {
+            panic!("missing bytecode for {file}")
+        };
+        assert_eq!(inventory.runtime, runtime);
+        assert_eq!(inventory.methods.len(), ordinal + 3);
+        let ratio = &inventory.methods[ordinal + 2];
+        assert_eq!(ratio.handlers.len(), 1);
+        let clause = &ratio.handlers[0];
+        assert!(clause.catch.is_some());
+        assert_eq!(clause.start, 0);
+        assert_eq!(
+            (clause.end, clause.handler, clause.handler_end),
+            if runtime == Runtime::Jvm {
+                (4, 5, None)
+            } else {
+                (7, 7, Some(12))
+            }
+        );
+        assert!(
+            ratio
+                .instructions
+                .iter()
+                .any(|i| i.offset == clause.handler)
+        );
+        let method = &inventory.methods[ordinal];
+        assert_eq!(method.signature, signature);
+        let start = method.file_offset.unwrap() as usize;
+        assert_eq!(&bytes[start..start + method.length as usize], expected);
+        assert_eq!(method.instructions[1].targets, [branch]);
+        let invoke = method
+            .instructions
+            .iter()
+            .find(|op| op.offset == call)
+            .unwrap();
+        assert_eq!(invoke.operand, Some(token));
+        assert_eq!(invoke.reference, symbol);
+        let classify = &inventory.methods[ordinal + 1];
+        let switch = classify
+            .instructions
+            .iter()
+            .find(|op| op.mnemonic.ends_with("switch"))
+            .unwrap();
+        assert_eq!(switch.targets, switch_targets);
+        if runtime == Runtime::Jvm {
+            assert_eq!(inventory.version, "61.0");
+            assert_eq!(switch.keys, [2, 7, 80]);
+            assert_eq!(method.instructions[4].targets, [12]);
+        } else {
+            assert_eq!(method.id, 0x06000002);
+            assert_eq!(classify.max_stack, 2);
+            assert_eq!(switch.keys, [0, 1, 2, 3]);
+        }
+        let err = Analyzer::open(Input::Binary(path.clone()), worker, Options::default())
+            .err()
+            .expect("managed bytes admitted as native code");
+        assert!(err.to_string().contains("--inspect"), "{err}");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ghidra-rust-headless"))
+            .args(["--inspect", "--binary"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::to_value(&inspection).unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+#[ignore = "requires the original JVM class and managed library"]
+fn managed_inspection_rejects_interior_branches_bad_tokens_and_truncated_tables() {
+    use ghidra_rust::inspection::Details;
+    let dir = tempfile::tempdir().unwrap();
+    let worker = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    for (name, ordinal, branch, token) in [("Readings.class", 2, 3, 7), ("Readings.dll", 1, 2, 7)] {
+        let file = fixture(name);
+        let bytes = std::fs::read(&file).unwrap();
+        let report = ghidra_rust::headless::inspect(&file, worker).unwrap();
+        let Details::Managed { inventory } = report.details else {
+            unreachable!()
+        };
+        let base = inventory.methods[ordinal].file_offset.unwrap() as usize;
+        let mut bad_branch = bytes.clone();
+        bad_branch[base + branch] = if ordinal == 2 { 1 } else { 4 }; // middle of ifeq or call operand
+        let mut bad_token = bytes.clone();
+        bad_token[base + token] = 0;
+        let mut malformed = bytes.clone();
+        if ordinal == 2 {
+            malformed.truncate(malformed.len() - 1);
+        } else {
+            let table = malformed
+                .windows(3)
+                .position(|word| word == b"#~\0")
+                .unwrap();
+            malformed[table - 4..table].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        for (i, data) in [bad_branch, bad_token, malformed].into_iter().enumerate() {
+            let path = dir.path().join(format!("{name}.{i}"));
+            std::fs::write(&path, data).unwrap();
+            assert!(
+                ghidra_rust::headless::inspect(&path, worker).is_err(),
+                "accepted {name} mutation {i}"
+            );
+        }
+    }
+}
