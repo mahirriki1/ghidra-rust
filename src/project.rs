@@ -2,8 +2,10 @@
 //!
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
+mod incremental;
 mod prototypes;
 mod records;
+pub use incremental::{ProjectWriter, SaveStats};
 
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
@@ -549,6 +551,18 @@ impl ProjectData {
         embed_binary: bool,
         guards: &crate::save_guards::Guards,
     ) -> Result<(), String> {
+        self.write_snapshot(path, protection, embed_binary, guards, None)
+            .map(|_| ())
+    }
+
+    fn write_snapshot(
+        &self,
+        path: &Path,
+        protection: &BinaryProtection,
+        embed_binary: bool,
+        guards: &crate::save_guards::Guards,
+        writer: Option<&mut Option<incremental::Basis>>,
+    ) -> Result<SaveStats, String> {
         self.validate()?;
         if let Some(discovery) = &self.discovery {
             discovery.validate(&self.info)?;
@@ -583,7 +597,7 @@ impl ProjectData {
             &self.types,
             listing.is_some() || prototypes.is_some() || sources.is_some(),
         );
-        let body = Body {
+        let metadata = Body {
             listing_context: listing.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             type_context: types
                 .as_ref()
@@ -605,7 +619,8 @@ impl ProjectData {
             crypto_truncated: self.crypto_truncated,
             selected_address: self.selected_address,
         };
-        let body = encode(&body, MAX_BODY)?;
+        let body = encode(&metadata, MAX_BODY)?;
+        drop(metadata);
         check_json_budget(&body)?;
         // Metadata and discovery share one decoded-JSON budget.
         let discovery = self
@@ -623,6 +638,23 @@ impl ProjectData {
             MAX_FUNCTION_RESULTS,
         )?;
         check_function_json(&functions)?;
+        let batch = incremental::Batch {
+            records: [
+                (records::LISTING, listing.as_deref()),
+                (records::PROTOTYPES, prototypes.as_deref()),
+                ("types", types.as_deref()),
+                (records::TYPE_SOURCES, sources.as_deref()),
+                ("body", Some(body.as_slice())),
+                ("annotations", Some(annotations.as_slice())),
+                ("functions", Some(functions.as_slice())),
+                ("discovery", discovery.as_deref()),
+                ("decompiled", self.decompiled.as_deref().map(str::as_bytes)),
+            ]
+            .into_iter()
+            .filter_map(|(key, bytes)| bytes.map(|value| (key, value)))
+            .collect(),
+            image: embed_binary.then_some(self.info.sha256.as_str()),
+        };
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
         guards.check(&destination)?;
@@ -635,8 +667,16 @@ impl ProjectData {
                 .file_name()
                 .ok_or("Project path must name a file")?,
         )?;
-        drop(file);
         let result = (|| {
+            let saved = batch.stage(
+                &destination,
+                file,
+                writer.as_deref().and_then(Option::as_ref),
+            )?;
+            if embed_binary && saved.is_some() {
+                // Reuse never exempts the retained input from independent verification.
+                protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
+            }
             let mut db = Connection::open_with_flags(
                 &temporary,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -648,81 +688,25 @@ impl ProjectData {
                 (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
             configure_with_page_size(&db, false, page_size)?;
             db.execute_batch(
-                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;
+                 PRAGMA secure_delete=ON;",
             )
             .map_err(sql_error)?;
-            db.pragma_update(None, "application_id", APPLICATION_ID)
-                .map_err(sql_error)?;
-            db.pragma_update(None, "user_version", version)
-                .map_err(sql_error)?;
-            db.execute_batch(SCHEMA).map_err(sql_error)?;
+            if saved.is_none() {
+                if writer.is_some() {
+                    db.execute_batch("PRAGMA auto_vacuum=FULL;")
+                        .map_err(sql_error)?;
+                }
+                db.pragma_update(None, "application_id", APPLICATION_ID)
+                    .map_err(sql_error)?;
+                db.execute_batch(SCHEMA).map_err(sql_error)?;
+            }
             let transaction = db.transaction().map_err(sql_error)?;
-            if let Some(bytes) = &listing {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::LISTING, bytes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(prototypes) = &prototypes {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::PROTOTYPES, prototypes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(bytes) = &types {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('types',?1)",
-                        params![bytes.as_ref()],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(bytes) = &sources {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::TYPE_SOURCES, bytes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            for (key, value) in [
-                ("body", body.as_slice()),
-                ("annotations", annotations.as_slice()),
-            ] {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![key, value],
-                    )
-                    .map_err(sql_error)?;
-            }
             transaction
-                .execute(
-                    "INSERT INTO project_data (key,value) VALUES ('functions',?1)",
-                    params![functions],
-                )
+                .pragma_update(None, "user_version", version)
                 .map_err(sql_error)?;
-            if let Some(discovery) = &discovery {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('discovery',?1)",
-                        params![discovery],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(text) = &self.decompiled {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('decompiled',?1)",
-                        params![text.as_bytes()],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if embed_binary {
+            let (stats, records) = batch.write(&transaction, saved, writer.is_some())?;
+            if embed_binary && saved.is_none() {
                 let length = i32::try_from(self.info.file_len)
                     .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
                 transaction
@@ -764,6 +748,16 @@ impl ProjectData {
             file.sync_all()
                 .map_err(|e| format!("Cannot sync project: {e}"))?;
             drop(file);
+            let next = if writer.is_some() {
+                Some(incremental::Basis::seal(
+                    &destination,
+                    &temporary,
+                    records,
+                    batch.image,
+                )?)
+            } else {
+                None
+            };
             session::safe_destination(&destination, protection)?;
             protect_binary_destination(&destination, &self.info)?;
             guards.check(&destination)?;
@@ -772,7 +766,10 @@ impl ProjectData {
             if let Ok(file) = File::open(directory) {
                 let _ = file.sync_all();
             }
-            Ok(())
+            if let Some(basis) = writer {
+                *basis = next;
+            }
+            Ok(stats)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -1388,6 +1385,7 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
         ("discovery", MAX_BODY),
         ("types", MAX_STORE_BYTES),
         (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
+        (records::LISTING, crate::listing_edits::MAX_DOCUMENT),
         (records::PROTOTYPES, crate::signatures::MAX_SIGNATURE_BYTES),
         ("functions", MAX_FUNCTION_RESULTS),
         ("annotations", session::MAX_SESSION_BYTES as usize),
@@ -1908,6 +1906,7 @@ fn check_json_budget(bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     mod extensions;
+    mod incremental;
     mod listing;
     mod prototypes;
     mod type_sources;

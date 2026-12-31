@@ -376,6 +376,7 @@ pub struct Analyzer {
     debug_review_id: u64,
     worker: Option<ReapingWorker>,
     data: ProjectData,
+    project_writer: crate::project::ProjectWriter,
     /// The protection bound when the session opened. Replacement workers must
     /// verify the same source identity; checkpoints keep using this guard.
     protection: BinaryProtection,
@@ -837,6 +838,7 @@ impl Analyzer {
             debug_review_id: 0,
             worker: Some(worker),
             history: Default::default(),
+            project_writer: Default::default(),
             data,
             protection,
             source,
@@ -1272,7 +1274,8 @@ impl Analyzer {
                     &data.info.sections,
                 );
                 let functions = data.function_results.len() + usize::from(data.view.is_some());
-                data.save(path, &self.protection, embed_binary)
+                self.project_writer
+                    .save(&data, path, &self.protection, embed_binary)
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }

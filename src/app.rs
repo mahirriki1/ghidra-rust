@@ -944,6 +944,7 @@ pub struct DesktopApp {
     pending_type_refresh: Option<u64>,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
+    project_writer: crate::project::ProjectWriter,
     project_binary: Option<EmbeddedBinary>,
     opening_project: Option<Box<ProjectOpen>>,
     embed_binary: bool,
@@ -1241,6 +1242,7 @@ impl DesktopApp {
             pending_type_refresh: None,
             session_path: None,
             project_path: None,
+            project_writer: Default::default(),
             project_binary: None,
             opening_project: None,
             embed_binary: true,
@@ -1514,6 +1516,7 @@ impl DesktopApp {
         self.types = Default::default();
         self.session_path = None;
         self.project_path = None;
+        self.project_writer = Default::default();
         self.project_binary = None;
         self.opening_project = None;
         self.revision = 0;
@@ -4156,6 +4159,7 @@ impl DesktopApp {
                     self.types = Default::default();
                     self.session_path = None;
                     self.project_path = None;
+                    self.project_writer = Default::default();
                     self.project_binary = None;
                 }
                 let applied = self.adopt_listing_change();
@@ -5217,6 +5221,7 @@ impl DesktopApp {
         let revision = self.revision;
         let result_revision = self.result_revision;
         let previous = (!save_as).then(|| self.project_path.clone()).flatten();
+        let writer = self.project_writer.clone();
         let embedded = self.embed_binary;
         let mut additional = self.other_tab_guards();
         additional.path(self.session_path.as_ref());
@@ -5237,7 +5242,14 @@ impl DesktopApp {
                 .or_else(|| request_file(&sender, FileDialogKind::SaveProject, initial_dir));
             let result = path
                 .map(|path| {
-                    data.save_with_guards(&path, &protection, embedded, &additional.resolve()?)
+                    writer
+                        .save_with_guards(
+                            &data,
+                            &path,
+                            &protection,
+                            embedded,
+                            &additional.resolve()?,
+                        )
                         .map(|_| path)
                 })
                 .transpose();
