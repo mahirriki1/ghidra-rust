@@ -26,6 +26,7 @@ pub fn build(directory: &Path, target: &str) -> Option<PathBuf> {
     );
     let compile = Command::new(clang)
         .current_dir(directory)
+        .arg("--no-default-config")
         .arg(format!("--target={target}"))
         .args([
             "-O0",

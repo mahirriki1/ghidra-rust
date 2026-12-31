@@ -51,9 +51,13 @@ def main():
              "-fno-stack-protector", "-fno-pic"]
     link = [args.rust_lld, "-flavor", "gnu", "-e", "total_readings", "-Ttext=0x10000"]
     source = SOURCES / "arithmetic.c"
-    for case, flags in [("arm", []), ("thumb", ["-mthumb"]), ("mixed", ["-DMIXED_ARM"])]:
+    for case, flags in [
+        ("arm", []), ("soft", []), ("thumb", ["-mthumb"]), ("mixed", ["-DMIXED_ARM"]),
+    ]:
         obj = out / f"{case}.o"
-        run(*clang, "--target=armv7a-linux-gnueabihf", "-mfloat-abi=hard",
+        abi = "soft" if case == "soft" else "hard"
+        target = "armv7a-linux-gnueabi" if case == "soft" else "armv7a-linux-gnueabihf"
+        run(*clang, f"--target={target}", f"-mfloat-abi={abi}",
             *flags, "-c", source, "-o", obj)
         run(*link, "-m", "armelf_linux_eabi", "-o", out / f"{case}.elf", obj)
 

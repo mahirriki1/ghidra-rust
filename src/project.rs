@@ -1990,6 +1990,7 @@ mod tests {
         fs::write(&path, b"example binary").unwrap();
         let protection = BinaryProtection::open(&path).unwrap();
         let info = BinaryInfo {
+            loader: Default::default(),
             // Match WorkerClient's canonical display path. Windows runner temp
             // paths may use an 8.3 alias that canonicalize expands to its name.
             path: protection.path().to_string_lossy().into_owned(),

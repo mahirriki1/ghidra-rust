@@ -198,6 +198,7 @@ fn round_trip(mut api: Analyzer, project: PathBuf, entry: u64, external_binary: 
 fn arm_thumb_and_interworking() {
     for (name, entry, call, leaf, caller) in [
         ("arm.elf", 0x1000c, 0x1001c, ArmMode::Arm, ArmMode::Arm),
+        ("soft.elf", 0x1000c, 0x1001c, ArmMode::Arm, ArmMode::Arm),
         (
             "thumb.elf",
             0x10008,
@@ -217,7 +218,12 @@ fn arm_thumb_and_interworking() {
             },
         );
         let meta = info(&mut api);
-        assert_eq!(meta.architecture, "ARM32 hard-float");
+        let abi = if name == "soft.elf" {
+            "ARM32"
+        } else {
+            "ARM32 hard-float"
+        };
+        assert_eq!(meta.architecture, abi);
         assert_eq!(meta.entry, entry);
         for (pc, mode) in [(0x10000, leaf), (entry, caller)] {
             assert_eq!(

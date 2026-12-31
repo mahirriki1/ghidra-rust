@@ -68,6 +68,7 @@ impl Fixture {
             std::env::var_os("GHIDRA_RUST_TEST_PROTOTYPE_CLANG").unwrap_or_else(|| "clang".into()),
         )
         .args([
+            "--no-default-config",
             "-target",
             triple,
             "-O1",
