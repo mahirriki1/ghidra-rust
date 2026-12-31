@@ -232,3 +232,8 @@ symbols or analyst annotations.
   Width changes, other memory accesses, SP changes, address calculations,
   control flow and unsupported instructions end tracking. These are local
   storage lifetimes, not proof of separate source variables.
+- Consecutive ascending loads through one stable register can suggest a
+  mixed-width record with a minimum extent or a dense array of at least
+  three elements. An eight-byte load immediately used as a memory base
+  suggests a pointer field. Overlaps veto the layout. Padding, true array
+  bounds, and object ownership remain unknown.

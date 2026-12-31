@@ -68,6 +68,30 @@ fn instruction_evidence_survives_replay() {
         assert_eq!(slots[0].last, file.entry() + 8);
         assert!(slots[1].first > slots[0].last);
         assert!(rows("uncertain_slots").is_empty());
+        assert!(
+            matches!(rows("words").as_slice(),[hint] if matches!(hint.kind,Kind::Array{stride:4,count:3,..}))
+        );
+        let header = rows("header");
+        assert_eq!(header.len(), 2);
+        assert!(header.iter().any(|r| matches!(
+            r.kind,
+            Kind::Record {
+                fields: 3,
+                extent: 16,
+                ..
+            }
+        )));
+        assert!(header.iter().any(|r| matches!(
+            r.kind,
+            Kind::Pointer {
+                offset: 8,
+                inner: 12,
+                bytes: 4,
+                ..
+            }
+        )));
+        assert!(rows("overlap").is_empty());
+        assert!(rows("changed_base").is_empty());
     };
     check(&mut api, true);
     api.execute(ApiCommand::SaveProject { embed_binary: true })

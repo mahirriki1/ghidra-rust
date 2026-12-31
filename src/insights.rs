@@ -16,6 +16,22 @@ pub struct Insight {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Array {
+        base: Register,
+        stride: u8,
+        count: u16,
+    },
+    Record {
+        base: Register,
+        fields: u16,
+        extent: u32,
+    },
+    Pointer {
+        base: Register,
+        offset: u32,
+        inner: u32,
+        bytes: u8,
+    },
     /// Separate definitions of the same storage have separate rows.
     Stack { offset: i32, bytes: u8, reads: u16 },
 }
@@ -23,6 +39,25 @@ pub enum Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Array {
+                base,
+                stride,
+                count,
+            } => write!(f, "{base:?} · array? {count} × {stride} bytes"),
+            Self::Record {
+                base,
+                fields,
+                extent,
+            } => write!(f, "{base:?} · record? {fields} fields · ≥ {extent} bytes"),
+            Self::Pointer {
+                base,
+                offset,
+                inner,
+                bytes,
+            } => write!(
+                f,
+                "[{base:?}+{offset:#x}] · pointer? read {bytes} bytes at +{inner:#x}"
+            ),
             Self::Stack {
                 offset,
                 bytes,
@@ -87,6 +122,7 @@ pub(crate) fn scan(view: &FunctionView) -> Vec<Insight> {
 
 fn collect(run: &[Instruction], out: &mut Vec<Insight>) {
     stack_ranges(run, out);
+    layouts(run, out);
 }
 
 // A stack range starts at an exact full store and extends to the last
@@ -158,5 +194,100 @@ fn stack_ranges(run: &[Instruction], out: &mut Vec<Insight>) {
         } else {
             current = None;
         }
+    }
+}
+
+// Only classify complete consecutive runs. A conflicting load must not
+// leave a plausible prefix of the same base classified as an array.
+fn load(i: &Instruction) -> Option<(Register, u32, u8)> {
+    let base = i.memory_base();
+    let offset = i.memory_displacement64();
+    let width = i.memory_size().size() as u8;
+    (matches!(
+        i.mnemonic(),
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
+    ) && i.op0_kind() == OpKind::Register
+        && i.op0_register().is_gpr()
+        && i.op1_kind() == OpKind::Memory
+        && base.is_gpr64()
+        && !matches!(base, Register::RSP | Register::RBP)
+        && i.memory_index() == Register::None
+        && offset <= 65536 - u64::from(width))
+    .then_some((base, offset as u32, width))
+}
+
+fn layouts(mut run: &[Instruction], out: &mut Vec<Insight>) {
+    for pair in run.windows(2) {
+        if let Some((base, offset, 8)) = load(&pair[0])
+            && let Some((via, inner, bytes)) = load(&pair[1])
+            && pair[0].op0_register() == via
+        {
+            out.push(Insight {
+                first: pair[0].ip(),
+                last: pair[1].ip(),
+                kind: Kind::Pointer {
+                    base,
+                    offset,
+                    inner,
+                    bytes,
+                },
+            });
+        }
+    }
+    while let Some((first, rest)) = run.split_first() {
+        run = rest;
+        let Some((base, 0, stride)) = load(first) else {
+            continue;
+        };
+        if first.op0_register().full_register() == base {
+            continue;
+        }
+        let mut end = u32::from(stride);
+        let mut count = 1;
+        let mut mixed = false;
+        let mut dense = true;
+        let mut valid = true;
+        let mut last = first.ip();
+        while let Some((next, rest)) = run.split_first() {
+            let Some((reg, offset, width)) = load(next) else {
+                break;
+            };
+            if reg != base {
+                break;
+            }
+            valid &= offset >= end;
+            dense &= offset == end;
+            mixed |= width != stride;
+            end = offset + u32::from(width);
+            last = next.ip();
+            count += 1;
+            run = rest;
+            if next.op0_register().full_register() == base {
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let kind = if mixed {
+            Kind::Record {
+                base,
+                fields: count,
+                extent: end,
+            }
+        } else if dense && count >= 3 {
+            Kind::Array {
+                base,
+                stride,
+                count,
+            }
+        } else {
+            continue;
+        };
+        out.push(Insight {
+            first: first.ip(),
+            last,
+            kind,
+        });
     }
 }

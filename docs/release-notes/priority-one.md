@@ -5,3 +5,5 @@
   possible overrides, including when a thunk may explain the difference.
 - Inspect separate stack lifetimes at reused x86-64 stack offsets. Jump
   directly to each definition and its last matching read in a basic block.
+- Distinguish candidate x86-64 records, dense array runs and nested pointer
+  loads. Inspect the supporting instructions without assigning a type.
