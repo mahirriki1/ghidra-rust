@@ -116,8 +116,8 @@ impl Witness {
 
 pub(super) struct Staged<'a> {
     pub(super) base: Option<&'a Published>,
-    // Retain the inspected file to prevent identity reuse. On Windows this
-    // also denies writers while still allowing a concurrent atomic rename.
+    // Keep the inspected file alive through the final identity check. It
+    // denies in-place writes on Windows and prevents file ID reuse.
     source: Option<(File, Witness)>,
 }
 
@@ -127,7 +127,9 @@ std::thread_local! {
 }
 
 impl Staged<'_> {
-    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
+    // Consume the guard so MoveFileExW can replace the old destination.
+    // Even a handle sharing DELETE can block replacement on Windows.
+    pub(super) fn verify(self, path: &Path) -> Result<(), String> {
         if let Some((_, witness)) = &self.source {
             let current = session::open_regular_file(path, MAX_PROJECT)?;
             if Witness::inspect(&current)? != *witness {
@@ -302,10 +304,11 @@ fn verify_publication_again_after_a_concurrent_checkpoint_replaces_the_source() 
         .stage(&path, &mut tempfile::tempfile().unwrap(), Some(&basis))
         .unwrap();
     assert!(staged.base.is_some());
-    staged.verify(&path).unwrap();
+    // A peer can move the opened file aside, then publish at its old name.
     // Identical bytes under a different file identity still indicate a race.
     let replacement = dir.path().join("replacement");
     fs::copy(&path, &replacement).unwrap();
+    fs::rename(&path, dir.path().join("previous")).unwrap();
     session::atomic_replace(&replacement, &path).unwrap();
     assert_eq!(staged.verify(&path).unwrap_err(), CHANGED);
     assert_eq!(fs::read(&path).unwrap(), b"checkpoint");
