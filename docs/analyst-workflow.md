@@ -163,7 +163,10 @@ with the original program.
 ## Review and apply
 
 The review starts with every field unchecked. Choose a row to inspect
-current and proposed values. **Select additions** checks visible empty
+current and proposed values. For long values, use **Next page** and
+**Previous page** to read both sides. Quoted text shows escapes for
+line breaks, hidden controls, double quotes and backslashes. **Copy full
+value** copies the original text. **Select additions** checks visible empty
 fields, excluding instructions with different bytes. Check **Replace**
 individually for each existing value, including names in the function
 inventory. A checked bookmark or tag list replaces the whole field.

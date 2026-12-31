@@ -32,6 +32,8 @@ pub(in crate::app) struct Review {
     rows: Vec<Row>,
     omitted: String,
     focus: usize,
+    page: usize,
+    last_detail: Option<(usize, usize)>,
     filter: String,
     visible: Vec<usize>,
 }
@@ -90,6 +92,8 @@ impl Review {
             rows,
             omitted,
             focus: 0,
+            page: 0,
+            last_detail: None,
             filter: String::new(),
         })
     }
@@ -184,53 +188,129 @@ impl Review {
     }
 }
 
-fn detail(ui: &mut egui::Ui, title: &str, value: Option<&Field>) {
+// A slot can hold a 64 KiB comment. Give both sides the same byte window,
+// adjusted at UTF-8 boundaries. Only the focused page reaches the text shaper.
+const PAGE_BYTES: usize = 1536;
+
+fn page_at(text: &str, page: usize) -> &str {
+    let offset = page.saturating_mul(PAGE_BYTES);
+    &text[text.floor_char_boundary(offset)
+        ..text.floor_char_boundary(offset.saturating_add(PAGE_BYTES))]
+}
+
+fn quoted(text: &str) -> String {
+    let mut output = String::with_capacity(text.len() + 2);
+    output.push('"');
+    for ch in text.chars() {
+        if crate::annotation_display::display_char(ch) != ch || matches!(ch, '"' | '\\') {
+            output.extend(ch.escape_default());
+        } else {
+            output.push(ch);
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn detail(ui: &mut egui::Ui, title: &str, value: Option<&Field>, page: usize) {
     ui.strong(title);
     let Some(value) = value else {
         ui.weak("Empty");
         return;
     };
+    // A category may itself include the separator used in the row caption.
+    if let Field::Bookmark(mark) = value {
+        ui.monospace(format!("Category  {}", quoted(&mark.category)));
+        ui.monospace(format!("Description  {}", quoted(&mark.text)));
+        return;
+    }
     let text = value.text();
-    let preview = crate::annotation_display::preview(&text, 2048);
-    ui.monospace(preview);
-    if text.chars().nth(2048).is_some() && ui.small_button("Copy full value").clicked() {
+    let part = page_at(&text, page);
+    if part.is_empty() {
+        ui.weak("End of value");
+    } else {
+        ui.add(egui::Label::new(RichText::new(quoted(part)).monospace()).wrap());
+    }
+    if text.len() > PAGE_BYTES && ui.small_button("Copy full value").clicked() {
         ui.ctx().copy_text(text);
     }
 }
 
+fn pages(field: &Field) -> usize {
+    match field {
+        Field::Comment(_, text) | Field::Label(text) => text.len().div_ceil(PAGE_BYTES),
+        _ => 1,
+    }
+}
+
 impl Review {
-    fn show_detail(&self, ui: &mut egui::Ui, app: &DesktopApp) {
+    fn show_detail(&mut self, ui: &mut egui::Ui, app: &DesktopApp) {
         if self.visible.is_empty() {
             ui.weak("No fields match this filter.");
             return;
         }
         let row = &self.rows[self.focus];
         let before = row.proposal.current(app);
+        let total = pages(&row.proposal.value).max(before.as_ref().map_or(1, pages));
+        if self.last_detail.is_none_or(|(row, _)| row != self.focus) {
+            self.page = 0;
+        }
         ui.separator();
-        ScrollArea::vertical()
-            .id_salt(("transfer-detail", self.focus))
-            .max_height((ui.ctx().content_rect().height() * 0.22).max(50.))
-            .show(ui, |ui| {
-                if let Some(site) = &row.proposal.source {
-                    ui.monospace(format!("From  {}", site.original));
-                    ui.monospace(format!("To    {}", site.destination));
-                    if site.changed {
-                        ui.colored_label(
-                            theme::WARNING,
-                            "Instruction bytes differ. Select this field individually after checking both sites.",
-                        );
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "{} · {:#x}",
+                row.proposal.value.slot().title(),
+                row.proposal.address
+            ));
+            if total > 1 {
+                if ui
+                    .add_enabled(self.page > 0, egui::Button::new("Previous page"))
+                    .clicked()
+                {
+                    self.page -= 1;
                 }
-                if ui.available_width() < 455. {
-                    detail(ui, "Current", before.as_ref());
-                    detail(ui, "Proposed", Some(&row.proposal.value));
-                } else {
-                    ui.columns(2, |columns| {
-                        detail(&mut columns[0], "Current", before.as_ref());
-                        detail(&mut columns[1], "Proposed", Some(&row.proposal.value));
-                    });
+                ui.label(format!("{} / {total}", self.page + 1));
+                if ui
+                    .add_enabled(self.page + 1 < total, egui::Button::new("Next page"))
+                    .clicked()
+                {
+                    self.page += 1;
                 }
-            });
+            }
+        });
+        let position = (self.focus, self.page);
+        let mut area = ScrollArea::vertical()
+            .id_salt("transfer-detail")
+            .max_height((ui.ctx().content_rect().height() * 0.22).max(50.));
+        if self.last_detail.replace(position) != Some(position) {
+            area = area.vertical_scroll_offset(0.);
+        }
+        area.show(ui, |ui| {
+            if let Some(site) = &row.proposal.source {
+                ui.monospace(format!("From  {}", site.original));
+                ui.monospace(format!("To    {}", site.destination));
+                if site.changed {
+                    ui.colored_label(
+                        theme::WARNING,
+                        "Instruction bytes differ. Check both sites before selecting this field.",
+                    );
+                }
+            }
+            if ui.available_width() < 455. {
+                detail(ui, "Current", before.as_ref(), self.page);
+                detail(ui, "Proposed", Some(&row.proposal.value), self.page);
+            } else {
+                ui.columns(2, |columns| {
+                    detail(&mut columns[0], "Current", before.as_ref(), self.page);
+                    detail(
+                        &mut columns[1],
+                        "Proposed",
+                        Some(&row.proposal.value),
+                        self.page,
+                    );
+                });
+            }
+        });
     }
 
     fn show_summary(&self, ui: &mut egui::Ui, app: &DesktopApp) {
@@ -291,7 +371,11 @@ impl DesktopApp {
                     apply = ui
                         .add_enabled(
                             count > 0,
-                            egui::Button::new(format!("Apply {count} fields")),
+                            egui::Button::new(if count == 1 {
+                                "Apply 1 field".into()
+                            } else {
+                                format!("Apply {count} fields")
+                            }),
                         )
                         .clicked();
                     cancel = ui.button("Cancel").clicked();
@@ -315,5 +399,86 @@ impl DesktopApp {
                 self.transfer = Some(review);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_review_pages_cover_every_scalar_once_and_expose_hidden_changes() {
+        let mut text = "a".repeat(PAGE_BYTES - 1);
+        text.push_str("🕮β");
+        text.push_str(&"研".repeat(20_000));
+        text.push_str("\r\n\\n\u{202e}\"");
+        let count = pages(&Field::Comment(CommentKind::Post, text.clone()));
+        assert!(count > 30);
+        let shown = (0..count)
+            .map(|page| page_at(&text, page))
+            .collect::<String>();
+        assert_eq!(shown, text);
+        assert_eq!(page_at(&text, count), "");
+        assert_eq!(page_at("shorter side", count - 1), "");
+        assert_eq!(quoted("\r\n\\n\u{202e}\""), r#""\r\n\\n\u{202e}\"""#);
+        assert_ne!(quoted("x\u{200b}y"), quoted("x y"));
+        assert_ne!(quoted("x\\ny"), quoted("x\ny"));
+    }
+
+    #[test]
+    fn small_review_retains_explicit_actions_and_flags_filtered_selections() {
+        let mut app = crate::app::tests::keyboard_app();
+        let mut proposals = Candidates::default();
+        proposals
+            .offer(
+                None,
+                Some(0x1000),
+                Field::Comment(CommentKind::Pre, "long note ".repeat(6000)),
+            )
+            .unwrap();
+        let mut review = Review::new(
+            &app,
+            Binding::capture(&app, None).unwrap(),
+            Incoming {
+                origin: "Long source ".repeat(120),
+                proposals,
+            },
+        )
+        .unwrap();
+        review.select_additions();
+        review.filter = "absent".into();
+        review.filter();
+        app.transfer = Some(review);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 275.));
+        let mut visible = Vec::new();
+        for _ in 0..4 {
+            let output = crate::app::tests::test_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |_| app.transfer_dialog(&ctx),
+            );
+            visible.clear();
+            for clipped in output.shapes {
+                if let egui::epaint::Shape::Text(shape) = clipped.shape {
+                    let center = shape.pos + 0.5 * shape.galley.size();
+                    if bounds.contains(center) && clipped.clip_rect.contains(center) {
+                        visible.push(shape.galley.text().to_owned());
+                    }
+                }
+            }
+        }
+        for label in ["Apply 1 field", "Cancel", "1 selected outside the filter"] {
+            assert!(
+                visible.iter().any(|text| text == label),
+                "Missing {label} in {visible:?}"
+            );
+        }
+        assert!(app.session.as_ref().unwrap().annotations.is_empty());
+        assert_eq!(app.transfer.take().unwrap().proposals().len(), 1);
     }
 }
