@@ -189,11 +189,14 @@ impl Managed {
                 .ok_or("Managed code extends beyond the input")?;
             budget.body(method.length as usize)?;
             ranges.push((start, end));
+            if method.instructions.last().is_some_and(code::prefix) {
+                return Err("Incomplete CIL prefix sequence".into());
+            }
             let is_pc = |offset| {
                 method
                     .instructions
                     .binary_search_by_key(&offset, |op| op.offset)
-                    .is_ok()
+                    .is_ok_and(|i| i == 0 || !code::prefix(&method.instructions[i - 1]))
             };
             let mut next = 0u32;
             for op in &method.instructions {

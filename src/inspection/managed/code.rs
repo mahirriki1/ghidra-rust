@@ -108,6 +108,55 @@ fn padding(offset: u32) -> u32 {
     3 - offset % 4
 }
 
+/// A CLI prefix is displayed at its own byte offset. A control transfer or
+/// exception boundary can only address the beginning of the whole sequence.
+pub(super) fn prefix(op: &Operation) -> bool {
+    matches!(op.opcode, 0xfe12..=0xfe14 | 0xfe16 | 0xfe19 | 0xfe1e)
+}
+
+fn valid_operand(runtime: Runtime, op: &Operation, width: u32) -> bool {
+    let Some(v) = op.operand else {
+        return width == 0 && op.reference.is_empty();
+    };
+    let symbol = !op.reference.is_empty();
+    match (runtime, op.opcode) {
+        (Runtime::Jvm, 0xb2..=0xbb | 0xbd | 0xc0 | 0xc1 | 0xc5) => {
+            return symbol
+                && (1..=65535).contains(&v)
+                && op.extra.is_none_or(|count| (1..=255).contains(&count));
+        }
+        (Runtime::Jvm, 0x12..=0x14) => {
+            return v > 0
+                && (op.opcode != 0x14 || !symbol)
+                && v <= if width == 1 { 255 } else { 65535 };
+        }
+        (Runtime::Dotnet, 0x27 | 0x28 | 0x6f | 0x73 | 0xfe06 | 0xfe07) => {
+            return symbol && matches!(v >> 24, 6 | 10 | 43) && v & 0xff_ffff != 0;
+        }
+        _ if symbol => return false,
+        _ => {}
+    }
+    match (runtime, op.opcode, width) {
+        (Runtime::Jvm, 0x10, _) | (Runtime::Dotnet, 0x1f, _) => i8::try_from(v).is_ok(),
+        (Runtime::Jvm, 0x11, _) => i16::try_from(v).is_ok(),
+        (Runtime::Jvm, 0x84, _) => {
+            u8::try_from(v).is_ok() && op.extra.is_some_and(|n| i8::try_from(n).is_ok())
+        }
+        (Runtime::Jvm, 0xc484, _) => {
+            u16::try_from(v).is_ok() && op.extra.is_some_and(|n| i16::try_from(n).is_ok())
+        }
+        (Runtime::Jvm, 0xbc, _) => (4..=11).contains(&v),
+        (Runtime::Dotnet, 0x20, _) => i32::try_from(v).is_ok(),
+        (Runtime::Dotnet, 0xfe12, _) => matches!(v, 1 | 2 | 4),
+        (Runtime::Dotnet, 0xfe19, _) => (1..=7).contains(&v),
+        (_, _, 1) => u8::try_from(v).is_ok(),
+        (_, _, 2) => u16::try_from(v).is_ok(),
+        (_, _, 4) => u32::try_from(v).is_ok(),
+        (_, _, 8) => true,
+        _ => false,
+    }
+}
+
 pub(super) fn valid(runtime: Runtime, op: &Operation) -> bool {
     let opcode = op.opcode;
     if name(runtime, opcode) != Some(op.mnemonic.as_str()) || op.keys.len() > MAX_TARGETS {
@@ -122,7 +171,7 @@ pub(super) fn valid(runtime: Runtime, op: &Operation) -> bool {
     match form(runtime, opcode) {
         Form::Fixed(width) => {
             op.length == prefix + width
-                && op.operand.is_some() == (width != 0)
+                && valid_operand(runtime, op, width)
                 && op.targets.is_empty()
                 && op.keys.is_empty()
         }

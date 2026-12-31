@@ -81,6 +81,40 @@ fn wide_instructions_signed_jumps_and_untrusted_worker_spans() {
 }
 
 #[test]
+fn cli_prefix_chains_are_indivisible_at_flow_and_exception_boundaries() {
+    // br.s -> unaligned. 1 / volatile. / ldind.i4 / ret
+    let mut body = [0x2b, 0, 0xfe, 0x12, 1, 0xfe, 0x13, 0x4a, 0x2a];
+    let mut result = managed(Runtime::Dotnet, &body).unwrap();
+    for delta in [3, 5] {
+        body[1] = delta;
+        assert!(managed(Runtime::Dotnet, &body).is_err());
+    }
+    body[1] = 0;
+    body[4] = 3;
+    assert!(managed(Runtime::Dotnet, &body).is_err());
+    assert!(managed(Runtime::Dotnet, &[0xfe, 0x13]).is_err());
+    result.methods[0].handlers.push(Handler {
+        start: 0,
+        end: 2,
+        handler: 7,
+        handler_end: Some(9),
+        filter: None,
+        catch: None,
+    });
+    assert!(result.validate(25).is_err());
+}
+
+#[test]
+fn untrusted_operands_cannot_synthesize_a_call_or_exceed_the_encoded_width() {
+    let mut result = managed(Runtime::Jvm, &[0x10, 0xff, 0xb1]).unwrap();
+    result.methods[0].instructions[0].operand = Some(255);
+    assert!(result.validate(19).is_err());
+    result.methods[0].instructions[0].operand = Some(-1);
+    result.methods[0].instructions[1].reference = "other.method ()V".into();
+    assert!(result.validate(19).is_err());
+}
+
+#[test]
 fn switches_bound_counts_before_allocating_and_validate_all_keys_and_targets() {
     let mut bytes = vec![0xaa, 0, 0, 0];
     for n in [24i32, -1, 0, 24, 24] {
