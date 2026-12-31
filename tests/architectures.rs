@@ -1131,6 +1131,42 @@ fn managed_methods_match_independent_metadata_and_disassembly() {
 }
 
 #[test]
+#[ignore = "requires the original javac class fixture"]
+fn managed_class_locals_are_bounded_for_implicit_explicit_and_wide_indices() {
+    use ghidra_rust::inspection::Details;
+    let worker = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    let path = fixture("Readings.class");
+    let Details::Managed { inventory } = ghidra_rust::headless::inspect(&path, worker)
+        .unwrap()
+        .details
+    else {
+        unreachable!()
+    };
+    // total(int, boolean) has two locals. None of these accesses fits.
+    let start = inventory.methods[2].file_offset.unwrap() as usize;
+    let source = std::fs::read(path).unwrap();
+    assert_eq!(&source[start - 6..start - 4], &[0, 2]);
+    let temp = tempfile::tempdir().unwrap();
+    for (i, instruction) in [
+        &[0x1c][..],               // iload_2
+        &[0x1f],                   // lload_1 requires slots one and two
+        &[0x39, 1],                // dstore 1
+        &[0xc4, 0x15, 1, 0],       // wide iload 256
+        &[0xc4, 0x84, 0, 2, 0, 1], // wide iinc 2, 1
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut changed = source.clone();
+        changed[start..start + instruction.len()].copy_from_slice(instruction);
+        let candidate = temp.path().join(format!("local-{i}.class"));
+        std::fs::write(&candidate, changed).unwrap();
+        let error = ghidra_rust::headless::inspect(&candidate, worker).unwrap_err();
+        assert!(error.to_string().contains("max_locals"), "{i}: {error}");
+    }
+}
+
+#[test]
 #[ignore = "requires the original JVM class and managed library"]
 fn managed_inspection_rejects_interior_branches_bad_tokens_and_truncated_tables() {
     use ghidra_rust::inspection::Details;

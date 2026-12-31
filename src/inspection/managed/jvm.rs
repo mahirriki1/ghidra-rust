@@ -24,6 +24,15 @@ impl<'a> Pool<'a> {
         while i < count {
             let entry = &mut entries[i];
             entry.tag = r.byte()?;
+            let introduced = match entry.tag {
+                15 | 16 | 18 => 51,
+                19 | 20 => 53,
+                17 => 55,
+                _ => 45,
+            };
+            if major < introduced {
+                return Err("JVM pool tag unavailable in the declared class version".into());
+            }
             match entry.tag {
                 1 => {
                     let len = r.be16()? as usize;
@@ -133,6 +142,12 @@ impl<'a> Pool<'a> {
             op.reference = format!("{owner}.{} {descriptor}", self.text(pair.a)?);
         } else if c.tag == 7 {
             op.reference = self.text(c.a)?;
+            if op.opcode == 0xc5 {
+                let rank = op.reference.bytes().take_while(|&b| b == b'[').count();
+                if rank > 255 || op.extra.is_none_or(|n| n as usize > rank) {
+                    return Err("JVM multianewarray exceeds the declared array rank".into());
+                }
+            }
         }
         Ok(())
     }
@@ -258,6 +273,27 @@ impl<'a> Attributes<'a> {
     }
 }
 
+/// JVMS 4.9.1. A wide prefix changes the index field, not the number
+/// of slots occupied by the value. The short forms encode it in the opcode.
+fn check_local(op: &Operation, limit: u16) -> Result<()> {
+    let opcode = op.opcode as u8;
+    let (slot, pair) = match opcode {
+        0x15..=0x19 | 0x36..=0x3a | 0x84 | 0xa9 => (
+            op.operand.ok_or("Missing JVM local index")?,
+            matches!(opcode, 0x16 | 0x18 | 0x37 | 0x39),
+        ),
+        0x1a..=0x2d | 0x3b..=0x4e => {
+            let short = opcode - if opcode < 0x3b { 0x1a } else { 0x3b };
+            (i64::from(short % 4), matches!(short / 4, 1 | 3))
+        }
+        _ => return Ok(()),
+    };
+    if slot < 0 || slot >= i64::from(limit) - i64::from(pair) {
+        return Err("JVM instruction accesses a local outside max_locals".into());
+    }
+    Ok(())
+}
+
 pub(super) fn parse(bytes: &[u8]) -> Result<Managed> {
     if bytes.len() > MAX_METADATA + MAX_CODE {
         return Err("JVM class exceeds the inspection budget".into());
@@ -327,7 +363,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Managed> {
         if let Some(body) = body {
             let mut code = Reader::new(body.data);
             method.max_stack = code.be16()?;
-            if code.be16()? < slots {
+            let locals = code.be16()?;
+            if locals < slots {
                 return Err("JVM method lacks parameter storage".into());
             }
             method.length = code.be32()?;
@@ -337,6 +374,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Managed> {
             method.file_offset = Some((body.file_offset + code.at) as u64);
             let data = code.take(method.length as usize)?;
             method.instructions = code::decode(data, Runtime::Jvm, &mut budget, |op| {
+                check_local(op, locals)?;
                 attrs.pool.resolve(op, major)
             })?;
             let n = usize::from(code.be16()?);
