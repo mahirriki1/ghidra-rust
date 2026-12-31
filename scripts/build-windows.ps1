@@ -27,6 +27,7 @@ $previousDarwin = $env:GHIDRA_RUST_TEST_X64_MACHO
 $previousElf = $env:GHIDRA_RUST_TEST_RECORDS_ELF
 $previousDecompilerFixtures = $env:GHIDRA_RUST_TEST_DECOMPILER_PE
 $previousIndirect = $env:GHIDRA_RUST_TEST_INDIRECT
+$previousInsights = $env:GHIDRA_RUST_TEST_INSIGHTS
 $previousPrototypeClang = $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG
 $previousPrototypeLink = $env:GHIDRA_RUST_TEST_PROTOTYPE_LINK
 Push-Location $root
@@ -198,6 +199,12 @@ try {
                 }
             }
         }
+        $insights = Join-Path $fixtureDir 'insights.elf'
+        & $clang --target=x86_64-linux-gnu -c tests/fixtures/correctness/insights.S -o "$insights.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Assembling instruction evidence failed.' }
+        & $rustLld -flavor gnu -e split_slots -o $insights "$insights.o"
+        if ($LASTEXITCODE -ne 0) { throw 'Linking instruction evidence failed.' }
+        $env:GHIDRA_RUST_TEST_INSIGHTS = $insights
         $env:GHIDRA_RUST_TEST_INDIRECT = $indirect -join [IO.Path]::PathSeparator
         & "$PSScriptRoot\build-decompiler-fixtures.ps1" -FixtureDirectory $fixtureDir -Vcvars $vcvars
         $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $fixtureDir
@@ -269,6 +276,7 @@ try {
     $env:GHIDRA_RUST_TEST_RECORDS_ELF = $previousElf
     $env:GHIDRA_RUST_TEST_DECOMPILER_PE = $previousDecompilerFixtures
     $env:GHIDRA_RUST_TEST_INDIRECT = $previousIndirect
+    $env:GHIDRA_RUST_TEST_INSIGHTS = $previousInsights
     $env:GHIDRA_RUST_TEST_PE_DWARF = $previousDwarfFixture
     $env:GHIDRA_RUST_TEST_PE_DWARF_CALLER = $previousCallerFixture
     $env:GHIDRA_RUST_TEST_PROTOTYPE_CLANG = $previousPrototypeClang

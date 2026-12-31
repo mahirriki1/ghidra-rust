@@ -45,6 +45,7 @@ pub(crate) fn apply_replay(
 }
 
 struct Prepared {
+    variadic: bool,
     symbol: SymbolId,
     model: ModelId,
     output: ParameterPieces,
@@ -205,6 +206,7 @@ fn prepare(
         inputs.push((parameter.name.clone(), piece(arch, storage, effective)?));
     }
     Ok(Prepared {
+        variadic: signature.arguments == super::ArgumentMode::Variadic,
         symbol,
         model,
         output,
@@ -333,7 +335,7 @@ impl Prepared {
                 *proto = fresh;
             }
             proto.set_model(Some(self.model), arch);
-            proto.set_dotdotdot(false);
+            proto.set_dotdotdot(self.variadic);
             proto.set_extra_pop(self.extra_pop);
             proto.set_output(&self.output, arch)?;
             for (i, (name, piece)) in self.inputs.iter().enumerate() {
@@ -346,7 +348,7 @@ impl Prepared {
             if proto.has_input_errors()
                 || proto.has_output_errors()
                 || proto.num_params(arch) as usize != self.inputs.len()
-                || proto.is_dotdotdot()
+                || proto.is_dotdotdot() != self.variadic
                 || proto.get_model() != Some(self.model)
                 || proto.has_this_pointer() != has_this
                 || proto.get_extra_pop() != self.extra_pop

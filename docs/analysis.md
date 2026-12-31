@@ -484,8 +484,21 @@ signatures alone.
 | AArch64 ELF, ARM64 PE and Apple arm64 | Platform ABI with homogeneous FP aggregates, x8 result pointers and platform stack alignment. ELF also offers explicit AAPCS64 |
 
 The x86 models handle x87 float results, EDX:EAX pairs and fixed stack
-cleanup. For `__thiscall`, provide the object pointer first. Unsupported
-cases include variadics, custom register assignments, extended precision,
+cleanup. For `__thiscall`, provide the object pointer first.
+
+On x86-64 ELF and PE, select **Variadic (…)** for a named fixed prefix,
+or choose an explicit register in each argument row. These modes require
+integer or pointer arguments, a scalar or void result and a non-member ABI.
+Variadic tails use the engine's call analysis. No format-string inference or
+floating-point duplication is promised. Explicit arguments use distinct
+volatile GPRs (RCX, RDX, R8–R11, plus RDI and RSI for System V). **Reset
+argument storage** restores ABI allocation. The preview, worker, and Rust
+`StoragePlan` use the same checked locations. `ArgumentMode` is an optional
+extension to version 4 session signatures and version 9 projects.
+Omitting it retains the old fixed layout and digest. Older readers reject
+signatures using the extension.
+
+Unsupported cases include arbitrary custom stack slots, extended precision,
 by-value arrays, flexible or bitfield records, over-aligned objects beyond
 16 bytes and member-function aggregate returns. Use pointers for unsupported
 record layouts. The editor also rejects ambiguous x86 register conventions

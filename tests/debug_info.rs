@@ -422,6 +422,7 @@ fn applied_user_signature_and_local_rename_override_debug_names() {
     };
     let signatures = vec![FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function: branch,
         engine: SIGNATURE_FINGERPRINT.into(),

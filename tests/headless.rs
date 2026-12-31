@@ -631,6 +631,7 @@ fn headless_replays_saved_function_names_and_signatures_before_analysis() {
     };
     data.session.signatures.push(FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function: f.a,
         engine: SIGNATURE_FINGERPRINT.into(),

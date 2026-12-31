@@ -156,6 +156,7 @@ fn install(
         abi: signatures::current_abi(&data.info).unwrap(),
         convention,
         return_type: ret,
+        arguments: Default::default(),
         type_context: String::new(),
         parameters: args
             .iter()

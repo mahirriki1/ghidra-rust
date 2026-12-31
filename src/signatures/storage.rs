@@ -9,6 +9,76 @@ use classify::{Class, Value};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Explicit GPR storage names. Width is determined by the formal type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArgumentRegister {
+    Rdi,
+    Rsi,
+    Rdx,
+    Rcx,
+    R8,
+    R9,
+    R10,
+    R11,
+}
+
+impl ArgumentRegister {
+    pub fn name(self) -> &'static str {
+        use ArgumentRegister::*;
+        match self {
+            Rdi => "RDI",
+            Rsi => "RSI",
+            Rdx => "RDX",
+            Rcx => "RCX",
+            R8 => "R8",
+            R9 => "R9",
+            R10 => "R10",
+            R11 => "R11",
+        }
+    }
+    pub fn choices(abi: Abi, convention: CallingConvention) -> &'static [Self] {
+        use ArgumentRegister::*;
+        match abi {
+            Abi::X64Gcc if convention != CallingConvention::MicrosoftX64 => {
+                &[Rdi, Rsi, Rdx, Rcx, R8, R9, R10, R11]
+            }
+            Abi::X64Gcc | Abi::X64Windows => &[Rcx, Rdx, R8, R9, R10, R11],
+            _ => &[],
+        }
+    }
+}
+
+/// Only nonstandard argument modes extend session v4 signatures.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArgumentMode {
+    #[default]
+    Standard,
+    Variadic,
+    Registers(#[serde(deserialize_with = "crate::bounded::vec::<_, _, 8>")] Vec<ArgumentRegister>),
+}
+impl ArgumentMode {
+    pub(super) fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+    pub(super) fn validate(&self, count: usize) -> Result<(), String> {
+        if self.is_standard() {
+            return Ok(());
+        }
+        if count == 0 {
+            return Err("Choose at least one fixed argument".into());
+        }
+        if let Self::Registers(regs) = self
+            && (regs.len() != count
+                || regs.len() > 8
+                || regs.iter().enumerate().any(|(i, r)| regs[..i].contains(r)))
+        {
+            return Err("Choose a distinct register for every argument".into());
+        }
+        Ok(())
+    }
+}
+
 /// A choice within the loaded compiler spec. In particular, its "__stdcall"
 /// on x64 ELF means System V, not the Windows convention of the same name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,7 +321,7 @@ impl<'a> Planner<'a> {
                 return Err("Member-function aggregate returns are unsupported".into());
             }
         }
-        let plan = match abi {
+        let mut plan = match abi {
             Abi::X86Windows | Abi::X86Gcc | Abi::X86Darwin => x86(abi, convention, output, &inputs),
             Abi::X64Gcc if convention != CallingConvention::MicrosoftX64 => sysv(output, &inputs),
             Abi::X64Darwin => sysv(output, &inputs),
@@ -260,6 +330,29 @@ impl<'a> Planner<'a> {
                 arm64(abi, output, &inputs)
             }
         }?;
+        if !signature.arguments.is_standard() {
+            let allowed = ArgumentRegister::choices(abi, convention);
+            if allowed.is_empty()
+                || convention == CallingConvention::Thiscall
+                || output.aggregate()
+                || inputs
+                    .iter()
+                    .any(|v| v.aggregate() || v.float() || v.size > 8)
+            {
+                return Err("Variadic prefixes and custom registers require x86-64 ELF or PE, scalar returns and integer or pointer arguments without thiscall".into());
+            }
+            if let ArgumentMode::Registers(regs) = &signature.arguments {
+                for ((slot, reg), value) in plan.inputs.iter_mut().zip(regs).zip(&inputs) {
+                    if !allowed.contains(reg) {
+                        return Err(format!(
+                            "{} is not a volatile argument register in this ABI",
+                            reg.name()
+                        ));
+                    }
+                    *slot = Storage::register(reg.name(), value.size);
+                }
+            }
+        }
         if plan.hidden.is_some() && signature.parameters.iter().any(|p| p.name == "rethidden") {
             return Err("The ABI reserves rethidden for the return pointer".into());
         }

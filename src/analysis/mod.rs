@@ -6480,6 +6480,7 @@ pub(crate) mod tests {
             };
             let signatures = vec![FunctionSignature {
                 convention: Default::default(),
+                arguments: Default::default(),
                 type_context: String::new(),
                 function: branch,
                 engine: SIGNATURE_FINGERPRINT.into(),

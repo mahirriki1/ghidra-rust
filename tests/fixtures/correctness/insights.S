@@ -99,4 +99,17 @@ mov %rsi,%rax
 mov %rdx,%rcx
 rep movsb
 finish return_source
+begin custom_difference
+mov %r10,%rax
+sub %r11,%rax
+finish custom_difference
+begin prefix_value
+mov %rdi,%rax
+finish prefix_value
+begin custom_caller
+mov $51,%r10d
+mov $13,%r11d
+call custom_difference
+add $1,%rax
+finish custom_caller
 .section .note.GNU-stack,"",@progbits

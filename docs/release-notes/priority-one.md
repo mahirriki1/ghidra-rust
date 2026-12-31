@@ -18,3 +18,7 @@
   routines. The evidence names the matching ABI and keeps user names intact.
 - Inspect declaration hints for 16 named Kernel32 and User32 imports in both
   Imports views and through the Rust API, independent of analyst labels.
+- Edit x86-64 PE and ELF signatures with a variadic fixed prefix or explicit
+  volatile registers for integer and pointer inputs. Review storage before
+  applying. Project replay verifies each register with the pinned engine.
+  Older readers reject signatures that use these new argument modes.

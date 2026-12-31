@@ -23,6 +23,7 @@ fn ty(base: signatures::SignatureBase, pointer_depth: u8) -> SignatureType {
 fn signature(function: u64, parameters: &[(&str, SignatureType)]) -> FunctionSignature {
     FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function,
         engine: SIGNATURE_FINGERPRINT.into(),

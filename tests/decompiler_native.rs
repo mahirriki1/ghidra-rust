@@ -645,6 +645,7 @@ fn check_manual_comparison(path: &Path) {
     };
     let signatures = vec![FunctionSignature {
         convention: Default::default(),
+        arguments: Default::default(),
         type_context: String::new(),
         function: sample.entry("compare_samples"),
         engine: signatures::SIGNATURE_FINGERPRINT.into(),

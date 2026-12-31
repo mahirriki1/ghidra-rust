@@ -2,8 +2,8 @@
 use crate::{
     app::TypePicker,
     signatures::{
-        self, CallingConvention, FunctionSignature, SignatureBase, SignatureParameter,
-        SignatureType, StoragePlan,
+        self, ArgumentMode, ArgumentRegister, CallingConvention, FunctionSignature, SignatureBase,
+        SignatureParameter, SignatureType, StoragePlan,
     },
     type_store::{Abi, Ty, TypeRef, TypeStore, history::ProjectTypes},
 };
@@ -18,6 +18,7 @@ pub(crate) struct SignatureEditor {
     pub name: String,
     pub abi: Abi,
     pub convention: CallingConvention,
+    pub variadic: bool,
     pub return_type: Option<SignatureType>,
     pub parameters: Vec<DraftParameter>,
     pub notes: Vec<String>,
@@ -27,6 +28,7 @@ pub(crate) struct SignatureEditor {
 }
 
 pub(crate) struct DraftParameter {
+    pub register: Option<ArgumentRegister>,
     pub name: String,
     pub ty: Option<SignatureType>,
 }
@@ -150,9 +152,10 @@ impl SignatureEditor {
                         match FunctionSignature::from_definition(self.function, types, self.abi, id) {
                             Ok(sig) => {
                                 self.convention = sig.convention;
+                                self.variadic=sig.arguments==ArgumentMode::Variadic;
                                 self.return_type = Some(sig.return_type);
                                 self.parameters = sig.parameters.into_iter()
-                                    .map(|p| DraftParameter { name: p.name, ty: Some(p.ty) }).collect();
+                                    .map(|p| DraftParameter { register:None,name: p.name, ty: Some(p.ty) }).collect();
                                 self.preview.row_epoch = crate::app::next_draft_id();
                                 self.error = None;
                             }
@@ -161,6 +164,15 @@ impl SignatureEditor {
                     }
                 }
             });
+            let registers=ArgumentRegister::choices(self.abi,self.convention);
+            if !registers.is_empty() || self.variadic || self.parameters.iter().any(|p|p.register.is_some()) {
+                ui.horizontal_wrapped(|ui|{
+                    ui.checkbox(&mut self.variadic,"Variadic (…)").on_hover_text("Describe fixed integer or pointer arguments only");
+                    if ui.small_button("Reset argument storage").clicked() {
+                        for p in &mut self.parameters {p.register=None;}
+                    }
+                });
+            }
             // Display only the matching revision. A type or ordering change
             // immediately disables Apply until the new layout is available.
             let plan = before.as_ref().ok().and_then(|s| self.preview.for_draft(s)).and_then(|r| r.as_ref().ok());
@@ -197,6 +209,14 @@ impl SignatureEditor {
                         if ui.small_button("×").on_hover_text("Remove parameter").clicked() {
                             remove = Some(index);
                         }
+                        if !registers.is_empty() || parameter.register.is_some() {
+                            ComboBox::from_id_salt("register")
+                                .selected_text(parameter.register.map_or("ABI",ArgumentRegister::name))
+                                .width(62.0).show_ui(ui,|ui|{
+                                    ui.selectable_value(&mut parameter.register,None,"ABI");
+                                    for &r in registers {ui.selectable_value(&mut parameter.register,Some(r),r.name());}
+                                }).response.on_hover_text("Choose a different volatile register for each parameter, or leave all at ABI");
+                        }
                         storage(ui, plan.and_then(|s| s.parameter_storage(index)));
                     }));
                 }
@@ -214,7 +234,7 @@ impl SignatureEditor {
                 while self.parameters.iter().any(|p| p.name == format!("param_{index}")) {
                     index += 1;
                 }
-                self.parameters.push(DraftParameter { name: format!("param_{index}"), ty: None });
+                self.parameters.push(DraftParameter {register:None, name: format!("param_{index}"), ty: None });
             }
             let draft = self.signature(types);
             if before != draft {
@@ -268,6 +288,24 @@ impl SignatureEditor {
             engine: signatures::SIGNATURE_FINGERPRINT.into(),
             abi: self.abi.language().into(),
             convention: self.convention,
+            arguments: if self.parameters.iter().any(|p| p.register.is_some()) {
+                if self.variadic {
+                    return Err("Variadic arguments require ABI storage".into());
+                }
+                ArgumentMode::Registers(
+                    self.parameters
+                        .iter()
+                        .map(|p| {
+                            p.register
+                                .ok_or("Assign every parameter or reset argument storage")
+                        })
+                        .collect::<Result<_, _>>()?,
+                )
+            } else if self.variadic {
+                ArgumentMode::Variadic
+            } else {
+                ArgumentMode::Standard
+            },
             type_context: String::new(),
             return_type: self.return_type.ok_or("Choose a supported return type")?,
             parameters: self

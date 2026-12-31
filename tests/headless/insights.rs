@@ -32,7 +32,7 @@ fn instruction_evidence_survives_replay() {
     let file = object::File::parse(&*bytes).unwrap();
     let project = temp.path().join("insights.grproj");
     let mut api = Analyzer::open(
-        Input::Binary(path),
+        Input::Binary(path.clone()),
         executable(),
         Options {
             output_project: Some(project.clone()),
@@ -118,7 +118,7 @@ fn instruction_evidence_survives_replay() {
     drop(api);
     let mut api = Analyzer::open(
         Input::Project {
-            path: project,
+            path: project.clone(),
             external_binary: None,
         },
         executable(),
@@ -126,4 +126,83 @@ fn instruction_evidence_survives_replay() {
     )
     .unwrap();
     check(&mut api, false);
+    drop(api);
+    use ghidra_rust::signatures::{
+        self, ArgumentMode, ArgumentRegister::*, FunctionSignature, SignatureBase,
+        SignatureParameter, SignatureType,
+    };
+    let addr = |name| file.symbol_by_name(name).unwrap().address();
+    let fixture = Fixture {
+        _directory: temp,
+        path,
+        a: addr("custom_difference"),
+        b: addr("prefix_value"),
+    };
+    let mut data = editable_project(&fixture, &project);
+    let ty = SignatureType {
+        base: SignatureBase::I64,
+        pointer_depth: 0,
+    };
+    for (function, arguments, names) in [
+        (
+            fixture.a,
+            ArgumentMode::Registers(vec![R10, R11]),
+            vec!["total", "deduction"],
+        ),
+        (fixture.b, ArgumentMode::Variadic, vec!["fixed_value"]),
+    ] {
+        let sig = FunctionSignature {
+            function,
+            arguments,
+            engine: signatures::SIGNATURE_FINGERPRINT.into(),
+            abi: signatures::current_abi(&data.info).unwrap(),
+            convention: Default::default(),
+            type_context: String::new(),
+            return_type: ty,
+            parameters: names
+                .into_iter()
+                .map(|name| SignatureParameter {
+                    name: name.into(),
+                    ty,
+                })
+                .collect(),
+        };
+        data.set_signature(function, Some(sig)).unwrap();
+    }
+    write_project(&fixture, &project, &data);
+    let mut api = Analyzer::open(
+        Input::Project {
+            path: project,
+            external_binary: None,
+        },
+        executable(),
+        Options::default(),
+    )
+    .unwrap();
+    let Output::Info {
+        unapplied_signatures,
+        ..
+    } = api.execute(ApiCommand::Info {}).unwrap()
+    else {
+        panic!()
+    };
+    assert!(unapplied_signatures.is_empty(), "{unapplied_signatures:?}");
+    let custom = analyze(&mut api, fixture.a, true);
+    assert_eq!(
+        custom.semantics.prototype.unwrap().arguments,
+        ArgumentMode::Registers(vec![R10, R11])
+    );
+    assert!(custom.text.contains("total - deduction"), "{}", custom.text);
+    let caller = analyze(&mut api, addr("custom_caller"), true);
+    assert!(
+        caller.text.contains("custom_difference(") && caller.text.contains(','),
+        "{}",
+        caller.text
+    );
+    let variadic = analyze(&mut api, fixture.b, true);
+    assert_eq!(
+        variadic.semantics.prototype.unwrap().arguments,
+        ArgumentMode::Variadic
+    );
+    assert!(variadic.text.contains("..."), "{}", variadic.text);
 }

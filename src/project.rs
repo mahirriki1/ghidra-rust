@@ -1988,6 +1988,7 @@ mod tests {
         };
         FunctionSignature {
             convention: Default::default(),
+            arguments: Default::default(),
             type_context: String::new(),
             function,
             engine: crate::signatures::SIGNATURE_FINGERPRINT.into(),
