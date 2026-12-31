@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(worker_sla)]
 mod languages;
+#[cfg(all(worker_sla, windows))]
+pub(crate) use languages::Leases as LanguageLeases;
 
 /// The decoder reports every completed function. A fast batch can fill
 /// the bounded reply queue many times before one GUI poll, delaying its

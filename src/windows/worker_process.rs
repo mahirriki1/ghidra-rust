@@ -21,6 +21,8 @@ pub(crate) struct WorkerProcess {
     pub(crate) stdin: Option<PipeWriter>,
     pub(crate) stdout: Option<PipeReader>,
     pub(crate) stderr: Option<PipeReader>,
+    #[cfg(worker_sla)]
+    languages: Option<crate::worker::LanguageLeases>,
 }
 
 impl WorkerProcess {
@@ -72,10 +74,23 @@ impl WorkerProcess {
             lpAttributeList: attributes.as_mut_ptr(),
         };
         let mut process = PROCESS_INFORMATION::default();
+        #[cfg(worker_sla)]
+        let languages = crate::worker::LanguageLeases::reserve();
+        #[cfg(worker_sla)]
+        let environment = crate::worker::LanguageLeases::environment(languages.as_ref());
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+        #[cfg(worker_sla)]
+        let (block, flags) = (
+            environment.as_ptr().cast(),
+            flags | CREATE_UNICODE_ENVIRONMENT,
+        );
+        #[cfg(not(worker_sla))]
+        let block = null();
         // SAFETY: application is NUL-terminated, command is writable and
-        // NUL-terminated, and both attribute arrays and their handles live
-        // through the call. The new process inherits only the three listed
-        // pipe ends and is in its configured job before it can run.
+        // NUL-terminated. The optional double-NUL-terminated UTF-16 block,
+        // both attribute arrays and their handles live through the call.
+        // Only the three listed pipe ends are inherited. The process is
+        // in its configured job before it can run.
         if unsafe {
             CreateProcessW(
                 application.as_ptr(),
@@ -83,8 +98,8 @@ impl WorkerProcess {
                 null(),
                 null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-                null(),
+                flags,
+                block,
                 null(),
                 &startup.StartupInfo,
                 &mut process,
@@ -102,11 +117,18 @@ impl WorkerProcess {
             stdin: Some(stdin),
             stdout: Some(stdout),
             stderr: Some(stderr),
+            #[cfg(worker_sla)]
+            languages,
         })
     }
 
     pub(crate) fn id(&self) -> u32 {
         self.id
+    }
+
+    #[cfg(all(test, worker_sla))]
+    pub(crate) fn language_paths(&self) -> Vec<std::path::PathBuf> {
+        self.languages.as_ref().unwrap().paths()
     }
 
     pub(crate) fn kill(&mut self) -> io::Result<()> {
@@ -118,13 +140,22 @@ impl WorkerProcess {
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        wait_for_exit(&self.process, 0)
+        self.wait_for_exit(0)
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.stdin.take());
-        wait_for_exit(&self.process, INFINITE)?
+        self.wait_for_exit(INFINITE)?
             .ok_or_else(|| io::Error::other("Infinite worker wait timed out"))
+    }
+
+    fn wait_for_exit(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+        let status = wait_for_exit(&self.process, timeout)?;
+        #[cfg(worker_sla)]
+        if status.is_some() {
+            self.languages = None;
+        }
+        Ok(status)
     }
 }
 
@@ -283,6 +314,57 @@ fn append_argument(command: &mut Vec<u16>, argument: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::{IsTerminal, Read, Write};
+
+    #[cfg(worker_sla)]
+    #[test]
+    fn language_directories_live_until_normal_or_forced_worker_exit() {
+        use crate::model::{MAX_REPLY_BYTES, Request, Response, WorkerRequest, WorkerResponse};
+        use std::io::{BufRead, BufReader};
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("original.elf");
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
+        let open = WorkerRequest {
+            id: 1,
+            request: Request::Open {
+                path: binary.to_str().unwrap().into(),
+                debug: Default::default(),
+            },
+        };
+        let launch = || {
+            let mut child = WorkerProcess::spawn(
+                &crate::app::test_worker().unwrap(),
+                ["--analysis-worker", crate::worker::BOUND_ARGUMENT].map(OsStr::new),
+            )
+            .unwrap();
+            let paths = child.language_paths();
+            let stdin = child.stdin.as_mut().unwrap();
+            serde_json::to_writer(&mut *stdin, &open).unwrap();
+            stdin.write_all(b"\n").unwrap();
+            let mut line = Vec::new();
+            BufReader::new(child.stdout.as_mut().unwrap())
+                .take(MAX_REPLY_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .unwrap();
+            let reply: WorkerResponse = serde_json::from_slice(&line).unwrap();
+            assert!(matches!(reply.response, Response::Opened { .. }));
+            assert!(paths.iter().any(|path| path.join("x86-64.sla").is_file()));
+            assert!(child.try_wait().unwrap().is_none());
+            (child, paths)
+        };
+        let (mut normal, first) = launch();
+        let (mut killed, second) = launch();
+        assert!(!first.iter().any(|p| second.contains(p)));
+        killed.kill().unwrap();
+        let start = std::time::Instant::now();
+        while killed.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(second.iter().all(|dir| !dir.exists()));
+        assert!(first.iter().all(|dir| dir.is_dir()));
+        assert!(normal.wait().unwrap().success());
+        assert!(first.iter().all(|dir| !dir.exists()));
+    }
 
     #[test]
     fn workers_have_independent_jobs_and_die_when_their_job_closes() {

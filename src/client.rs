@@ -1436,6 +1436,41 @@ impl WorkerClient {
 mod tests {
     use super::*;
 
+    #[cfg(all(windows, worker_sla))]
+    #[test]
+    fn asynchronous_reaping_releases_the_workers_language_directories() {
+        use std::time::{Duration, Instant};
+        let exe = crate::app::test_worker().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("original.elf");
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
+        for opening in [false, true] {
+            let mut client =
+                WorkerClient::start_using_executable(Default::default(), &binary, &exe).unwrap();
+            let paths = client.child.as_ref().unwrap().language_paths();
+            if opening {
+                client
+                    .send(Request::Open {
+                        path: binary.to_str().unwrap().into(),
+                        debug: Default::default(),
+                    })
+                    .unwrap();
+                // Simulate closing a tab as soon as the worker has staged files.
+                let start = Instant::now();
+                while !paths.iter().any(|dir| dir.join("x86-64.sla").is_file()) {
+                    assert!(start.elapsed() < Duration::from_secs(15));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            drop(client);
+            let start = Instant::now();
+            while paths.iter().any(|dir| dir.try_exists().unwrap_or(true)) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{paths:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn conditional_poll_preserves_the_front_event_and_its_deadline() {

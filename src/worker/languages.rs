@@ -1,18 +1,23 @@
 //! Install only in the dedicated worker. The engine reads the files lazily
-//! by path. Linux has a private tmpfs. Windows pins temporary resources with
-//! delete-on-close handles and falls back to embedded files on setup failure.
+//! by path. Linux has a private tmpfs. On Windows the host owns the temporary
+//! directories through worker exit and the worker owns the files. Any staging
+//! failure leaves the embedded registry in place.
 use ghidra_decompiler::{
     embedded_languages::EMBEDDED_FILES,
     sleigh_arch::{LanguageRegistry, global_language_registry, set_global_language_registry},
 };
 #[cfg(any(test, target_os = "linux"))]
 use std::fs;
-use std::{path::Path, sync::Arc};
+#[cfg(any(test, target_os = "linux"))]
+use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::Directory;
+#[cfg(windows)]
+pub(crate) use windows::Leases;
 
 #[cfg(target_os = "linux")]
 struct Directory(tempfile::TempDir);
@@ -75,24 +80,23 @@ fn stage<'a>(dir: &mut Directory, path: &'a str, data: &[u8]) -> Option<&'a str>
     Some(name)
 }
 
+// The directory API sorts language indexes by filename, while embedded
+// groups follow processor order. Split only where the order would change.
+fn split_before<'a>(last: &mut Option<&'a str>, leaf: &'a str) -> bool {
+    leaf.ends_with(".ldefs") && last.replace(leaf).is_some_and(|previous| previous > leaf)
+}
+
 fn load_staged<'a>(
-    parent: &Path,
+    mut next_directory: impl FnMut() -> Option<Directory>,
     resources: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> Option<(Vec<Directory>, LanguageRegistry)> {
-    let mut directories = vec![Directory::new(parent)?];
+    let mut directories = vec![next_directory()?];
     let mut staged = std::collections::BTreeMap::new();
     let mut last_definition = None;
     for (path, data) in resources {
-        // The directory API sorts language indexes by filename, while
-        // embedded groups follow processor order. Split only when sorting
-        // the next index into this directory would change that order.
         let leaf = path.rsplit('/').next()?;
-        if leaf.ends_with(".ldefs")
-            && last_definition
-                .replace(leaf)
-                .is_some_and(|last| last > leaf)
-        {
-            directories.push(Directory::new(parent)?);
+        if split_before(&mut last_definition, leaf) {
+            directories.push(next_directory()?);
         }
         let name = stage(directories.last_mut()?, path, data)?;
         if staged.insert(name, data).is_some() {
@@ -123,10 +127,10 @@ fn load_staged<'a>(
 }
 
 fn prepare(
-    parent: &Path,
+    next_directory: impl FnMut() -> Option<Directory>,
     previous: &LanguageRegistry,
 ) -> Option<(Vec<Directory>, LanguageRegistry)> {
-    let (directories, registry) = load_staged(parent, files())?;
+    let (directories, registry) = load_staged(next_directory, files())?;
     if registry.get_warnings() != previous.get_warnings()
         || !registry
             .get_descriptions()
@@ -143,9 +147,10 @@ pub(super) fn install() -> Option<Installation> {
     let span = crate::performance::span("open_language_registry");
     let previous = global_language_registry();
     #[cfg(target_os = "linux")]
-    let (directories, registry) = prepare(Path::new("/tmp"), &previous)?;
+    let next = || Directory::new(Path::new("/tmp"));
     #[cfg(windows)]
-    let (directories, registry) = prepare(&std::env::temp_dir(), &previous)?;
+    let next = windows::leased_directories()?;
+    let (directories, registry) = prepare(next, &previous)?;
     set_global_language_registry(registry);
     span.finish(files().map(|(_, bytes)| bytes.len() as u64).sum());
     Some(Installation {
@@ -187,7 +192,7 @@ mod tests {
     fn missing_staging_parent_leaves_embedded_files_available() {
         let parent = tempfile::tempdir().unwrap();
         let embedded = LanguageRegistry::embedded();
-        assert!(prepare(&parent.path().join("missing"), &embedded).is_none());
+        assert!(prepare(|| Directory::new(&parent.path().join("missing")), &embedded).is_none());
         assert!(embedded.find_file("x86-64.sla").is_some());
     }
 
@@ -201,7 +206,8 @@ mod tests {
             ("x86.ldefs", first.as_slice()),
             ("AARCH64.ldefs", second.as_slice()),
         ];
-        let (dirs, registry) = load_staged(parent.path(), resources).unwrap();
+        let new = || Directory::new(parent.path());
+        let (dirs, registry) = load_staged(new, resources).unwrap();
         let ids: Vec<_> = registry
             .get_descriptions()
             .iter()
@@ -215,7 +221,7 @@ mod tests {
             resources[1],
             ("old/x86.ldefs", first.as_slice()),
         ];
-        assert!(load_staged(parent.path(), aliased).is_none());
+        assert!(load_staged(new, aliased).is_none());
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
     }
 
@@ -223,7 +229,7 @@ mod tests {
     fn staged_registry_preserves_every_language_and_file() {
         let parent = tempfile::tempdir().unwrap();
         let embedded = LanguageRegistry::embedded();
-        let (dir, registry) = prepare(parent.path(), &embedded).unwrap();
+        let (dir, registry) = prepare(|| Directory::new(parent.path()), &embedded).unwrap();
         assert!(registry.get_warnings().is_empty());
         let ids = |r: &LanguageRegistry| {
             r.get_descriptions()

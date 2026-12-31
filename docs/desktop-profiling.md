@@ -546,7 +546,8 @@ It keeps this representation only when the remaining payload is at most
 one quarter of the original. With debug recovery enabled, embedded
 DWARF or a possible companion keeps the original contiguous snapshot
 so lazy debug lookups share the same certified allocation. Byte and
-memory-search ranges come from that snapshot. Parsers requiring a contiguous slice can temporarily
+memory-search ranges come from that snapshot. Parsers requiring a
+contiguous slice can temporarily
 materialize one complete image, shared until the end of the request.
 The loader still holds its own copy. A compact snapshot therefore does
 not imply that peak memory falls by the same amount as retained bytes.
@@ -576,10 +577,15 @@ This trades additional build work, executable size and per-worker tmpfs
 space. The data is private to each worker. There is no persistent cache or
 new host mount.
 
-On Windows, a bound worker tries a fresh local temporary directory. It
-pins ancestor directories, rejects reparse points, creates resources
-exclusively and holds them against replacement with delete-on-close
-handles. The worker checks the complete registry before publishing it.
+On Windows, the launcher pins fresh local temporary directories and
+their ancestors until the worker exits. Only the three pipe handles are
+inherited. The private environment block for each worker includes random
+directory names under its temporary root. The worker rejects reparse
+points and unexpected entries, creates resources exclusively and holds
+them against replacement with delete-on-close handles. It checks the
+complete registry before publishing it. When a job is killed, the files
+close before the launcher releases the directories. Neither side
+recursively deletes a tree by name.
 If staging or validation fails, it keeps the embedded registry. No analyzed
 bytes are written to those directories. Windows jobs still provide no
 filesystem or network sandbox. Unbound workers and direct in-process
