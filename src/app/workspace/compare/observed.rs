@@ -105,6 +105,18 @@ impl Capture {
 }
 
 fn span(info: &BinaryInfo, inst: &Instruction, row: usize) -> Option<Span> {
+    let range = instruction_span(info, inst)?;
+    Some(Span {
+        offset: range.start,
+        end: range.end,
+        row,
+    })
+}
+
+pub(super) fn instruction_span(
+    info: &BinaryInfo,
+    inst: &Instruction,
+) -> Option<std::ops::Range<u64>> {
     if !(1..=MAX_INSTRUCTION_BYTES).contains(&inst.bytes.len())
         || !crate::call_analysis::code_address(info, inst.address)
     {
@@ -118,7 +130,7 @@ fn span(info: &BinaryInfo, inst: &Instruction, row: usize) -> Option<Span> {
     }
     let offset = section.file_offset_at(inst.address)?;
     let end = offset.checked_add(len)?;
-    (end <= info.file_len).then_some(Span { offset, end, row })
+    (end <= info.file_len).then_some(offset..end)
 }
 
 pub(super) struct Site {

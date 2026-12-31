@@ -320,6 +320,7 @@ impl super::DesktopApp {
             || self.preferences.editing_appearance()
             || self.history_dialog.is_some()
             || self.recovery.editing()
+            || self.transfer.is_some()
             || self.extensions.open
             || self.comparing()
             || self.listing_edit.active()

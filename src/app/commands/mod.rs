@@ -50,6 +50,7 @@ actions! {
     Recovery, "File", "Autosave and recovery…";
     ExportAnnotations, "File", "Export annotations (JSON)…";
     LoadAnnotations, "File", "Open annotations…";
+    ImportGhidra, "File", "Import Ghidra XML…";
     Close, "File", "Close binary", Chord::ctrl(Key::W);
     NextProgram, "Navigation", "Next program", Chord::ctrl(Key::PageDown);
     PreviousProgram, "Navigation", "Previous program", Chord::ctrl(Key::PageUp);
@@ -203,6 +204,7 @@ impl DesktopApp {
         }
         let enabled = match action {
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
+            ImportGhidra => self.session.is_some() && self.binary_protection.is_some(),
             Open | OpenProject => return self.can_open_program(),
             Recovery => self.preferences.ready(),
             Close => return self.program_switchable(),
@@ -293,6 +295,7 @@ impl DesktopApp {
             Open => self.request_intent(Intent::OpenDialog, context),
             OpenProject => self.request_intent(Intent::OpenProjectDialog, context),
             Save | SaveAs => self.save_project(action == SaveAs, context),
+            ImportGhidra => self.import_ghidra(context),
             ExportAnnotations => self.save_annotations(context),
             LoadAnnotations => self.request_intent(Intent::LoadAnnotations, context),
             Close => self.request_intent(Intent::Close, context),
@@ -467,7 +470,10 @@ impl DesktopApp {
                     .on_hover_text("Embed binary for portability; otherwise locate it on reopen.");
             });
             ui.separator();
-            self.items(ui, &[ExportAnnotations, LoadAnnotations, Close]);
+            self.items(
+                ui,
+                &[ExportAnnotations, LoadAnnotations, ImportGhidra, Close],
+            );
         });
         ui.menu_button("Edit", |ui| {
             self.items(ui, &[Undo, Redo]);

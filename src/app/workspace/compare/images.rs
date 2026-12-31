@@ -1,7 +1,7 @@
 //! Compare the exact two images already admitted by the worker. No container
 //! parsing, path reopen, whole-image copy or guessed function boundary.
 use super::super::*;
-use super::{declarations, observed, sections};
+use super::{declarations, observed, sections, structure};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +25,7 @@ pub(super) struct Report {
     pub sections: sections::Report,
     pub declarations: declarations::Report,
     pub observed: observed::Report,
+    pub structure: structure::Report,
     pub changed: u64,
     pub runs: u64,
     previous: Option<(u64, bool, bool)>,
@@ -173,6 +174,7 @@ pub(super) struct Image {
     sections: sections::Capture,
     declarations: Option<declarations::Capture>,
     observed: observed::Capture,
+    structure: structure::Capture,
     protection: BinaryProtection,
     // Dropped after the retained handle, including on error or cancellation.
     _extraction: Option<EmbeddedBinary>,
@@ -224,6 +226,7 @@ impl Image {
             sections: Default::default(),
             declarations: declarations::Capture::new(app),
             observed: observed::Capture::new(app, info),
+            structure: structure::Capture::new(app, info),
             protection: protection.clone(),
             _extraction: app.project_binary.clone(),
             hash: info.sha256.clone(),
@@ -236,7 +239,10 @@ impl Image {
     // Pace name and entry capture over frames. An incomplete inventory cannot
     // prove uniqueness, so a single budget failure omits both entry tables.
     pub fn capture(&mut self, info: &BinaryInfo) -> bool {
-        if !self.sections.capture(info, BATCH, MAX_NAMES) || !self.observed.capture(info, BATCH) {
+        if !self.sections.capture(info, BATCH, MAX_NAMES)
+            || !self.observed.capture(info, BATCH)
+            || !self.structure.capture(info, BATCH)
+        {
             return false;
         }
         let Ok(inventory) = &mut self.inventory else {
@@ -292,6 +298,7 @@ impl Image {
         self.check_length()?;
         self.sections.prepare(self.length);
         self.observed.prepare();
+        self.structure.prepare();
         if let Ok(inventory) = &mut self.inventory {
             inventory
                 .entries
@@ -337,6 +344,7 @@ impl Image {
         self.digest.update(&buffer[..len]);
         self.sections.page(offset, &buffer[..len]);
         self.observed.verify(offset, &buffer[..len]);
+        self.structure.verify(offset, &buffer[..len]);
         if let Ok(inventory) = &mut self.inventory {
             let end = offset + len as u64;
             for (_, site) in &mut inventory.entries[inventory.index..] {
@@ -511,6 +519,7 @@ pub(super) fn compare(
     report.sections = sections::compare(left.sections, right.sections);
     report.declarations = declarations::compare([left.declarations, right.declarations], cancel)?;
     report.observed = observed::compare(left.observed, right.observed, cancel)?;
+    report.structure = structure::compare([left.structure, right.structure], cancel)?;
     match (left.inventory, right.inventory) {
         (Ok(a), Ok(b)) => {
             report.prefixes = compare_prefixes(&a, &b, cancel)?;

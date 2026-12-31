@@ -41,8 +41,10 @@ Turn optional prototype recovery off with **Analysis → Use debug info**.
 Open the **command palette** with `Ctrl+Shift+P`. Use **View** to change
 shortcuts, pin a decompiler tab, or save a pane arrangement. Up to four
 programs can stay open with separate histories, annotations and analysis.
-Use **Analysis → Compare programs…** for byte and function-name differences.
-[Desktop workspaces](docs/desktop-workspaces.md) · [Search extensions](docs/desktop-extensions.md)
+Use **Analysis → Compare programs…** to compare bytes, names or computed
+function graphs. Review annotation transfers between matched functions or
+import a Ghidra XML export. The **File** menu also offers recovery copies.
+[Analyst workflow](docs/analyst-workflow.md) · [Desktop workspaces](docs/desktop-workspaces.md) · [Search extensions](docs/desktop-extensions.md)
 
 Hover over a toolbar icon for its name and shortcut. Use the sidebar icon
 to give the listing more space. **Recent** in the Functions pane limits

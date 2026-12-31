@@ -14,3 +14,11 @@
 - Opt into periodic recovery projects per open program. Keep applied
   annotations, types, prototypes and listing edits in a separate copy
   with optional embedded bytes. Reopen explicitly as an unsaved project.
+- Import selected comments, bookmarks and primary user-defined names
+  from Ghidra PROGRAM XML for review at absolute addresses. The reader
+  ignores referenced memory files and cannot open native project databases.
+- Compare the structure of resident, freshly computed functions across
+  builds. Inspect corresponding instructions and selectively transfer
+  annotations in one undoable edit. Repeated or unresolved structures
+  stay out of the candidate list. Existing values and changed encodings
+  require individual selection.

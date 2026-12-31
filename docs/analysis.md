@@ -1090,8 +1090,10 @@ of their transitive definitions. Import these sidecars into the matching
 project. Missing or changed definitions reject the import. Use the full
 project to transfer definitions and assignments.
 Project saves and annotation exports verify the retained image before atomic
-publication and protect the input binary from being overwritten. There is no
-autosave or Ghidra/IDA project import.
+publication and protect the input binary from being overwritten.
+[Analyst workflow](analyst-workflow.md) covers optional recovery copies
+and reviewed imports from Ghidra PROGRAM XML. The desktop cannot open
+Ghidra or IDA project databases directly.
 
 ## Resource limits and trust boundaries
 

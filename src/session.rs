@@ -288,7 +288,7 @@ impl BinaryProtection {
 
 /// Which comment of an address. The JSON key `comment` predates comment kinds
 /// and keeps its end-of-line meaning, so legacy files need no rewrite.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommentKind {
     EndOfLine,
     Pre,
@@ -717,11 +717,7 @@ impl Session {
             return Err("Session is not bound to the protected binary snapshot".into());
         }
         protection.verify_current_snapshot()?;
-        // Cap output while serializing, before allocating an unbounded JSON copy.
-        // In particular, JSON escaping can expand otherwise valid field contents.
-        let mut output = CappedOutput(Vec::new());
-        serde_json::to_writer_pretty(&mut output, self)
-            .map_err(|error| format!("Cannot serialize session: {error}"))?;
+        let output = self.checked_json()?;
         let path = safe_destination(path, protection)?;
         guards.check(&path)?;
         let directory = path
@@ -731,7 +727,7 @@ impl Session {
         let filename = path.file_name().ok_or("Session path must name a file")?;
         let (temporary, mut file) = create_temporary(directory, filename)?;
         let result = (|| {
-            file.write_all(&output.0)
+            file.write_all(&output)
                 .map_err(|error| format!("Cannot write session: {error}"))?;
             #[cfg(unix)]
             if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -769,6 +765,15 @@ impl Session {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+
+    /// Apply the export cap during serialization. Escaping can expand otherwise
+    /// valid fields, so a transfer must check the complete projected document.
+    pub(crate) fn checked_json(&self) -> Result<Vec<u8>, String> {
+        let mut output = CappedOutput(Vec::new());
+        serde_json::to_writer_pretty(&mut output, self)
+            .map_err(|error| format!("Cannot serialize session: {error}"))?;
+        Ok(output.0)
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {

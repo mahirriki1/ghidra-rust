@@ -82,3 +82,67 @@ modification time before replacing it. A changed destination stops autosave.
 Review the files and **Create fresh copy** if needed. Move older files out
 of the recovery folder before it reaches 64 entries. The desktop never
 cleans up recovery files automatically.
+
+## Importing from Ghidra
+
+1. In Ghidra 12.2, open the program and export **XML**. Include comments,
+   bookmarks and symbols. Include functions to bring over their regular
+   comments. Limit the selection or omit large unrelated tables if needed.
+2. Open the corresponding binary or project in ghidra-rust. Verify the
+   image base and addresses yourself. Ghidra XML cannot establish binary
+   identity. The importer reads absolute hexadecimal addresses, including
+   the ordinary `ram:` prefix. There is no automatic rebase.
+3. Choose **File → Import Ghidra XML…**. Review the source name, image
+   base, destination and proposed fields. Canceling leaves the program
+   unchanged.
+
+The reader accepts UTF-8 PROGRAM XML up to 16 MiB and checks the declared
+processor language and byte order when supplied. It reads primary
+user-defined symbol names, pre, post, plate and end-of-line comments,
+regular function comments as plates, and bookmark categories and
+descriptions. It skips unsupported address spaces, unmapped addresses,
+repeatable comments, non-primary symbols and invalid values. Conflicting
+values for the same address and field exclude that field from review.
+Identical duplicates are folded together.
+
+The import runs in a background file job. It accepts the inert PROGRAM
+element and attribute declarations used by the exporter. External entities
+and unsupported declarations are rejected. It never follows paths in the
+XML. Native Ghidra project databases, packed programs, memory contents,
+analysis results, data types, prototypes, local names, function tags and
+Ghidra-specific colors are outside this import.
+
+## Moving notes to another build
+
+Open both versions in separate program tabs. Visit the functions of
+interest and refresh saved results. Run **Analysis → Compare programs…**
+and open **Structure**. The [comparison guide](desktop-workspaces.md#compare-programs)
+explains which graphs qualify and how the matcher treats changed code.
+
+Select a pair and choose a review direction. The desktop activates the
+destination and shows the original and corresponding instructions. The
+proposal uses only exact instruction starts paired by the graph traversal.
+Tags and function colors require matching entries. Labels, comments,
+bookmarks and address colors can follow paired instructions. Decoded
+buffers, prototypes, local variables, types and listing definitions stay
+with the original program.
+
+## Review and apply
+
+The review starts with every field unchecked. Choose a row to inspect
+current and proposed values. **Select additions** checks visible empty
+fields, excluding instructions with different bytes. Check **Replace**
+individually for each existing value, including names in the function
+inventory. A checked bookmark or tag list replaces the whole field.
+Changing the filter keeps earlier selections. **Clear selection** unchecks
+all fields.
+
+Click **Apply** to recheck the retained image or images and validate the
+complete edit. Changing a program, selection or relevant analysis during
+review can invalidate the proposals. Run the review again in that case.
+Undo restores the previous records in one step. Save the destination
+project to keep the changes.
+
+One review supports up to 4,096 fields and 1 MiB of proposed values.
+The current and proposed records must each fit within a 2 MiB undo
+budget. The regular annotation limits still apply.

@@ -1,0 +1,213 @@
+use super::*;
+use crate::app::tests::keyboard_app;
+
+fn add(proposals: &mut Candidates, address: u64, value: Field) {
+    proposals.offer(None, Some(address), value).unwrap();
+}
+
+fn prepared(app: &DesktopApp, proposals: Vec<Proposal>) -> Batch {
+    Batch::prepare(
+        app.info.clone().unwrap(),
+        app.session.clone().unwrap(),
+        proposals,
+    )
+    .unwrap()
+}
+
+fn values(items: Candidates) -> Vec<Proposal> {
+    items.entries.into_values().flatten().collect()
+}
+
+#[test]
+fn additions_preserve_manual_values_and_one_undo_restores_all_affected_addresses() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    app.edit_annotation(
+        0x1000,
+        Annotation {
+            label: "original".into(),
+            comment: "keep".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = app.session.as_ref().unwrap().annotations.clone();
+    let mut proposals = Candidates::default();
+    add(&mut proposals, 0x1000, Field::Label("new_name".into()));
+    add(
+        &mut proposals,
+        0x1000,
+        Field::Comment(CommentKind::EndOfLine, "replace".into()),
+    );
+    add(
+        &mut proposals,
+        0x1000,
+        Field::Comment(CommentKind::Post, "new".into()),
+    );
+    add(&mut proposals, 0x1000, Field::Tags(vec!["triage".into()]));
+    add(&mut proposals, 0x1007, Field::AddressColor([5, 55, 200]));
+    add(
+        &mut proposals,
+        0x1040,
+        Field::Label("overwrites_an_inventory_name".into()),
+    );
+    add(&mut proposals, 0x1008, Field::FunctionColor([1, 2, 3]));
+    add(
+        &mut proposals,
+        0x3000,
+        Field::Comment(CommentKind::Pre, "unmapped".into()),
+    );
+    let binding = Binding::capture(&app, None).unwrap();
+    let input = Incoming {
+        origin: "original input".into(),
+        proposals,
+    };
+    let mut review = Review::new(&app, binding.clone(), input).unwrap();
+    review.select_additions();
+    assert_eq!(app.session.as_ref().unwrap().annotations, before);
+    let choices = review.proposals();
+    assert_eq!(choices.len(), 3);
+    let batch = prepared(&app, choices);
+    app.finish_transfer(
+        Reply {
+            binding,
+            result: Ok(Some(Stage::Apply(batch))),
+        },
+        &ctx,
+    );
+    let after = app.session.as_ref().unwrap().annotations.clone();
+    assert_eq!(after[&0x1000].label, "original");
+    assert_eq!(after[&0x1000].comment, "keep");
+    assert_eq!(after[&0x1000].post_comment, "new");
+    assert_eq!(after[&0x1000].marks.tags, ["triage"]);
+    assert_eq!(after[&0x1007].marks.address_color, Some([5, 55, 200]));
+    assert_eq!(after.len(), 2);
+    app.undo(&ctx);
+    assert_eq!(app.session.as_ref().unwrap().annotations, before);
+    app.redo(&ctx);
+    assert_eq!(app.session.as_ref().unwrap().annotations, after);
+    assert_eq!(app.session.as_ref().unwrap().version, 5);
+}
+
+#[test]
+fn rename_batch_restores_exact_inventory_and_sidecar_replacement_retires_stale_steps() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let mut proposals = Candidates::default();
+    for (pc, name) in [(0x1000, "first"), (0x1040, "second")] {
+        add(&mut proposals, pc, Field::Label(name.into()));
+    }
+    let batch = prepared(&app, values(proposals));
+    let inverse = app.swap_annotations(batch, &ctx);
+    app.record_edit(inverse);
+    assert_eq!(app.info.as_ref().unwrap().functions[1].name, "second");
+    app.undo(&ctx);
+    assert_eq!(app.info.as_ref().unwrap().functions[0].name, "entry");
+    assert_eq!(app.info.as_ref().unwrap().functions[1].name, "next");
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    app.redo(&ctx);
+    let mut next = app.session.clone().unwrap();
+    next.annotations.get_mut(&0x1000).unwrap().label = "other".into();
+    app.reconcile_sidecar_history(&next, false, false);
+    assert!(!app.can_undo_edit());
+}
+
+#[test]
+fn a_stale_or_oversized_batch_never_partially_changes_the_program() {
+    let mut app = keyboard_app();
+    let mut proposals = Candidates::default();
+    add(
+        &mut proposals,
+        0x1000,
+        Field::Comment(CommentKind::Plate, "header".into()),
+    );
+    let binding = Binding::capture(&app, None).unwrap();
+    let batch = prepared(&app, values(proposals));
+    app.selected = Some(0x1040);
+    app.finish_transfer(
+        Reply {
+            binding,
+            result: Ok(Some(Stage::Apply(batch))),
+        },
+        &egui::Context::default(),
+    );
+    assert_eq!(app.status, STALE);
+    assert!(app.session.as_ref().unwrap().annotations.is_empty());
+    assert!(!app.can_undo_edit());
+    let mut proposals = Candidates::default();
+    for index in 0..16 {
+        add(
+            &mut proposals,
+            0x1000 + index,
+            Field::Comment(CommentKind::Post, "x".repeat(65536)),
+        );
+    }
+    assert!(
+        proposals
+            .offer(
+                None,
+                Some(0x1020),
+                Field::Comment(CommentKind::Pre, "a".into())
+            )
+            .is_err()
+    );
+    let mut items = Candidates::default();
+    add(
+        &mut items,
+        0x1000,
+        Field::Comment(CommentKind::Post, "ok".into()),
+    );
+    add(&mut items, 0x2000, Field::AddressColor([0, 1, 2]));
+    assert!(
+        Batch::prepare(
+            app.info.clone().unwrap(),
+            app.session.clone().unwrap(),
+            values(items)
+        )
+        .is_err()
+    );
+    assert!(!app.dirty());
+}
+
+#[test]
+fn sidecar_retires_overlapping_steps_but_preserves_unrelated_undo() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    for pc in [0x1005, 0x1010] {
+        app.edit_annotation(
+            pc,
+            Annotation {
+                comment: "older".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    for addresses in [[0x1010, 0x1020], [0x1020, 0x1030]] {
+        let mut proposals = Candidates::default();
+        for address in addresses {
+            add(
+                &mut proposals,
+                address,
+                Field::Comment(CommentKind::Pre, format!("from {:#x}", addresses[0])),
+            );
+        }
+        let batch = prepared(&app, values(proposals));
+        let inverse = app.swap_annotations(batch, &ctx);
+        app.record_edit(inverse);
+    }
+    let mut next = app.session.clone().unwrap();
+    next.annotations.remove(&0x1030);
+    app.reconcile_sidecar_history(&next, false, false);
+    app.session = Some(next);
+    assert!(app.can_undo_edit());
+    app.undo(&ctx);
+    assert!(!app.can_undo_edit());
+    assert!(
+        app.note_at(0x1005)
+            .is_none_or(|note| note.comment.is_empty())
+    );
+    assert_eq!(app.note_at(0x1010).unwrap().comment, "older");
+    assert_eq!(app.note_at(0x1020).unwrap().pre_comment, "from 0x1020");
+    assert!(app.note_at(0x1030).is_none());
+}

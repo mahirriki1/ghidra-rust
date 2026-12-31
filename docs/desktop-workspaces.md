@@ -262,7 +262,30 @@ deleted files can no longer be protected.
      data. A resolver entry goes to the resolver. Forwarders and unresolved
      declarations have no destination. No library is opened or resolved.
      A refreshed declaration table requires a new comparison.
-9. Select a result and choose **Go to left** or **Go to right**. Outside a
+9. **Structure** matches worker-computed function graphs of the same
+   architecture. Open or refresh the functions you want in each program
+   before comparing. This table uses the displayed graph and other results
+   still in memory. It skips saved results, graphs with warnings and
+   entries outside the inventory. Each side contributes at most 128 graphs,
+   32,768 instructions, 65,536 edges and calls, and 2 MiB of instruction text.
+   The file pass checks every instruction against the retained image.
+
+   The matcher walks from the function entry in branch-role order. Block
+   addresses and storage order may differ. Both graphs must agree on
+   reachable control flow, call roles, mnemonics and operand forms. Numeric
+   literals are normalized, so constants, branch destinations and call
+   targets can change. Unresolved edges, ambiguous successors, disconnected
+   blocks and very small functions are excluded. A structure must occur
+   exactly once per side among **the graphs examined**. Other functions
+   outside the comparison can have the same structure.
+
+   Matching does not establish equivalent behavior. Filter by a name or
+   address on either side, or select **Changed encodings**. Names help
+   locate a candidate and play no part in matching. Select a pair and use
+   **Review annotations from left → right** or the reverse direction to
+   inspect individual addresses, values and instruction bytes. When an
+   underlying result changes, compare again.
+10. Select a result and choose **Go to left** or **Go to right**. Outside a
    focused control, move with Up, Down, Page Up, Page Down, Home and End.
    Press Enter to open the left side or Shift+Enter to open the right side.
    An unavailable destination stays disabled. Function
@@ -272,7 +295,9 @@ deleted files can no longer be protected.
    Instruction rows select an exact observed PC in Listing and update linked
    pseudocode when a mapping exists. Reopen the dialog to revisit a valid report.
 
-Comparison makes no annotation transfers and does not rewrite either image.
+Comparison leaves both images and annotations unchanged. Only an explicit
+[annotation review](analyst-workflow.md#review-and-apply) can change the
+destination program. Save the project to keep the accepted edits.
 
 ## Where settings live
 

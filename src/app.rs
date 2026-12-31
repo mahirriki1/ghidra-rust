@@ -113,6 +113,7 @@ mod launch_graph;
 mod navigation_trail;
 mod preferences;
 mod previews;
+mod transfer;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 mod debug_follow;
@@ -824,6 +825,7 @@ enum Intent {
 }
 
 enum FileEvent {
+    Transfer(Box<transfer::Reply>),
     RecoverySaved(workspace::recovery::Reply),
     Recover(Result<Option<PathBuf>, String>),
     Extension(Result<Option<extensions::Manifest>, String>),
@@ -891,6 +893,7 @@ struct ProjectOpen {
 
 #[derive(Clone, Default)]
 struct Edit {
+    batch: Option<transfer::Batch>,
     listing: Option<Box<crate::listing_edits::Edit>>,
     types: Option<crate::type_store::history::Step>,
     // Signature history is moved off its stack until worker acknowledgement.
@@ -1091,6 +1094,7 @@ pub struct DesktopApp {
     selected: Option<u64>,
     history: Vec<crate::linkage_ui::Place>,
     history_dialog: Option<navigation_trail::Journal>,
+    transfer: Option<transfer::Review>,
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
@@ -1364,6 +1368,7 @@ impl DesktopApp {
             selected: None,
             history: Vec::new(),
             history_dialog: None,
+            transfer: None,
             data_location: None,
             code_selection: None,
             history_index: 0,
@@ -5969,6 +5974,7 @@ impl DesktopApp {
 
     fn apply_file_event(&mut self, event: FileEvent, context: &egui::Context) {
         match event {
+            FileEvent::Transfer(reply) => self.finish_transfer(*reply, context),
             FileEvent::RecoverySaved(reply) => self.finish_recovery(reply),
             FileEvent::Recover(result) => self.recover_selected(result, context),
             FileEvent::Extension(result) => self.review_extension(result),
@@ -11205,6 +11211,7 @@ impl DesktopApp {
         self.appearance_dialog(&context);
         self.history_window(&context);
         self.recovery_dialog(&context);
+        self.transfer_dialog(&context);
         self.extension_dialog(&context);
         self.comparison_dialog(&context);
         self.unsaved_window(&context);
@@ -12226,6 +12233,7 @@ fn is_project_path(path: &std::path::Path) -> bool {
 
 fn edit_size(edit: &Edit) -> usize {
     std::mem::size_of::<Edit>()
+        + edit.batch.as_ref().map_or(0, transfer::Batch::bytes)
         + edit.listing.as_ref().map_or(0, |edit| edit.bytes())
         + edit.local.as_ref().map_or(0, |(id, before)| {
             id.engine.len()
