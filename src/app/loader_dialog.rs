@@ -12,8 +12,26 @@ enum Mode {
     Universal,
 }
 
+pub(super) struct Source {
+    protection: BinaryProtection,
+    sha256: String,
+}
+
+impl Source {
+    pub(super) fn matches(&self, protection: &BinaryProtection, info: &BinaryInfo) -> bool {
+        self.protection.same_source(protection) && self.sha256 == info.sha256
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Selection {
+    pub(super) loader: Loader,
+    pub(super) source: Option<Source>,
+}
+
 pub(super) struct Dialog {
     mode: Mode,
+    source: Option<Source>,
     inspection: Option<crate::inspection::Report>,
     error: Option<String>,
     index: usize,
@@ -28,6 +46,7 @@ impl Dialog {
         Self {
             path,
             mode: Mode::Firmware,
+            source: None,
             inspection: None,
             error: None,
             index: 0,
@@ -37,15 +56,31 @@ impl Dialog {
         }
     }
 
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::app) fn configure_thumb_fixture(&mut self) {
+        self.cpu = "armhf";
+        self.entry = "0x8000".into();
+        self.map = "thumb flash 0 0x8000 8\ndata ram 0 0x20000000 0 0x1000".into();
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::app) fn fixture_index(&self) -> usize {
+        self.index
+    }
+
     fn inspect(path: PathBuf) -> Self {
         let result = worker_executable()
             .map_err(|e| e.to_string())
             .and_then(|executable| {
-                crate::headless::inspect(&path, &executable).map_err(|e| e.to_string())
+                crate::headless::inspect_retained(&path, &executable).map_err(|e| e.to_string())
             });
-        let mut dialog = Self::new(path, result.as_ref().ok().map(|r| r.file_len));
+        let mut dialog = Self::new(path, result.as_ref().ok().map(|(r, _)| r.file_len));
         match result {
-            Ok(report) => {
+            Ok((report, protection)) => {
+                dialog.source = Some(Source {
+                    protection,
+                    sha256: report.sha256.clone(),
+                });
                 dialog.mode = match &report.details {
                     crate::inspection::Details::Managed { .. } => Mode::Managed,
                     crate::inspection::Details::Universal { .. } => Mode::Universal,
@@ -58,9 +93,32 @@ impl Dialog {
         dialog
     }
 
+    /// A failed format inspection cannot authorize a raw map. An analyst
+    /// can still select an arbitrary binary explicitly as firmware.
+    fn raw_selected(path: PathBuf) -> Self {
+        let result = BinaryProtection::open(&path).and_then(|protection| {
+            let (length, sha256) = protection.selection_digest()?;
+            Ok((length, Source { protection, sha256 }))
+        });
+        let mut dialog = Self::new(path, result.as_ref().ok().map(|(length, _)| *length));
+        match result {
+            Ok((_, source)) => dialog.source = Some(source),
+            Err(error) => dialog.error = Some(error),
+        }
+        dialog
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui) -> Option<Result<Loader, String>> {
         if let Some(error) = &self.error {
             ui.colored_label(theme::WARNING, theme::display_label(&crop(error, 512)));
+            return None;
+        }
+        if self.source.is_none() {
+            ui.colored_label(
+                theme::WARNING,
+                "Select a verified input before opening an image.",
+            );
+            return None;
         }
         if let Some(report) = &self.inspection
             && let crate::inspection::Details::Managed { inventory } = &report.details
@@ -248,11 +306,15 @@ impl DesktopApp {
     }
 
     pub(super) fn choose_loader_input(&mut self, context: &egui::Context) {
+        self.choose_loader(context, Dialog::inspect);
+    }
+
+    fn choose_loader(&mut self, context: &egui::Context, select: fn(PathBuf) -> Dialog) {
         let sender = self.file_dialogs.sender();
         let initial_dir = self.dialog_directory();
         self.file_task(context, move || {
             let chosen = request_file(&sender, FileDialogKind::OpenBinary, initial_dir);
-            FileEvent::LoaderChosen(chosen.map(|path| Box::new(Dialog::inspect(path))))
+            FileEvent::LoaderChosen(chosen.map(|path| Box::new(select(path))))
         });
     }
 
@@ -262,6 +324,7 @@ impl DesktopApp {
         };
         let mut open = None;
         let mut cancel = false;
+        let mut choose_raw = false;
         let modal = egui::Modal::new(egui::Id::unique("mapped-image")).show(context, |ui| {
             ui.set_width((context.content_rect().width() - 64.).clamp(310., 590.));
             ui.heading("Open with loader");
@@ -285,12 +348,25 @@ impl DesktopApp {
                     }
                     cancel = ui.button("Cancel").clicked();
                 } else {
+                    if dialog.source.is_none() {
+                        choose_raw = ui.button("Choose raw firmware…").clicked();
+                    }
                     cancel = ui.button("Close").clicked();
                 }
             });
         });
-        if let Some(loader) = open {
-            self.open_interpretation(dialog.path, false, loader, context);
+        if choose_raw {
+            self.choose_loader(context, Dialog::raw_selected);
+        } else if let Some(loader) = open {
+            self.open_interpretation(
+                dialog.path,
+                false,
+                Selection {
+                    loader,
+                    source: dialog.source,
+                },
+                context,
+            );
         } else if !cancel && !modal.should_close() {
             self.loader_dialog = Some(dialog);
         }
@@ -300,6 +376,78 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspected_choice_requires_both_the_retained_source_and_its_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flash.bin");
+        let other = dir.path().join("copy.bin");
+        std::fs::write(&path, b"firmware").unwrap();
+        std::fs::copy(&path, &other).unwrap();
+        let source = Source {
+            protection: BinaryProtection::open(&path).unwrap(),
+            sha256: crate::session::fingerprint(&path).unwrap(),
+        };
+        let opened = BinaryProtection::open(&path).unwrap();
+        let mut app = crate::app::tests::keyboard_app();
+        let info = app.info.as_mut().unwrap();
+        info.sha256 = crate::session::fingerprint(&other).unwrap();
+        assert!(source.matches(&opened, info));
+        assert!(!source.matches(&BinaryProtection::open(&other).unwrap(), info));
+        info.sha256 = "a".repeat(64);
+        assert!(!source.matches(&opened, info));
+    }
+
+    #[test]
+    fn failed_inspection_never_applies_an_edited_map_or_reuses_a_stale_tab() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("raw.bin");
+        let copy = directory.path().join("other.bin");
+        std::fs::write(&path, b"\xca\xfe\xba\xbe\x00\x00\x00\x3d").unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        let mut failed = Dialog::new(path.clone(), Some(8));
+        failed.error = Some("Truncated class file".into());
+        // The analyst can enter a valid map, but its bytes were never verified.
+        let loader = Loader::raw(failed.cpu, &failed.entry, &failed.map).unwrap();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assert!(failed.settings(ui).is_none())
+        });
+        let mut app = crate::app::tests::keyboard_app();
+        app.binary_path = Some(path.clone());
+        app.project_path = None;
+        app.open_interpretation(
+            path.clone(),
+            false,
+            Selection {
+                loader: loader.clone(),
+                source: None,
+            },
+            &ctx,
+        );
+        assert!(app.opening.is_none());
+        assert!(app.status.contains("verify"));
+
+        let mut fresh = Dialog::raw_selected(path.clone());
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(fresh.settings(ui), Some(Ok(loader.clone())));
+        });
+        let choice = Selection {
+            loader: loader.clone(),
+            source: fresh.source,
+        };
+        let info = app.info.as_mut().unwrap();
+        info.loader = loader;
+        let hash = crate::session::fingerprint(&path).unwrap();
+        info.sha256 = hash.clone();
+        app.binary_protection = Some(BinaryProtection::open(&path).unwrap());
+        assert!(app.open_interpretation_id(&path, false, &choice).is_some());
+        app.info.as_mut().unwrap().sha256 = "b".repeat(64);
+        assert!(app.open_interpretation_id(&path, false, &choice).is_none());
+        app.info.as_mut().unwrap().sha256 = hash;
+        app.binary_protection = Some(BinaryProtection::open(&copy).unwrap());
+        assert!(app.open_interpretation_id(&path, false, &choice).is_none());
+    }
 
     #[test]
     fn explicit_settings_are_modal_and_hash_only_sidecars_cannot_cross_maps() {

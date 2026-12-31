@@ -417,6 +417,7 @@ fn cancel_menu_stops_worker_start_but_yields_to_dialogs_and_unrelated_file_jobs(
     app.file_job = Some(receiver);
     assert!(app.action_available(Action::Cancel).is_err());
     app.opening = Some(Opening {
+        inspected: None,
         path: "fixture".into(),
         preserve: true,
         follow: Some(Request::Graph { address: 0x1000 }.into()),

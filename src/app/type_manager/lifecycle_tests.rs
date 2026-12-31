@@ -279,6 +279,7 @@ fn manual_type_refresh_survives_inventory_rebinding_once_unless_superseded() {
             Request::Decompile { address: 0x1000 }
         ));
         app.opening = Some(Opening {
+            inspected: None,
             path: "fixture".into(),
             preserve: true,
             revision: app.revision,

@@ -1694,6 +1694,7 @@ mod tests {
             .unwrap(),
         );
         app.opening = Some(Opening {
+            inspected: None,
             path: binary.clone(),
             preserve: false,
             follow: Some(Queued::from(Request::Bytes {
@@ -1893,6 +1894,7 @@ mod tests {
             .unwrap(),
         );
         app.opening = Some(Opening {
+            inspected: None,
             path: image.clone(),
             preserve: false,
             // Initialize the real desktop via Opened without automatically

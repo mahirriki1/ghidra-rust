@@ -212,10 +212,18 @@ impl BinaryProtection {
         Ok(())
     }
 
+    /// Bind a fresh raw selection on the file job without following its
+    /// path again or retaining a second copy of the file contents.
+    pub(crate) fn selection_digest(&self) -> Result<(u64, String), String> {
+        let length = self.snapshot_len()?;
+        let digest = self.hash_snapshot_into(&mut std::io::sink(), length)?;
+        Ok((length, digest))
+    }
+
     /// Verify an explicitly selected external binary before starting analysis.
     pub fn verify_sha256(&self, expected: &str) -> Result<(), String> {
         validate_fingerprint(expected)?;
-        if self.hash_snapshot_into(&mut std::io::sink(), self.snapshot_len()?)? != expected {
+        if self.selection_digest()?.1 != expected {
             return Err("Project belongs to a different binary (SHA-256 mismatch)".into());
         }
         Ok(())

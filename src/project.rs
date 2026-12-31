@@ -2585,6 +2585,59 @@ mod tests {
     }
 
     #[test]
+    fn mapped_projects_require_their_version_and_bind_caches_to_the_exact_map() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.info.format = "Raw".into();
+        data.info.loader =
+            crate::loader::Loader::raw("x86-64", "0x1000", "code .text 0 0x1000 14").unwrap();
+        data.use_debug_info = false;
+        data.function_results.push(additional_function());
+        let path = directory.path().join("flash.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let saved = ProjectData::load(&path).unwrap();
+        assert!(saved.cache_compatible);
+        assert_eq!(saved.data.function_results.len(), 1);
+        drop(saved);
+
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            10
+        );
+        db.pragma_update(None, "user_version", 6).unwrap();
+        drop(db);
+        assert!(ProjectData::load(&path).is_err());
+
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        rewrite_json(&db, "body", |v| {
+            v["info"]["loader"]["regions"][0]["name"] = "other".into()
+        });
+        drop(db);
+        assert!(ProjectData::load(&path).is_err());
+
+        // A coherent but different layout is still no authority to replay
+        // the original cache, even with identical input bytes and entry PC.
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |v| {
+            v["info"]["sections"][0]["name"] = "other".into()
+        });
+        drop(db);
+        let mut restored = ProjectData::load(&path).unwrap();
+        assert!(!restored.cache_compatible);
+        assert!(restored.data.function_results.is_empty());
+        assert!(restored.data.view.is_none());
+        assert!(restored.data.mappings.is_empty());
+        assert_eq!(
+            restored.data.session.annotations[&0x1000].comment,
+            "saved note"
+        );
+        assert!(restored.accept_opened(&data.info, None).is_err());
+    }
+
+    #[test]
     fn incompatible_engine_discards_all_function_results_but_keeps_notes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut data, protection) = sample(directory.path());

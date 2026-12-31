@@ -628,6 +628,7 @@ fn function_work(queued: &Queued) -> bool {
 }
 
 struct Opening {
+    inspected: Option<loader_dialog::Source>,
     path: PathBuf,
     preserve: bool,
     follow: Option<Queued>,
@@ -1799,7 +1800,17 @@ impl DesktopApp {
                 .map(|p| p.project.data.info.loader.clone())
         }
         .unwrap_or_default();
-        self.start_loaded_at(path, preserve, follow, follow_origin, context, loader);
+        self.start_loaded_at(
+            path,
+            preserve,
+            follow,
+            follow_origin,
+            context,
+            loader_dialog::Selection {
+                loader,
+                source: None,
+            },
+        );
     }
 
     fn start_loaded_at(
@@ -1809,8 +1820,9 @@ impl DesktopApp {
         mut follow: Option<Queued>,
         follow_origin: RequestOrigin,
         context: &egui::Context,
-        loader: crate::loader::Loader,
+        choice: loader_dialog::Selection,
     ) {
+        let loader = choice.loader;
         if self.file_job.is_some() {
             self.status = FILE_BUSY.into();
             return;
@@ -1879,6 +1891,7 @@ impl DesktopApp {
             retry.epoch.get_or_insert(epoch);
         }
         self.opening = Some(Opening {
+            inspected: choice.source,
             path: path.clone(),
             preserve,
             follow,
@@ -4083,6 +4096,15 @@ impl DesktopApp {
                         return;
                     }
                 };
+                if opening
+                    .inspected
+                    .as_ref()
+                    .is_some_and(|source| !source.matches(&protection, &info))
+                {
+                    self.stop_worker();
+                    self.status = "The inspected file changed. Choose the input again.".into();
+                    return;
+                }
                 if opening.preserve
                     && self
                         .binary_protection
@@ -19777,6 +19799,7 @@ mod tests {
             let mut app = hex_app();
             if opening {
                 app.opening = Some(Opening {
+                    inspected: None,
                     path: PathBuf::from("retained-image"),
                     preserve: true,
                     follow: Some(Request::Decompile { address: 0x1000 }.into()),
@@ -19821,6 +19844,7 @@ mod tests {
         app.open_hex_section(1, &context);
         let (read, origin) = app.discovery_bytes.take().unwrap();
         app.opening = Some(Opening {
+            inspected: None,
             path: PathBuf::from("retained-image"),
             preserve: true,
             follow: Some(read.into()),
@@ -20366,6 +20390,7 @@ mod tests {
         let mut app = retained_app();
         let origin = app.request_origin();
         app.opening = Some(Opening {
+            inspected: None,
             path: "fixture".into(),
             preserve: true,
             follow: Some(Request::Graph { address: 0x1000 }.into()),
@@ -21398,6 +21423,7 @@ mod tests {
             app.client = Some(client);
             app.worker_epoch += 1;
             app.opening = Some(Opening {
+                inspected: None,
                 path: path.to_owned(),
                 preserve: false,
                 follow: None,
@@ -21569,6 +21595,7 @@ mod tests {
             app.client = Some(client);
             app.worker_epoch += 1;
             app.opening = Some(Opening {
+                inspected: None,
                 path: path.clone(),
                 preserve: false,
                 follow: None,
@@ -21780,6 +21807,7 @@ mod tests {
         );
         app.worker_epoch += 1;
         app.opening = Some(Opening {
+            inspected: None,
             path: binary.clone(),
             preserve: false,
             follow: None,
@@ -23052,6 +23080,7 @@ mod tests {
                 0 => app.file_job = Some(rx),
                 1 => {
                     app.opening = Some(Opening {
+                        inspected: None,
                         path: PathBuf::from("pending"),
                         preserve: false,
                         follow: None,
@@ -23790,6 +23819,7 @@ mod tests {
         let context = egui::Context::default();
         let origin = app.request_origin();
         app.opening = Some(Opening {
+            inspected: None,
             path: std::env::current_exe().unwrap(),
             preserve: false,
             follow: None,

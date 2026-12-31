@@ -472,6 +472,15 @@ enum Prepared {
 /// Inspect one retained input in a disposable worker. An ordinary Open
 /// does not need to run this operation.
 pub fn inspect(path: &Path, executable: &Path) -> Result<crate::inspection::Report, Error> {
+    inspect_retained(path, executable).map(|(report, _)| report)
+}
+
+/// A desktop chooser can stay open while the path or its contents change.
+/// Keep the verified handle live until the subsequent Open is bound.
+pub(crate) fn inspect_retained(
+    path: &Path,
+    executable: &Path,
+) -> Result<(crate::inspection::Report, BinaryProtection), Error> {
     let mut worker = ReapingWorker::start(path, executable, None, false, &[])?;
     let protection = worker.protection();
     let path = protection
@@ -505,7 +514,7 @@ pub fn inspect(path: &Path, executable: &Path) -> Result<crate::inspection::Repo
     protection
         .verify_sha256(&report.sha256)
         .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
-    Ok(*report)
+    Ok((*report, protection))
 }
 
 /// A verified worker `Open` reply and the protection bound to its snapshot.
