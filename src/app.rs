@@ -108,6 +108,7 @@ mod docks;
 mod extensions;
 #[cfg(feature = "capture")]
 mod fixture_capture;
+mod function_filter;
 mod launch_graph;
 mod preferences;
 use commands::Action as Command;
@@ -4961,9 +4962,29 @@ impl DesktopApp {
 
     /// The query changed; cached keys remain valid.
     fn restart_filter(&mut self) {
-        self.filter_query = self.function_filter.to_lowercase();
-        self.filtered_functions.clear();
+        let query = self.function_filter.to_lowercase();
         self.table_sorts.function_rows = self.table_sorts.function_rows.wrapping_add(1);
+        // A longer substring cannot introduce a new match. Refine a small
+        // completed result in place, bounded by one normal work quantum.
+        // Inventory replacement and label edits invalidate this shortcut.
+        if self.filter_cursor.is_none()
+            && !self.filter_query.is_empty()
+            && query.starts_with(&self.filter_query)
+            && !self.filter_keys.is_empty()
+            && self.filter_keys_revision == (self.revision, self.symbol_revision)
+            && self.filtered_functions.len() <= function_filter::QUANTUM
+            && let Some(info) = &self.info
+            && self.filter_keys.len() == info.functions.len()
+        {
+            let matcher = function_filter::Matcher::new(&query);
+            self.filtered_functions.retain(|&index| {
+                matcher.matches(&self.filter_keys[index], info.functions[index].address)
+            });
+            self.filter_query = query;
+            return;
+        }
+        self.filter_query = query;
+        self.filtered_functions.clear();
         self.filter_cursor = Some(0);
         self.step_filter(FILTER_FRAME_BUDGET);
     }
@@ -4994,13 +5015,8 @@ impl DesktopApp {
             self.filter_cursor = None;
             return true;
         }
-        // Format addresses only for queries that could match one.
-        let hex = self
-            .filter_query
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit());
+        let matcher = function_filter::Matcher::new(&self.filter_query);
         let started = Instant::now();
-        let mut address = String::with_capacity(16);
         while index < functions.len() {
             let function = &functions[index];
             if index == self.filter_keys.len() {
@@ -5022,18 +5038,11 @@ impl DesktopApp {
                 }
                 self.filter_keys.push(key);
             }
-            let matched = self.filter_keys[index].contains(&self.filter_query)
-                || hex && {
-                    use std::fmt::Write;
-                    address.clear();
-                    let _ = write!(address, "{:x}", function.address);
-                    address.contains(&self.filter_query)
-                };
-            if matched {
+            if matcher.matches(&self.filter_keys[index], function.address) {
                 self.filtered_functions.push(index);
             }
             index += 1;
-            if index.is_multiple_of(1024) && started.elapsed() >= budget {
+            if index.is_multiple_of(function_filter::QUANTUM) && started.elapsed() >= budget {
                 self.filter_cursor = Some(index);
                 return false;
             }
@@ -7791,8 +7800,13 @@ impl DesktopApp {
         let reveal = reveal
             .then(|| {
                 displayed.and_then(|address| {
-                    rows.iter()
-                        .position(|&index| info.functions[index].address == address)
+                    if std::ptr::eq(rows, self.filtered_functions.as_slice()) {
+                        rows.binary_search_by_key(&address, |&i| info.functions[i].address)
+                            .ok()
+                    } else {
+                        rows.iter()
+                            .position(|&index| info.functions[index].address == address)
+                    }
                 })
             })
             .flatten();
@@ -13116,6 +13130,24 @@ mod tests {
         app.restart_filter();
         while !app.step_filter(Duration::from_secs(1)) {}
         assert!(app.filtered_functions.contains(&(0x1fff - 0x1000)));
+        // Narrow a completed query, then change its label source while
+        // refining it. The previous subset cannot hide a new label match.
+        app.function_filter = "1ffff".into();
+        app.restart_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert!(app.filtered_functions.is_empty());
+        app.session
+            .as_mut()
+            .unwrap()
+            .annotations
+            .get_mut(&(0x1000 + 5))
+            .unwrap()
+            .label = "1ffffa".into();
+        app.revision += 1;
+        app.function_filter = "1ffffa".into();
+        app.restart_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.filtered_functions, [5]);
     }
 
     /// Function scope: the suites built on this fixture exercise the

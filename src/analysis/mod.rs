@@ -680,9 +680,11 @@ fn mapped(section: &SectionInfo, address: u64) -> bool {
 /// Whether `length` bytes (at least one) at `address` are file-backed code.
 fn executable(sections: &[SectionInfo], address: u64, length: usize) -> bool {
     let length = (length as u64).max(1);
+    // metadata_with_migration sorts mapped sections and rejects overlap.
     sections
-        .iter()
-        .any(|section| section.executable && section.backs(address, length))
+        .partition_point(|section| section.address <= address)
+        .checked_sub(1)
+        .is_some_and(|index| sections[index].executable && sections[index].backs(address, length))
 }
 
 #[cfg(test)]
@@ -4153,9 +4155,26 @@ fn select_with_definitions(
         .filter(|f| code_entry(f.address))
         .map(|f| FunctionInfo {
             address: f.address,
-            name: bounded_name(&f.name),
+            name: if f.name.capacity() <= MAX_FUNCTION_NAME_BYTES {
+                f.name
+            } else {
+                bounded_name(&f.name)
+            },
         })
         .collect();
+    // The engine usually returns a complete ordered inventory. Keep that
+    // allocation when no manual entry needs verification or synthetic
+    // entry needs inserting. Oversized or duplicate inputs must still use
+    // priority admission, including the required evidence owners.
+    if definitions.entries().next().is_none()
+        && validate_functions(&entries, MAX_FUNCTION_NAME_BYTES, true).is_ok()
+        && (!code_entry(info.entry)
+            || entries
+                .binary_search_by_key(&info.entry, |f| f.address)
+                .is_ok())
+    {
+        return Ok((entries, false));
+    }
     let mut admitted = BTreeMap::new();
     let mut name_bytes = 0usize;
     let mut truncated = false;

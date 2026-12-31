@@ -612,13 +612,22 @@ pub fn sync_chunks(functions: &[FunctionInfo]) -> impl Iterator<Item = &[Functio
 }
 
 pub fn json_escaped_len(text: &str) -> usize {
-    text.chars()
-        .map(|c| match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        })
-        .sum()
+    // Only ASCII bytes expand. Count the unchanged UTF-8 bytes directly.
+    const WIDTH: [u8; 256] = {
+        let mut widths = [1; 256];
+        let mut i = 0;
+        while i < 0x20 {
+            widths[i] = match i {
+                8 | 9 | 10 | 12 | 13 => 2,
+                _ => 6,
+            };
+            i += 1;
+        }
+        widths[b'"' as usize] = 2;
+        widths[b'\\' as usize] = 2;
+        widths
+    };
+    text.bytes().map(|b| WIDTH[b as usize] as usize).sum()
 }
 
 /// Exact lookup in an inventory validated by [`validate_functions`].
@@ -650,7 +659,9 @@ pub fn validate_functions(
         if function.name.len() > max_name_bytes {
             return Err("Function name exceeds its length limit".into());
         }
-        escaped = escaped.saturating_add(json_escaped_len(&function.name));
+        if name_budget {
+            escaped = escaped.saturating_add(json_escaped_len(&function.name));
+        }
     }
     if name_budget && escaped > MAX_FUNCTION_NAME_JSON_BYTES {
         return Err("Function names exceed the inventory byte budget".into());
@@ -1510,7 +1521,9 @@ mod tests {
 
     #[test]
     fn escaped_length_matches_serde_json() {
+        let ascii: String = (0u8..=127).map(char::from).collect();
         for text in [
+            ascii.as_str(),
             "",
             "plain",
             "q\"b\\",

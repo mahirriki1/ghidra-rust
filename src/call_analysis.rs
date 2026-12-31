@@ -82,13 +82,26 @@ pub fn validate_inventory(
         return Err("Call analysis exceeds its work or result bounds".into());
     }
     validate_functions(functions, MAX_FUNCTION_NAME_BYTES, true)?;
-    let valid = |address| code_address(info, address);
-    for (index, function) in functions.iter().enumerate() {
-        if !valid(function.address)
-            || function.name.len() > 256
-            || (index > 0 && functions[index - 1].address >= function.address)
-        {
+    // Both lists are ordered. Walk the validated, non-overlapping sections
+    // once, retaining alignment and complete file-backed span checks.
+    if !functions.is_empty() {
+        let Some((_, alignment)) = crate::architecture::properties(&info.architecture) else {
             return Err("Invalid analysis function inventory".into());
+        };
+        let mut sections = info.sections.iter().peekable();
+        let mut section = None;
+        for function in functions {
+            while sections
+                .peek()
+                .is_some_and(|s| s.address <= function.address)
+            {
+                section = sections.next();
+            }
+            if !function.address.is_multiple_of(alignment)
+                || !section.is_some_and(|s| s.executable && s.backs(function.address, alignment))
+            {
+                return Err("Invalid analysis function inventory".into());
+            }
         }
     }
     if data {
@@ -200,6 +213,31 @@ impl std::ops::Deref for PublishedReport {
     }
 }
 
+/// Preserve report order within each bucket, including discontiguous runs of
+/// references to one target. The common ordered case can size each bucket
+/// exactly and bulk-build the B-tree from sorted keys.
+fn reference_rows<T>(refs: &[T], key: impl Fn(&T) -> u64) -> BTreeMap<u64, Vec<usize>> {
+    if refs.is_sorted_by_key(&key) {
+        let mut start = 0;
+        return refs
+            .chunk_by(|a, b| key(a) == key(b))
+            .map(|group| {
+                let rows = start..start + group.len();
+                start = rows.end;
+                (key(&group[0]), rows.collect())
+            })
+            .collect();
+    }
+    let mut buckets = BTreeMap::new();
+    for (index, reference) in refs.iter().enumerate() {
+        buckets
+            .entry(key(reference))
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(index);
+    }
+    buckets
+}
+
 impl CallIndex {
     pub fn new(report: CallAnalysis) -> Self {
         Self::from_snapshot(std::sync::Arc::new(crate::discovery::DiscoverySnapshot {
@@ -232,40 +270,28 @@ impl CallIndex {
 
     pub fn from_snapshot(snapshot: std::sync::Arc<crate::discovery::DiscoverySnapshot>) -> Self {
         let report = PublishedReport(snapshot);
-        let mut incoming: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        let mut outgoing: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (index, reference) in report.references.iter().enumerate() {
-            incoming.entry(reference.target).or_default().push(index);
-            outgoing.entry(reference.caller).or_default().push(index);
-        }
-        let mut data_incoming: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        let mut data_outgoing: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        if let Some(data) = &report.data {
-            for (index, reference) in data.references.iter().enumerate() {
-                data_incoming
-                    .entry(reference.target)
-                    .or_default()
-                    .push(index);
-                data_outgoing
-                    .entry(reference.function)
-                    .or_default()
-                    .push(index);
-            }
-        }
-        let mut address_incoming: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        let mut address_outgoing: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        if let Some(addresses) = &report.addresses {
-            for (index, reference) in addresses.references.iter().enumerate() {
-                address_incoming
-                    .entry(reference.target)
-                    .or_default()
-                    .push(index);
-                address_outgoing
-                    .entry(reference.function)
-                    .or_default()
-                    .push(index);
-            }
-        }
+        let incoming = reference_rows(&report.references, |r| r.target);
+        let outgoing = reference_rows(&report.references, |r| r.caller);
+        let (data_incoming, data_outgoing) = report
+            .data
+            .as_ref()
+            .map(|data| {
+                (
+                    reference_rows(&data.references, |r| r.target),
+                    reference_rows(&data.references, |r| r.function),
+                )
+            })
+            .unwrap_or_default();
+        let (address_incoming, address_outgoing) = report
+            .addresses
+            .as_ref()
+            .map(|addresses| {
+                (
+                    reference_rows(&addresses.references, |r| r.target),
+                    reference_rows(&addresses.references, |r| r.function),
+                )
+            })
+            .unwrap_or_default();
         Self {
             report,
             incoming,
@@ -386,6 +412,27 @@ mod tests {
         invalid = info.clone();
         invalid.functions.reverse();
         assert!(report.validate(&invalid, &invalid.functions).is_err());
+    }
+
+    #[test]
+    fn separate_runs_to_one_target_remain_in_call_site_order() {
+        let (info, mut report) = fixture();
+        report.references.extend([
+            CallReference {
+                caller: 0x1000,
+                address: 0x1008,
+                target: 0x1000,
+            },
+            CallReference {
+                caller: 0x1040,
+                address: 0x1044,
+                target: 0x1040,
+            },
+        ]);
+        report.validate(&info, &info.functions).unwrap();
+        let index = CallIndex::new(report);
+        assert_eq!(index.incoming[&0x1040], [0, 2]);
+        assert_eq!(index.outgoing[&0x1000], [0, 1]);
     }
 
     #[test]
