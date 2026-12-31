@@ -788,8 +788,10 @@ fn package_frames_escape_controls_and_validate_utf16_and_every_text_source() {
         assert_eq!(request["command"]["match_case"], false);
         request["command"].clone()
     };
-    let wide = check(json!({"kind":"utf16_le", "text":query, "match_case":false}));
-    assert_eq!(wide["pattern"], json!({"kind":"utf16_le", "text":query}));
+    for kind in ["utf16_le", "utf16_be"] {
+        let wide = check(json!({"kind":kind, "text":query, "match_case":false}));
+        assert_eq!(wide["pattern"], json!({"kind":kind, "text":query}));
+    }
     for source in [
         "all", "names", "imports", "exports", "strings", "labels", "comments",
     ] {
@@ -1694,6 +1696,7 @@ fn agreement(console: &mut Console, f: &Fixture) {
         ascii("abc"),
         hex(&[85, 0], &[255, 0]),
         utf16("a".repeat(128)),
+        memory(json!({"kind":"utf16_be","text":"字".repeat(64)})),
         text("é".into()),
     ];
     for command in both_accept {

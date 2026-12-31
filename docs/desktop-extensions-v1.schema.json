@@ -45,6 +45,7 @@
             { "$ref": "#/$defs/hex" },
             { "$ref": "#/$defs/ascii" },
             { "$ref": "#/$defs/utf16_le" },
+            { "$ref": "#/$defs/utf16_be" },
             { "$ref": "#/$defs/text" }
           ]
         }
@@ -88,6 +89,21 @@
         "kind": { "const": "utf16_le" },
         "text": {
           "description": "Both the UTF-8 input and the encoded UTF-16LE literal must fit in 256 bytes.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "match_case": { "type": "boolean" }
+      }
+    },
+    "utf16_be": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "text", "match_case"],
+      "properties": {
+        "kind": { "const": "utf16_be" },
+        "text": {
+          "description": "Both the UTF-8 input and the encoded UTF-16BE literal must fit in 256 bytes.",
           "type": "string",
           "minLength": 1,
           "maxLength": 128

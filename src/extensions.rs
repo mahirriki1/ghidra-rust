@@ -47,6 +47,10 @@ pub(crate) enum Search {
         text: String,
         match_case: bool,
     },
+    Utf16Be {
+        text: String,
+        match_case: bool,
+    },
     Text {
         query: String,
         match_case: bool,
@@ -120,6 +124,10 @@ impl Search {
             },
             Self::Utf16Le { text, match_case } => MemorySearchSpec {
                 pattern: MemoryPattern::Utf16Le { text: text.clone() },
+                match_case: *match_case,
+            },
+            Self::Utf16Be { text, match_case } => MemorySearchSpec {
+                pattern: MemoryPattern::Utf16Be { text: text.clone() },
                 match_case: *match_case,
             },
             Self::Text {
