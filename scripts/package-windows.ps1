@@ -235,6 +235,7 @@ try {
     Assert-NoTestHooks $bundledDesktop
     Assert-NoTestHooks $bundledHeadless
     foreach ($relative in @('README.md', 'LICENSE', 'NOTICE', 'docs/releases.md', 'docs/windows.md', 'docs/linux.md',
+                            'docs/desktop-workspaces.md', 'docs/analyst-workflow.md',
                             'docs/crypto-signatures.md', 'docs/architectures.md', 'docs/headless.md',
                             'docs/analysis.md', 'docs/tracing.md')) {
         Copy-BundleFile (Join-Path $repository $relative) (Join-Path $bundle $relative)

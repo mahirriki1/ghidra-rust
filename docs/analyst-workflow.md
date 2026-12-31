@@ -133,10 +133,12 @@ import.
 ### Optional Ghidra tags and colors
 
 Ghidra 12.2 omits function tags and listing background colors from its
-standard PROGRAM XML. To transfer these separately, open **Script Manager**
-in Ghidra and add the folder containing
-[ExportAnalystMarks.java](../scripts/ghidra/ExportAnalystMarks.java) to
-its script directories. Select up to 65,536 addresses in the listing,
+standard PROGRAM XML. The optional exporter is available in the project
+source tree at `scripts/ghidra/ExportAnalystMarks.java`. Portable packages
+include this guide and the importer. To export tags and colors, obtain
+the script from the matching source release. Open **Script Manager** in
+Ghidra and add the script's folder to its script directories.
+Select up to 65,536 addresses in the listing,
 including the entries of any tagged functions. Run **ExportAnalystMarks**
 and choose a new XML file. The script reads the selection without
 changing the program. It requires a recorded executable SHA-256.
