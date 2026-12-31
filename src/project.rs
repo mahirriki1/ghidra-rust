@@ -49,7 +49,7 @@ const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-ma
 const RAX_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const ARM64_ARGS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const INDIRECT_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1-elf-flow-v3:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1-x64-flow-v3:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -958,19 +958,22 @@ impl ProjectData {
             data.crypto_truncated = false;
         }
         data.validate()?;
-        // Earlier graphs lack across-block hints. Retire only affected
-        // graph/render pairs, preserving independent discovery and edits.
-        if compatible
-            && before_indirect_flow
-            && data.info.architecture == "x86-64"
-            && matches!(data.info.format.as_str(), "PE" | "ELF")
-        {
+        // Old x64 discovery may have stopped at a repeated byte operation.
+        // Preserve unrelated graphs on images without the ELF flow change.
+        let stale_x64 = older_flow && data.info.architecture == "x86-64";
+        if compatible && stale_x64 {
             let affected = |view: &FunctionView| {
-                view.blocks.len() > 1
-                    && view
-                        .calls
-                        .iter()
-                        .any(|c| c.target.is_none() && c.no_return.is_none())
+                view.blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|i| matches!(i.bytes.as_slice(), [0xf3, 0xa4 | 0xaa]))
+                    || before_indirect_flow
+                        && data.info.format == "PE"
+                        && view.blocks.len() > 1
+                        && view
+                            .calls
+                            .iter()
+                            .any(|c| c.target.is_none() && c.no_return.is_none())
             };
             if data.view.as_ref().is_some_and(affected) {
                 data.view = None;
@@ -991,6 +994,7 @@ impl ProjectData {
         // Discovery also has its own format version.
         if let Some(discovery) = discovery
             && compatible
+            && !stale_x64
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
         {
             discovery.validate(&data.info)?;
@@ -2374,10 +2378,13 @@ mod tests {
         });
         drop(db);
         let loaded = ProjectData::load(&path).unwrap();
-        assert!(loaded.cache_compatible && loaded.data.view.is_some());
-        assert!(
-            loaded.data.decompiled.is_none()
-                && loaded.data.function_results[0].decompiled.is_none()
+        // Earlier x86-64 ELF graphs may have followed an invalid fallthrough
+        // or omitted a handler. Type assignments survive that cache change.
+        assert!(!loaded.cache_compatible && loaded.data.view.is_none());
+        assert!(loaded.data.decompiled.is_none() && loaded.data.function_results.is_empty());
+        assert_eq!(
+            loaded.data.types.store().local_types(),
+            data.types.store().local_types()
         );
         assert_eq!(
             loaded.data.types.assignment_digest(),
@@ -3887,7 +3894,7 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-elf-flow-v3", ""),
+            ENGINE_FINGERPRINT.replace("-x64-flow-v3", ""),
             INDIRECT_ENGINE_FINGERPRINT
         );
         assert_eq!(
@@ -3993,7 +4000,7 @@ mod tests {
             drop(db);
             let loaded = ProjectData::load(&path).unwrap().data;
             assert!(loaded.view.is_none() && loaded.decompiled.is_none());
-            assert_eq!(loaded.discovery.is_some(), format == "PE");
+            assert!(loaded.discovery.is_none());
             assert_eq!(loaded.function_results.len(), usize::from(format == "PE"));
             assert_eq!(loaded.session.annotations[&0x1000].comment, "saved note");
         }
@@ -4036,7 +4043,11 @@ mod tests {
                 assert_eq!(loaded.binary.is_some(), embed);
                 loaded.accept_opened(&data.info, None).unwrap();
                 assert!(loaded.cache_compatible);
-                assert!(loaded.data.view.is_some() && loaded.data.discovery.is_some());
+                assert!(loaded.data.view.is_some());
+                assert_eq!(
+                    loaded.data.discovery.is_some(),
+                    engine == ENGINE_FINGERPRINT || architecture != "x86-64"
+                );
                 assert_eq!(
                     loaded.data.session.annotations[&0x1000].comment,
                     "saved note"

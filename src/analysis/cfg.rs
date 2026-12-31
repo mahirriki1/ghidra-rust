@@ -451,15 +451,27 @@ impl Walk {
             }
             let call_start = self.calls.len();
             let no_return = &self.no_return;
-            let (mut next, mut terminal, indirect) = flow(
-                &pcode,
-                next_address,
-                &mut self.calls,
-                warnings,
-                &mut |code, operation| {
-                    no_return.call(program, code, operation, sections, remaining)
-                },
-            );
+            // REP MOVSB/STOSB implement their repetition with p-code
+            // branches to the current instruction and the next address.
+            // Both exact encodings have one normal machine successor.
+            // Keep ordinary listing, entry and executable checks on it.
+            let (mut next, mut terminal, indirect) =
+                if matches!(instruction.bytes.as_slice(), [0xf3, 0xa4 | 0xaa])
+                    && instruction.length == 2
+                    && program.language_id().starts_with("x86:LE:64:")
+                {
+                    (vec![(Some(next_address), EdgeKind::Branch)], false, false)
+                } else {
+                    flow(
+                        &pcode,
+                        next_address,
+                        &mut self.calls,
+                        warnings,
+                        &mut |code, operation| {
+                            no_return.call(program, code, operation, sections, remaining)
+                        },
+                    )
+                };
             self.call_evidence.extend(
                 self.calls[call_start..]
                     .iter()

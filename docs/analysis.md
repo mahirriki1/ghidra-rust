@@ -224,6 +224,12 @@ call sites per image, including calls to wrappers that have no symbol
 yet. A slot never becomes a code entry. Writable
 pointers, unsupported relocations and weak symbols supply no such evidence.
 
+The x86-64 walk follows the ordinary successor of exact `F3 A4` (REP
+MOVSB) and `F3 AA` (REP STOSB) instructions. Their internal repetition
+does not add machine-level branches. The next instruction is still subject
+to all normal code and listing boundaries. Older x86-64 discovery and
+graphs containing these instructions are refreshed.
+
 ## ELF exception metadata
 
 The x86-64 ELF reader recognizes ordinary `zR` and common `zPLR` frame
@@ -384,7 +390,8 @@ edges, retained instructions and operations before replaying the final values.
 Incomplete or disconnected graphs and exhausted propagation budgets fall
 back to local evidence. Creating or restoring a function rechecks cached
 unresolved calls on demand. Older projects refresh affected multi-block
-graphs while retaining compatible discovery results and annotations.
+graphs while retaining annotations. Discovery is recomputed on older x86-64
+projects because repeated byte operations can now reach more code.
 
 ## Per-function session results
 
@@ -1039,9 +1046,11 @@ dropped while annotations, type definitions and assignments are retained.
 Projects saved before the switch, no-return and symbol updates need new
 graphs, pseudocode and discovery results on all architectures. Inferred
 wrappers and exception paths use optional fields so earlier readers can
-skip them. For projects with those updates but without the x86-64 direct-call
-fix, the app refreshes only x86-64 pseudocode and its instruction links on
-demand. Validated graphs and discovery results stay available.
+skip them. Earlier x86-64 projects refresh discovery. ELF also refreshes all
+graphs and renders because of changes to exception and no-return paths.
+Other x86-64 images retire graphs containing the affected repeated byte
+operations and older PE graphs with unresolved calls in multiple blocks.
+Older direct-call fixes can also require a new pseudocode render.
 
 The Rust project API groups changes with `ProjectData::edit_types` and rolls
 back a failed edit. Call `set_local_type` with a verified `LocalIdentity` or

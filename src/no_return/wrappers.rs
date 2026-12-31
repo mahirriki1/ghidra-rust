@@ -80,7 +80,7 @@ impl NoReturnIndex {
                     };
                     (terminal, terminal)
                 };
-                if (start..end).contains(&callee)
+                if (start..=end).contains(&callee)
                     || info
                         .functions
                         .get(info.functions.partition_point(|f| f.address <= start))

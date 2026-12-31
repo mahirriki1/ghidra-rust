@@ -22,3 +22,5 @@
   volatile registers for integer and pointer inputs. Review storage before
   applying. Project replay verifies each register with the pinned engine.
   Older readers reject signatures that use these new argument modes.
+- Continue x86-64 analysis past the two-byte REP MOVSB and STOSB encodings.
+  Refresh earlier x86-64 discovery that could have stopped there.
