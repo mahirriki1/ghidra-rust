@@ -918,6 +918,91 @@ fn check_riscv_listing((image, base): (Vec<u8>, u64), architecture: &str) {
 }
 
 #[test]
+#[ignore = "requires the original Clang ARM and Thumb fixtures"]
+fn explicit_firmware_modes_bound_manual_edits_and_project_replay() {
+    use object::{Object, ObjectSection};
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    let generated = PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").unwrap());
+    let input = dir.path().join("mixed.bin");
+    let mut bytes = Vec::new();
+    for (name, length) in [("arm.elf", 12), ("thumb.elf", 8)] {
+        let raw = std::fs::read(generated.join(name)).unwrap();
+        let elf = object::File::parse(raw.as_slice()).unwrap();
+        let text = elf.section_by_name(".text").unwrap().data().unwrap();
+        bytes.extend_from_slice(&text[..length]);
+    }
+    std::fs::write(&input, &bytes).unwrap();
+    let select = |start: u64, end: u64| {
+        json!({"kind":"edit_listing","edit":{
+            "operation":"disassemble", "selection":{"mode":"ranges","ranges":[{"start":start,"end":end}]}
+        }})
+    };
+    let verify = |console: &mut Console| {
+        for (address, length, file, widths) in [
+            (0x1000u64, 12, 0usize, [4usize, 4, 4]),
+            (0x2002, 8, 12, [4, 2, 2]),
+        ] {
+            let page = console.ok(json!({"kind":"listing","address":address,"length":length}));
+            let rows: Vec<_> = page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["kind"] == "instruction")
+                .collect();
+            assert_eq!(rows.len(), widths.len(), "{page}");
+            let mut offset = 0;
+            for (row, width) in rows.into_iter().zip(widths) {
+                assert_eq!(row["address"], address + offset as u64);
+                assert_eq!(
+                    row["bytes"],
+                    json!(&bytes[file + offset..file + offset + width])
+                );
+                offset += width;
+            }
+        }
+    };
+    for embed in [false, true] {
+        let output = dir.path().join(format!("mixed-{embed}.grproj"));
+        let mut console = Console::path(
+            &input,
+            &[
+                "--listing-edits".as_ref(),
+                "--output-project".as_ref(),
+                output.as_os_str(),
+                "--raw".as_ref(),
+                "armhf".as_ref(),
+                "--entry".as_ref(),
+                "0x1000".as_ref(),
+                "--region".as_ref(),
+                "arm main 0 0x1000 12".as_ref(),
+                "--region".as_ref(),
+                "thumb short 12 0x2002 8".as_ref(),
+            ],
+        );
+        console.schema = Schema::v2();
+        assert_eq!(console.error(select(0x1002, 0x1006)), "invalid_request");
+        console.error(select(0x2002, 0x2004)); // wide Thumb ADD
+        console.ok(select(0x1000, 0x100c));
+        console.ok(select(0x2002, 0x200a));
+        let step = |op| json!({"kind":"edit_listing","edit":{"operation":op}});
+        assert_eq!(console.ok(step("undo"))["can_redo"], true);
+        console.ok(step("redo"));
+        verify(&mut console);
+        console.ok(json!({"kind":"save_project","embed_binary":embed}));
+        console.finish();
+        let mut args = vec![OsStr::new("--project"), output.as_os_str()];
+        if !embed {
+            args.extend([OsStr::new("--binary"), input.as_os_str()]);
+        }
+        let mut reopened = Console::start(&args);
+        verify(&mut reopened);
+        reopened.finish();
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn console_listing_edits_require_explicit_permission_and_reopen_in_a_read_session() {
     let Some(f) = fixture() else { return };
     let original = std::fs::read(&f.path).unwrap();
