@@ -1040,6 +1040,20 @@ fn riscv_compiler_prototypes_have_exact_physical_storage() {
             f.signature("weighted", Default, F64, &[F32, I32, F64]),
             f.signature("rotate_packet", Riscv, f.packet, &[f.packet, U64]),
             f.signature("flip", Default, f.number, &[f.number]),
+            f.signature("shift_sample", Riscv, f.sample, &[f.sample, F32]),
+            f.signature("add_bias", Riscv, f.meter, &[f.meter, I32]),
+            f.signature(
+                "small_stack",
+                Riscv,
+                I32,
+                &[I32, I32, I32, I32, I32, I32, I32, I32, U8, U8],
+            ),
+            f.signature(
+                "bank_limit",
+                Default,
+                F64,
+                &[U64, U64, U64, U64, U64, U64, f.packet, F64],
+            ),
         ]);
         // LLVM's weighted converts a0, multiplies fa0 and adds fa1.
         f.check(
@@ -1050,7 +1064,62 @@ fn riscv_compiler_prototypes_have_exact_physical_storage() {
             &["fa0:4", "a0:4", "fa1:8"],
         );
         f.check("named_prefix", "__stdcall", 0, "fa0:8", &["fa0:4", "a0:4"]);
+        // Clang emits two word loads for the byte arguments. Installed
+        // parameter types retain their byte sizes at the ABI slot offsets.
+        let second_byte = if abi == Abi::Riscv32D {
+            "stack+4:1"
+        } else {
+            "stack+8:1"
+        };
+        f.check(
+            "small_stack",
+            "__stdcall",
+            0,
+            "a0:4",
+            &[
+                "a0:4",
+                "a1:4",
+                "a2:4",
+                "a3:4",
+                "a4:4",
+                "a5:4",
+                "a6:4",
+                "a7:4",
+                "stack+0:1",
+                second_byte,
+            ],
+        );
         let (out, split, tail) = if abi == Abi::Riscv32D {
+            f.check(
+                "shift_sample",
+                "__stdcall",
+                0,
+                "void",
+                &["hidden a0:4", "indirect a1:4", "fa0:4"],
+            );
+            f.check(
+                "add_bias",
+                "__stdcall",
+                0,
+                "a0:4+a1:4",
+                &["a0:4+a1:4", "a2:4"],
+            );
+            f.check(
+                "bank_limit",
+                "__stdcall",
+                0,
+                "fa0:8",
+                &[
+                    "a0:4+a1:4",
+                    "a2:4+a3:4",
+                    "a4:4+a5:4",
+                    "a6:4+a7:4",
+                    "stack+0:8",
+                    "stack+8:8",
+                    "indirect stack+16:4",
+                    "fa0:8",
+                ],
+            );
             f.check(
                 "rotate_packet",
                 "__stdcall",
@@ -1060,6 +1129,30 @@ fn riscv_compiler_prototypes_have_exact_physical_storage() {
             );
             ("a0:4+a1:4", "a7:4+sp@0:4", "stack+4:4")
         } else {
+            f.check(
+                "shift_sample",
+                "__stdcall",
+                0,
+                "a0:8+a1:4",
+                &["a0:8+a1:4", "fa0:4"],
+            );
+            f.check("add_bias", "__stdcall", 0, "a0:8", &["a0:8", "a1:4"]);
+            f.check(
+                "bank_limit",
+                "__stdcall",
+                0,
+                "fa0:8",
+                &[
+                    "a0:8",
+                    "a1:8",
+                    "a2:8",
+                    "a3:8",
+                    "a4:8",
+                    "a5:8",
+                    "fa0:8+a6:8",
+                    "fa1:8",
+                ],
+            );
             f.check(
                 "rotate_packet",
                 "__stdcall",
