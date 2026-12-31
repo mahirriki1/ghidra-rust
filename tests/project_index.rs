@@ -160,6 +160,29 @@ fn constrained_image_admission_precedes_worker_start_and_accepts_the_boundary() 
     let mode = Mode::ListingAndCode;
     let index = Analyzer::index_project(&project, None, worker(), options(), mode, |_| {}).unwrap();
     verify(&index, 3, mode);
+
+    // A separate mode shares the directory budget, including unrelated
+    // content. A full directory must not evict pages or unlink unknown data.
+    let other = index.directory().join("unrelated");
+    let remaining = 16 * 1024 * 1024 - index.progress().bytes;
+    std::fs::File::create_new(&other)
+        .unwrap()
+        .set_len(remaining)
+        .unwrap();
+    let listing =
+        || Analyzer::index_project(&project, None, worker(), options(), Mode::Listing, |_| {});
+    let error = listing()
+        .err()
+        .expect("an exact directory ceiling must stop publication");
+    assert!(error.contains("index is full"), "{error}");
+    assert_eq!(other.metadata().unwrap().len(), remaining);
+    let restored = reopen(&project, None)
+        .read_index(&project, mode, |_| {})
+        .unwrap();
+    verify(&restored, 3, mode);
+    std::fs::remove_file(other).unwrap();
+    verify(&listing().unwrap(), 3, Mode::Listing);
+    verify(&index, 3, mode);
 }
 
 #[test]
