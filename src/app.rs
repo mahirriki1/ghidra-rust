@@ -110,6 +110,8 @@ mod extensions;
 mod fixture_capture;
 mod function_filter;
 mod launch_graph;
+#[cfg(windows)]
+mod launch_open;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1180,9 +1182,13 @@ impl DesktopApp {
         {
             let (ctx, mut app) = Self::preload_binary(path.clone());
             app.restart = restart;
+            #[cfg(windows)]
+            let launch = launch_open::Launch::start(app, ctx.clone());
             return (
                 Some(ctx),
                 Box::new(move |cc| {
+                    #[cfg(windows)]
+                    let mut app = launch.take();
                     app.attach(cc);
                     // Start preparing an already available Open reply without
                     // waiting on startup or on the desktop preferences reader.
@@ -4187,14 +4193,16 @@ impl DesktopApp {
                 }
                 let reset = !self.reset_names.is_empty();
                 for address in std::mem::take(&mut self.reset_names) {
-                    if let Some(function) = info.functions.iter_mut().find(|f| f.address == address)
+                    if let Ok(index) = info.functions.binary_search_by_key(&address, |f| f.address)
                     {
-                        function.name = function_at(&worker_functions, address)
+                        info.functions[index].name = function_at(&worker_functions, address)
                             .map(|f| f.name.clone())
                             .unwrap_or_else(|| format!("FUN_{address:x}"));
                     }
                 }
-                if let Some(session) = &self.session {
+                if let Some(session) = &self.session
+                    && !session.annotations.is_empty()
+                {
                     for function in &mut info.functions {
                         if let Some(annotation) = session.annotations.get(&function.address)
                             && !annotation.label.is_empty()
@@ -6169,18 +6177,8 @@ impl DesktopApp {
         // The first Open queued a graph while the function inventory was
         // being digested. Give that job a nonblocking poll after layout so
         // the worker can build the graph while the prompt is painted.
-        if first_open
-            && !self.updater.installing()
-            && self.client.is_some()
-            && self.pending.is_none()
-            && self.view().is_none()
-            && self
-                .queue
-                .front()
-                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
-            && self.results.poll_inputs()
-        {
-            self.dispatch_queued(context);
+        if first_open {
+            self.poll_first_graph(context);
         }
         if analyze {
             self.analyze_prompt = None;
@@ -6192,6 +6190,21 @@ impl DesktopApp {
             || context.input(|input| input.events.iter().any(commands::plain_escape)) && modal.should_close()
         {
             self.analyze_prompt = None;
+        }
+    }
+
+    fn poll_first_graph(&mut self, context: &egui::Context) {
+        if !self.updater.installing()
+            && self.client.is_some()
+            && self.pending.is_none()
+            && self.view().is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
+            && self.results.poll_inputs()
+        {
+            self.dispatch_queued(context);
         }
     }
 
