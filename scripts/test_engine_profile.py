@@ -47,6 +47,22 @@ class EngineProfile(unittest.TestCase):
             with self.subTest(phase=phase, key=key), self.assertRaises(ValueError):
                 engine.client_times(rows, 19)
 
+    def test_open_stages_match_the_first_reply_and_verify_the_delimiter(self):
+        worker = [dict(phase=phase, request=1, elapsed_us=85, value=0)
+                  for phase in ("open_read", "open_metadata_hash", "open_pe_parse", "inventory_rebuild",
+                                "open_symbol_names", "reply_write_flush")]
+        worker.append(dict(phase="reply_encode", request=1, elapsed_us=11, value=341))
+        client = [dict(phase="reply_parse", request=1, elapsed_us=21, value=342),
+                  dict(phase="reply_parse", request=2, elapsed_us=400, value=4096)]
+        detail = engine.open_details(worker, client)
+        self.assertEqual(detail["reply_parse"], 0.021)
+        self.assertEqual(detail["reply_encode"], 0.011)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            engine.open_details(worker + worker[-1:], client)
+        client[0]["value"] -= 1
+        with self.assertRaisesRegex(ValueError, "frame lengths"):
+            engine.open_details(worker, client)
+
     def compare(self, measurements):
         with patch.object(engine.desktop, "fixture", return_value=(None, {"branch": 10, "input_sha256": "hash"})), \
              patch.object(engine.desktop, "digest", return_value="hash"), \

@@ -102,6 +102,23 @@ def client_times(records, pid):
     return worker, result
 
 
+def open_details(worker, client):
+    """Attribute the one published Windows Open without mixing process clocks."""
+    def one(rows, phase):
+        found = [r for r in rows if r["phase"] == phase and r["request"] == 1]
+        require(len(found) == 1, f"missing or ambiguous Open phase {phase}")
+        return found[0]
+
+    stages = ("open_read", "open_metadata_hash", "open_pe_parse", "inventory_rebuild", "open_symbol_names",
+              "reply_encode", "reply_write_flush")
+    marks = {key: one(worker, key) for key in stages}
+    marks["reply_parse"] = one(client, "reply_parse")
+    # The worker marks the JSON payload. The client reads the delimiter too.
+    require(0 < marks["reply_encode"]["value"] == marks["reply_parse"]["value"] - 1,
+            "Open frame lengths disagree")
+    return {key: row["elapsed_us"] / 1000 for key, row in marks.items()}
+
+
 def measure_client(client, exe, binary, address):
     # The native driver owns the normal WorkerClient and holds the input
     # descriptor until after termination. Never launch a bare Windows worker.
@@ -130,6 +147,7 @@ def measure_client(client, exe, binary, address):
             worker, _ = desktop.process_trace(root, pid)
             opened = desktop.worker_open(worker, pid, binary.stat().st_size)
             payload = {key: value for key, value in opened.items() if key.endswith("_bytes")}
+            times.update(open_details(worker, records))
             times.update(open=opened["open_ms"], open_engine_image=opened["engine_ms"],
                          open_language_registry=opened["registry_ms"],
                          open_engine_and_registry=opened["engine_ms"] + opened["registry_ms"],

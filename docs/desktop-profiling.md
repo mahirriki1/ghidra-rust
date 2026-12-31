@@ -468,7 +468,13 @@ whole driver launch, including verification and shutdown.
   scan-copy time and retained image payloads. Compare
   `open_engine_and_registry` to include preparing processor descriptions
   as well as initializing the engine. The scan-copy time includes any
-  temporary expansion during Open. On Linux, use the separate
+  temporary expansion during Open. For the generated PE cases, the
+  report also isolates reading, metadata and hashing, PE parsing,
+  inventory construction, symbol names, JSON encoding, pipe writes and
+  client parsing. It checks the encoded and received frame lengths,
+  including the newline. These intervals can overlap and use separate
+  process clocks. Client parsing always measures the chosen fixed client.
+  On Linux, use the separate
   trace-enabled bubblewrap run below to see those internal phases.
 
 ### Trace-enabled Linux worker
