@@ -237,3 +237,10 @@ symbols or analyst annotations.
   three elements. An eight-byte load immediately used as a memory base
   suggests a pointer field. Overlaps veto the layout. Padding, true array
   bounds, and object ownership remain unknown.
+
+**Suggest** opens the local rename dialog with a role derived from the
+current semantic accesses. Read-only and updated records, dispatch receivers
+and address-taken stack values have separate suggestions. Conflicting roles,
+owned parameters, manual edits, debug prototypes and name collisions suppress
+the suggestion. Refresh saved code first. Rust clients can pass their current
+local renames to `SemanticInfo::suggested_name`.

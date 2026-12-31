@@ -174,6 +174,25 @@ impl Sample {
         );
         assert_eq!(writes, BTreeSet::from([4, 8]));
         assert_eq!(bases.len(), 1);
+        let base = *bases.first().unwrap();
+        assert_eq!(code.suggested_name(base, &[]), Some("updated_record"));
+        let manual = ghidra_rust::semantic::LocalRename {
+            identity: code.locals[base].identity.clone(),
+            name: "reading".into(),
+        };
+        assert_eq!(code.suggested_name(base, &[manual]), None);
+        let mut ambiguous = code.clone();
+        ambiguous.locals[base].signature_parameter = Some(0);
+        assert_eq!(ambiguous.suggested_name(base, &[]), None);
+        ambiguous.locals[base].signature_parameter = None;
+        ambiguous.locals[base].name = "updated_record".into();
+        assert_eq!(ambiguous.suggested_name(base, &[]), None);
+        let mut mixed = code.clone();
+        let mut table = *mixed.recovery.iter().find(|f| f.local == base).unwrap();
+        table.kind = AccessKind::TableCall;
+        mixed.recovery.push(table);
+        mixed.recovery.sort();
+        assert_eq!(mixed.suggested_name(base, &[]), None);
         for name in ["sum_words", "indexed_word", "inspect_words"] {
             let (text, code) = self.decompile(name);
             assert!(

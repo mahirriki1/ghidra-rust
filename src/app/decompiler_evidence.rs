@@ -49,6 +49,7 @@ enum Action {
     Inspect(u64, u64, Option<usize>),
     Site(u64),
     Local(usize),
+    Suggest(usize),
     Draft(usize, u64),
 }
 
@@ -118,6 +119,17 @@ impl DesktopApp {
                 self.inspect_table_bytes(address, width, &context);
             }
             Some(Action::Local(local)) => self.select_evidence_local(local),
+            Some(Action::Suggest(local)) if !self.saved_analysis => {
+                if let Some(name) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| self.semantics().suggested_name(local, &s.local_renames))
+                    && self.begin_local_rename(local)
+                    && let Some(dialog) = self.browser_dialog.as_mut()
+                {
+                    dialog.text = name.to_owned();
+                }
+            }
             Some(Action::Draft(local, revision)) => self.begin_recovered_structure(local, revision),
             Some(Action::Site(pc)) if self.listing().contains(pc) => {
                 self.select_instruction(pc);
@@ -279,6 +291,19 @@ impl DesktopApp {
                         let Some(local) = semantics.locals.get(fact.local) else {
                             return;
                         };
+                        if !self.saved_analysis
+                            && (index == indirect.len()
+                                || facts[index - indirect.len() - 1].local != fact.local)
+                            && let Some(session) = self.session.as_ref()
+                            && let Some(name) =
+                                semantics.suggested_name(fact.local, &session.local_renames)
+                            && ui
+                                .small_button(format!("Suggest {name}…"))
+                                .on_hover_text("Review a role-based name in the rename dialog")
+                                .clicked()
+                        {
+                            action = Some(Action::Suggest(fact.local));
+                        }
                         let storage = local.identity.storage_description(width as u32);
                         if fact.kind.field()
                             && fact.offset == 0
