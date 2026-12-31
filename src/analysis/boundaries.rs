@@ -151,7 +151,14 @@ impl Translate for Restricted {
                 length += 4;
             }
         }
-        let actual = self.original.one_instruction(emit, address)?;
+        let actual = if let Some((sections, _)) = &self.mapped
+            && let Some(mode) = crate::architecture::section_at(sections, address.get_offset())
+                .and_then(|s| s.arm_mode)
+        {
+            super::arm::translate(self.original.as_ref(), emit, address, sections, mode)?
+        } else {
+            self.original.one_instruction(emit, address)?
+        };
         if actual != length {
             return Err(Error::Lowlevel(
                 "Instruction length changed during translation".into(),

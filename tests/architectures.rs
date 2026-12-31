@@ -283,6 +283,58 @@ fn arm_thumb_and_interworking() {
 }
 
 #[test]
+#[ignore = "requires original Clang ARM, Thumb and interworking calls"]
+fn direct_arm_calls_must_agree_with_the_explicit_target_mode() {
+    use ghidra_rust::loader::Loader;
+    use object::{Object, ObjectSection};
+    let dir = tempfile::tempdir().unwrap();
+    // The firmware interpretations differ only in the target mode. The
+    // unmodified direct calls point to the same address in each pair.
+    for (name, leaf_len, caller, leaf, site) in [
+        ("mixed", 8, "arm", "thumb", 0x10018),
+        ("arm", 12, "arm", "arm", 0x1001c),
+        ("thumb", 8, "thumb", "thumb", 0x10012),
+    ] {
+        let elf = std::fs::read(fixture(&format!("{name}.elf"))).unwrap();
+        let text = object::File::parse(elf.as_slice())
+            .unwrap()
+            .section_by_name(".text")
+            .unwrap()
+            .data()
+            .unwrap();
+        let path = dir.path().join(format!("{name}.bin"));
+        std::fs::write(&path, text).unwrap();
+        let entry = 0x10000 + leaf_len;
+        for (destination, valid) in [("arm", leaf == "arm"), ("thumb", leaf == "thumb")] {
+            let loader = Loader::raw(
+                "armhf",
+                &entry.to_string(),
+                &format!("{destination} leaf 0 0x10000 {leaf_len}\n{caller} caller {leaf_len} {entry} {}", text.len() - leaf_len),
+            ).unwrap();
+            let mut api = open(
+                Input::Binary(path.clone()),
+                Options {
+                    loader,
+                    ..Default::default()
+                },
+            );
+            let Output::Discovery { snapshot, .. } = api.execute(Command::Discover {}).unwrap()
+            else {
+                unreachable!()
+            };
+            let calls = &snapshot.report.references;
+            assert_eq!(
+                calls
+                    .iter()
+                    .any(|r| r.address == site && r.target == 0x10000),
+                valid,
+                "{name} mapped to {destination}: {calls:x?}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires Clang and LLD RISC-V fixture outputs"]
 fn riscv_manual_signatures_replay_through_the_real_worker() {
     use ghidra_rust::project::ProjectData;

@@ -202,6 +202,97 @@ pub(super) fn install(program: &mut Program, info: &BinaryInfo) -> Result<(), St
     Ok(())
 }
 
+/// A valid PC alone cannot establish valid interworking. Never follow a
+/// same-state branch into the other mode, or a BLX immediate back into
+/// the current mode. Let SLEIGH supply all destinations, including the
+/// PC adjustment and sign extension. We only distinguish the exchange bit.
+pub(super) fn translate(
+    original: &dyn ghidra_decompiler::translate::Translate,
+    emit: &mut dyn ghidra_decompiler::translate::PcodeEmit,
+    address: &Address,
+    sections: &[SectionInfo],
+    mode: ArmMode,
+) -> ghidra_decompiler::error::Result<i32> {
+    use ghidra_decompiler::{
+        error::{Error, Result},
+        opcodes::OpCode,
+        pcoderaw::VarnodeData,
+        translate::PcodeEmit,
+    };
+
+    struct Guard<'a> {
+        emit: &'a mut dyn PcodeEmit,
+        sections: &'a [SectionInfo],
+        mode: ArmMode,
+        loader: &'a dyn ghidra_decompiler::loadimage::LoadImage,
+        stops: bool,
+    }
+
+    impl Guard<'_> {
+        fn check(&self, dest: u64, exchange: bool) -> Result<()> {
+            if let Some(other) =
+                crate::architecture::section_at(self.sections, dest).and_then(|s| s.arm_mode)
+                && (self.mode != other) != exchange
+            {
+                // Stop before a contradictory transfer can produce evidence.
+                // A low-level failure also aborts a partially emitted function.
+                return Err(Error::Lowlevel(format!(
+                    "ARM flow conflicts with the selected instruction mode at {dest:#x}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn exchange(&self, pc: &Address) -> Result<bool> {
+            let mut bytes = [0u8; 4];
+            self.loader.load_fill(&mut bytes, pc)?;
+            let word = u32::from_le_bytes(bytes);
+            Ok(match self.mode {
+                ArmMode::Arm => word & 0xfe00_0000 == 0xfa00_0000,
+                // First halfword 11110, second halfword 11x0.
+                ArmMode::Thumb => word & 0xd001_f800 == 0xc000_f000,
+            })
+        }
+    }
+
+    impl PcodeEmit for Guard<'_> {
+        fn dump(
+            &mut self,
+            pc: &Address,
+            opcode: OpCode,
+            output: Option<&VarnodeData>,
+            inputs: &[VarnodeData],
+        ) -> Result<()> {
+            self.stops = matches!(opcode, OpCode::Branchind | OpCode::Return);
+            if matches!(opcode, OpCode::Branch | OpCode::Cbranch | OpCode::Call)
+                && let Some(to) = inputs.first()
+                && to.space.as_ref().is_some_and(|s| s.get_name() == "ram")
+            {
+                self.check(to.offset, opcode == OpCode::Call && self.exchange(pc)?)?;
+                self.stops = opcode == OpCode::Branch;
+            }
+            self.emit.dump(pc, opcode, output, inputs)
+        }
+    }
+
+    let mut guard = Guard {
+        emit,
+        sections,
+        mode,
+        loader: original
+            .as_sleigh()
+            .ok_or_else(|| Error::Lowlevel("Missing ARM translator".into()))?
+            .loader()
+            .as_ref(),
+        stops: false,
+    };
+    let len = original.one_instruction(&mut guard, address)?;
+    if !guard.stops && len > 0 {
+        guard.check(address.add(i64::from(len)).get_offset(), false)?;
+    }
+    Ok(len)
+}
+
 /// The Apple Silicon spec hides PAC by default. Retain the opaque
 /// operations and their writes instead of treating a signed value as plain.
 pub(super) fn show_pac(program: &mut Program, info: &BinaryInfo) -> Result<(), String> {
