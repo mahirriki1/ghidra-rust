@@ -511,7 +511,7 @@ impl FunctionResults {
             .into_iter()
             .map(|(address, hit, state)| FunctionHit {
                 graph: hit.graph,
-                decompiled: (state == self.local_state(address))
+                decompiled: (state == self.local_state_ref(address))
                     .then_some(hit.decompiled)
                     .flatten(),
             })

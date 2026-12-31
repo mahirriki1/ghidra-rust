@@ -315,6 +315,8 @@ impl ProjectIndex {
         &self.program.key
     }
 
+    /// Has this exact owner been attempted and checkpointed? A failed
+    /// attempt is present in the coverage counts but has no graph to load.
     pub fn contains(&self, entry: u64) -> bool {
         self.ordinal(entry).is_some()
     }

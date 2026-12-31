@@ -54,6 +54,24 @@ fn reopen(project: &Path, external_binary: Option<PathBuf>) -> Analyzer {
     .unwrap()
 }
 
+fn incoming_calls(index: &ProjectIndex) -> usize {
+    let mut incoming = 0;
+    let mut after = None;
+    loop {
+        let page = index.references(Direction::Incoming, ENTRY, after).unwrap();
+        incoming += page
+            .rows
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Call)
+            .count();
+        if !page.more {
+            break;
+        }
+        after = page.rows.last().copied();
+    }
+    incoming
+}
+
 fn verify(index: &ProjectIndex, count: usize, mode: Mode) {
     let status = index.progress();
     assert_eq!(
@@ -77,21 +95,7 @@ fn verify(index: &ProjectIndex, count: usize, mode: Mode) {
             .iter()
             .any(|r| r.target == ENTRY && r.site == last + 9 && r.kind == ReferenceKind::Call)
     );
-    let mut incoming = 0;
-    let mut after = None;
-    loop {
-        let page = index.references(Direction::Incoming, ENTRY, after).unwrap();
-        incoming += page
-            .rows
-            .iter()
-            .filter(|r| r.kind == ReferenceKind::Call)
-            .count();
-        if !page.more {
-            break;
-        }
-        after = page.rows.last().copied();
-    }
-    assert_eq!(incoming, count - 1);
+    assert_eq!(incoming_calls(index), count - 1);
     let results = index
         .search(
             &Search {
@@ -697,6 +701,25 @@ fn measure_index_windows() {
     );
     let lazy = time.elapsed();
     let time = Instant::now();
+    let calls = incoming_calls(&restored);
+    let lookup = time.elapsed();
+    assert_eq!(calls, count as usize - 1);
+    let time = Instant::now();
+    let absent = restored
+        .search(
+            &Search {
+                query: "absent_literal_4321".into(),
+                source: Source::Both,
+                case_sensitive: true,
+            },
+            &Default::default(),
+            |_| {},
+        )
+        .unwrap();
+    let miss = time.elapsed();
+    assert!(absent.hits.is_empty() && !absent.truncated);
+    assert_eq!(absent.checked, count as usize);
+    let time = Instant::now();
     let matches = restored
         .search(
             &Search {
@@ -722,6 +745,8 @@ fn measure_index_windows() {
             "checkpoint_ms": checkpoint.as_millis(), "build_ms": built.as_millis(), "reopen_ms": reopened.as_millis(),
             "attach_us": attached.as_micros(), "read_us": lazy.as_micros(), "search_us": search.as_micros(),
             "return_hits": matches.hits.len(), "memory": peaks,
+            "calls": calls, "lookup_us": lookup.as_micros(), "miss_us": miss.as_micros(),
+            "miss_decoded": absent.decoded,
         })
     );
 }

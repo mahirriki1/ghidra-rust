@@ -58,9 +58,12 @@ impl DesktopApp {
                     }
                     ui.label(&state.status);
                     if state.attached.is_none() {
+                        if !busy && state.progress.committed != 0 {
+                            coverage(ui, state.mode, state.progress);
+                        }
                         return;
                     }
-                    coverage(ui, state.progress);
+                    coverage(ui, state.mode, state.progress);
                     ui.colored_label(theme::WARNING, "Saved results are unverified. Refresh a function for live analysis.");
                     ui.separator();
                     ui.add_enabled_ui(!busy, |ui| {
@@ -104,7 +107,7 @@ impl DesktopApp {
     }
 }
 
-fn coverage(ui: &mut egui::Ui, p: Progress) {
+fn coverage(ui: &mut egui::Ui, mode: Mode, p: Progress) {
     ui.weak(format!(
         "{}/{} functions · {} restored · {} graphs · {} pseudocode · {} references · {:.1} MiB",
         p.committed,
@@ -115,6 +118,12 @@ fn coverage(ui: &mut egui::Ui, p: Progress) {
         p.references,
         p.bytes as f64 / 1048576.0
     ));
+    if mode == Mode::ListingAndCode && p.decompiled < p.graphs {
+        ui.colored_label(
+            theme::WARNING,
+            format!("Graphs without pseudocode · {}", p.graphs - p.decompiled),
+        );
+    }
     if p.committed < p.total
         || p.truncated_inventory
         || p.failed > 0
@@ -155,6 +164,10 @@ impl State {
         });
         if self.mode != mode {
             self.detach();
+            self.search.source = match self.mode {
+                Mode::Listing => Source::Disassembly,
+                Mode::ListingAndCode => Source::Both,
+            };
             self.status.clear();
         }
         ui.horizontal_wrapped(|ui| {
@@ -187,9 +200,13 @@ impl State {
         let options = (self.search.source, self.search.case_sensitive);
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.search.source, Source::Both, "Both");
-            ui.selectable_value(&mut self.search.source, Source::Disassembly, "Disassembly");
-            ui.selectable_value(&mut self.search.source, Source::Pseudocode, "Pseudocode");
+            if self.mode == Mode::Listing {
+                ui.weak("Disassembly only");
+            } else {
+                ui.selectable_value(&mut self.search.source, Source::Both, "Both");
+                ui.selectable_value(&mut self.search.source, Source::Disassembly, "Disassembly");
+                ui.selectable_value(&mut self.search.source, Source::Pseudocode, "Pseudocode");
+            }
             ui.checkbox(&mut self.search.case_sensitive, "Match case")
                 .on_hover_text("Case folding is ASCII only");
         });
