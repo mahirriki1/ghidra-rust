@@ -143,7 +143,7 @@ impl DesktopApp {
         ctx: &egui::Context,
     ) -> Edit {
         let session = self.session.as_mut().expect("open session");
-        let mut renamed = false;
+        let mut renamed = Vec::new();
         for change in &mut batch.changes {
             let pc = change.address;
             change.note = match change.note.take() {
@@ -155,19 +155,28 @@ impl DesktopApp {
                 && let Ok(index) = info.functions.binary_search_by_key(&pc, |f| f.address)
             {
                 std::mem::swap(name, &mut info.functions[index].name);
-                renamed = true;
+                renamed.push(pc);
             }
         }
         session.upgrade_version();
         self.program.evidence.replace_annotations();
         self.annotation_edited();
-        self.editor_address = None;
-        self.comment_draft_address = None;
-        if renamed {
-            self.inventory_synced = false;
-            self.result_revision = self.result_revision.wrapping_add(1);
-            self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
-            self.rebuild_filter();
+        if self
+            .comment_draft_address
+            .is_some_and(|pc| batch.affected().any(|address| pc == address))
+        {
+            self.comment_draft_address = None;
+        }
+        if !renamed.is_empty() {
+            if self
+                .view()
+                .is_some_and(|view| renamed.binary_search(&view.address).is_ok())
+            {
+                self.editor_address = None;
+            }
+            // prepare() emitted records from an ordered map. Keep the same
+            // address order through Apply, Undo and Redo.
+            self.function_names_edited(&renamed);
             self.clear_decompilation();
             // One normal replay binds the entire new inventory. Sending one
             // Rename request per proposal would overflow the worker queue.

@@ -5214,6 +5214,13 @@ impl DesktopApp {
         {
             info.functions[index].name = name.to_owned();
         }
+        self.function_names_edited(&[address]);
+    }
+
+    /// Protect edits from a discovery result prepared before the worker
+    /// stopped. Refresh the function filter once for the whole change.
+    fn function_names_edited(&mut self, addresses: &[u64]) {
+        debug_assert!(addresses.is_sorted());
         self.inventory_synced = false;
         if self.discovery_job.is_some()
             || self.deferred_discovery.is_some()
@@ -5222,10 +5229,12 @@ impl DesktopApp {
                 .as_ref()
                 .is_some_and(|p| matches!(p.request, Request::DiscoverBatch { .. }))
         {
-            self.discovery_renames.insert(address);
+            self.discovery_renames.extend(addresses.iter().copied());
         }
-        self.queue
-            .retain(|q| !matches!(q.request, Request::Rename { address: a, .. } if a == address));
+        self.queue.retain(|queued| match queued.request {
+            Request::Rename { address, .. } => addresses.binary_search(&address).is_err(),
+            _ => true,
+        });
         self.update_result_inputs(crate::function_results::Invalidation::FunctionNames);
         self.result_revision = self.result_revision.wrapping_add(1);
         self.rebuild_filter();
@@ -13257,6 +13266,39 @@ mod tests {
         assert_eq!(app.info.as_ref().unwrap().functions[0].name, "entry");
     }
 
+    pub(super) fn defer_current_inventory(app: &mut DesktopApp) {
+        let info = app.info.as_ref().unwrap();
+        let functions = info.functions.clone();
+        let (inventory, _) = crate::discovery::WorkerInventory::adopt(
+            info,
+            None,
+            None,
+            app.worker_epoch,
+            InventoryChange::Replace {
+                revision: 1,
+                functions: functions.clone(),
+            },
+            false,
+        )
+        .unwrap();
+        let state =
+            crate::discovery::Discovery::new(None, functions.iter().map(|f| f.address), false);
+        let saved = Arc::new(state.save());
+        app.deferred_discovery = Some(DiscoveryUpdate {
+            budget_exhausted: false,
+            partial_index: None,
+            generation: app.generation,
+            state,
+            saved: saved.clone(),
+            publication: Ok(Some(DiscoveryPublication {
+                functions: Some(functions),
+                inventory,
+                truncated: false,
+                index: Arc::new(crate::call_analysis::CallIndex::from_snapshot(saved)),
+            })),
+        });
+    }
+
     #[test]
     fn late_worker_inventory_and_rename_replies_cannot_reverse_undo() {
         let ctx = egui::Context::default();
@@ -13274,39 +13316,7 @@ mod tests {
                 Instant::now(),
             );
             if discovery {
-                let info = app.info.as_ref().unwrap();
-                let functions = info.functions.clone();
-                let (inventory, _) = crate::discovery::WorkerInventory::adopt(
-                    info,
-                    None,
-                    None,
-                    app.worker_epoch,
-                    InventoryChange::Replace {
-                        revision: 1,
-                        functions: functions.clone(),
-                    },
-                    false,
-                )
-                .unwrap();
-                let state = crate::discovery::Discovery::new(
-                    None,
-                    functions.iter().map(|f| f.address),
-                    false,
-                );
-                let saved = Arc::new(state.save());
-                app.deferred_discovery = Some(DiscoveryUpdate {
-                    budget_exhausted: false,
-                    partial_index: None,
-                    generation: app.generation,
-                    state,
-                    saved: saved.clone(),
-                    publication: Ok(Some(DiscoveryPublication {
-                        functions: Some(functions),
-                        inventory,
-                        truncated: false,
-                        index: Arc::new(crate::call_analysis::CallIndex::from_snapshot(saved)),
-                    })),
-                });
+                defer_current_inventory(&mut app);
             }
             app.undo(&ctx);
             if discovery {

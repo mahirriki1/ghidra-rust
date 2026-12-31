@@ -113,6 +113,58 @@ fn rename_batch_restores_exact_inventory_and_sidecar_replacement_retires_stale_s
 }
 
 #[test]
+fn a_late_discovery_cannot_reverse_transferred_names_or_their_undo_and_redo() {
+    let ctx = egui::Context::default();
+    let mut app = keyboard_app();
+    let mut proposals = Candidates::default();
+    for (pc, name) in [(0x1040, "other"), (0x1000, "start")] {
+        add(&mut proposals, pc, Field::Label(name.into()));
+    }
+    let batch = prepared(&app, values(proposals));
+    let mut first = Some(batch);
+    // The annotation editor belongs to an unrelated instruction.
+    app.comment_draft_address = Some(0x1010);
+    app.comment_edit = "local draft".into();
+    for (step, names) in [["start", "other"], ["entry", "next"], ["start", "other"]]
+        .into_iter()
+        .enumerate()
+    {
+        crate::app::tests::defer_current_inventory(&mut app);
+        for address in [0x1000, 0x1040] {
+            app.queue.push_back(
+                Request::Rename {
+                    address,
+                    name: "stale".into(),
+                }
+                .into(),
+            );
+        }
+        match step {
+            0 => {
+                let inverse = app.swap_annotations(first.take().unwrap(), &ctx);
+                app.record_edit(inverse);
+            }
+            1 => app.undo(&ctx),
+            _ => app.redo(&ctx),
+        }
+        assert!(
+            app.queue
+                .iter()
+                .all(|q| !matches!(q.request, Request::Rename { .. }))
+        );
+        app.stop_worker();
+        app.poll_discovery(&ctx);
+        assert_eq!(app.status, "Discovery batch committed");
+        assert_eq!(app.inventory_base(), None);
+        for (function, name) in app.info.as_ref().unwrap().functions.iter().zip(names) {
+            assert_eq!(function.name, name);
+        }
+        assert_eq!(app.comment_draft_address, Some(0x1010));
+        assert_eq!(app.comment_edit, "local draft");
+    }
+}
+
+#[test]
 fn a_stale_or_oversized_batch_never_partially_changes_the_program() {
     let mut app = keyboard_app();
     let mut proposals = Candidates::default();
