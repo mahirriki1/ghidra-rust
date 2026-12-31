@@ -47,7 +47,8 @@ const LEGACY_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapp
 const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v1-noreturn-v1-macho-sections-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const RAX_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const ARM64_ARGS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -890,7 +891,9 @@ impl ProjectData {
         // symbol or discovery rules. Earlier flow versions may reuse scans only.
         let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
         let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || before_arm64_args;
+        let before_indirect_flow =
+            before_arm64_args || body.engine == ARM64_ARGS_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || before_indirect_flow;
         let scans_compatible = graph_compatible
             || body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
@@ -948,6 +951,28 @@ impl ProjectData {
             data.crypto_truncated = false;
         }
         data.validate()?;
+        // Earlier graphs lack across-block hints. Retire only affected
+        // graph/render pairs, preserving independent discovery and edits.
+        if compatible
+            && before_indirect_flow
+            && data.info.architecture == "x86-64"
+            && matches!(data.info.format.as_str(), "PE" | "ELF")
+        {
+            let affected = |view: &FunctionView| {
+                view.blocks.len() > 1
+                    && view
+                        .calls
+                        .iter()
+                        .any(|c| c.target.is_none() && c.no_return.is_none())
+            };
+            if data.view.as_ref().is_some_and(affected) {
+                data.view = None;
+                data.decompiled = None;
+                data.mappings.clear();
+                data.semantics = Default::default();
+            }
+            data.function_results.retain(|saved| !affected(&saved.view));
+        }
         // Keep validated graphs, inventory and analyst edits. Only cached
         // renders and their marks may contain a spurious RAX output or x8 input.
         if compatible
@@ -3854,7 +3879,11 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-arm64-args-v1", ""),
+            ENGINE_FINGERPRINT.replace("-indirect-flow-v1", ""),
+            ARM64_ARGS_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            ARM64_ARGS_ENGINE_FINGERPRINT.replace("-arm64-args-v1", ""),
             RAX_ENGINE_FINGERPRINT
         );
         assert_eq!(
@@ -3909,6 +3938,52 @@ mod tests {
                 loaded.data.session.annotations[&0x1000].comment,
                 "saved note"
             );
+        }
+    }
+
+    #[test]
+    fn older_indirect_graphs_refresh_without_losing_discovery_or_notes() {
+        use crate::model::{BasicBlock, CallSite, Instruction};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-calls.grproj");
+        for format in ["PE", "ELF"] {
+            let (mut data, protection) = sample(directory.path());
+            data.info.format = format.into();
+            data.discovery = Some(Arc::new(discovered(&data)));
+            let view = data.view.as_mut().unwrap();
+            view.blocks = [0x1000, 0x1002]
+                .map(|address| BasicBlock {
+                    address,
+                    instructions: vec![Instruction {
+                        address,
+                        bytes: if address == 0x1000 {
+                            vec![0xeb, 0]
+                        } else {
+                            vec![0xff, 0xd0]
+                        },
+                        mnemonic: if address == 0x1000 { "JMP" } else { "CALL" }.into(),
+                        operands: String::new(),
+                    }],
+                })
+                .into();
+            view.calls.push(CallSite {
+                address: 0x1002,
+                target: None,
+                inferred: None,
+                no_return: None,
+            });
+            data.function_results.push(additional_function());
+            data.save(&path, &protection, false).unwrap();
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| {
+                v["engine"] = ARM64_ARGS_ENGINE_FINGERPRINT.into()
+            });
+            drop(db);
+            let loaded = ProjectData::load(&path).unwrap().data;
+            assert!(loaded.view.is_none() && loaded.decompiled.is_none());
+            assert!(loaded.discovery.is_some());
+            assert_eq!(loaded.function_results.len(), 1);
+            assert_eq!(loaded.session.annotations[&0x1000].comment, "saved note");
         }
     }
 

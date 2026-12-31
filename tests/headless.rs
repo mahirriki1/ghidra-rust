@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "headless/indirect.rs"]
+mod indirect;
 #[path = "headless/type_import.rs"]
 mod type_import;
 

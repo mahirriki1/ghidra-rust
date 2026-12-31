@@ -921,7 +921,7 @@ impl IndirectTarget {
                 self.target
             ),
             None => format!(
-                "Inferred indirect call to {:#x} from a constant in this block",
+                "Inferred indirect call to {:#x} from a constant register value",
                 self.target
             ),
         }

@@ -212,6 +212,12 @@ impl DesktopApp {
                 let pc = call.address;
                 assert_eq!(self.listing_follow_target(pc), Some(leaf));
                 self.select_instruction(pc);
+                assert!(self.selection_xref_targets().targets.contains(
+                    &crate::xrefs::XrefTarget {
+                        address: leaf,
+                        kind: crate::xrefs::TargetKind::InferredCallTarget,
+                    }
+                ));
                 self.follow_listing_target(leaf, context);
             }
             18 => {

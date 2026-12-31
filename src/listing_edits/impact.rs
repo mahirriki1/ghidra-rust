@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Scope(Arc<[Span]>);
+pub(crate) struct Scope {
+    spans: Arc<[Span]>,
+    changed_entry: Option<u64>,
+}
 
 impl Scope {
     pub(super) fn changed(
@@ -48,22 +51,34 @@ impl Scope {
                 joined.push(piece);
             }
         }
-        Ok(Self(joined.into()))
+        let changed_entry = match change {
+            Change::Remove(entry)
+            | Change::Function {
+                entry,
+                create: true,
+                ..
+            } => Some(*entry),
+            _ => None,
+        };
+        Ok(Self {
+            spans: joined.into(),
+            changed_entry,
+        })
     }
 
     pub(super) fn bytes(&self) -> usize {
-        std::mem::size_of_val(self.0.as_ref())
+        std::mem::size_of_val(self.spans.as_ref())
     }
 
     pub(crate) fn contains(&self, pc: u64) -> bool {
-        self.0
-            .get(self.0.partition_point(|s| s.end <= pc))
+        self.spans
+            .get(self.spans.partition_point(|s| s.end <= pc))
             .is_some_and(|s| s.contains(pc))
     }
 
     fn overlaps(&self, pc: u64, size: u64) -> bool {
-        self.0
-            .get(self.0.partition_point(|s| s.end <= pc))
+        self.spans
+            .get(self.spans.partition_point(|s| s.end <= pc))
             .is_some_and(|s| s.start < pc.saturating_add(size))
     }
 
@@ -85,7 +100,7 @@ impl Scope {
         // calls outside its displayed blocks. Without complete boundaries,
         // an edit between the entry and the observed instruction can cut
         // the path to it. This is only an invalidation range, never a seed.
-        let edits_code = self.0.iter().any(|s| {
+        let edits_code = self.spans.iter().any(|s| {
             let n = info
                 .sections
                 .partition_point(|section| section.address <= s.start);
@@ -103,7 +118,20 @@ impl Scope {
         let pointer_bytes =
             crate::architecture::properties(&info.architecture).map(|(bytes, _)| bytes);
         let mut complete = BTreeSet::new();
+        let added_entry = self
+            .changed_entry
+            .is_some_and(|pc| function_at(functions, pc).is_some());
         for view in views.clone() {
+            // A newly created or restored entry can qualify a previously
+            // unknown call. No destination was stored to invalidate by PC.
+            if added_entry
+                && view
+                    .calls
+                    .iter()
+                    .any(|c| c.target.is_none() && c.inferred.is_none() && c.no_return.is_none())
+            {
+                result.recheck_hints.insert(view.address);
+            }
             let partial = !view.warnings.is_empty();
             if edits_code && prior.is_some() && !partial {
                 complete.insert(view.address);
@@ -197,9 +225,15 @@ impl Scope {
 pub(crate) struct Impact {
     pub(crate) graphs: BTreeSet<u64>,
     pub(crate) consumers: BTreeSet<u64>,
+    // Display only. These calls remain unresolved in discovery.
+    recheck_hints: BTreeSet<u64>,
 }
 
 impl Impact {
+    pub(crate) fn invalidates_graph(&self, entry: u64) -> bool {
+        self.graphs.contains(&entry) || self.recheck_hints.contains(&entry)
+    }
+
     pub(crate) fn affects(&self, entry: u64) -> bool {
         self.graphs.contains(&entry) || self.consumers.contains(&entry)
     }

@@ -89,6 +89,10 @@ In a session started with `--output-project PATH`, send these lines after
   saved provenance. Use `refresh: true` to recompute both. Checkpoints retain
   existing annotations and track the last requested function. Opening and
   saving without a function request preserves the previous selection.
+  In `view.calls`, `target` is the decoded direct destination. An optional
+  `inferred` object supplies a candidate `target` and nullable `pointer_slot`.
+  On x86-64 PE and ELF this hint can span agreeing paths across blocks.
+  It leaves the direct destination null and adds no `call` row to `xrefs`.
 - **Discover** runs one step per call. Repeat until `complete` is true and
   check the snapshot for partial, failed, and capped work. Completion means
   the queue and scans are exhausted. An explicit run starts fresh from a

@@ -9,6 +9,7 @@
 //! STORE and INT_ADD pointer-value checks (Ghidra 12.2,
 //! 8ca9077040cc43cd790babcfccf19475622a3e9a), Apache-2.0. See NOTICE.
 mod flow;
+pub(crate) use flow::solve;
 
 use std::collections::{BTreeMap, BTreeSet};
 

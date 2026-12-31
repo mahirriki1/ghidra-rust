@@ -4454,7 +4454,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn indirect_evidence_is_block_local_and_identical_in_graph_and_listing() {
+    fn indirect_evidence_requires_agreement_and_matches_graph_and_listing() {
         // Original x64 instructions. The callee is a known, returning leaf.
         let test = |prefix: &[u8], between: &[u8], known: bool| {
             let mut code = prefix.to_vec();
@@ -4501,6 +4501,71 @@ pub(crate) mod tests {
         assert_eq!(test(&[], &[0xb0, 0x20], true), None); // alias write, even to the same low byte
         assert_eq!(test(&[], &[0xff, 0xd1], true), None); // possible clobber by another call
         assert_eq!(test(&[0x85, 0xc9, 0x74, 0x0a], &[], true), None); // one path bypasses the mov
+        for (between, expected) in [
+            (&[0xeb, 0][..], true),                     // jmp next
+            (&[0x74, 5, 0xb8, 0x20, 0x10, 0, 0], true), // both paths set RAX to the leaf
+            (&[0x74, 5, 0xb8, 0, 0x10, 0, 0], false),   // other path names caller
+            (&[0x74, 2, 0xb4, 0x10], false),            // AH alias
+            (&[0x74, 2, 0xff, 0xd1], false),            // intervening call
+            (&[0x74, 2, 0xff, 0xe1], false),            // unresolved jump
+            (&[0x74, 2, 0xeb, 0x60], false),            // outside executable span
+            (&[0x74, 2, 0x0f, 0x05], false),            // syscall barrier
+            (&[0x85, 0xc9, 0x75, 0xfc], true),          // loop invariant
+            (&[0x48, 0xff, 0xc0, 0x75, 0xfb], false),   // loop-carried increment
+        ] {
+            assert_eq!(
+                test(&[], between, true).map(|h| h.target),
+                expected.then_some(0x1020),
+                "{between:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_join_uses_only_surviving_predecessors_and_never_adds_a_caller() {
+        let mut bytes = vec![
+            0xb8, 0x20, 0x10, 0, 0, // mov eax,1020h
+            0x74, 5, // jz join
+            0xb8, 0x20, 0x10, 0, 0, // mov eax,1020h
+            0xff, 0xd0, 0xc3, // join: call rax; ret
+        ];
+        bytes.resize(0x20, 0x90);
+        bytes.push(0xc3);
+        let mut p = raw_x86(bytes);
+        p.info.functions = [0x1000, 0x1020]
+            .map(|address| FunctionInfo {
+                address,
+                name: format!("f{address:x}"),
+            })
+            .into();
+        let graph = p.graph(0x1000).unwrap();
+        let call = graph.call_at(0x100c).unwrap();
+        assert_eq!(call.navigation_target(), Some(0x1020));
+        assert_eq!(call.target, None);
+        let (_, report) = discover(&mut p);
+        assert!(report.references.is_empty());
+        assert_eq!(report.unresolved_calls, 1);
+        let change = crate::listing_edits::Change::Clear(
+            crate::listing_edits::Span::new(0x1007, 5).unwrap(),
+        );
+        let edit = p
+            .definitions
+            .prepare(
+                p.info.clone(),
+                Default::default(),
+                change,
+                &[],
+                std::iter::once(&graph),
+                None,
+            )
+            .unwrap();
+        assert!(edit.definitions.validate_view(&graph).is_err());
+        p.definitions = edit.definitions;
+        let refreshed = p.graph(0x1000).unwrap();
+        assert!(!refreshed.warnings.is_empty());
+        assert_eq!(refreshed.call_at(0x100c).unwrap().navigation_target(), None);
+        let listing = p.listing(&[0x1000], ListingLimits::default()).unwrap();
+        assert_eq!(refreshed.calls, listing[0].view.as_ref().unwrap().calls);
     }
 
     fn bulk_functions(loaded: &mut LoadedProgram, names: impl Iterator<Item = (u64, String)>) {

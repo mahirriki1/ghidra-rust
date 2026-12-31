@@ -367,7 +367,7 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
             self.invalidate_all();
         } else {
             self.records.retain(|entry, record| {
-                if impact.graphs.contains(entry) {
+                if impact.invalidates_graph(*entry) {
                     self.counters.invalidated += 1;
                     return false;
                 }

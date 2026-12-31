@@ -76,6 +76,27 @@ retracting provisional loop values, register aliases, calls, loads, scaled
 indexes and bounded fallback. [Name tests](../tests/demangle_backend.rs)
 check compiler-generated Rust and C++ symbols with ELF version suffixes.
 
+## Indirect calls and references
+
+The separate [headless test](../tests/headless/indirect.rs) analyzes an
+[x86-64 caller](../tests/fixtures/correctness/indirect.S) linked with
+[two C callees](../tests/fixtures/correctness/indirect.c). The assembly
+keeps the six indirect sites fixed while the C callees vary by optimization
+level. The test reads relative operands from the image independently of
+worker output. Three sites should have hints, including two through the
+same read-only slot. Conflicting destinations, different source slots and
+a writable pointer should produce none. Only the two direct calls should
+appear as callers. The final indirect call must still read its slot.
+
+On x86-64 Linux, run
+`cargo test --locked --test headless cross_block_indirect_calls_and_references`
+with GCC and GNU strip for four static ELF variants. The Windows build
+script supplies eight PE and ELF variants via `GHIDRA_RUST_TEST_INDIRECT`,
+a platform-separated list of fixture paths. Both sets include unoptimized
+and optimized callees, with symbols and stripped. Each case checks live
+and saved references, refresh, function removal and undo. These checks
+are separate from the 40-image comparison below.
+
 ## Compare the same 40 images with Ghidra
 
 This comparison is optional. On Linux, install Ghidra, a compatible JDK and

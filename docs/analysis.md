@@ -365,11 +365,21 @@ and indirect calls through loaded pointers can still be missed. Decompiler
 and Function Graph coverage can differ. The [correctness corpus](analysis-correctness.md)
 checks specific cases against source, symbols and decoded instruction addresses.
 
-Graph and Listing show an inferred indirect call with a question mark.
-The hint requires a constant path within one basic block and a known
-executable entry. A pointer load also requires a supported read-only slot.
-Only the displayed view gains a navigation hint. Discovery, direct references,
-no-return inference and prototype propagation still use their own evidence.
+Graph and Listing mark inferred indirect calls with a question mark.
+On x86-64 PE and ELF, a register constant can cross basic blocks when
+all incoming paths agree, including loop back edges. A loaded pointer also
+requires the same checked read-only slot. The destination must already be
+a known executable function entry. **X** can query references to that
+candidate. The hint adds no caller row and does not supply discovery,
+no-return or prototype evidence. A confirmed slot read stays a data reference.
+
+The worker reuses the displayed walk, retaining up to 8,192 p-code operations
+and tracking up to 128 values per state. It budgets four passes over blocks,
+edges, retained instructions and operations before replaying the final values.
+Incomplete or disconnected graphs and exhausted propagation budgets fall
+back to local evidence. Creating or restoring a function rechecks cached
+unresolved calls on demand. Older projects refresh affected multi-block
+graphs while retaining compatible discovery results and annotations.
 
 ## Per-function session results
 

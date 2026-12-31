@@ -46,7 +46,7 @@ uses. Multiple operations can contribute to one printed expression.
 | Stack definition, use or address taken | The final analysis identifies an exclusive stack slot. Offsets are signed in the engine's stack address space. A use can occur after the value was moved into a register. |
 | Field offset with a question mark | Constant offsets from one pointer input have non-overlapping accesses of different widths at distinct instructions, including a base access. A repeated width alone cannot distinguish an array. |
 | Possible table slot | An indirect call loads a constant slot through a second pointer loaded from the receiver. The runtime type and destination can still be unknown. |
-| Call target with a question mark | A constant in this basic block or a checked read-only pointer slot leads to a known executable entry. Hover for the source of the hint. |
+| Call target with a question mark | A constant register value or a checked read-only pointer slot leads to a known executable entry. Hover for the source of the hint. |
 
 The panel shows one witness per access kind and offset. A candidate layout
 can omit padding, tail members and paths the engine did not recover. Access
@@ -92,10 +92,16 @@ call and choose **Go to inferred target**. **Back** returns to that exact
 call, even when the expression has other mapped addresses. This action
 does not add a direct cross-reference or a discovered function.
 
-The bounded pass resets at basic-block boundaries, calls, unsupported
-instructions and internal branches. Partial register writes invalidate the
-overlapping value. An exact, pointer-sized stack spill can survive a reload
-in that block. Unknown memory writes and overlapping stores invalidate it.
+In x86-64 PE and ELF functions, a register value can cross a branch on a
+complete graph. All paths into a join must agree on its width, value and
+source slot. An invariant can survive a loop. A changing value, a missing
+definition on one path or two different slots suppress the hint. Other
+targets and partial walks use only evidence in the current block.
+
+Calls, unsupported instructions and internal branches clear tracked values.
+Partial register writes invalidate the overlapping value. An exact,
+pointer-sized stack spill can survive a reload within one block. Unknown
+memory writes and overlapping stores invalidate it.
 A constant table index can be followed only if the
 loaded pointer and final slot both come from checked read-only storage.
 Writable and imported slots do not supply targets. PE import and
