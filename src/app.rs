@@ -8981,7 +8981,7 @@ impl DesktopApp {
         *self.analyst.kind.field_mut(&mut annotation) = self.comment_edit.clone();
         if self.comment_edit.len() > crate::session::MAX_COMMENT_BYTES {
             self.status = "Comment exceeds the 64 KiB limit".into();
-        } else if let Err(error) = self.edit_annotation(address, annotation) {
+        } else if let Err(error) = self.apply_note(address, annotation) {
             self.status = error;
         }
     }

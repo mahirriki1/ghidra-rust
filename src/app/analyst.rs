@@ -104,6 +104,15 @@ impl DesktopApp {
         self.session.as_ref()?.annotations.get(&address)
     }
 
+    /// Applying a blank draft to an untouched address must neither occupy
+    /// a slot nor disturb the user's undo history or recovery schedule.
+    pub(super) fn apply_note(&mut self, address: u64, note: Annotation) -> Result<(), String> {
+        if note.empty() && self.note_at(address).is_none() {
+            return Ok(());
+        }
+        self.edit_annotation(address, note)
+    }
+
     pub(super) fn marking_editor(&mut self, ui: &mut egui::Ui, address: u64) {
         let Some(info) = &self.info else { return };
         let function = function_at(&info.functions, address).is_some();
@@ -166,7 +175,7 @@ impl DesktopApp {
             self.status = match self.analyst.collect_marks(function).and_then(|marks| {
                 let mut note = self.note_at(address).cloned().unwrap_or_default();
                 note.marks = marks;
-                self.edit_annotation(address, note)
+                self.apply_note(address, note)
             }) {
                 Ok(()) => format!("Updated markings at {address:#x}"),
                 Err(error) => error,
@@ -474,13 +483,22 @@ mod tests {
     fn clearing_the_last_field_releases_a_slot_and_undo_restores_it() {
         let mut app = crate::app::tests::keyboard_app();
         let ctx = egui::Context::default();
+        let initial = app.revision;
+        for kind in CommentKind::ALL {
+            app.switch_comment_kind(kind);
+            app.apply_comment(0x1000);
+        }
+        app.apply_note(0x1000, Annotation::default()).unwrap();
+        assert_eq!(app.revision, initial);
+        assert!(!app.can_undo_edit());
+        assert!(app.note_at(0x1000).is_none());
         let mut note = Annotation::default();
         note.marks.bookmark = Some(Bookmark {
             category: "Review".into(),
             text: String::new(),
         });
         app.edit_annotation(0x1000, note.clone()).unwrap();
-        app.edit_annotation(0x1000, Annotation::default()).unwrap();
+        app.apply_note(0x1000, Annotation::default()).unwrap();
         assert!(app.note_at(0x1000).is_none());
         app.undo(&ctx);
         assert_eq!(app.note_at(0x1000), Some(&note));
