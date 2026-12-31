@@ -150,6 +150,10 @@ matching binary when you reopen it. Reopened results show **Saved analysis**
 until recomputed. Open projects only from trusted sources because SQLite
 parses them in the desktop process. [Projects](docs/analysis.md#project-formats-and-saved-analysis)
 
+For larger inventories, save the project and choose **Analysis → Project index…**.
+You can resume an interrupted pass, search saved disassembly or pseudocode,
+and follow indexed references. [Large projects and resource limits](docs/large-analysis.md)
+
 ## Guides
 
 Browse the full guide set online if you are reading from a portable archive.

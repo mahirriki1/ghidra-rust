@@ -114,8 +114,8 @@ recovery. The worker checks the complete proposal against the opened image
 again before adoption. A failed edit leaves prior definitions in place.
 After a change, the desktop checks cached instruction spans, control-flow
 targets, direct calls, mapped globals and reference endpoints. Independent
-views stay in the cache. A background pass rebuilds references for up to
-128 affected known functions. It never promotes new entries. Cancel from
+views stay in the cache. A background pass schedules the affected known
+functions in batches of up to 128, without promoting new entries. Cancel from
 **Analysis → Cancel analysis** to keep the edit and stop the remaining
 walks. Changing the active selection or editing the project can invalidate
 a pending result. Affected views outside this pass reload on demand.
@@ -139,12 +139,12 @@ If a new label conflicts with a removed function's saved name, the desktop
 retires that removal and earlier listing and type steps together.
 
 A disassembly or function edit accepts up to 64 KiB and 2,048 instructions,
-with at most 128 ranges per body. A project can retain 8,192 manually defined
-instructions and 1,024 entries each for instruction runs, cleared spans, body
-parts and removed entries, subject to a combined 48 KiB encoded limit.
+with at most 128 ranges per body. A project can retain 32,768 manually defined
+instructions and 4,096 entries each for instruction runs, cleared spans, body
+parts and removed entries, subject to a combined 480 KiB encoded limit.
 Clearing one whole typed object may exceed the ordinary 64 KiB range limit.
 Strings and pointers must fit in a single file-backed section, up to
-64 KiB per selection. A project can hold up to 1,024 explicit formats,
+64 KiB per selection. A project can hold up to 4,096 explicit formats,
 1 MiB of string extents and 32,768 pointer slots within the listing
 document and type-store limits.
 
@@ -401,7 +401,8 @@ Compatible results survive worker restarts. Function renames, inventory changes,
 and signature edits can invalidate results. Local renames invalidate that
 function's pseudocode. Comments and decoded notes can reuse existing analysis.
 
-The session keeps up to 64 MiB of accounted result allocations. It can
+The default [per-program budget](large-analysis.md#resource-budgets) is
+64 MiB of accounted result allocations. The session can
 evict entries once no view or job holds a reference. Pinning a decompiler
 tab retains only navigation state. If retained results prevent admission,
 the current view can still display uncached. Worker allocations, image copies,
@@ -513,7 +514,7 @@ with hidden results, wide or aggregate arguments in GCC register slots,
 single floating-field aggregate results on i386 Darwin and layouts
 exceeding the compiler model's stack resource. It does not infer
 indirect call targets from names or apply a prototype to a similarly named
-function. A project allows 64 overrides, 256 parameters total and 48 KiB
+function. A project allows 1,024 overrides, 4,096 parameters total and 480 KiB
 of encoded signatures.
 
 Named types stay linked by ID. Editing a field, alias or another dependency
@@ -775,7 +776,7 @@ the engine's symbols. Completed function results have separate cache checks.
 | Index | 65,536 units, 8,000,000 DIEs, nesting depth 255, function-inventory size |
 | Abbreviations | 1 MiB and 4,096 entries per table, 64 attributes each, 64 MiB of cached metadata |
 | Attribute work | 16,000,000 preflight specifications, 64,000,000 evaluations |
-| Encodings | 16 KiB and 64 attributes per DIE; 64 MiB, 8,000,000 attributes, and 8,000,000 records in total |
+| Encodings | 16 KiB and 64 attributes per DIE, with totals of 128 MiB, 64,000,000 attributes and 8,000,000 records |
 | Per prototype | 32 parameters, 256 type nodes at depth 16, 4 reference hops, a 262,144-DIE child scan |
 | Names | 256 bytes for linkage and function names, 64 bytes for parameter and type names |
 | Parameter locations | 64 records and 8 KiB per list, 256 records and 32 KiB per function |
@@ -1007,6 +1008,12 @@ to 128 recent retained functions within a 16 MiB serialized result limit.
 Missing components are recomputed on demand. The engine database and
 session-only UI state are outside the snapshot.
 
+[Project index](large-analysis.md) keeps a separate, resumable analysis of the
+saved inventory. It loads individual functions on demand and supports text
+search across saved disassembly and pseudocode, plus paged references.
+Repeated saves can reuse unchanged project records. Each save still creates,
+verifies and atomically publishes a complete independent project file.
+
 **File → Include binary in project** is on initially. For an external project,
 select the binary yourself on reopen. The app verifies its SHA-256. Saved
 source paths are display hints. The desktop reads versions 1–8 and the
@@ -1089,7 +1096,7 @@ autosave or Ghidra/IDA project import.
 
 | Operation | Main limit |
 | --- | --- |
-| Binary / project / annotation JSON | 128 MiB / 224 MiB / 8 MiB |
+| Binary / project / annotation JSON | 256 MiB / 352 MiB / 8 MiB |
 | C declarations per batch | 32 inputs / 2 MiB / 200,000 tokens |
 | Project types / source history | 8 MiB / 4 MiB, up to 8 source entries per type |
 | Debugger trace | 4,096 stops / 32 MiB expanded records / 64 MiB on disk |
@@ -1097,8 +1104,9 @@ autosave or Ghidra/IDA project import.
 | Single function walk / graph | 2,048 instruction attempts / 128 displayed blocks |
 | Discovery batch | 128 seeds / 16,384 decode attempts |
 | Strings | 64 MiB scanned / 10,000 results |
-| Memory search | 256-byte pattern / 128 MiB of mapped file-backed bytes / 10,000 results |
+| Memory search | 256-byte pattern / 256 MiB of mapped file-backed bytes / 10,000 results |
 | Program-text search | 32 MiB of text scanned / 10,000 results |
+| [Project index](large-analysis.md) | 512 MiB on disk by default / 10,000 text matches / 256 references per page |
 | Decode | 64 KiB input or key / 256 KiB output |
 | Pseudocode | 2 MiB per result |
 | PE PDB or Mach-O dSYM companion file | 128 MiB |
