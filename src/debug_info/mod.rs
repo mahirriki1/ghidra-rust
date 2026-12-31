@@ -373,26 +373,39 @@ fn assembler_unit(unit: &units::CheckedUnit<'_>) -> bool {
     )
 }
 impl DebugIndex {
-    pub fn build(bytes: &Arc<[u8]>, info: &crate::model::BinaryInfo) -> Self {
-        let timing = crate::performance::span("open_debug_index");
-        let mut index = Self {
+    pub(crate) fn empty_for(info: &crate::model::BinaryInfo) -> Self {
+        Self {
             code_sections: info.sections.clone(),
             ..Self::default()
-        };
+        }
+    }
+
+    fn has_dwarf(object: &object::File<'_>) -> bool {
+        object
+            .section_by_name(".debug_info")
+            .or_else(|| object.section_by_name("__debug_info"))
+            .is_some()
+            || object
+                .sections()
+                .any(|s| s.name().is_ok_and(|n| n.starts_with(".zdebug_")))
+    }
+
+    /// A compact scan snapshot cannot own the contiguous image required
+    /// by lazy debug extraction. Only skip retention on a conclusive miss.
+    pub(crate) fn no_embedded_dwarf(bytes: &[u8]) -> bool {
+        object::File::parse(bytes).is_ok_and(|object| !Self::has_dwarf(&object))
+    }
+
+    pub fn build(bytes: &Arc<[u8]>, info: &crate::model::BinaryInfo) -> Self {
+        let timing = crate::performance::span("open_debug_index");
+        let mut index = Self::empty_for(info);
         let Some(object) = object::File::parse(&**bytes).ok() else {
             return index;
         };
         if crate::architecture::Target::for_image(&object).is_err() {
             return index;
         }
-        if object
-            .section_by_name(".debug_info")
-            .or_else(|| object.section_by_name("__debug_info"))
-            .is_none()
-            && !object
-                .sections()
-                .any(|s| s.name().is_ok_and(|n| n.starts_with(".zdebug_")))
-        {
+        if !Self::has_dwarf(&object) {
             return index;
         }
         index.summary = Some(DebugSummary {

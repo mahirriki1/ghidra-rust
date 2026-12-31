@@ -33,7 +33,12 @@ pub(crate) enum Chunk<'a> {
 }
 
 impl Image {
+    #[cfg(test)]
     pub(super) fn capture(bytes: &[u8]) -> Self {
+        Self::capture_if(bytes, || true)
+    }
+
+    pub(super) fn capture_if(bytes: &[u8], can_compact: impl FnOnce() -> bool) -> Self {
         if bytes.len() < MIN_SPARSE {
             return Self::Direct(Arc::from(bytes));
         }
@@ -50,6 +55,9 @@ impl Image {
                 return Self::Direct(Arc::from(bytes));
             }
             blocks.push(i);
+        }
+        if !can_compact() {
+            return Self::Direct(Arc::from(bytes));
         }
         let mut payload = Vec::with_capacity(retained);
         for &block in &blocks {

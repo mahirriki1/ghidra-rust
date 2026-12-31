@@ -1098,8 +1098,17 @@ impl LoadedProgram {
             );
         }
         info.source_identity = FileIdentity::from_file(&file);
+        let read_debug =
+            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
-        let mut snapshot = snapshot::Image::capture(&bytes);
+        // Lazy debug certificates must reference the same original Arc.
+        // Only probe a compact candidate, before moving bytes to the engine.
+        let mut snapshot = snapshot::Image::capture_if(&bytes, || {
+            !read_debug
+                || (debug_options.companion_path.is_none()
+                    && !(automatic_companion && info.format == "Mach-O")
+                    && crate::debug_info::DebugIndex::no_embedded_dwarf(&bytes))
+        });
         #[cfg(feature = "performance")]
         crate::performance::event(
             "open_snapshot_staged_bytes",
@@ -1230,17 +1239,17 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let mut pdb_rejection = None;
-        let read_debug =
-            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
-        let debug = if read_debug {
+        let debug = if !read_debug {
+            Default::default()
+        } else if let snapshot::Image::Direct(image) = &snapshot {
             if info.format == "PE"
                 && allow_pdb
                 && let Some(path) = &debug_options.companion_path
             {
-                crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+                crate::debug_info::DebugIndex::with_pdb(image, &info, Path::new(path))
                     .unwrap_or_else(|reason| {
                         pdb_rejection = Some(reason);
-                        crate::debug_info::DebugIndex::build(&snapshot, &info)
+                        crate::debug_info::DebugIndex::build(image, &info)
                     })
             } else if info.format == "Mach-O" {
                 let companion = debug_options
@@ -1253,15 +1262,15 @@ impl LoadedProgram {
                             .flatten()
                     });
                 if let Some(path) = companion {
-                    crate::debug_info::DebugIndex::with_companion(&snapshot, &info, &path)
+                    crate::debug_info::DebugIndex::with_companion(image, &info, &path)
                 } else {
-                    crate::debug_info::DebugIndex::build(&snapshot, &info)
+                    crate::debug_info::DebugIndex::build(image, &info)
                 }
             } else {
-                crate::debug_info::DebugIndex::build(&snapshot, &info)
+                crate::debug_info::DebugIndex::build(image, &info)
             }
         } else {
-            Default::default()
+            crate::debug_info::DebugIndex::empty_for(&info)
         };
         if debug_options.enabled
             && debug_options.companion_path.is_some()
@@ -6090,6 +6099,35 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert_eq!(loaded.snapshot.payload_bytes(), payload);
+    }
+
+    #[test]
+    fn sparse_image_with_embedded_debug_data_keeps_the_certified_shared_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.elf");
+        let mut bytes = elf_fixture();
+        bytes.resize(2 << 20, 0);
+        // Add a non-allocated, empty DWARF section to the original ELF.
+        // Even a partial index can retain the image for later verification.
+        let section_name = b".debug_info\0";
+        bytes[0x260..0x260 + section_name.len()].copy_from_slice(section_name);
+        bytes[0x360..0x368].copy_from_slice(&(0x20 + section_name.len() as u64).to_le_bytes());
+        bytes[60..62].copy_from_slice(&5u16.to_le_bytes());
+        bytes[0x380..0x384].copy_from_slice(&0x20u32.to_le_bytes());
+        bytes[0x384..0x388].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = LoadedProgram::open(path.to_str().unwrap()).unwrap();
+        assert!(loaded.debug_summary().is_some());
+        assert_eq!(loaded.snapshot.payload_bytes(), bytes.len());
+        assert_eq!(&*loaded.snapshot, bytes);
+        drop(loaded);
+        let disabled = crate::debug_info::DebugOptions {
+            enabled: false,
+            ..Default::default()
+        };
+        let loaded = LoadedProgram::open_debug(path.to_str().unwrap(), &disabled).unwrap();
+        assert!(loaded.debug_summary().is_none());
+        assert!(loaded.snapshot.payload_bytes() < bytes.len() / 4);
     }
 
     #[test]

@@ -543,8 +543,10 @@ observed process memory.
 For an input of at least 1 MiB, the worker can omit whole 16 KiB blocks
 verified to contain only zeros. The last short block is checked in full.
 It keeps this representation only when the remaining payload is at most
-one quarter of the original. Byte and memory-search ranges come from
-that snapshot. Parsers requiring a contiguous slice can temporarily
+one quarter of the original. With debug recovery enabled, embedded
+DWARF or a possible companion keeps the original contiguous snapshot
+so lazy debug lookups share the same certified allocation. Byte and
+memory-search ranges come from that snapshot. Parsers requiring a contiguous slice can temporarily
 materialize one complete image, shared until the end of the request.
 The loader still holds its own copy. A compact snapshot therefore does
 not imply that peak memory falls by the same amount as retained bytes.
