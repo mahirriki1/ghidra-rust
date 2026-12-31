@@ -1,2 +1,5 @@
 - Restore the caller’s indirect fixture setting after Windows builds, including
   failed builds. Check optimized GCC callers against fixed and mutable callbacks.
+- Follow verified single-inheritance chains on x86-64 ELF. Compare a virtual
+  method with its parent slot on ELF and MSVC PE. Changed targets remain
+  possible overrides, including when a thunk may explain the difference.

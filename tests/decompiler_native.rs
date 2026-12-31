@@ -327,6 +327,20 @@ fn inspect_dispatch(sample: &mut Sample, abi: TableAbi, pointer_bytes: u32) {
                 .expect("missing single-base connection");
             assert_eq!(report.tables[root].name, "sample::Meter");
             assert!(report.tables[root].base_table.is_none());
+            let parent = report.slots(root).unwrap();
+            assert_eq!(report.base_method(index, 0), Some((root, parent[0], false)));
+            assert_eq!(report.base_method(index, 2), Some((root, parent[2], true)));
+            assert_eq!(report.base_method(root, 0), None);
+            assert_eq!(report.base_method(index, usize::MAX), None);
+            if abi == TableAbi::Itanium {
+                let leaf = report
+                    .tables
+                    .iter()
+                    .position(|t| t.name == "sample::Counter")
+                    .unwrap();
+                assert_eq!(report.base_method(leaf, 0), Some((index, slots[0], false)));
+                assert_eq!(report.base_method(leaf, 1), Some((index, slots[1], true)));
+            }
         }
         assert!(slots.len() >= 2, "{name} lost methods: {slots:x?}");
         // The original fixture exports these exact implementations. A

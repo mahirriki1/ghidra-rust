@@ -125,10 +125,14 @@ while you scroll. A shared method name or a slot number alone cannot
 establish that link.
 
 **Base candidate** links a primary table to another primary table when
-metadata verifies one non-virtual root base at offset zero. MSVC needs
-matching type and hierarchy descriptors. ELF needs the appropriate
+metadata verifies one non-virtual direct base at offset zero. MSVC needs
+matching type and hierarchy descriptors for a root base. ELF needs the appropriate
 class and single-inheritance type-info relocations and an exact base
-pointer. Ambiguity or a limited scan suppresses the link.
+pointer through at most eight links to a root. Ambiguity, cycles and
+limited scans suppress links. Select **Shared target** or **Possible override**
+to compare the same slot in the parent. Different addresses can include
+thunks. Rust clients can use `Analyzer::class_tables` and
+`ClassReport::base_method` to inspect the same freshly scanned evidence.
 
 - For MSVC PE images, the worker checks a read-only address point, complete
   object locator, self-reference where applicable, hierarchy and base-class

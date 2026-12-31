@@ -1,4 +1,4 @@
-// Original C++ fixture with two related tables and an unrelated callback array in C.
+// Original C++ fixture with related tables and an unrelated callback array in C.
 #if defined(_WIN32)
 #define PUBLIC __declspec(dllexport)
 #define NOINLINE __declspec(noinline)
@@ -13,6 +13,7 @@ public:
     explicit constexpr Meter(int bias) : bias_(bias) {}
     virtual NOINLINE int adjust(int input) const;
     virtual NOINLINE int scale(int input) const;
+    virtual NOINLINE int bias() const;
 protected:
     int bias_;
 };
@@ -24,6 +25,15 @@ public:
     NOINLINE int scale(int input) const override;
 };
 
+int Meter::bias() const { return bias_; }
+#ifndef _WIN32
+class PUBLIC Counter : public Batch {
+public:
+    using Batch::Batch;
+    NOINLINE int adjust(int input) const override;
+};
+int Counter::adjust(int input) const { return input + 9; }
+#endif
 int Meter::adjust(int input) const { return input + bias_; }
 int Meter::scale(int input) const { return input * 2 + bias_; }
 int Batch::adjust(int input) const { return input - bias_; }

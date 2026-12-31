@@ -424,6 +424,23 @@ impl DesktopApp {
                         {
                             action = Some(Action::Inspect(address, width, Some(slot)));
                         }
+                        if let Some((base, address, shared)) = report.base_method(index, slot) {
+                            let label = if shared {
+                                "Shared target"
+                            } else {
+                                "Possible override"
+                            };
+                            if ui
+                                .small_button(label)
+                                .on_hover_text(format!(
+                                    "Compare {} slot {slot} at {address:#x}",
+                                    report.tables[base].name
+                                ))
+                                .clicked()
+                            {
+                                action = Some(Action::Select(base, Some(slot)));
+                            }
+                        }
                         if let Some(name) = self.reference_name(target) {
                             if ui
                                 .add(

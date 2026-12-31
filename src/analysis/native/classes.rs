@@ -32,13 +32,28 @@ fn link_roots(report: &mut ClassReport, classes: BTreeMap<usize, ClassLink>) {
         if unique[&link.key] != Some(index) {
             continue;
         }
-        if let Some(key) = link.base
-            && let Some(&Some(root)) = unique.get(&key)
-            && classes[&root].base.is_none()
-            && report.tables[index].name != report.tables[root].name
-            && report.tables[index].rtti != report.tables[root].rtti
-        {
-            report.tables[index].base_table = Some(root);
+        let mut current = index;
+        let mut parent = None;
+        for _ in 0..MAX_BASE_DEPTH {
+            let Some(next) = classes[&current].base else {
+                break;
+            };
+            let Some(&Some(base)) = unique.get(&next) else {
+                break;
+            };
+            if report.tables[current].name == report.tables[base].name
+                || report.tables[current].rtti == report.tables[base].rtti
+                || (report.abi == TableAbi::Msvc && classes[&base].base.is_some())
+            {
+                break;
+            }
+            parent.get_or_insert(base);
+            current = base;
+            // A cycle, missing key or depth overflow never reaches a verified root.
+            if classes[&current].base.is_none() {
+                report.tables[index].base_table = parent;
+                break;
+            }
         }
     }
 }
