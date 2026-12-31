@@ -6324,10 +6324,6 @@ impl DesktopApp {
         self.signature_unapplied.get(i)
     }
 
-    fn signature_context(&self) -> String {
-        self.committed_signature_context()
-    }
-
     fn pump_signature_replay(&mut self) {
         if self.pending.is_some() || self.opening.is_some() || self.client.is_none() {
             return;
@@ -6658,7 +6654,12 @@ impl DesktopApp {
         context: &egui::Context,
     ) -> Result<(), String> {
         crate::semantic::validate_name(name)?;
-        if identity.engine != crate::semantic::local_fingerprint(&self.signature_context())
+        // Local identity depends on the committed session, even with a cold cache.
+        let has_signatures = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.signatures.is_empty());
+        if identity.engine != crate::semantic::local_fingerprint_for_signatures(has_signatures)
             || !self
                 .semantics()
                 .locals

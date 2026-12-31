@@ -15,10 +15,14 @@ pub const SIGNATURE_LOCAL_FINGERPRINT: &str =
     "local-signature-use-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 
 pub fn local_fingerprint(context: &str) -> &'static str {
-    if context.is_empty() {
-        LOCAL_FINGERPRINT
-    } else {
+    local_fingerprint_for_signatures(!context.is_empty())
+}
+
+pub(crate) fn local_fingerprint_for_signatures(has_signatures: bool) -> &'static str {
+    if has_signatures {
         SIGNATURE_LOCAL_FINGERPRINT
+    } else {
+        LOCAL_FINGERPRINT
     }
 }
 
