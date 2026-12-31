@@ -3,6 +3,7 @@
 //! before opening the private copy for writes. Never edit a caller's SQLite
 //! file in place, or use a project-supplied digest to authorize a writable DB.
 use super::*;
+use crate::model::FileIdentity;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -25,6 +26,15 @@ pub struct SaveStats {
 
 pub(super) struct Basis {
     path: PathBuf,
+    origin: Origin,
+}
+
+enum Origin {
+    Opened(Witness),
+    Published(Published),
+}
+
+pub(super) struct Published {
     seal: Seal,
     records: Fingerprints,
     image: Option<String>,
@@ -36,6 +46,31 @@ pub(super) struct Batch<'a> {
 }
 
 impl ProjectWriter {
+    /// Open a project and guard the first subsequent replacement against a
+    /// concurrent save. Loaded bytes are never a basis for a writable copy.
+    pub fn load(path: &Path) -> Result<(LoadedProject, Self), String> {
+        let file = session::open_regular_file(path, MAX_PROJECT)?;
+        let witness = Witness::inspect(&file)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let path = parent
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join(path.file_name().ok_or("Missing project filename")?);
+        let project = ProjectData::load_snapshot(file)?;
+        let current = session::open_regular_file(&path, MAX_PROJECT)?;
+        if witness != Witness::inspect(&current)? {
+            return Err("Project changed while opening. Reopen the project.".into());
+        }
+        let basis = Basis {
+            path,
+            origin: Origin::Opened(witness),
+        };
+        Ok((project, Self(Arc::new(Mutex::new(Some(basis))))))
+    }
+
     pub fn save(
         &self,
         data: &ProjectData,
@@ -59,8 +94,56 @@ impl ProjectWriter {
     }
 }
 
-fn copy_and_hash(source: &Path, output: &mut impl Write) -> Result<Seal, String> {
-    let mut input = session::open_regular_file(source, MAX_PROJECT)?.take(MAX_PROJECT + 1);
+const CHANGED: &str = "The project changed on disk. Save to a new path.";
+
+#[derive(PartialEq, Eq)]
+struct Witness {
+    identity: FileIdentity,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl Witness {
+    fn inspect(file: &File) -> Result<Self, String> {
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        Ok(Self {
+            identity: FileIdentity::from_file(file).ok_or("No checkpoint file identity")?,
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+pub(super) struct Staged<'a> {
+    pub(super) base: Option<&'a Published>,
+    // Retain the inspected file to prevent identity reuse. On Windows this
+    // also denies writers while still allowing a concurrent atomic rename.
+    source: Option<(File, Witness)>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static EXIT_AT_PUBLICATION: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+impl Staged<'_> {
+    pub(super) fn verify(&self, path: &Path) -> Result<(), String> {
+        if let Some((_, witness)) = &self.source {
+            let current = session::open_regular_file(path, MAX_PROJECT)?;
+            if Witness::inspect(&current)? != *witness {
+                return Err(CHANGED.into());
+            }
+        }
+        #[cfg(test)]
+        if let Some(status) = EXIT_AT_PUBLICATION.take() {
+            std::process::exit(status);
+        }
+        Ok(())
+    }
+}
+
+fn copy_and_hash(source: &File, output: &mut impl Write) -> Result<Seal, String> {
+    let mut input = source.take(MAX_PROJECT + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
@@ -83,15 +166,17 @@ fn copy_and_hash(source: &Path, output: &mut impl Write) -> Result<Seal, String>
 impl Basis {
     pub(super) fn seal(
         path: &Path,
-        temporary: &Path,
+        temporary: &File,
         records: Fingerprints,
         image: Option<&str>,
     ) -> Result<Self, String> {
         Ok(Self {
             path: path.to_owned(),
-            seal: copy_and_hash(temporary, &mut std::io::sink())?,
-            records,
-            image: image.map(str::to_owned),
+            origin: Origin::Published(Published {
+                seal: copy_and_hash(temporary, &mut std::io::sink())?,
+                records,
+                image: image.map(str::to_owned),
+            }),
         })
     }
 }
@@ -100,31 +185,56 @@ impl Batch<'_> {
     pub(super) fn stage<'a>(
         &self,
         path: &Path,
-        mut file: File,
+        file: &mut File,
         basis: Option<&'a Basis>,
-    ) -> Result<Option<&'a Basis>, String> {
-        let Some(saved) = basis.filter(|b| b.path == path && b.image.as_deref() == self.image)
-        else {
-            return Ok(None);
+    ) -> Result<Staged<'a>, String> {
+        let Some(saved) = basis.filter(|b| b.path == path) else {
+            return Ok(Staged {
+                base: None,
+                source: None,
+            });
         };
         if !path
             .try_exists()
             .map_err(|e| format!("Cannot inspect checkpoint: {e}"))?
         {
-            return Ok(None);
+            return Err(CHANGED.into());
         }
-        if copy_and_hash(path, &mut file)? != saved.seal {
-            return Err(
-                "The project changed on disk since the last save. Save to a new path.".into(),
-            );
+        let previous = session::open_regular_file(path, MAX_PROJECT)?;
+        let witness = Witness::inspect(&previous)?;
+        let saved = match &saved.origin {
+            Origin::Opened(expected) => {
+                if &witness != expected {
+                    return Err(CHANGED.into());
+                }
+                return Ok(Staged {
+                    base: None,
+                    source: Some((previous, witness)),
+                });
+            }
+            Origin::Published(checkpoint) => checkpoint,
+        };
+        let reusable = saved.image.as_deref() == self.image;
+        let seal = if reusable {
+            copy_and_hash(&previous, file)?
+        } else {
+            // Changing the embed mode forces a fresh schema but must still
+            // detect another writer's checkpoint before replacement.
+            copy_and_hash(&previous, &mut std::io::sink())?
+        };
+        if seal != saved.seal {
+            return Err(CHANGED.into());
         }
-        Ok(Some(saved))
+        Ok(Staged {
+            base: reusable.then_some(saved),
+            source: Some((previous, witness)),
+        })
     }
 
     pub(super) fn write(
         &self,
         db: &Connection,
-        saved: Option<&Basis>,
+        saved: Option<&Published>,
         track: bool,
     ) -> Result<(SaveStats, Fingerprints), String> {
         let mut stats = SaveStats::default();
@@ -176,4 +286,27 @@ impl Batch<'_> {
         }
         Ok((stats, fingerprints))
     }
+}
+
+#[test]
+fn verify_publication_again_after_a_concurrent_checkpoint_replaces_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other-writer.grproj");
+    fs::write(&path, b"checkpoint").unwrap();
+    let basis = Basis::seal(&path, &File::open(&path).unwrap(), Default::default(), None).unwrap();
+    let batch = Batch {
+        records: Default::default(),
+        image: None,
+    };
+    let staged = batch
+        .stage(&path, &mut tempfile::tempfile().unwrap(), Some(&basis))
+        .unwrap();
+    assert!(staged.base.is_some());
+    staged.verify(&path).unwrap();
+    // Identical bytes under a different file identity still indicate a race.
+    let replacement = dir.path().join("replacement");
+    fs::copy(&path, &replacement).unwrap();
+    session::atomic_replace(&replacement, &path).unwrap();
+    assert_eq!(staged.verify(&path).unwrap_err(), CHANGED);
+    assert_eq!(fs::read(&path).unwrap(), b"checkpoint");
 }

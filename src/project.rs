@@ -661,128 +661,151 @@ impl ProjectData {
         let directory = destination
             .parent()
             .ok_or("Project path has no directory")?;
-        let (temporary, file) = session::create_temporary(
-            directory,
-            destination
-                .file_name()
-                .ok_or("Project path must name a file")?,
-        )?;
-        let result = (|| {
-            let saved = batch.stage(
-                &destination,
-                file,
-                writer.as_deref().and_then(Option::as_ref),
-            )?;
-            if embed_binary && saved.is_some() {
-                // Reuse never exempts the retained input from independent verification.
-                protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
-            }
-            let mut db = Connection::open_with_flags(
-                &temporary,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(sql_error)?;
-            // Incremental BLOB saves allocate the row and then fill it. Larger
-            // pages reduce I/O for both passes, but waste space on small files.
-            let page_size =
-                (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
-            configure_with_page_size(&db, false, page_size)?;
-            db.execute_batch(
-                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;
-                 PRAGMA secure_delete=ON;",
-            )
-            .map_err(sql_error)?;
-            if saved.is_none() {
-                if writer.is_some() {
-                    db.execute_batch("PRAGMA auto_vacuum=FULL;")
-                        .map_err(sql_error)?;
-                }
-                db.pragma_update(None, "application_id", APPLICATION_ID)
-                    .map_err(sql_error)?;
-                db.execute_batch(SCHEMA).map_err(sql_error)?;
-            }
-            let transaction = db.transaction().map_err(sql_error)?;
-            transaction
-                .pragma_update(None, "user_version", version)
-                .map_err(sql_error)?;
-            let (stats, records) = batch.write(&transaction, saved, writer.is_some())?;
-            if embed_binary && saved.is_none() {
-                let length = i32::try_from(self.info.file_len)
-                    .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
-                        params![rusqlite::blob::ZeroBlob(length)],
-                    )
-                    .map_err(sql_error)?;
-                let mut blob = transaction
-                    .blob_open(
-                        "main",
-                        "project_data",
-                        "value",
-                        transaction.last_insert_rowid(),
-                        false,
-                    )
-                    .map_err(sql_error)?;
-                // A failed read, short write or final digest mismatch rolls
-                // back the transaction and discards the temporary database.
-                protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
-                blob.close().map_err(sql_error)?;
-            }
-            transaction.commit().map_err(sql_error)?;
-            db.close().map_err(|(_, error)| sql_error(error))?;
-            verify_written_database(&temporary)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&temporary)
-                .map_err(|e| format!("Cannot reopen project: {e}"))?;
-            #[cfg(unix)]
-            if let Ok(metadata) = fs::symlink_metadata(&destination) {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(
-                    metadata.permissions().mode() & 0o600,
-                ))
-                .map_err(|e| format!("Cannot protect project: {e}"))?;
-            }
-            file.sync_all()
-                .map_err(|e| format!("Cannot sync project: {e}"))?;
-            drop(file);
-            let next = if writer.is_some() {
-                Some(incremental::Basis::seal(
-                    &destination,
-                    &temporary,
-                    records,
-                    batch.image,
-                )?)
-            } else {
-                None
-            };
-            session::safe_destination(&destination, protection)?;
-            protect_binary_destination(&destination, &self.info)?;
-            guards.check(&destination)?;
-            session::atomic_replace(&temporary, &destination)
-                .map_err(|e| format!("Cannot replace project: {e}"))?;
-            if let Ok(file) = File::open(directory) {
-                let _ = file.sync_all();
-            }
-            if let Some(basis) = writer {
-                *basis = next;
-            }
-            Ok(stats)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-            // SQLite rolls back on close. Remove only generated companion names.
-            let _ = fs::remove_file(format!("{}-journal", temporary.display()));
+        // SQLite discovers journals by appending suffixes to the database
+        // name. Keep those files in a fresh private directory on the same
+        // volume as the destination, including when reusing a checkpoint.
+        let mut staging = tempfile::Builder::new();
+        staging.prefix(".grproj-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staging.permissions(fs::Permissions::from_mode(0o700));
         }
-        result
+        let staging = staging
+            .tempdir_in(directory)
+            .map_err(|e| format!("Cannot create project staging directory: {e}"))?;
+        let temporary = staging.path().join("snapshot");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            // Keep the original name pinned while SQLite has write access.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|e| format!("Cannot create project snapshot: {e}"))?;
+        let identity = crate::model::FileIdentity::from_file(&file)
+            .ok_or("Cannot identify project staging file")?;
+        let staged = batch.stage(
+            &destination,
+            &mut file,
+            writer.as_deref().and_then(Option::as_ref),
+        )?;
+        let saved = staged.base;
+        if embed_binary && saved.is_some() {
+            // Reuse never exempts the retained input from independent verification.
+            protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
+        }
+        let mut db = Connection::open_with_flags(
+            &temporary,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_error)?;
+        // Incremental BLOB saves allocate the row and then fill it. Larger
+        // pages reduce I/O for both passes, but waste space on small files.
+        let page_size =
+            (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
+        configure_with_page_size(&db, false, page_size)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;
+                 PRAGMA secure_delete=ON;",
+        )
+        .map_err(sql_error)?;
+        if saved.is_none() {
+            if writer.is_some() {
+                db.execute_batch("PRAGMA auto_vacuum=FULL;")
+                    .map_err(sql_error)?;
+            }
+            db.pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(sql_error)?;
+            db.execute_batch(SCHEMA).map_err(sql_error)?;
+        }
+        let transaction = db.transaction().map_err(sql_error)?;
+        transaction
+            .pragma_update(None, "user_version", version)
+            .map_err(sql_error)?;
+        let (stats, records) = batch.write(&transaction, saved, writer.is_some())?;
+        if embed_binary && saved.is_none() {
+            let length = i32::try_from(self.info.file_len)
+                .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
+            transaction
+                .execute(
+                    "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
+                    params![rusqlite::blob::ZeroBlob(length)],
+                )
+                .map_err(sql_error)?;
+            let mut blob = transaction
+                .blob_open(
+                    "main",
+                    "project_data",
+                    "value",
+                    transaction.last_insert_rowid(),
+                    false,
+                )
+                .map_err(sql_error)?;
+            // A failed read, short write or final digest mismatch rolls
+            // back the transaction and discards the temporary database.
+            protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
+            blob.close().map_err(sql_error)?;
+        }
+        transaction.commit().map_err(sql_error)?;
+        db.close().map_err(|(_, error)| sql_error(error))?;
+        #[cfg(unix)]
+        if let Ok(metadata) = fs::symlink_metadata(&destination) {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(
+                metadata.permissions().mode() & 0o600,
+            ))
+            .map_err(|e| format!("Cannot protect project: {e}"))?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("Cannot sync project: {e}"))?;
+        drop(file);
+        let verified = verify_written_database(&temporary, identity)?;
+        let next = if writer.is_some() {
+            Some(incremental::Basis::seal(
+                &destination,
+                &verified,
+                records,
+                batch.image,
+            )?)
+        } else {
+            None
+        };
+        if session::safe_destination(&destination, protection)? != destination {
+            return Err("Project destination moved during save".into());
+        }
+        protect_binary_destination(&destination, &self.info)?;
+        guards.check(&destination)?;
+        staged.verify(&destination)?;
+        session::atomic_replace(&temporary, &destination)
+            .map_err(|e| format!("Cannot replace project: {e}"))?;
+        if let Ok(file) = File::open(directory) {
+            let _ = file.sync_all();
+        }
+        if let Some(basis) = writer {
+            *basis = next;
+        }
+        Ok(stats)
     }
 
     pub fn load(path: &Path) -> Result<LoadedProject, String> {
+        Self::load_snapshot(session::open_regular_file(path, MAX_PROJECT)?)
+    }
+
+    fn load_snapshot(file: File) -> Result<LoadedProject, String> {
         // Read a private bounded copy: SQLite must not follow attacker-controlled
         // journals, race concurrent edits, or open a FIFO through a replaced path.
-        let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = tempfile::NamedTempFile::new()
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
         let limited_file = file.take(MAX_PROJECT + 1);
@@ -1362,8 +1385,15 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     Ok(version)
 }
 
-fn verify_written_database(path: &Path) -> Result<(), String> {
-    let file = session::open_regular_file(path, MAX_PROJECT)?;
+fn verify_written_database(
+    path: &Path,
+    identity: crate::model::FileIdentity,
+) -> Result<File, String> {
+    use std::io::Seek;
+    let mut file = session::open_regular_file(path, MAX_PROJECT)?;
+    if crate::model::FileIdentity::from_file(&file) != Some(identity) {
+        return Err("Project staging file was replaced".into());
+    }
     let mut header = [0u8; 16];
     (&file)
         .read_exact(&mut header)
@@ -1394,7 +1424,9 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
     ] {
         blob_properties(&db, key, limit)?;
     }
-    Ok(())
+    file.rewind()
+        .map_err(|e| format!("Cannot rewind staged project: {e}"))?;
+    Ok(file)
 }
 
 /// Binary metadata bounds shared by projects and worker `Opened` replies.

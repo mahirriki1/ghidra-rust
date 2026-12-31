@@ -37,6 +37,127 @@ fn repeated_checkpoints_keep_only_current_records_and_verify_the_exact_source() 
 }
 
 #[test]
+fn record_deltas_preserve_exact_versions_when_an_extended_prototype_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (original, guard) = sample(dir.path());
+    let writer = ProjectWriter::default();
+    let path = dir.path().join("versions.grproj");
+    let version = || {
+        Connection::open(&path)
+            .unwrap()
+            .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    writer.save(&original, &path, &guard, true).unwrap();
+    assert_eq!(version(), 6);
+    let mut edited = ProjectData::load(&path).unwrap().data;
+    edited.info.source_identity = original.info.source_identity;
+    super::prototypes::add(&mut edited);
+    assert!(
+        writer
+            .save(&edited, &path, &guard, true)
+            .unwrap()
+            .reused_image
+    );
+    assert_eq!(version(), 9);
+    super::prototypes::check(&ProjectData::load(&path).unwrap().data);
+    let restored = writer.save(&original, &path, &guard, true).unwrap();
+    assert_eq!(restored.removed, 2); // types and prototypes
+    assert_eq!(version(), 6);
+    let loaded = ProjectData::load(&path).unwrap();
+    assert!(loaded.data.session.signatures.is_empty() && loaded.data.types.pristine());
+    assert_eq!(loaded.data.decompiled, original.decompiled);
+}
+
+#[test]
+fn opening_is_observed_but_only_locally_published_records_are_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, protection) = sample(dir.path());
+    let path = dir.path().join("concurrent.grproj");
+    data.save(&path, &protection, true).unwrap();
+    let (_, writer) = ProjectWriter::load(&path).unwrap();
+    let opened_identity = FileIdentity::from_file(&File::open(&path).unwrap()).unwrap();
+    let (_, concurrent) = ProjectWriter::load(&path).unwrap();
+    data.session.annotations.get_mut(&0x1000).unwrap().comment = "other tab".into();
+    let first = writer.save(&data, &path, &protection, true).unwrap();
+    assert_eq!(first.reused, 0);
+    assert!(
+        verify_written_database(&path, opened_identity)
+            .unwrap_err()
+            .contains("replaced")
+    );
+    data.session.annotations.get_mut(&0x1000).unwrap().comment = "my edit".into();
+    assert!(
+        concurrent
+            .save(&data, &path, &protection, true)
+            .unwrap_err()
+            .contains("changed on disk")
+    );
+    assert_eq!(
+        ProjectData::load(&path).unwrap().data.session.annotations[&0x1000].comment,
+        "other tab"
+    );
+    let changed = writer.save(&data, &path, &protection, true).unwrap();
+    assert!(changed.reused_image);
+    assert_eq!(changed.written, 1);
+}
+
+#[test]
+fn abrupt_exit_after_sync_keeps_the_last_published_project_and_annotations() {
+    const CHILD: &str = "GHIDRA_RUST_TEST_CHECKPOINT_CRASH_PARENT";
+    const STOP: i32 = 74;
+    if let Some(root) = std::env::var_os(CHILD) {
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let (mut data, protection) = sample(dir.path());
+        let path = dir.path().join("original.grproj");
+        let writer = ProjectWriter::default();
+        data.session.annotations.get_mut(&0x1000).unwrap().comment = "published".into();
+        writer.save(&data, &path, &protection, true).unwrap();
+        data.session.annotations.get_mut(&0x1000).unwrap().comment = "staged".into();
+        // This test process exits after verifying the complete staged SQLite
+        // database, immediately before the final atomic replacement.
+        crate::project::incremental::EXIT_AT_PUBLICATION.set(Some(STOP));
+        writer.save(&data, &path, &protection, true).unwrap();
+        panic!("test did not reach the interruption");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "project::tests::incremental::abrupt_exit_after_sync_keeps_the_last_published_project_and_annotations",
+            "--test-threads=1",
+        ])
+        .env(CHILD, root.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(STOP));
+    let dir = fs::read_dir(root.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = dir.join("original.grproj");
+    let (published, _) = ProjectWriter::load(&path).unwrap();
+    assert_eq!(
+        published.data.session.annotations[&0x1000].comment,
+        "published"
+    );
+    let pending = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path().join("snapshot")))
+        .find(|p| p.is_file())
+        .unwrap();
+    let staged = ProjectData::load(&pending).unwrap();
+    assert_eq!(staged.data.session.annotations[&0x1000].comment, "staged");
+    assert_eq!(published.data.info.sha256, staged.data.info.sha256);
+    assert_eq!(
+        fs::read(dir.join("original.bin")).unwrap(),
+        b"example binary"
+    );
+}
+
+#[test]
 fn interrupted_or_foreign_saves_do_not_advance_the_checkpoint_or_edit_existing_files() {
     let dir = tempfile::tempdir().unwrap();
     let (mut data, protection) = sample(dir.path());
@@ -69,6 +190,12 @@ fn interrupted_or_foreign_saves_do_not_advance_the_checkpoint_or_edit_existing_f
     assert!(
         writer
             .save(&data, &path, &protection, true)
+            .unwrap_err()
+            .contains("changed on disk")
+    );
+    assert!(
+        writer
+            .save(&data, &path, &protection, false)
             .unwrap_err()
             .contains("changed on disk")
     );
