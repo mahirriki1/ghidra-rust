@@ -2622,24 +2622,27 @@ impl LoadedProgram {
         mappings: &[CodeMapping],
         semantics: &crate::semantic::SemanticInfo,
     ) {
-        let mut counter = EncodedLength(0);
-        if serde_json::to_writer(&mut counter, semantics).is_err() {
-            return;
+        // Charge the retained objects, independent of how compactly they
+        // serialize. Slice copies own their elements and each nested buffer.
+        let mut charge = crate::result_store::Bytes::of::<CachedResult>()
+            .plus(text.len())
+            .plus(context.len())
+            .slots::<(u64, crate::debug_info::EntryState, bool)>(dependencies.len())
+            .slots::<CodeMapping>(mappings.len())
+            .slots::<crate::semantic::LocalRename>(renames.len())
+            .add_total(crate::function_presentation::semantic_bytes(semantics));
+        for mapping in mappings {
+            charge = charge.slots::<u64>(mapping.addresses.len());
         }
-        let bytes = counter
-            .0
-            .saturating_add(text.len())
-            .saturating_add(
-                mappings
-                    .len()
-                    .saturating_mul(std::mem::size_of::<CodeMapping>()),
-            )
-            .saturating_add(dependencies.len().saturating_mul(std::mem::size_of::<(
-                u64,
-                crate::debug_info::EntryState,
-                bool,
-            )>()))
-            .saturating_add(context.len() + 256);
+        for rename in renames {
+            charge = charge
+                .plus(rename.name.len())
+                .plus(rename.identity.engine.len())
+                .plus(rename.identity.verification.len());
+        }
+        let Some(bytes) = charge.total() else {
+            return;
+        };
         // Refuse over-budget entries before duplicating the text, mappings
         // and semantic graph into the cache. The normal reply still owns them.
         if bytes > RESULT_CACHE_MAX_ENTRY {
@@ -7042,6 +7045,87 @@ pub(crate) mod tests {
             semantics: Default::default(),
             bytes,
         }
+    }
+
+    #[test]
+    fn nested_cache_payloads_can_prevent_retention_without_losing_the_reply() {
+        use crate::semantic::{LocalIdentity, LocalRename, LocalStorage, LocalVariable};
+
+        let mut loaded = raw_x86(vec![0xc3; MAX_MAPPING_ADDRESSES]);
+        let (mut job, _) = loaded
+            .reference(0x1000, &[], Some(false), false, false)
+            .unwrap()
+            .unwrap();
+        // Exercise final publication independently of debug-index availability.
+        job.cacheable = true;
+        let mut check = |job: &PreparedJob, result: &Published, retained: bool| {
+            loaded.results.clear();
+            let Response::Decompiled {
+                text,
+                mappings,
+                semantics,
+                ..
+            } = loaded.finish(job, &Settled::default(), result.clone())
+            else {
+                panic!("cache pressure must not suppress a valid reply");
+            };
+            assert_eq!(text, result.text);
+            assert_eq!(mappings, result.mappings);
+            assert_eq!(semantics, result.semantics);
+            assert_eq!(
+                loaded
+                    .cached_result(job.address, &job.renames, &job.context)
+                    .is_some(),
+                retained
+            );
+            assert_eq!(loaded.results.bytes == 0, !retained);
+        };
+        let mut result = Published {
+            text: "x".repeat(RESULT_CACHE_MAX_ENTRY - 16 * 1024),
+            mappings: (0..48)
+                .map(|start| CodeMapping {
+                    start,
+                    end: start + 1,
+                    addresses: vec![0x1000],
+                })
+                .collect(),
+            semantics: Default::default(),
+            calls: vec![],
+            calls_complete: true,
+        };
+        check(&job, &result, true);
+        for mapping in &mut result.mappings {
+            mapping.addresses = (0x1000..0x1000 + MAX_MAPPING_ADDRESSES as u64).collect();
+        }
+        check(&job, &result, false);
+        result.mappings.clear();
+        job.renames = (0..crate::semantic::MAX_FUNCTION_RENAMES)
+            .map(|i| LocalRename {
+                identity: LocalIdentity {
+                    function: job.address,
+                    engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+                    storage: LocalStorage::Stack,
+                    offset: u64::MAX - 7 - i as u64 * 8,
+                    size: 4,
+                    verification: "a".repeat(64),
+                },
+                name: format!("local_{i:058}"),
+            })
+            .collect();
+        crate::semantic::validate_renames(&job.renames, Some(job.address)).unwrap();
+        check(&job, &result, false);
+        result.semantics.locals = job
+            .renames
+            .drain(..)
+            .map(|rename| LocalVariable {
+                name: rename.name,
+                identity: rename.identity,
+                signature_parameter: None,
+            })
+            .collect();
+        check(&job, &result, false);
+        result.text.truncate(64);
+        check(&job, &result, true);
     }
 
     #[test]
