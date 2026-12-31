@@ -1,5 +1,5 @@
 //! The third and fourth tabs deliberately share an ELF base address across
-//! two different ISAs. One has no type ABI and the other uses all v9 records.
+//! two different ISAs. One uses the LP64D type ABI and the other uses all v9 records.
 use super::*;
 use crate::type_store::CategoryId;
 
