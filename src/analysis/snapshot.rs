@@ -25,6 +25,13 @@ pub(super) enum Image {
     },
 }
 
+/// A validated file span. A wholly absent run of blocks contains exactly
+/// this many zeros, including any requested lookahead at a page boundary.
+pub(crate) enum Chunk<'a> {
+    Data(Cow<'a, [u8]>),
+    Zeroes(usize),
+}
+
 impl Image {
     pub(super) fn capture(bytes: &[u8]) -> Self {
         if bytes.len() < MIN_SPARSE {
@@ -81,11 +88,19 @@ impl Image {
     }
 
     pub(super) fn range(&self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        Some(match self.chunk(range)? {
+            Chunk::Data(data) => data,
+            Chunk::Zeroes(n) if n <= ZERO.len() => Cow::Borrowed(&ZERO[..n]),
+            Chunk::Zeroes(n) => Cow::Owned(vec![0; n]),
+        })
+    }
+
+    pub(super) fn chunk(&self, range: Range<usize>) -> Option<Chunk<'_>> {
         if range.start > range.end || range.end > self.len() {
             return None;
         }
         match self {
-            Self::Direct(bytes) => Some(Cow::Borrowed(&bytes[range])),
+            Self::Direct(bytes) => Some(Chunk::Data(Cow::Borrowed(&bytes[range]))),
             Self::Sparse {
                 blocks,
                 payload,
@@ -93,16 +108,18 @@ impl Image {
                 ..
             } => {
                 if let Some(bytes) = expanded.get() {
-                    return Some(Cow::Borrowed(&bytes[range]));
+                    return Some(Chunk::Data(Cow::Borrowed(&bytes[range])));
                 }
                 let first = blocks.partition_point(|&b| b < range.start / BLOCK);
                 let last = blocks.partition_point(|&b| b < range.end.div_ceil(BLOCK));
-                if first == last && range.len() <= ZERO.len() {
-                    return Some(Cow::Borrowed(&ZERO[..range.len()]));
+                if first == last {
+                    return Some(Chunk::Zeroes(range.len()));
                 }
                 if last - first == range.end.div_ceil(BLOCK) - range.start / BLOCK {
                     let offset = first * BLOCK + range.start % BLOCK;
-                    return Some(Cow::Borrowed(&payload[offset..offset + range.len()]));
+                    return Some(Chunk::Data(Cow::Borrowed(
+                        &payload[offset..offset + range.len()],
+                    )));
                 }
                 let mut bytes = vec![0; range.len()];
                 for (index, &block) in blocks[first..last].iter().enumerate() {
@@ -112,7 +129,7 @@ impl Image {
                     bytes[start - range.start..end - range.start]
                         .copy_from_slice(&payload[source..source + end - start]);
                 }
-                Some(Cow::Owned(bytes))
+                Some(Chunk::Data(Cow::Owned(bytes)))
             }
         }
     }

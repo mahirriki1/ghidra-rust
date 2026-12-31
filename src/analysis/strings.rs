@@ -8,7 +8,7 @@ fn printable(byte: u8) -> bool {
 /// Scan immutable mapped bytes with a bounded result preview and one extra match
 /// to distinguish an exactly full result from an actually truncated result.
 pub(super) fn scan_strings(
-    snapshot: &[u8],
+    snapshot: &snapshot::Image,
     sections: &[SectionInfo],
     minimum_length: usize,
 ) -> Result<Response, String> {
@@ -47,19 +47,20 @@ pub(super) fn scan_strings(
                 .checked_add(count)
                 .ok_or("Section file offset overflows")?;
             let chunk = snapshot
-                .get(start..end)
+                .chunk(start..end)
                 .ok_or("Section extends past immutable image snapshot")?;
             // A leading zero can complete the preceding UTF-16LE unit.
             // Two more flush both possible parities and leave previous=0.
             // Still charge every mapped byte and validate the last address.
-            let chunk = if chunk.len() > 3 && super::snapshot::all_zero(chunk) {
-                section
-                    .address
-                    .checked_add(offset + count as u64 - 1)
-                    .ok_or("Section virtual address overflows")?;
-                &chunk[..3]
-            } else {
-                chunk
+            let chunk = match &chunk {
+                snapshot::Chunk::Data(data) if !snapshot::all_zero(data) => data.as_ref(),
+                _ => {
+                    section
+                        .address
+                        .checked_add(offset + count as u64 - 1)
+                        .ok_or("Section virtual address overflows")?;
+                    &[0; 3][..count.min(3)]
+                }
             };
             for (index, &byte) in chunk.iter().enumerate() {
                 let address = section

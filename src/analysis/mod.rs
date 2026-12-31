@@ -24,7 +24,7 @@ mod native;
 mod patterns;
 mod pointers;
 mod search;
-mod snapshot;
+pub(crate) mod snapshot;
 mod strings;
 
 use cfg::*;
@@ -6341,7 +6341,7 @@ pub(crate) mod tests {
 
     fn scan_test_strings(bytes: &[u8], minimum_length: usize) -> Result<Response, String> {
         scan_strings(
-            bytes,
+            &snapshot::Image::capture(bytes),
             &[SectionInfo {
                 name: "test strings".into(),
                 address: 0x1000,
@@ -6356,7 +6356,7 @@ pub(crate) mod tests {
 
     #[test]
     fn zero_chunks_complete_split_wide_units_without_merging_runs() {
-        let mut bytes = vec![0; 2 * SCAN_CHUNK + 16];
+        let mut bytes = vec![0; 4 * SCAN_CHUNK + 16];
         let wide = b"a\0b\0c\0d\0e\0f";
         let begin = SCAN_CHUNK - wide.len();
         bytes[begin..SCAN_CHUNK].copy_from_slice(wide);

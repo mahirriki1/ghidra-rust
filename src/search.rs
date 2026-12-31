@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::analysis::snapshot::Chunk;
 use crate::model::*;
 use crate::result_store::TransientReservation;
 
@@ -205,10 +206,27 @@ impl CompiledPattern {
     /// even with many tiny sections and long, almost-matching patterns.
     fn offsets(
         &self,
-        data: &[u8],
+        data: Chunk<'_>,
         allowance: &mut usize,
         mut hit: impl FnMut(usize) -> Result<bool, String>,
     ) -> Result<(), String> {
+        let data = match data {
+            Chunk::Data(data) => data,
+            Chunk::Zeroes(length) => {
+                // Lookahead is part of the verified zero run. All valid
+                // starts agree, including overlapping and wildcard hits.
+                if let Some(last) = length.checked_sub(self.len())
+                    && self.bytes.iter().zip(&self.mask).all(|(&b, &m)| b & m == 0)
+                {
+                    for start in 0..=last {
+                        if !hit(start)? {
+                            break;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        };
         let Some(last) = data.len().checked_sub(self.len()) else {
             return Ok(());
         };
@@ -576,7 +594,9 @@ impl SearchDomain {
         context: &SearchPageContext,
     ) -> Result<MemorySearchPage, String> {
         self.scan_ranges(pattern, context, |range| {
-            snapshot.get(range).map(std::borrow::Cow::Borrowed)
+            snapshot
+                .get(range)
+                .map(|data| Chunk::Data(std::borrow::Cow::Borrowed(data)))
         })
     }
 
@@ -584,7 +604,7 @@ impl SearchDomain {
         &self,
         pattern: &CompiledPattern,
         context: &SearchPageContext,
-        read: impl Fn(std::ops::Range<usize>) -> Option<std::borrow::Cow<'a, [u8]>>,
+        read: impl Fn(std::ops::Range<usize>) -> Option<Chunk<'a>>,
     ) -> Result<MemorySearchPage, String> {
         let timing = crate::performance::span("search_page_scan");
         let start = self.rank(context.cursor)?;
@@ -620,7 +640,7 @@ impl SearchDomain {
                     ..usize::try_from(file_end).map_err(|_| "Search end overflow")?,
             )
             .ok_or("Search outside snapshot")?;
-            pattern.offsets(&bytes, &mut allowance, |relative| {
+            pattern.offsets(bytes, &mut allowance, |relative| {
                 // read_end includes at most length - 1 bytes of lookahead.
                 let offset = begin + relative as u64;
                 debug_assert!(offset < fresh_end);
@@ -990,12 +1010,44 @@ mod tests {
                 let mut actual = Vec::new();
                 spec.compile()
                     .unwrap()
-                    .offsets(&data, &mut allowance, |i| {
-                        actual.push(i);
-                        Ok(true)
-                    })
+                    .offsets(
+                        Chunk::Data(std::borrow::Cow::Borrowed(&data)),
+                        &mut allowance,
+                        |i| {
+                            actual.push(i);
+                            Ok(true)
+                        },
+                    )
                     .unwrap();
                 assert_eq!(actual, expected, "length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_zero_blocks_match_dense_page_cursors_limits_and_overlap() {
+        for spec in [
+            MemorySearchSpec::hex("00 ?? 00").unwrap(),
+            MemorySearchSpec::hex("?? 01").unwrap(),
+            ascii("\0\0", false),
+            utf16("\0", true),
+            ascii(&"\0".repeat(MAX_SEARCH_PATTERN_BYTES), true),
+        ] {
+            let input = vec![0; MAX_SEARCH_STEP_BYTES as usize + 1];
+            let info = info(input.len());
+            let domain = SearchDomain::new(&info.sections, info.file_len).unwrap();
+            let pattern = spec.compile().unwrap();
+            let mut session = new_session(&info, 1, 1, spec);
+            while let Some(request) = session.next_request(1).unwrap() {
+                let context = domain.request_context(&request).unwrap();
+                let expected = domain.scan(&input, &pattern, &context).unwrap();
+                let page = domain
+                    .scan_ranges(&pattern, &context, |range| {
+                        Some(Chunk::Zeroes(input.get(range)?.len()))
+                    })
+                    .unwrap();
+                assert_eq!(page, expected);
+                session.accept(page).unwrap();
             }
         }
     }

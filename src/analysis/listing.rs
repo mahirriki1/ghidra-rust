@@ -36,7 +36,7 @@ impl LoadedProgram {
             .and_then(|offset| usize::try_from(offset).ok())
             .and_then(|start| start.checked_add(decoded.length).map(|end| start..end))
             .ok_or("Instruction file offset overflows")?;
-        if self.snapshot.get(range) != Some(decoded.bytes.as_slice()) {
+        if self.snapshot.range(range).as_deref() != Some(decoded.bytes.as_slice()) {
             return Err(format!(
                 "Instruction at {pc:#x} differs from the opened image"
             ));
