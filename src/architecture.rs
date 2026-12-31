@@ -4,6 +4,32 @@ use crate::model::{ArmMode, BinaryInfo, SectionInfo};
 use object::read::macho::MachHeader;
 use object::{Architecture, BinaryFormat, Object, ObjectSection};
 
+pub(crate) const PPC64_LE: &str = "PowerPC64 LE (ELFv2)";
+const PPC64_LE_LANGUAGE: &str = "PowerPC:LE:64:default:default";
+
+pub(crate) fn is_powerpc(name: &str) -> bool {
+    name == PPC64_LE
+}
+
+fn powerpc_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("PowerPC requires ELF".into());
+    };
+    match (
+        image.architecture(),
+        image.is_little_endian(),
+        image.is_64(),
+        e_flags,
+    ) {
+        // ELFv1 symbols can point at descriptors. Do not interpret them
+        // as ELFv2 global entry points even if the bytes happen to decode.
+        (Architecture::PowerPc64, true, true, 2) => Ok((PPC64_LE, PPC64_LE_LANGUAGE)),
+        _ => Err(format!(
+            "Expected PowerPC64 LE ELFv2, found flags {e_flags:#x}"
+        )),
+    }
+}
+
 pub(crate) const MIPS_LE: &str = "MIPS32 LE (O32)";
 const MIPS_LE_LANGUAGE: &str = "MIPS:LE:32:default:default";
 
@@ -122,6 +148,7 @@ pub(crate) fn is_object(info: &BinaryInfo) -> bool {
 pub(crate) fn expanded(info: &BinaryInfo) -> bool {
     is_arm(&info.architecture)
         || is_mips(&info.architecture)
+        || is_powerpc(&info.architecture)
         || !info.loader.automatic()
         || is_object(info)
 }
@@ -204,6 +231,7 @@ impl Target {
             "rv32d" => (RV32, RV32_LANGUAGE),
             "rv64d" => (RV64, RV64_LANGUAGE),
             "mipsel" => (MIPS_LE, MIPS_LE_LANGUAGE),
+            "ppc64le" => (PPC64_LE, PPC64_LE_LANGUAGE),
             _ => {
                 return Err(format!(
                     "Unknown firmware architecture. Choose {}",
@@ -271,6 +299,7 @@ impl Target {
             Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
             Architecture::Arm => arm_target(image)?,
             Architecture::Mips => mips_target(image)?,
+            Architecture::PowerPc | Architecture::PowerPc64 => powerpc_target(image)?,
             other => {
                 return Err(format!(
                     "Unsupported architecture {other:?} for this image class and ABI."
@@ -305,6 +334,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "AArch64" => Some((8, 4)),
         ARM | ARM_HF => Some((4, 2)),
         MIPS_LE => Some((4, 4)),
+        PPC64_LE => Some((8, 4)),
         RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
         _ => None,
@@ -321,7 +351,10 @@ pub(crate) fn supports_debug_info(name: &str) -> bool {
 }
 
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
-    if language.starts_with("AARCH64:") || language.starts_with("MIPS:") {
+    if language.starts_with("AARCH64:")
+        || language.starts_with("MIPS:")
+        || language.starts_with("PowerPC:")
+    {
         4
     } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE | ARM_LANGUAGE) {
         2
@@ -494,6 +527,61 @@ mod tests {
             };
             bytes[18..20].copy_from_slice(&machine);
             assert!(target(&bytes).unwrap_err().contains(message));
+        }
+    }
+}
+
+#[cfg(test)]
+mod compiler_models {
+    use super::*;
+    use ghidra_decompiler::{
+        fspec::{PrototypePieces, assign_storage_glb},
+        program::Program,
+        types::TypeMetatype,
+    };
+
+    #[test]
+    fn compiler_registers_match_the_freestanding_integer_fixtures() {
+        // Inspect the public model allocator, independently of display
+        // names and of inferred or optimized-away decompiler parameters.
+        for (key, name, result, left, right) in [
+            ("arm", "__stdcall_softfp", "r0", "r0", "r1"),
+            ("armhf", "__stdcall", "r0", "r0", "r1"),
+            ("mipsel", "__stdcall", "v0", "a0", "a1"),
+            ("ppc64le", "__stdcall", "r3", "r3", "r4"),
+            ("rv32d", "__stdcall", "a0", "a0", "a1"),
+            ("rv64d", "__stdcall", "a0", "a0", "a1"),
+        ] {
+            let target = Target::raw(key).unwrap();
+            let mut program =
+                Program::from_raw_bytes(vec![0; 16], target.language, 0x10000).unwrap();
+            let arch = program.architecture();
+            let model = arch
+                .get_model(name)
+                .unwrap_or_else(|| panic!("Missing {key} model {name}"));
+            if key != "arm" {
+                assert_eq!(Some(model), arch.defaultfp, "{key}");
+            }
+            let integer = arch
+                .types_mut()
+                .unwrap()
+                .get_base_no_char(target.pointer_bytes, TypeMetatype::Int)
+                .unwrap();
+            let proto = PrototypePieces {
+                model: Some(model),
+                outtype: Some(integer),
+                intypes: vec![integer; 2],
+                first_var_arg_slot: -1,
+                ..Default::default()
+            };
+            let mut locations = Vec::new();
+            assign_storage_glb(model, &proto, &mut locations, false, arch).unwrap();
+            let translate = arch.translator().unwrap();
+            assert_eq!(locations.len(), 3);
+            for (piece, expected) in locations.into_iter().zip([result, left, right]) {
+                let reg = translate.get_register(expected).unwrap();
+                assert_eq!(piece.addr, reg.get_addr(), "{key} {expected}");
+            }
         }
     }
 }

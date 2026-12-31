@@ -581,3 +581,75 @@ fn missing_mips_slot_does_not_decode_through_a_gap_or_zero_fill() {
         .is_err()
     );
 }
+
+fn powerpc(name: &str, architecture: &str, entry: u64, call: u64, after_branch: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("ppc.grproj");
+    let mut api = open(
+        Input::Binary(fixture(name)),
+        Options {
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    );
+    let meta = info(&mut api);
+    assert_eq!(meta.architecture, architecture);
+    assert_eq!(meta.entry, entry);
+    let leaf = function(&mut api, 0x10000);
+    exact_mapping(&leaf);
+    assert!(
+        leaf.text.contains('7') && leaf.text.contains("return"),
+        "{}",
+        leaf.text
+    );
+    let caller = function(&mut api, entry);
+    exact_mapping(&caller);
+    assert!(
+        caller
+            .view
+            .edges
+            .iter()
+            .any(|e| e.target == Some(after_branch)),
+        "{caller:#?}"
+    );
+    assert_eq!(caller.view.calls.len(), 1);
+    assert_eq!(
+        (caller.view.calls[0].address, caller.view.calls[0].target),
+        (call, Some(0x10000))
+    );
+    assert!(
+        caller
+            .view
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .all(|i| i.bytes.len() == 4 && i.address % 4 == 0)
+    );
+    api.execute(Command::Discover {}).unwrap();
+    round_trip(api, project, entry, true);
+}
+
+#[test]
+#[ignore = "requires the original PowerPC64 LE ELFv2 fixture"]
+fn powerpc64le_global_entry_and_direct_call() {
+    powerpc(
+        "ppc64le.elf",
+        "PowerPC64 LE (ELFv2)",
+        0x10020,
+        0x10048,
+        0x1003c,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = std::fs::read(fixture("ppc64le.elf")).unwrap();
+    bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+    let path = dir.path().join("elfv1.elf");
+    std::fs::write(&path, bytes).unwrap();
+    let error = Analyzer::open(
+        Input::Binary(path),
+        Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+        Options::default(),
+    )
+    .err()
+    .expect("PPC64 ELFv1 was interpreted as ELFv2");
+    assert!(error.to_string().contains("ELFv2"), "{error}");
+}

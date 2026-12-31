@@ -873,6 +873,7 @@ pub(crate) fn address_sinks(
             .map(str::to_owned)
             .collect(),
         "AArch64" => (0..31).map(|n| format!("x{n}")).collect(),
+        name if crate::architecture::is_powerpc(name) => (3..32).map(|n| format!("r{n}")).collect(),
         name if crate::architecture::is_mips(name) => [
             "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
             "t8", "t9", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
@@ -1189,6 +1190,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         "AArch64" => Ok((4, 8)),
         name if crate::architecture::is_arm(name) => Ok((2, 4)),
         name if crate::architecture::is_mips(name) => Ok((4, 4)),
+        crate::architecture::PPC64_LE => Ok((4, 8)),
         crate::architecture::RV32 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 4)),
         crate::architecture::RV64 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 8)),
         _ => Err("Unsupported data analysis architecture".into()),

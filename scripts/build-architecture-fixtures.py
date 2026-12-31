@@ -52,13 +52,20 @@ def main():
                 "-o", out / f"rel-{cpu}.{extension}")
 
     risc = [
+        ("ppc64le", "powerpc64le-linux-gnu", "elf64lppc", ["-mabi=elfv2", "-mcpu=power8"]),
         ("mipsel", "mipsel-linux-gnu", "elf32ltsmip",
          ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
     ]
     for name, triple, emulation, flags in risc:
         bc = out / f"{name}.bc"
         run(*clang, f"--target={triple}", *flags, "-c", "-emit-llvm", source, "-o", bc)
-        run(*link, "-m", emulation, "--image-base=0", "--lto-O1", "-o", bc.with_suffix(".elf"), bc)
+        obj = bc
+        if name == "ppc64le":
+            # Preserve the linker-generated .TOC. symbol across LTO.
+            obj = bc.with_suffix(".o")
+            run(args.rust_lld, "-flavor", "gnu", "-m", emulation, "--lto-O1",
+                "-r", "-o", obj, bc)
+        run(*link, "-m", emulation, "--image-base=0", "--lto-O1", "-o", bc.with_suffix(".elf"), obj)
 
 
 if __name__ == "__main__":

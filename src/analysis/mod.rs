@@ -1098,6 +1098,15 @@ impl LoadedProgram {
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
             );
         }
+        if crate::architecture::is_powerpc(target.name) {
+            if !info.entry.is_multiple_of(4) {
+                return Err("Unaligned PowerPC entry. VLE mode is unsupported.".into());
+            }
+            warning(
+                &mut info.warnings,
+                "Experimental PowerPC. TOC and indirect targets, alternate local entry points, prefixed instructions and type editing are unsupported.",
+            );
+        }
         if crate::architecture::is_mips(target.name) {
             if !info.entry.is_multiple_of(4) {
                 return Err("Unaligned MIPS32 entry. Compressed modes are unsupported.".into());
