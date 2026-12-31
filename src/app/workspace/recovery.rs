@@ -60,6 +60,23 @@ impl Recovery {
         self.draft.is_some()
     }
 
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::app) fn expire_fixture_interval(&mut self) -> Result<(), String> {
+        if self.next.is_none() || self.options.minutes != 1 || !self.options.embed {
+            return Err("Autosave settings did not persist".into());
+        }
+        self.next = Some(Instant::now());
+        Ok(())
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(in crate::app) fn fixture_copy(&self) -> Result<Option<PathBuf>, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        Ok(self.latest.as_ref().map(|file| file.path.clone()))
+    }
+
     fn schedule(&mut self, now: Instant) {
         self.next = (self.options.minutes > 0)
             .then(|| now + Duration::from_secs(60 * u64::from(self.options.minutes)));
@@ -167,46 +184,46 @@ impl DesktopApp {
         let dir = self.preferences.recovery_directory();
         let can_save = self.session.is_some() && self.binary_protection.is_some() && dir.is_ok();
         let modal = egui::Modal::new(egui::Id::unique("project-recovery")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width()-48.).clamp(240., 480.));
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(210., 480.));
             ui.heading("Autosave and recovery");
-            if let Err(error) = &dir { ui.colored_label(theme::WARNING, error); }
+            // A long project name or an error must never displace the footer.
+            ScrollArea::vertical()
+                .id_salt("recovery-details")
+                .max_height((ctx.content_rect().height() - 165.).max(48.))
+                .show(ui, |ui| {
+                    if self.info.is_some() {
+                        self.recovery_options(ui, &mut options);
+                    }
+                    match &dir {
+                        Ok(path) => ui.weak(format!("Recovery folder · {}", path.display())),
+                        Err(error) => ui.colored_label(theme::WARNING, error),
+                    };
+                });
             if self.info.is_some() {
-                ui.label(format!("This session · {}", self.program_label()));
-                ui.horizontal_wrapped(|ui| {
-                    for (minutes,label) in [(0,"Off"),(1,"1 min"),(5,"5 min"),(15,"15 min")] {
-                        ui.selectable_value(&mut options.minutes,minutes,label);
-                    }
-                });
-                ui.checkbox(&mut options.embed,"Include binary in recovery copy");
-                ui.weak(if options.embed {
-                    "Stores a local copy of the analyzed bytes, including any sensitive data."
-                } else {
-                    "You must select the matching original binary when recovering."
-                });
-                ui.label("Copies preserve applied annotations, types, signatures and listing edits. Cached analysis and unsaved drafts are excluded.");
-                ui.weak("One copy per program is replaced while open and retained after exit. The project still needs a manual save.");
-                if let Some(latest) = &self.recovery.latest {
-                    let state = if latest.revision == self.revision { "Current edits" } else { "Older edits" };
-                    let kind = if latest.embedded { "embedded" } else { "external" };
-                    ui.label(format!("{state} · {kind}"));
-                    ui.add(egui::Label::new(latest.path.to_string_lossy()).wrap());
-                }
-                if let Some(error) = &self.recovery.error { ui.colored_label(theme::WARNING, error); }
-                ui.horizontal_wrapped(|ui| {
-                    apply = ui.add_enabled(can_save,egui::Button::new("Apply")).clicked();
-                    now = ui.add_enabled(can_save,egui::Button::new("Save copy now")).clicked();
-                    if self.recovery.error.is_some() && self.recovery.latest.is_some() {
-                        fresh = ui.add_enabled(can_save,egui::Button::new("Create fresh copy")).clicked();
-                    }
-                });
                 ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    apply = ui
+                        .add_enabled(can_save, egui::Button::new("Apply"))
+                        .clicked();
+                    now = ui
+                        .add_enabled(can_save, egui::Button::new("Save copy now"))
+                        .clicked();
+                    if self.recovery.error.is_some() && self.recovery.latest.is_some() {
+                        fresh = ui
+                            .add_enabled(can_save, egui::Button::new("Create fresh copy"))
+                            .clicked();
+                    }
+                });
             }
-            if let Ok(path) = &dir {
-                ui.weak(format!("Recovery folder · {}", path.display()));
-            }
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
-                recover = ui.add_enabled(dir.is_ok() && self.can_open_program().is_ok(),
-                    egui::Button::new("Recover a copy…")).on_hover_text("Open as an unsaved project").clicked();
+                recover = ui
+                    .add_enabled(
+                        dir.is_ok() && self.can_open_program().is_ok(),
+                        egui::Button::new("Recover a copy…"),
+                    )
+                    .on_hover_text("Open as an unsaved project")
+                    .clicked();
                 cancel = ui.button("Close").clicked();
             });
         });
@@ -237,6 +254,40 @@ impl DesktopApp {
             }
         } else {
             self.recovery.draft = Some(options);
+        }
+    }
+
+    fn recovery_options(&self, ui: &mut egui::Ui, options: &mut Options) {
+        ui.label(format!("This session · {}", self.program_label()));
+        ui.horizontal_wrapped(|ui| {
+            for (minutes, label) in [(0, "Off"), (1, "1 min"), (5, "5 min"), (15, "15 min")] {
+                ui.selectable_value(&mut options.minutes, minutes, label);
+            }
+        });
+        ui.checkbox(&mut options.embed, "Include binary in recovery copy");
+        ui.weak(if options.embed {
+            "Stores a local copy of the analyzed bytes, including any sensitive data."
+        } else {
+            "You must select the matching original binary when recovering."
+        });
+        ui.label("Copies preserve applied annotations, types, signatures and listing edits. Cached analysis and unsaved drafts are excluded.");
+        ui.weak("One copy per program is replaced while open and retained after exit. The project still needs a manual save.");
+        if let Some(latest) = &self.recovery.latest {
+            let state = if latest.revision == self.revision {
+                "Current edits"
+            } else {
+                "Older edits"
+            };
+            let kind = if latest.embedded {
+                "embedded"
+            } else {
+                "external"
+            };
+            ui.label(format!("{state} · {kind}"));
+            ui.add(egui::Label::new(latest.path.to_string_lossy()).wrap());
+        }
+        if let Some(error) = &self.recovery.error {
+            ui.colored_label(theme::WARNING, error);
         }
     }
 

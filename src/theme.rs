@@ -467,6 +467,49 @@ pub fn dock_header_actions<A: Copy>(
     pane_header(ui, title, saved, actions, None)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum DesktopTab {
+    #[default]
+    Listing = 0,
+    Graph = 1,
+    Strings = 2,
+    Crypto = 3,
+    Decode = 4,
+    Hex = 5,
+    References = 6,
+    /// Results of the current memory or program-text search.
+    Search = 7,
+}
+
+impl DesktopTab {
+    /// The order of keys in a saved layout is stable even when the default
+    /// tab strip is rearranged.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Listing,
+        Self::Graph,
+        Self::Strings,
+        Self::Crypto,
+        Self::Decode,
+        Self::Hex,
+        Self::References,
+        Self::Search,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Listing => "Listing",
+            Self::Graph => "Function Graph",
+            Self::Strings => "Strings",
+            Self::Crypto => "FindCrypt",
+            Self::Decode => "Decode",
+            Self::Hex => "Hex / Memory Map",
+            Self::References => "References",
+            Self::Search => "Search",
+        }
+    }
+}
+
 /// Only the registered pane titles are drag sources. Program tabs and
 /// pinned pseudocode use the same strip without opting in to docking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +518,7 @@ pub(crate) enum DockPane {
     Decompiler,
     Tree,
     Analysis,
+    Tab(DesktopTab),
 }
 
 pub(crate) fn pane_header<A: Copy>(
@@ -491,7 +535,7 @@ pub(crate) fn pane_header<A: Copy>(
         &[(false, title)],
         saved,
         actions,
-        pane,
+        |_| pane,
         |_| {},
     )
     .action
@@ -520,7 +564,17 @@ pub(crate) fn pane_tabs<T: PartialEq + Copy>(
     pane: Option<DockPane>,
     passive: impl FnOnce(&mut Ui),
 ) -> bool {
-    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, passive).changed
+    dock_strip::<T, ()>(ui, current, tabs, saved, &[], |_| pane, passive).changed
+}
+
+pub(crate) fn movable_tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    tabs: &[(T, &str)],
+    saved: Option<(&str, &str)>,
+    pane: impl Fn(T) -> Option<DockPane>,
+) -> bool {
+    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, |_| {}).changed
 }
 
 /// A header control declared up front, so a narrow strip can move it into
@@ -696,7 +750,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
     tabs: &[(T, &str)],
     saved: Option<(&str, &str)>,
     actions: &[DockAction<'_, A>],
-    pane: Option<DockPane>,
+    pane_for: impl Fn(T) -> Option<DockPane>,
     passive: impl FnOnce(&mut Ui),
 ) -> DockResponse<A> {
     let mut response = DockResponse {
@@ -871,6 +925,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
         );
         x = tab.right() + measure.tab_gap;
         let interact = tab.intersect(tab_clip);
+        let pane = pane_for(*value);
         let sense = if pane.is_some() {
             egui::Sense::click_and_drag()
         } else {

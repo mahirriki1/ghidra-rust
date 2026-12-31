@@ -49,10 +49,11 @@ change key bindings.
 
 The first launch uses the classic dark layout with trees and functions on
 the left, a central listing and analysis tabs, and a full-height decompiler
-on the right. Drag the splitters to resize. Drag a tree or function-list tab
-or the **Decompiler** title to **Dock left**, **Dock right**, **Dock above**,
-**Dock below** or **Detach**. A highlighted area shows the destination.
-Escape or release outside a target to cancel. A regular click selects a tab.
+on the right. Drag the splitters to resize. Drag a tree or function-list tab,
+the **Decompiler** title or any central tab to **Dock left**, **Dock right**,
+**Dock above**, **Dock below** or **Detach**. A highlighted area shows
+the destination. Escape or release outside a target to cancel. A regular
+click selects a tab.
 
 **View → Desktop layouts…** opens with the current arrangement. Choose an
 edge or a detached window for each group. Choose **Group** for Trees to
@@ -74,8 +75,12 @@ a detached window brings its group back into the main window.
 - In the palette, type `layout` and part of a saved preset's name. Run
   **Apply layout** to make it the active arrangement across all programs.
 
-Listing and Graph share the center. Strings, FindCrypt, Decode, Hex,
-References and Search stay together when moved. Each window follows the
+**Individual panels** lets you place Listing, Function Graph, Strings,
+FindCrypt, Decode, Hex, References and Search independently. For example,
+move Function Graph below Listing to keep both visible. A separate
+Program Listing loads visible rows even with focus elsewhere. Drag the tab to
+**Group** or use its layout controls to return it to the original group.
+The Search panel is visible while results exist. Each window follows the
 active program and selection. The desktop saves the dock edge or detached
 state. The operating system controls detached window placement.
 

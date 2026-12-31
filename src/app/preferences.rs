@@ -474,6 +474,65 @@ mod tests {
     use commands::Action;
 
     #[test]
+    fn small_desktop_keeps_modal_actions_visible_with_long_paths_and_full_history() {
+        use crate::app::tests::{keyboard_app, test_ui};
+        for (dialog, required) in [
+            (Action::Recovery, &["Apply", "Recover a copy…", "Close"][..]),
+            (Action::Layouts, &["Apply and save", "Cancel"]),
+            (Action::Appearance, &["Apply and save", "Cancel"]),
+            (Action::History, &["Close"]),
+        ] {
+            let mut app = keyboard_app();
+            app.preferences.current.as_mut().unwrap().path =
+                Some(PathBuf::from("LongFolder".repeat(80)).join("desktop.json"));
+            app.history = (0x1000..0x1080)
+                .map(crate::linkage_ui::Place::Code)
+                .collect();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 275.));
+            match dialog {
+                Action::Recovery => app.open_recovery_dialog(),
+                Action::Layouts => app.edit_layouts(),
+                Action::Appearance => app.preferences.edit_appearance(),
+                Action::History => app.show_history(),
+                _ => unreachable!(),
+            }
+            let mut visible = Vec::new();
+            for _ in 0..4 {
+                let output = test_ui(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        ..Default::default()
+                    },
+                    |_| {
+                        app.recovery_dialog(&ctx);
+                        app.layout_dialog(&ctx);
+                        app.appearance_dialog(&ctx);
+                        app.history_window(&ctx);
+                    },
+                );
+                visible.clear();
+                for clipped in output.shapes {
+                    if let egui::epaint::Shape::Text(shape) = clipped.shape {
+                        let center = shape.pos + 0.5 * shape.galley.size();
+                        if bounds.contains(center) && clipped.clip_rect.contains(center) {
+                            visible.push(shape.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+            for text in required {
+                assert!(
+                    visible.iter().any(|label| label == text),
+                    "{dialog:?}: missing {text} in {visible:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn old_bindings_survive_appearance_upgrade_and_invalid_scales_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop.json");

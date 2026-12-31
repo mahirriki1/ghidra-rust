@@ -11,6 +11,7 @@ enum Edge {
     Bottom,
     Top,
     Detach,
+    Group,
 }
 
 impl Edge {
@@ -21,6 +22,7 @@ impl Edge {
             Self::Bottom => "Dock below",
             Self::Top => "Dock above",
             Self::Detach => "Detach",
+            Self::Group => "Group",
         }
     }
 
@@ -42,6 +44,10 @@ impl Edge {
             ),
             Self::Detach => Rect::from_center_size(
                 pos2(bounds.center().x, bounds.top() + bounds.height() * 0.36),
+                egui::vec2(bounds.width() * 0.25, bounds.height() * 0.14),
+            ),
+            Self::Group => Rect::from_center_size(
+                pos2(bounds.center().x, bounds.top() + bounds.height() * 0.64),
                 egui::vec2(bounds.width() * 0.25, bounds.height() * 0.14),
             ),
             Self::Bottom => Rect::from_min_max(
@@ -102,7 +108,14 @@ impl DesktopApp {
             Edge::Top,
             Edge::Bottom,
             Edge::Detach,
+            Edge::Group,
         ] {
+            if matches!(edge, Edge::Group)
+                && (matches!(*pane, DockPane::Sidebar | DockPane::Decompiler)
+                    || self.docks.current.dock(*pane).is_none())
+            {
+                continue;
+            }
             let region = edge.region(bounds);
             let hovered = pointer.is_some_and(|pos| region.contains(pos));
             if hovered {
@@ -150,13 +163,17 @@ impl DesktopApp {
         DragAndDrop::clear_payload(ctx);
         let Some(edge) = destination else { return };
         let dock = match edge {
-            Edge::Left => Dock::Left,
-            Edge::Right => Dock::Right,
-            Edge::Bottom => Dock::Bottom,
-            Edge::Top => Dock::Top,
-            Edge::Detach => Dock::Floating,
+            Edge::Left => Some(Dock::Left),
+            Edge::Right => Some(Dock::Right),
+            Edge::Bottom => Some(Dock::Bottom),
+            Edge::Top => Some(Dock::Top),
+            Edge::Detach => Some(Dock::Floating),
+            Edge::Group => None,
         };
-        self.docks.current.place(*pane, Some(dock));
+        self.docks.current.place(*pane, dock);
+        if let DockPane::Tab(tab) = *pane {
+            self.tab = tab;
+        }
         self.docks.reapply();
         ctx.request_repaint();
     }

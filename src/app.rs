@@ -35,7 +35,7 @@ use crate::session::{Annotation, BinaryProtection, CommentKind, Session};
 use crate::signature_ui::{DraftParameter, SignatureAction, SignatureEditor};
 use crate::signatures::{self, FunctionSignature};
 use crate::table_sort::{SortKey, TableSort, tsv_row};
-use crate::theme::{self, icons::Icon};
+use crate::theme::{self, DesktopTab as Tab, icons::Icon};
 use crate::xrefs::{
     AccessFilter, CallDirection, CallRow, DataRow, TargetKind, TargetSet, XrefTarget,
 };
@@ -137,20 +137,6 @@ mod type_manager;
 mod variable_uses;
 mod workspace;
 pub(crate) use type_manager::{next_draft_id, picker::TypePicker};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Tab {
-    Graph,
-    #[default]
-    Listing,
-    Strings,
-    Crypto,
-    Decode,
-    Hex,
-    References,
-    /// Results of the current memory or program-text search.
-    Search,
-}
 
 /// The list shown in the left Functions dock; session-only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10267,23 +10253,31 @@ impl DesktopApp {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
-        self.main_tabs(ui, false);
+        self.main_tabs(ui, None);
     }
 
-    fn main_tabs(&mut self, ui: &mut egui::Ui, analysis: bool) {
-        self.update_comment_rows();
-        let split = self.docks.split_analysis();
-        let group = usize::from(analysis);
-        let active_group = usize::from(!matches!(self.tab, Tab::Listing | Tab::Graph));
-        self.split_tabs[active_group] = self.tab;
-        if self.split_tabs[1] == Tab::Search && self.searches.current.is_none() {
-            self.split_tabs[1] = Tab::Strings;
+    fn main_tabs(&mut self, ui: &mut egui::Ui, pane: Option<theme::DockPane>) {
+        if self.tab == Tab::Search && self.searches.current.is_none() {
+            self.tab = Tab::Listing;
         }
-        let mut tab = if split {
-            self.split_tabs[group]
-        } else {
-            self.tab
+        self.update_comment_rows();
+        let Some((mut tab, group)) = self.panel_selection(pane) else {
+            ui.vertical_centered(|ui| {
+                ui.weak("The panels are in other docks.");
+                if ui.button("Desktop layouts…").clicked() {
+                    self.edit_layouts();
+                }
+            });
+            return;
         };
+        if let Some(index) = group {
+            self.split_tabs[index] = tab;
+        }
+        let tabs: Vec<_> = Tab::ALL
+            .into_iter()
+            .filter(|&candidate| self.tab_belongs_to(candidate, pane))
+            .map(|candidate| (candidate, candidate.title()))
+            .collect();
         let saved_search = tab == Tab::Search
             && matches!(
                 &self.searches.current,
@@ -10300,43 +10294,24 @@ impl DesktopApp {
         } else {
             "Saved scan results; rescan to recompute."
         };
-        let mut tabs = vec![
-            (Tab::Listing, "Listing"),
-            (Tab::Graph, "Function Graph"),
-            (Tab::Strings, "Strings"),
-            (Tab::Crypto, "FindCrypt"),
-            (Tab::Decode, "Decode"),
-            (Tab::Hex, "Hex / Memory Map"),
-            (Tab::References, "References"),
-        ];
-        if self.searches.current.is_some() {
-            tabs.push((Tab::Search, "Search"));
-        }
-        if split {
-            tabs.retain(|(key, _)| matches!(key, Tab::Listing | Tab::Graph) != analysis);
-        }
         let previous_tab = tab;
-        let pane = if analysis {
-            self.draggable_pane(ui.ctx(), theme::DockPane::Analysis)
-        } else {
-            None
-        };
-        let changed = theme::pane_tabs(
+        let draggable = self
+            .draggable_pane(ui.ctx(), theme::DockPane::Analysis)
+            .is_some();
+        let changed = theme::movable_tabs(
             ui,
             &mut tab,
             &tabs,
             saved.then_some(("Saved analysis", saved_tooltip)),
-            pane,
-            |_| {},
+            |tab| draggable.then_some(theme::DockPane::Tab(tab)),
         );
         if changed
-            || (split
-                && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+            || (ui.rect_contains_pointer(ui.available_rect_before_wrap())
                 && ui.input(|i| i.pointer.primary_pressed()))
         {
             self.tab = tab;
-            if split {
-                self.split_tabs[group] = tab;
+            if let Some(index) = group {
+                self.split_tabs[index] = tab;
             }
             if changed && matches!(tab, Tab::Listing | Tab::Graph) {
                 self.comment_origin = CommentOrigin::AddressSelection;

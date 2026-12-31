@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{DesktopApp, MAX_HOVER_NAME, Pending, ScheduledAction, Tab, crop, hex, name_hover};
+use super::{DesktopApp, MAX_HOVER_NAME, Pending, ScheduledAction, crop, hex, name_hover};
 use crate::function_presentation::{Listing, PreparedGraph};
 use crate::function_results::ResultBinding;
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
@@ -1516,7 +1516,7 @@ impl DesktopApp {
                 || self.pending.as_ref().is_some_and(|p| decompile(&p.request))
         });
         self.program_scope()
-            && self.tab == Tab::Listing
+            && self.listing_visible()
             && self.pending.is_none()
             && self.opening.is_none()
             && self.queue.is_empty()
@@ -1770,7 +1770,7 @@ impl DesktopApp {
     /// the next batch. Discovery holds while the turn is outstanding, at most
     /// [`LISTING_TURN_WAIT`].
     pub(super) fn grant_listing_turn(&mut self) {
-        if self.discovery_running && self.program_scope() && self.tab == Tab::Listing {
+        if self.discovery_running && self.program_scope() && self.listing_visible() {
             self.program.discovery_turn = Some(Turn {
                 granted: Instant::now(),
                 ready: None,
@@ -1811,7 +1811,7 @@ impl DesktopApp {
         }
         let turn = self.program.discovery_turn?;
         if !self.program_scope()
-            || self.tab != Tab::Listing
+            || !self.listing_visible()
             || self.program.drawn_empty
             || turn.granted.elapsed() > LISTING_TURN_CAP
             || turn
@@ -2161,7 +2161,7 @@ pub(super) fn instruction_hover(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::tests as fixture;
+    use super::super::{Tab, tests as fixture};
     use super::*;
     use crate::model::{BasicBlock, FunctionInfo, Instruction, Response, SectionInfo};
 

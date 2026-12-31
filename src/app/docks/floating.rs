@@ -10,7 +10,7 @@ pub(super) const PANES: [(DockPane, &str); 4] = [
 ];
 
 pub(super) fn placement(ui: &mut egui::Ui, pane: DockPane, layout: &mut Layout) {
-    let grouped = matches!(pane, DockPane::Tree | DockPane::Analysis);
+    let grouped = matches!(pane, DockPane::Tree | DockPane::Analysis | DockPane::Tab(_));
     if grouped
         && ui
             .selectable_label(layout.dock(pane).is_none(), "Group")
@@ -28,6 +28,17 @@ pub(super) fn placement(ui: &mut egui::Ui, pane: DockPane, layout: &mut Layout) 
         {
             layout.place(pane, Some(position));
         }
+    }
+}
+
+impl Layout {
+    pub(super) fn pane_size(&mut self, pane: DockPane) -> Option<&mut Option<f32>> {
+        Some(match pane {
+            DockPane::Tree => &mut self.tree_size,
+            DockPane::Analysis => &mut self.analysis_size,
+            DockPane::Tab(tab) => &mut self.panels.0[tab as usize].as_mut()?.size,
+            DockPane::Sidebar | DockPane::Decompiler => return None,
+        })
     }
 }
 
@@ -50,11 +61,10 @@ impl DesktopApp {
             ui.available_width()
         }
         .max(0.);
-        let fraction = if pane == DockPane::Tree {
-            self.docks.current.tree_size
-        } else {
-            self.docks.current.analysis_size
+        let Some(size) = self.docks.current.pane_size(pane) else {
+            return;
         };
+        let fraction = *size;
         let range = egui::Rangef::new((span * 0.24).min(150.), span * 0.55);
         let size = fraction.unwrap_or(0.36) * span;
         let frame = divided(panel, size, range, &mut self.docks.restore_separate[slot])
@@ -66,10 +76,8 @@ impl DesktopApp {
                 self.pane_contents(ui, pane);
             });
         let rect = frame.response.rect;
-        let field = if pane == DockPane::Tree {
-            &mut self.docks.current.tree_size
-        } else {
-            &mut self.docks.current.analysis_size
+        let Some(field) = self.docks.current.pane_size(pane) else {
+            return;
         };
         record(
             field,
@@ -87,14 +95,20 @@ impl DesktopApp {
             DockPane::Sidebar => self.navigation_panel(ui),
             DockPane::Decompiler => self.side_panel(ui),
             DockPane::Tree => self.tree_contents(ui),
-            DockPane::Analysis => self.main_tabs(ui, true),
+            DockPane::Analysis | DockPane::Tab(_) => self.main_tabs(ui, Some(pane)),
         }
     }
 
     pub(super) fn floating_panes(&mut self, ctx: &egui::Context) {
         let layout = self.docks.current;
-        for (pane, title) in PANES {
-            if layout.dock(pane) != Some(Dock::Floating) {
+        let panels = Tab::ALL
+            .into_iter()
+            .map(|tab| (DockPane::Tab(tab), tab.title()));
+        for (pane, title) in PANES.into_iter().chain(panels) {
+            if layout.dock(pane) != Some(Dock::Floating)
+                || (pane == DockPane::Tab(Tab::Search) && self.searches.current.is_none())
+                || (pane == DockPane::Analysis && self.panel_selection(Some(pane)).is_none())
+            {
                 continue;
             }
             let id = egui::ViewportId::from_hash_of(("analyst-pane", title));
@@ -129,6 +143,10 @@ impl DesktopApp {
                 egui::CentralPanel::default()
                     .frame(theme::view_frame())
                     .show(ui, |ui| self.pane_contents(ui, pane));
+                #[cfg(all(test, windows, target_arch = "x86_64"))]
+                if native && pane == DockPane::Decompiler {
+                    self.docks.rendered_native = true;
+                }
                 if native && !blocked && ui.input(|i| i.focused) && !self.commands.open() {
                     self.handle_shortcuts(ui.ctx());
                 }

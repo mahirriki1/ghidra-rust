@@ -86,7 +86,11 @@ impl DesktopApp {
                 journal.labels.len()
             ));
             ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.58)
+                .max_height(
+                    (ctx.content_rect().height() - 178.)
+                        .max(42.)
+                        .min(ctx.content_rect().height() * 0.58),
+                )
                 .show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
                     for &index in &rows[range] {
                         let current = index == self.history_index;
