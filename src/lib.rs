@@ -41,6 +41,7 @@ pub mod headless;
 mod help;
 mod hex_ui;
 pub mod highlight;
+pub mod insights;
 mod inventory;
 pub mod limits;
 pub mod linkage;

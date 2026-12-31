@@ -188,10 +188,14 @@ impl DesktopApp {
         let width = crate::architecture::properties(&self.info.as_ref()?.architecture)?.0;
         let indirect: Vec<_> = view.calls.iter().filter(|c| c.target.is_none()).collect();
         let facts = &semantics.recovery;
+        let insights = self
+            .graph
+            .as_ref()?
+            .insights(&self.info.as_ref()?.architecture);
         if self.cached_graph || self.saved_analysis {
             ui.weak("Saved analysis · Refresh to recompute");
         }
-        if indirect.is_empty() && facts.is_empty() {
+        if indirect.is_empty() && facts.is_empty() && insights.is_empty() {
             ui.weak("No recovered accesses or indirect calls");
             return None;
         }
@@ -201,7 +205,7 @@ impl DesktopApp {
         let row = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
-        let count = indirect.len() + facts.len();
+        let count = indirect.len() + facts.len() + insights.len();
         egui::ScrollArea::vertical()
             .id_salt((
                 "function-evidence",
@@ -213,6 +217,20 @@ impl DesktopApp {
             .show_rows(ui, row, count, |ui, rows| {
                 for index in rows {
                     ui.horizontal(|ui| {
+                        if index >= indirect.len() + facts.len() {
+                            let hint = insights[index - indirect.len() - facts.len()];
+                            for pc in [hint.first, hint.last] {
+                                if ui
+                                    .small_button(format!("{pc:#x}"))
+                                    .on_hover_text("Select the exact instruction")
+                                    .clicked()
+                                {
+                                    action = Some(Action::Site(pc));
+                                }
+                            }
+                            ui.label(hint.kind.to_string());
+                            return;
+                        }
                         let call = indirect.get(index).copied();
                         let pc =
                             call.map_or_else(|| facts[index - indirect.len()].pc, |c| c.address);

@@ -217,3 +217,18 @@ following Ghidra 12.2 sources informed the evidence rules and interactions.
 
 The supported subset and limits above apply independently of the Java
 tools. Neither Java nor Python is required to use the features.
+
+## Instruction evidence
+
+The Function evidence panel and Rust `FunctionView::insights("x86-64")`
+show up to 64 candidates from complete blocks within the first 2,048
+instructions. The two addresses select the first and last instructions.
+These observations are recomputed from the displayed graph, including
+saved graphs, and share its provenance. They do not change the engine's
+symbols or analyst annotations.
+
+- A stack range spans a full RSP-relative MOV store to the last observed
+  matching read. Another store starts a fresh range, even at the same offset.
+  Width changes, other memory accesses, SP changes, address calculations,
+  control flow and unsupported instructions end tracking. These are local
+  storage lifetimes, not proof of separate source variables.

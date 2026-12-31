@@ -1,0 +1,86 @@
+use super::*;
+use ghidra_rust::insights::Kind;
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn instruction_evidence_survives_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
+    let path = {
+        let path = temp.path().join("insights");
+        assert!(
+            Command::new("gcc")
+                .args([
+                    "-static",
+                    "-nostdlib",
+                    "-Wl,-e,split_slots",
+                    "tests/fixtures/correctness/insights.S",
+                    "-o"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    };
+    #[cfg(windows)]
+    let Some(path) = std::env::var_os("GHIDRA_RUST_TEST_INSIGHTS").map(PathBuf::from) else {
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let project = temp.path().join("insights.grproj");
+    let mut api = Analyzer::open(
+        Input::Binary(path),
+        executable(),
+        Options {
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let check = |api: &mut Analyzer, refresh| {
+        let mut rows = |name| {
+            let result = analyze(api, file.symbol_by_name(name).unwrap().address(), refresh);
+            assert!(result.view.insights("AArch64").is_empty());
+            result.view.insights("x86-64")
+        };
+        let slots = rows("split_slots");
+        assert_eq!(slots.len(), 2);
+        assert_eq!(
+            slots[0].kind,
+            Kind::Stack {
+                offset: -8,
+                bytes: 4,
+                reads: 2
+            }
+        );
+        assert_eq!(
+            slots[1].kind,
+            Kind::Stack {
+                offset: -8,
+                bytes: 4,
+                reads: 1
+            }
+        );
+        assert_eq!(slots[0].first, file.entry());
+        assert_eq!(slots[0].last, file.entry() + 8);
+        assert!(slots[1].first > slots[0].last);
+        assert!(rows("uncertain_slots").is_empty());
+    };
+    check(&mut api, true);
+    api.execute(ApiCommand::SaveProject { embed_binary: true })
+        .unwrap();
+    drop(api);
+    let mut api = Analyzer::open(
+        Input::Project {
+            path: project,
+            external_binary: None,
+        },
+        executable(),
+        Options::default(),
+    )
+    .unwrap();
+    check(&mut api, false);
+}
