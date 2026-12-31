@@ -1110,7 +1110,7 @@ pub struct DesktopApp {
     crypto: Vec<CryptoMatch>,
     crypto_truncated: bool,
     tab: Tab,
-    split_tabs: [Tab; 2],
+    split_tabs: [Tab; docks::GROUPS],
     address: String,
     name_edit: String,
     comment_edit: String,
@@ -1380,7 +1380,7 @@ impl DesktopApp {
             crypto: Vec::new(),
             crypto_truncated: false,
             tab: Tab::Listing,
-            split_tabs: [Tab::Listing, Tab::Strings],
+            split_tabs: docks::initial_tabs(),
             address: String::new(),
             name_edit: String::new(),
             comment_edit: String::new(),
@@ -10299,7 +10299,9 @@ impl DesktopApp {
         if let Some(index) = group {
             self.split_tabs[index] = tab;
         }
-        let tabs: Vec<_> = Tab::ALL
+        let tabs: Vec<_> = self
+            .docks
+            .tab_order()
             .into_iter()
             .filter(|&candidate| self.tab_belongs_to(candidate, pane))
             .map(|candidate| (candidate, candidate.title()))
@@ -10324,6 +10326,7 @@ impl DesktopApp {
         let draggable = self
             .draggable_pane(ui.ctx(), theme::DockPane::Analysis)
             .is_some();
+        let strip = ui.available_rect_before_wrap();
         let changed = theme::movable_tabs(
             ui,
             &mut tab,
@@ -10331,6 +10334,12 @@ impl DesktopApp {
             saved.then_some(("Saved analysis", saved_tooltip)),
             |tab| draggable.then_some(theme::DockPane::Tab(tab)),
         );
+        if draggable && let Some(theme::DockPane::Tab(host)) = pane {
+            let header = strip
+                .with_max_y(ui.available_rect_before_wrap().top())
+                .intersect(ui.clip_rect());
+            self.docks.note_header(host, header);
+        }
         if changed
             || (ui.rect_contains_pointer(ui.available_rect_before_wrap())
                 && ui.input(|i| i.pointer.primary_pressed()))

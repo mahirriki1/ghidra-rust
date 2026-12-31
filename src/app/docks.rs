@@ -5,7 +5,18 @@ use serde::{Deserialize, Serialize};
 
 mod drag;
 mod floating;
+mod stacks;
 use floating::{PANES, placement};
+use stacks::Tabs;
+
+pub(super) const GROUPS: usize = 2 + Tab::ALL.len();
+
+pub(super) fn initial_tabs() -> [Tab; GROUPS] {
+    let mut tabs = [Tab::Listing; GROUPS];
+    tabs[1] = Tab::Strings;
+    tabs[2..].copy_from_slice(&Tab::ALL);
+    tabs
+}
 
 const MAX_LAYOUTS: usize = 12;
 const MAX_NAME: usize = 40;
@@ -64,6 +75,8 @@ const POSITIONS: [Dock; 5] = [
 struct Layout {
     #[serde(default, skip_serializing_if = "Panels::grouped")]
     panels: Panels,
+    #[serde(default, skip_serializing_if = "Tabs::classic")]
+    tabs: Tabs,
     sidebar: Dock,
     decompiler: Dock,
     tree_below: bool,
@@ -102,6 +115,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             panels: Panels::default(),
+            tabs: Tabs::default(),
             sidebar: Dock::Left,
             decompiler: Dock::Right,
             tree_below: false,
@@ -135,6 +149,7 @@ impl Layout {
             DockPane::Tree => self.tree = target,
             DockPane::Analysis => self.analysis = target,
             DockPane::Tab(tab) => {
+                self.tabs.detach(tab, target.is_none());
                 let position = &mut self.panels.0[tab as usize];
                 *position = target.map(|dock| Position {
                     dock,
@@ -159,6 +174,7 @@ impl Layout {
             && self.panels.0.iter().flatten().all(|p| {
                 p.dock != Dock::Hidden && p.size.is_none_or(|v| v.is_finite() && v > 0. && v < 1.)
             })
+            && self.tabs.valid(&self.panels)
             && self.analysis != Some(Dock::Hidden)
             && self.tree != Some(Dock::Hidden)
     }
@@ -258,7 +274,8 @@ pub(super) struct Docks {
     restore_tree: bool,
     restore_code: bool,
     last_sidebar: Dock,
-    restore_separate: [bool; 2 + Tab::ALL.len()],
+    restore_separate: [bool; GROUPS],
+    headers: [Option<egui::Rect>; Tab::ALL.len()],
     #[cfg(all(test, windows, target_arch = "x86_64"))]
     rendered_native: bool,
 }
@@ -284,7 +301,9 @@ impl Docks {
     }
 
     pub(super) fn host(&self, tab: Tab) -> Option<DockPane> {
-        if self.current.panels.0[tab as usize].is_some() {
+        if let Some(host) = self.current.tabs.host(tab) {
+            Some(DockPane::Tab(host))
+        } else if self.current.panels.0[tab as usize].is_some() {
             Some(DockPane::Tab(tab))
         } else if self.split_analysis() && !matches!(tab, Tab::Listing | Tab::Graph) {
             Some(DockPane::Analysis)
@@ -385,14 +404,7 @@ impl DesktopApp {
                         });
                     }
                     ui.collapsing("Individual panels", |ui| {
-                        for tab in Tab::ALL {
-                            ui.push_id(tab.title(), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(tab.title());
-                                    placement(ui, DockPane::Tab(tab), layout);
-                                });
-                            });
-                        }
+                        layout.arrange_tabs(ui);
                     });
                     if layout.tree.is_none() {
                         ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
@@ -488,6 +500,7 @@ impl DesktopApp {
         let group = match pane {
             None => Some(0),
             Some(DockPane::Analysis) => Some(1),
+            Some(DockPane::Tab(tab)) => Some(2 + tab as usize),
             _ => None,
         };
         let focus = if self.tab == Tab::Search && self.searches.current.is_none() {
@@ -497,7 +510,7 @@ impl DesktopApp {
         };
         let tab = std::iter::once(focus)
             .chain(group.map(|index| self.split_tabs[index]))
-            .chain(Tab::ALL)
+            .chain(self.docks.tab_order())
             .find(|&tab| self.tab_belongs_to(tab, pane))?;
         Some((tab, group))
     }
@@ -508,6 +521,7 @@ impl DesktopApp {
     }
 
     pub(super) fn desktop_panes(&mut self, ui: &mut egui::Ui) {
+        self.docks.headers.fill(None);
         let bounds = ui.available_rect_before_wrap();
         let width = ui.available_width();
         let (sidebar_range, code_range) = dock_ranges(width);
@@ -575,9 +589,11 @@ impl DesktopApp {
         if self.panel_selection(Some(DockPane::Analysis)).is_some() {
             self.separate_dock(ui, DockPane::Analysis, 1, "analysis-only");
         }
-        for tab in Tab::ALL {
-            if tab != Tab::Search || self.searches.current.is_some() {
-                self.separate_dock(ui, DockPane::Tab(tab), 2 + tab as usize, tab.title());
+        for tab in self.docks.tab_order() {
+            let pane = DockPane::Tab(tab);
+            if self.docks.current.dock(pane).is_some() && self.panel_selection(Some(pane)).is_some()
+            {
+                self.separate_dock(ui, pane, 2 + tab as usize, tab.title());
             }
         }
         egui::CentralPanel::default()
@@ -968,6 +984,49 @@ mod tests {
             app.docks.current.dock(DockPane::Tab(Tab::Graph)),
             Some(Dock::Bottom)
         );
+    }
+
+    #[test]
+    fn dropping_a_tab_on_another_panel_header_keeps_one_live_selected_tab_per_group() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let address = app.selected;
+        let pane = DockPane::Tab(Tab::Graph);
+        app.docks.current.place(pane, Some(Dock::Bottom));
+        app.docks.reapply();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let output = frame(&mut app, &ctx, vec![]);
+        let target = position(&output, "Function Graph");
+        let overlay = drag_title(&mut app, &ctx, "Strings", target);
+        position(&overlay, "Join Function Graph");
+        frame(&mut app, &ctx, vec![pointer(target, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.docks.host(Tab::Strings), Some(pane));
+        assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Strings);
+        assert!(app.listing_visible());
+        app.tab = Tab::Listing;
+        assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Strings);
+        assert_eq!(app.selected, address);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn closing_search_keeps_its_sibling_listing_available() {
+        let mut app = keyboard_app();
+        let pane = DockPane::Tab(Tab::Search);
+        app.docks.current.place(pane, Some(Dock::Floating));
+        app.docks.current.join(Tab::Listing, Tab::Search);
+        app.tab = Tab::Search;
+        assert!(app.searches.current.is_none());
+        assert!(app.listing_visible());
+        let (visible, group) = app.panel_selection(Some(pane)).unwrap();
+        assert_eq!(visible, Tab::Listing);
+        assert!(group.is_some());
+        assert!(!app.tab_belongs_to(Tab::Search, Some(pane)));
+        assert!(!app.tab_belongs_to(Tab::Listing, None));
     }
 
     #[test]

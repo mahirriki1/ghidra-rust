@@ -6,8 +6,9 @@
 - Preserve both historical version 4 annotation formats and save new markup
   as version 5 while retaining the project’s separate extended prototypes.
 - Move trees, sidebar, decompiler and individual listing, graph and
-  analysis tabs to any edge or a detached window. Save placements in
-  named presets and group the panels again from Desktop layouts.
+  analysis tabs to any edge or a detached window. Stack tabs by dropping
+  them on a docked panel header. Reorder them and save the arrangement
+  in a named layout.
 - Set the desktop scale and preview seven syntax colors in Appearance.
   Use swatches or RGB values and save up to eight named palettes.
 - Browse exact navigation history with a filter, jump from breadcrumbs

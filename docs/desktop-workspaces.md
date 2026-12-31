@@ -84,6 +84,14 @@ The Search panel is visible while results exist. Each window follows the
 active program and selection. The desktop saves the dock edge or detached
 state. The operating system controls detached window placement.
 
+To stack panels, dock a tab on an edge and drag another tab onto its
+header. Release when **Join** appears. For a detached window, use
+**Individual panels → Arrange** to join its existing tab. This menu also
+moves tabs earlier or later in the strip. Moving the original panel moves
+the whole stack. Moving a member separates that tab. **Group** on the
+original panel returns all members to their default groups. Save a named
+preset to reuse the order and membership.
+
 ## Appearance and navigation
 
 **View → Appearance…** sets the desktop scale (75–200%) and seven syntax

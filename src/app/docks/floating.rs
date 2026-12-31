@@ -13,7 +13,7 @@ pub(super) fn placement(ui: &mut egui::Ui, pane: DockPane, layout: &mut Layout) 
     let grouped = matches!(pane, DockPane::Tree | DockPane::Analysis | DockPane::Tab(_));
     if grouped
         && ui
-            .selectable_label(layout.dock(pane).is_none(), "Group")
+            .selectable_label(layout.in_default_group(pane), "Group")
             .clicked()
     {
         layout.place(pane, None);
@@ -106,14 +106,20 @@ impl DesktopApp {
             .map(|tab| (DockPane::Tab(tab), tab.title()));
         for (pane, title) in PANES.into_iter().chain(panels) {
             if layout.dock(pane) != Some(Dock::Floating)
-                || (pane == DockPane::Tab(Tab::Search) && self.searches.current.is_none())
-                || (pane == DockPane::Analysis && self.panel_selection(Some(pane)).is_none())
+                || (matches!(pane, DockPane::Tab(_) | DockPane::Analysis)
+                    && self.panel_selection(Some(pane)).is_none())
             {
                 continue;
             }
             let id = egui::ViewportId::from_hash_of(("analyst-pane", title));
+            let label = if matches!(pane, DockPane::Tab(_)) {
+                self.panel_selection(Some(pane))
+                    .map_or(title, |(tab, _)| tab.title())
+            } else {
+                title
+            };
             let builder = egui::ViewportBuilder::default()
-                .with_title(format!("{title} · Ghidra Rust"))
+                .with_title(format!("{label} · Ghidra Rust"))
                 .with_inner_size(if matches!(pane, DockPane::Tree | DockPane::Sidebar) {
                     [370., 610.]
                 } else {

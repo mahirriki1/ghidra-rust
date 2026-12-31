@@ -101,6 +101,29 @@ impl DesktopApp {
             egui::Order::Tooltip,
             egui::Id::unique("pane-targets"),
         ));
+        if let DockPane::Tab(tab) = *pane
+            && let Some((host, rect)) = self.docks.stack_target(tab, pointer)
+        {
+            if released {
+                DragAndDrop::clear_payload(ctx);
+                self.docks.current.join(tab, host);
+                self.tab = tab;
+                self.docks.reapply();
+                ctx.request_repaint();
+            } else {
+                let area = painter.with_clip_rect(rect);
+                area.rect_filled(rect, 3., theme::ACCENT);
+                area.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("Join {}", host.title()),
+                    egui::FontId::proportional(14.),
+                    theme::VIEW,
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            return;
+        }
         let mut destination = None;
         for edge in [
             Edge::Left,
@@ -112,7 +135,7 @@ impl DesktopApp {
         ] {
             if matches!(edge, Edge::Group)
                 && (matches!(*pane, DockPane::Sidebar | DockPane::Decompiler)
-                    || self.docks.current.dock(*pane).is_none())
+                    || self.docks.current.in_default_group(*pane))
             {
                 continue;
             }
