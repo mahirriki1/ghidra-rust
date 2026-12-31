@@ -48,7 +48,7 @@ windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_F
 # Use eframe's existing winit version for the opt-in native GUI test thread.
 winit = { version = "0.30", default-features = false }
 
-[target.'cfg(target_os = "linux")'.build-dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.build-dependencies]
 ghidra-decompiler.workspace = true
 # Match the desktop features of object, miniz and its checksum dependency.
 # Otherwise Cargo builds a second optimized decompiler for native debug builds.

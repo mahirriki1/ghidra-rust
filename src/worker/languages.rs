@@ -1,15 +1,49 @@
-//! Install only in the dedicated Linux worker. Its /tmp is a fresh private
-//! tmpfs, and the engine's directory API reads the files lazily by path.
+//! Install only in the dedicated worker. The engine reads the files lazily
+//! by path. Linux has a private tmpfs. Windows pins temporary resources with
+//! delete-on-close handles and falls back to embedded files on setup failure.
 use ghidra_decompiler::{
     embedded_languages::EMBEDDED_FILES,
     sleigh_arch::{LanguageRegistry, global_language_registry, set_global_language_registry},
 };
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+#[cfg(any(test, target_os = "linux"))]
+use std::fs;
+use std::{path::Path, sync::Arc};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Directory;
+
+#[cfg(target_os = "linux")]
+struct Directory(tempfile::TempDir);
+#[cfg(target_os = "linux")]
+impl Directory {
+    fn new(parent: &Path) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .ok()
+            .map(Self)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn create(&mut self, name: &str, data: &[u8]) -> Option<()> {
+        use std::io::Write;
+        fs::File::create_new(self.path().join(name))
+            .ok()?
+            .write_all(data)
+            .ok()
+    }
+}
 
 static REPACKED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/worker_sla.rs"));
 
 pub(super) struct Installation {
-    _directory: tempfile::TempDir,
+    _directory: Directory,
     previous: Arc<LanguageRegistry>,
 }
 
@@ -32,32 +66,31 @@ fn files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
 /// The embedded registry indexes each resource by its filename, including
 /// old/riscv_deprecated.ldefs. Never join its parent path to the private
 /// directory. A filename collision must leave the embedded registry in use.
-fn stage<'a>(dir: &Path, path: &'a str, data: &[u8]) -> Option<&'a str> {
-    if path.contains('\\') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+fn stage<'a>(dir: &mut Directory, path: &'a str, data: &[u8]) -> Option<&'a str> {
+    if path.contains(['\\', ':']) || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return None;
     }
     let name = path.rsplit('/').next()?;
-    fs::File::create_new(dir.join(name))
-        .ok()?
-        .write_all(data)
-        .ok()?;
+    dir.create(name, data)?;
     Some(name)
 }
 
-fn prepare(
-    parent: &Path,
-    previous: &LanguageRegistry,
-) -> Option<(tempfile::TempDir, LanguageRegistry)> {
-    let dir = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)
-        .ok()?;
+fn prepare(parent: &Path, previous: &LanguageRegistry) -> Option<(Directory, LanguageRegistry)> {
+    let mut dir = Directory::new(parent)?;
     let mut staged = Vec::with_capacity(EMBEDDED_FILES.len());
     for (path, data) in files() {
-        let name = stage(dir.path(), path, data)?;
+        let name = stage(&mut dir, path, data)?;
         staged.push((name, data));
     }
+    #[cfg(windows)]
+    if !dir.complete() {
+        return None;
+    }
     let registry = LanguageRegistry::from_directory(dir.path()).ok()?;
+    #[cfg(windows)]
+    if !dir.complete() {
+        return None;
+    }
     // The directory API can silently omit unreadable entries. Only publish
     // a complete registry, even if the affected file is not a language index.
     if staged
@@ -78,7 +111,10 @@ fn prepare(
 pub(super) fn install() -> Option<Installation> {
     let span = crate::performance::span("open_language_registry");
     let previous = global_language_registry();
+    #[cfg(target_os = "linux")]
     let (directory, registry) = prepare(Path::new("/tmp"), &previous)?;
+    #[cfg(windows)]
+    let (directory, registry) = prepare(&std::env::temp_dir(), &previous)?;
     set_global_language_registry(registry);
     span.finish(files().map(|(_, bytes)| bytes.len() as u64).sum());
     Some(Installation {
@@ -95,23 +131,24 @@ mod tests {
     #[test]
     fn nested_resources_cannot_escape_or_replace_a_staged_file() {
         let parent = tempfile::tempdir().unwrap();
-        let dir = tempfile::tempdir_in(parent.path()).unwrap();
+        let mut dir = Directory::new(parent.path()).unwrap();
         for path in [
             "../other",
             "old/../other",
             "old//other",
             "old\\other",
+            "file:stream",
             "/other",
             ".",
         ] {
-            assert!(stage(dir.path(), path, b"invalid").is_none());
+            assert!(stage(&mut dir, path, b"invalid").is_none());
         }
         assert!(!parent.path().join("other").exists());
         assert_eq!(
-            stage(dir.path(), "old/test.ldefs", b"first"),
+            stage(&mut dir, "old/test.ldefs", b"first"),
             Some("test.ldefs")
         );
-        assert!(stage(dir.path(), "test.ldefs", b"second").is_none());
+        assert!(stage(&mut dir, "test.ldefs", b"second").is_none());
         assert_eq!(fs::read(dir.path().join("test.ldefs")).unwrap(), b"first");
     }
 
