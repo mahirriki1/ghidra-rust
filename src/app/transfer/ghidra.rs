@@ -13,6 +13,7 @@ mod marks;
 const MAX_XML: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_EVENTS: usize = 500_000;
+const MAX_EVENT_BYTES: u64 = 512 * 1024;
 const MAX_DTD: usize = 64 * 1024;
 
 pub(super) fn load(path: &Path, architecture: &str, hash: &str) -> Result<Incoming, String> {
@@ -153,7 +154,7 @@ struct Text {
 
 fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<Incoming, String> {
     remove_declarations(&mut data)?;
-    let reader = ParserConfig::new()
+    let mut reader = ParserConfig::new()
         .max_entity_expansion_depth(0)
         .max_entity_expansion_length(0)
         .max_name_length(128)
@@ -161,24 +162,31 @@ fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<I
         .max_attribute_length(crate::session::MAX_COMMENT_BYTES)
         .max_data_length(crate::session::MAX_COMMENT_BYTES)
         .allow_multiple_root_elements(false)
-        .create_reader(data.as_bytes());
+        .create_reader(data.as_bytes().take(MAX_EVENT_BYTES + 1));
     let mut path = Vec::new();
     let mut source = None;
     let mut text: Option<Text> = None;
     let mut proposals = Candidates::default();
-    let mut complete = false;
-    for (index, event) in reader.into_iter().enumerate() {
-        if index >= MAX_EVENTS {
-            return Err("Ghidra XML exceeds the event limit".into());
+    for _ in 0..MAX_EVENTS {
+        // Namespace declarations are collected separately from attributes.
+        // Bound the bytes consumed before an event can even reach validation.
+        // The extra byte distinguishes a full event from an artificial EOF.
+        reader.source_mut().set_limit(MAX_EVENT_BYTES + 1);
+        let event = reader.next();
+        if reader.source().limit() == 0 {
+            return Err("Ghidra XML event exceeds 512 KiB".into());
         }
         match event.map_err(|e| format!("Cannot parse Ghidra XML: {e}"))? {
             XmlEvent::StartDocument { encoding, .. } if !encoding.eq_ignore_ascii_case("UTF-8") => {
                 return Err("Export Ghidra XML as UTF-8".into());
             }
             XmlEvent::StartElement {
-                name, attributes, ..
+                name,
+                attributes,
+                namespace,
             } => {
                 if path.len() >= MAX_DEPTH
+                    || !namespace.is_essentially_empty()
                     || text.is_some()
                     || name.namespace.is_some()
                     || attributes.iter().any(|a| a.name.namespace.is_some())
@@ -291,17 +299,19 @@ fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<I
                     }
                 }
             }
-            XmlEvent::EndDocument => complete = true,
+            XmlEvent::EndDocument => {
+                if !path.is_empty() || text.is_some() {
+                    return Err("Incomplete Ghidra XML".into());
+                }
+                return Ok(Incoming {
+                    origin: source.ok_or("Missing PROGRAM")?,
+                    proposals,
+                });
+            }
             _ => {}
         }
     }
-    if !complete || !path.is_empty() || text.is_some() {
-        return Err("Incomplete Ghidra XML".into());
-    }
-    Ok(Incoming {
-        origin: source.ok_or("Missing PROGRAM")?,
-        proposals,
-    })
+    Err("Ghidra XML exceeds the event limit".into())
 }
 
 #[cfg(test)]
@@ -364,6 +374,7 @@ mod tests {
             r#"<PROGRAM><COMMENTS><COMMENT TYPE="pre" ADDRESS="1"><![CDATA[
               before <!DOCTYPE PROGRAM [<!ELEMENT PROGRAM ANY>]> after
             ]]></COMMENT></COMMENTS></PROGRAM>"#,
+            r#"<PROGRAM xmlns:unused="urn:unexpected"><COMMENTS/></PROGRAM>"#,
             "<PROGRAM/><PROGRAM/>",
             "<PROJECT/>",
             "<PROGRAM><COMMENTS>",
@@ -395,6 +406,23 @@ mod tests {
         let incoming = parse(repeated.into(), "x86").unwrap();
         assert_eq!(incoming.proposals.entries.values().flatten().count(), 0);
         assert_eq!(incoming.proposals.ambiguous, 1);
+    }
+
+    #[test]
+    fn xml_budget_applies_to_a_single_event_without_truncating_the_document() {
+        // Whitespace inside a start tag does not count toward attribute limits.
+        let spaces = " ".repeat(MAX_EVENT_BYTES as usize);
+        let bad = format!("<PROGRAM><COMMENTS{spaces}/></PROGRAM>");
+        assert!(matches!(parse(bad, "x86"), Err(e) if e.contains("512 KiB")));
+
+        // Many independently bounded events can span more than one window.
+        let row = format!(r#"<X VALUE="{}"/>"#, "x".repeat(32 * 1024));
+        let valid = format!(
+            r#"<PROGRAM>{}<COMMENTS><COMMENT ADDRESS="1" TYPE="pre">xmlns:sample</COMMENT></COMMENTS></PROGRAM>"#,
+            row.repeat(17)
+        );
+        let received = parse(valid, "x86").unwrap();
+        assert_eq!(received.proposals.entries.len(), 1);
     }
 
     #[test]

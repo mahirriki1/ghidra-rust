@@ -131,11 +131,12 @@ values for the same address and field exclude that field from review.
 Identical duplicates are folded together.
 
 The import runs in a background file job. It accepts the inert PROGRAM
-element and attribute declarations used by the exporter. External entities
-and unsupported declarations are rejected. It never follows paths in the
-XML. Native Ghidra project databases, packed programs, memory contents,
-analysis results, data types, prototypes and local names are outside this
-import.
+element and attribute declarations used by the exporter. The reader
+limits nesting to 32 levels, with up to 500,000 events and 512 KiB of
+input per event. It rejects additional namespaces, external entities and
+unsupported declarations. It never follows paths in the XML. Native
+Ghidra project databases, packed programs, memory contents, analysis
+results, data types, prototypes and local names are outside this import.
 
 ### Optional Ghidra tags and colors
 
