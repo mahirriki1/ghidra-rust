@@ -35,6 +35,29 @@ impl Batch {
         self.changes.iter().map(|item| item.address)
     }
 
+    /// Most reviews only need the exact function entries carrying tags or
+    /// colors. A rename additionally needs the full replay name budget.
+    pub(super) fn inventory(info: &BinaryInfo, proposals: &[Proposal]) -> BinaryInfo {
+        let mut snapshot = info_without_functions(info);
+        for proposal in proposals {
+            let slot = proposal.value.slot();
+            if slot != Slot::Label && !slot.function_only() {
+                continue;
+            }
+            let Some(function) = function_at(&info.functions, proposal.address) else {
+                continue;
+            };
+            if slot == Slot::Label {
+                snapshot.functions.clone_from(&info.functions);
+                return snapshot;
+            }
+            snapshot.functions.push(function.clone());
+        }
+        snapshot.functions.sort_unstable_by_key(|f| f.address);
+        snapshot.functions.dedup_by_key(|f| f.address);
+        snapshot
+    }
+
     pub(super) fn prepare(
         mut info: BinaryInfo,
         mut session: Session,

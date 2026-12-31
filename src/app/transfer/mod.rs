@@ -344,7 +344,7 @@ impl DesktopApp {
             None => None,
         };
         let session = self.session.as_ref().ok_or(STALE)?.bounded_copy()?;
-        let info = self.info.clone().ok_or(STALE)?;
+        let info = Batch::inventory(self.info.as_ref().ok_or(STALE)?, &proposals);
         self.file_task(ctx, move || {
             let prepare = || {
                 target.ensure_bound(&binding.target.hash)?;

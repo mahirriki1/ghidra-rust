@@ -211,3 +211,32 @@ fn sidecar_retires_overlapping_steps_but_preserves_unrelated_undo() {
     assert_eq!(app.note_at(0x1020).unwrap().pre_comment, "from 0x1020");
     assert!(app.note_at(0x1030).is_none());
 }
+
+#[test]
+fn review_preflight_keeps_entry_checks_and_projects_only_required_names() {
+    let app = keyboard_app();
+    let info = app.info.as_ref().unwrap();
+    let check = |proposals: Candidates, expected: usize| {
+        let records = values(proposals);
+        let metadata = Batch::inventory(info, &records);
+        assert_eq!(metadata.functions.len(), expected);
+        Batch::prepare(metadata, app.session.clone().unwrap(), records)
+    };
+    let mut sites = Candidates::default();
+    add(
+        &mut sites,
+        0x1008,
+        Field::Comment(CommentKind::Post, "after".into()),
+    );
+    assert!(check(sites, 0).is_ok());
+    let mut marks = Candidates::default();
+    add(&mut marks, 0x1000, Field::FunctionColor([1, 2, 3]));
+    add(&mut marks, 0x1000, Field::Tags(vec!["triage".into()]));
+    assert!(check(marks, 1).is_ok());
+    let mut invalid = Candidates::default();
+    add(&mut invalid, 0x1008, Field::FunctionColor([1, 2, 3]));
+    assert!(check(invalid, 0).is_err());
+    let mut renamed = Candidates::default();
+    add(&mut renamed, 0x1040, Field::Label("second".into()));
+    assert!(check(renamed, info.functions.len()).is_ok());
+}
