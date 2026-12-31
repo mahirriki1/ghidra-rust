@@ -1,4 +1,4 @@
-//! Bounded one-hop recognition for x86-64 ELF. A frame boundary alone says
+//! Bounded two-hop recognition for x86-64 ELF. A frame boundary alone says
 //! nothing about return behavior and must never create an engine function.
 use super::{NoReturnEvidence, NoReturnIndex, OpCode, Program};
 use crate::model::{BinaryInfo, FunctionInfo, MAX_DATA_OPERATIONS_PER_INSTRUCTION, function_at};
@@ -33,48 +33,73 @@ impl NoReturnIndex {
             return;
         }
         let mut remaining = MAX_IMAGE_INSTRUCTIONS;
-        for (start, end) in frames.ranges {
-            if !(5..=MAX_BODY_BYTES).contains(&(end - start))
-                || self.targets.contains(&start)
-                || self.exceptions.has_personality(start)
-            {
-                continue;
-            }
-            // Cheap prefilter before invoking the decoder. No raw match can
-            // terminate a block: verify each instruction and the call below.
-            let body = mapped_bytes(bytes, &info.sections, start, end - start, true);
-            let (relative, indirect) = match body {
-                Some([.., 0xe8, a, b, c, d]) => ([*a, *b, *c, *d], false),
-                Some([.., 0xff, 0x15, a, b, c, d]) => ([*a, *b, *c, *d], true),
-                _ => continue,
-            };
-            let Some(callee) = end.checked_add_signed(i64::from(i32::from_le_bytes(relative)))
-            else {
-                continue;
-            };
-            let evidence =
-                if indirect && slots.get(&callee) == Some(&true) && self.slots.contains(&callee) {
-                    NoReturnEvidence::ImportSlot { slot: callee }
-                } else if !indirect && self.terminal_imports.contains(&callee) {
-                    NoReturnEvidence::InferredWrapper { callee }
-                } else {
+        // Round two can only see results from round one. This makes depth
+        // independent of address order and prevents cycles from seeding proof.
+        for second in [false, true] {
+            let mut found = Vec::new();
+            for (&start, &end) in &frames.ranges {
+                if remaining == 0 {
+                    break;
+                }
+                if !(5..=MAX_BODY_BYTES).contains(&(end - start))
+                    || self.targets.contains(&start)
+                    || self.exceptions.has_personality(start)
+                {
+                    continue;
+                }
+                // Cheap prefilter before invoking the decoder. No raw match can
+                // terminate a block: verify each instruction and the call below.
+                let body = mapped_bytes(bytes, &info.sections, start, end - start, true);
+                let (relative, indirect) = match body {
+                    Some([.., 0xe8, a, b, c, d]) => ([*a, *b, *c, *d], false),
+                    Some([.., 0xff, 0x15, a, b, c, d]) => ([*a, *b, *c, *d], true),
+                    _ => continue,
+                };
+                let Some(callee) = end.checked_add_signed(i64::from(i32::from_le_bytes(relative)))
+                else {
                     continue;
                 };
-            if (start..=end).contains(&callee)
-                || info
-                    .functions
-                    .get(info.functions.partition_point(|f| f.address <= start))
-                    .is_some_and(|f| f.address < end)
-            {
-                continue;
+                let (edge, evidence) = if second {
+                    let Some(&evidence) = self.wrappers.get(&callee) else {
+                        continue;
+                    };
+                    if indirect || self.wrappers.contains_key(&start) {
+                        continue;
+                    }
+                    (NoReturnEvidence::InferredWrapper { callee }, evidence)
+                } else {
+                    let terminal = if indirect
+                        && slots.get(&callee) == Some(&true)
+                        && self.slots.contains(&callee)
+                    {
+                        NoReturnEvidence::ImportSlot { slot: callee }
+                    } else if !indirect && self.terminal_imports.contains(&callee) {
+                        NoReturnEvidence::InferredWrapper { callee }
+                    } else {
+                        continue;
+                    };
+                    (terminal, terminal)
+                };
+                if (start..end).contains(&callee)
+                    || info
+                        .functions
+                        .get(info.functions.partition_point(|f| f.address <= start))
+                        .is_some_and(|f| f.address < end)
+                {
+                    continue;
+                }
+                if straight_line(self, program, start, end, edge, &mut remaining) {
+                    found.push((start, evidence));
+                }
+                if remaining == 0 {
+                    self.incomplete = true;
+                    break;
+                }
             }
-            if straight_line(self, program, start, end, evidence, &mut remaining) {
-                self.wrappers.insert(start, evidence);
-            }
-            if remaining == 0 {
-                self.incomplete = true;
+            if found.is_empty() {
                 break;
             }
+            self.wrappers.extend(found);
         }
     }
 

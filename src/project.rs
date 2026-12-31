@@ -48,7 +48,8 @@ const FLOW_V1_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-map
 const PREVIOUS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const RAX_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const ARM64_ARGS_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
-pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+const INDIRECT_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
+pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1-elf-flow-v3:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
 const MAX_PROJECT: u64 = 224 * 1024 * 1024;
@@ -893,7 +894,12 @@ impl ProjectData {
         let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
         let before_indirect_flow =
             before_arm64_args || body.engine == ARM64_ARGS_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || before_indirect_flow;
+        let older_flow = before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT;
+        let graph_compatible = body.engine == ENGINE_FINGERPRINT || older_flow;
+        // Changed normal and exceptional reachability also affects discovery,
+        // even in functions with no previously recognized terminal calls.
+        let stale_elf_flow =
+            older_flow && body.info.format == "ELF" && body.info.architecture == "x86-64";
         let scans_compatible = graph_compatible
             || body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
@@ -910,6 +916,7 @@ impl ProjectData {
         let compatible =
             version >= 4
                 && graph_compatible
+                && !stale_elf_flow
                 && storage_compatible
                 && body.semantics.locals.iter().all(|v| {
                     v.identity.engine == crate::semantic::local_fingerprint(&local_context)
@@ -3879,7 +3886,11 @@ mod tests {
     fn previous_fingerprints_invalidate_older_graphs_but_preserve_notes() {
         // Future engine upgrades must review these compatibility exceptions.
         assert_eq!(
-            ENGINE_FINGERPRINT.replace("-indirect-flow-v1", ""),
+            ENGINE_FINGERPRINT.replace("-elf-flow-v3", ""),
+            INDIRECT_ENGINE_FINGERPRINT
+        );
+        assert_eq!(
+            INDIRECT_ENGINE_FINGERPRINT.replace("-indirect-flow-v1", ""),
             ARM64_ARGS_ENGINE_FINGERPRINT
         );
         assert_eq!(
@@ -3942,7 +3953,7 @@ mod tests {
     }
 
     #[test]
-    fn older_indirect_graphs_refresh_without_losing_discovery_or_notes() {
+    fn older_indirect_graphs_refresh_and_retire_stale_elf_flow() {
         use crate::model::{BasicBlock, CallSite, Instruction};
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("legacy-calls.grproj");
@@ -3981,8 +3992,8 @@ mod tests {
             drop(db);
             let loaded = ProjectData::load(&path).unwrap().data;
             assert!(loaded.view.is_none() && loaded.decompiled.is_none());
-            assert!(loaded.discovery.is_some());
-            assert_eq!(loaded.function_results.len(), 1);
+            assert_eq!(loaded.discovery.is_some(), format == "PE");
+            assert_eq!(loaded.function_results.len(), usize::from(format == "PE"));
             assert_eq!(loaded.session.annotations[&0x1000].comment, "saved note");
         }
     }
@@ -3992,7 +4003,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("previous.grproj");
         for (format, architecture, engine, refresh) in [
-            ("ELF", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
+            ("ELF", "x86-64", ENGINE_FINGERPRINT, false),
             ("PE", "x86-64", PREVIOUS_ENGINE_FINGERPRINT, true),
             ("ELF", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),
             ("PE", "x86", PREVIOUS_ENGINE_FINGERPRINT, false),

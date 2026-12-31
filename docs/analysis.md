@@ -202,14 +202,17 @@ reach subsequent code. Analyst labels never establish return behavior.
 [Name lists and policy](../data/no-return/README.md)
 
 For x86-64 ELF, a direct call can also show **[no return]** for a short
-wrapper. Hover the call for the terminal import address or slot.
+wrapper or a direct chain of two such wrappers. Hover the call for the terminal import address or slot.
 A supported unwind range must describe a single straight-line body ending in
 a call to an imported `exit`, `abort`, `stack_chk_fail`, `assert_fail`
 or `fortify_fail` after name normalization. The call can use a named stub
-or a verified import slot. Earlier transfers, extra calls,
+or a verified import slot. A second pass follows only direct calls to
+wrappers proven in the first pass. Earlier transfers, extra calls,
 exception personalities and unresolved targets disqualify the wrapper. The
 worker checks at most 128 bytes and 32 instructions per candidate, with a
-1,024-instruction budget per image. This inference never creates an entry.
+shared 1,024-instruction budget per image. This inference never creates an
+entry. Earlier x86-64 ELF projects recompute graphs, renders and discovery
+because both ordinary and exceptional reachability can change.
 
 For binaries compiled with `-fno-plt`, the worker recognizes selected
 terminal imports through an aligned, file-backed global offset table slot
@@ -227,7 +230,9 @@ The x86-64 ELF reader recognizes ordinary `zR` and common `zPLR` frame
 records with PC-relative four-byte code ranges. For `zPLR` it accepts the
 indirect PC-relative personality plus PC-relative LSDA used by PIE builds,
 or the four-byte absolute pair used by non-PIE GCC. It never executes a
-personality or resolves catch types.
+personality or resolves catch types. Call-site offsets may use ULEB128,
+unsigned two-byte or unsigned four-byte fields with an omitted LPStart.
+A truncated row or out-of-frame landing pad rejects the table.
 
 An orange **E** edge marks a possible exception transfer from a protected call
 to a decoded landing pad within the same frame. A throw can have an **E**

@@ -11,3 +11,6 @@
   a suggestion uses the same verified identity, undo and replay as a manual edit.
 - Read branchless x86-64 comparisons as Boolean or conditional assignments
   with explicit signedness and links to the original instructions.
+- Follow a second verified straight-line ELF wrapper to a terminal import
+  and read two- and four-byte unsigned exception call-site offsets. Older
+  x86-64 ELF projects refresh flow-dependent results and preserve edits.

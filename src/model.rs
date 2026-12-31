@@ -1002,7 +1002,7 @@ impl TryFrom<CallRecord> for CallSite {
 pub enum NoReturnEvidence {
     /// The target is a named no-return function or import stub.
     NamedTarget,
-    /// Single-path x86-64 ELF wrapper ending in a named terminal import.
+    /// Single-path x86-64 ELF wrapper chain ending in a named terminal import.
     InferredWrapper { callee: u64 },
     /// The call reaches a verified PE or ELF no-return slot directly,
     /// through an exact thunk or via a single-path x86-64 ELF wrapper.
@@ -1018,7 +1018,7 @@ impl NoReturnEvidence {
             }
             Self::InferredWrapper { callee } => {
                 format!(
-                    "Inferred no return from a straight-line wrapper ending at import {callee:#x}"
+                    "Inferred no return from straight-line wrappers ending at import {callee:#x}"
                 )
             }
             Self::ImportSlot { slot } => {

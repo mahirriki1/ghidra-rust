@@ -105,7 +105,7 @@ impl Container {
 pub(crate) struct NoReturnIndex {
     /// Executable entries of named functions and ELF/Mach-O import stubs.
     targets: BTreeSet<u64>,
-    /// Narrow subset of ELF imports that support one-hop inference.
+    /// Narrow subset of ELF imports that support wrapper inference.
     terminal_imports: BTreeSet<u64>,
     /// Exact straight-line wrapper entry -> verified terminal import or slot.
     wrappers: BTreeMap<u64, NoReturnEvidence>,
@@ -213,7 +213,7 @@ impl NoReturnIndex {
     }
 
     /// Whether this call lacks a normal return. Use original targets, exact
-    /// import thunks or a validated one-hop wrapper. Indirect calls must
+    /// import thunks or up to two validated wrappers. Indirect calls must
     /// read a known import slot.
     pub(crate) fn call(
         &self,

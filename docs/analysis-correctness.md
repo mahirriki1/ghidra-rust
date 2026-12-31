@@ -51,8 +51,8 @@ These must preserve fallthrough at both the indirect call and its caller.
   The load after an agreeing join must reference the first word at the
   expected instruction. A conflicting join must yield no concrete read.
   The C update must read and write the expected four-byte slots.
-- **Exceptional flow.** A short wrapper around an imported exit ends the
-  caller's block. A conditional wrapper retains fallthrough. A protected
+- **Exceptional flow.** One or two short wrappers around an imported exit end the
+  caller's block. A third level receives no inference. A conditional wrapper retains fallthrough. A protected
   call that may return has both normal and exception edges. A throw has only
   the exceptional edge. A helper called only by the handler must appear in
   discovery and in the graph at the same call site.

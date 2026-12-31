@@ -207,6 +207,16 @@ fn check_exceptions(indirect: bool) {
                     callee: terminal.target.unwrap(),
                 }
             };
+            let nested = graph(symbols["via_relay"]);
+            assert_eq!(nested.calls[0].target, Some(symbols["relay"]));
+            assert_eq!(
+                nested.calls[0].no_return,
+                Some(expected),
+                "{path:?}: {nested:?}"
+            );
+            let beyond = graph(symbols["depth_limit"]);
+            assert_eq!(beyond.calls[0].target, Some(symbols["via_relay"]));
+            assert_eq!(beyond.calls[0].no_return, None);
             let call = view.calls.iter().find(|c| c.target == Some(stop)).unwrap();
             assert_eq!(call.no_return, Some(expected), "{path:?}: {view:?}");
             assert!(
