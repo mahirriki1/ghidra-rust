@@ -2057,7 +2057,7 @@ fn integer_spellings_follow_the_v1_wire_rule() {
 const LEGACY_COMMENT: &str = "legacy review_kind é\u{200b}needle\u{202e}\t🦀";
 
 #[test]
-fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
+fn search_text_reports_all_comment_kinds_and_annotations_preserve_marks() {
     let Some(f) = fixture() else {
         return;
     };
@@ -2080,6 +2080,17 @@ fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
         ghidra_rust::session::Annotation {
             comment: "end of line review_kind".into(),
             pre_comment: "é above review_kind\nsecond line".into(),
+            post_comment: "after review_kind".into(),
+            plate_comment: "Heading review_kind".into(),
+            marks: ghidra_rust::session::Markings {
+                bookmark: Some(ghidra_rust::session::Bookmark {
+                    category: "Review".into(),
+                    text: "Check later".into(),
+                }),
+                tags: vec!["counter".into()],
+                address_color: Some([10, 20, 30]),
+                function_color: Some([30, 20, 10]),
+            },
             ..Default::default()
         },
     );
@@ -2110,10 +2121,12 @@ fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
             )
         })
         .collect();
-    // Hits are in address order; an address's comment precedes its pre comment.
+    // Preserve address order and deterministic kind order at each address.
     let mut expected = vec![
         (f.function, "end_of_line", 12),
         (f.function, "pre", 9),
+        (f.function, "post", 6),
+        (f.function, "plate", 8),
         (f.message, "end_of_line", 7),
     ];
     expected.sort_by_key(|hit| hit.0);
@@ -2132,6 +2145,17 @@ fn search_text_reports_comment_kind_and_annotations_carry_pre_comment() {
     let note = &session["annotations"][f.function.to_string()];
     assert_eq!(note["comment"], "end of line review_kind");
     assert_eq!(note["pre_comment"], "é above review_kind\nsecond line");
+    assert_eq!(note["post_comment"], "after review_kind");
+    assert_eq!(note["plate_comment"], "Heading review_kind");
+    assert_eq!(
+        note["marks"],
+        json!({
+            "bookmark": {"category": "Review", "text": "Check later"},
+            "tags": ["counter"],
+            "address_color": [10, 20, 30],
+            "function_color": [30, 20, 10],
+        })
+    );
     let legacy = &session["annotations"][f.message.to_string()];
     // The stored field keeps its original scalars.
     assert_eq!(legacy["comment"], LEGACY_COMMENT);
