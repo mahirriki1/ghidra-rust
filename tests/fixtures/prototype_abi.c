@@ -94,6 +94,19 @@ KEEP int small_stack(int a,int b,int c,int d,int e,int f,int g,int h,
     return a+b+c+d+e+f+g+h+x-y;
 }
 
+#if defined(__riscv)
+typedef struct { unsigned long low, high; } Pair;
+KEEP Pair split_last(int a, int b, int c, int d, int e, int f, int g,
+                     Pair pair, unsigned long tail) {
+    pair.low += a + b + c + d + e + f + g;
+    pair.high -= tail;
+    return pair;
+}
+KEEP double named_prefix(float value, int bias, ...) {
+    return value + bias;
+}
+#endif
+
 #if defined(__i386__) || defined(_M_IX86)
 typedef struct { float value; } Gain;
 KEEP Gain add_gain(Gain g, float amount) {

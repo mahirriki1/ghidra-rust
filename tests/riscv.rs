@@ -82,7 +82,7 @@ fn open(worker: &mut WorkerClient, path: &Path, target: Target) -> BinaryInfo {
     };
     assert_eq!(info.architecture, name);
     assert_eq!(info.format, "ELF");
-    assert!(ghidra_rust::signatures::current_abi(&info).is_err());
+    assert!(ghidra_rust::signatures::current_abi(&info).is_ok());
     assert!(info.warnings.iter().any(|w| w.contains(abi)));
     info
 }

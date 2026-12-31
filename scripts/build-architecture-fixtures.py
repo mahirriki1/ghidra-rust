@@ -30,6 +30,21 @@ def main():
             *flags, "-c", source, "-o", obj)
         run(*link, "-m", "armelf_linux_eabi", "-o", out / f"{case}.elf", obj)
 
+    # Some Windows Clang distributions include the target frontend but
+    # omit the corresponding machine backend. LLD uses LLVM's LTO backend.
+    for width, abi in [(32, "ilp32d"), (64, "lp64d")]:
+        for prefix, src, entry in [
+            ("rv", "riscv_calls.c", "reading_total"),
+            ("proto", "prototype_abi.c", "weighted"),
+        ]:
+            bc = out / f"{prefix}{width}.bc"
+            run(*clang, f"--target=riscv{width}-linux-gnu", f"-march=rv{width}gc",
+                f"-mabi={abi}", "-fno-optimize-sibling-calls", "-c", "-emit-llvm",
+                SOURCES.parent / src, "-o", bc)
+            run(args.rust_lld, "-flavor", "gnu", "-m", f"elf{width}lriscv",
+                "-e", entry, "--lto-O1", "-Ttext=0x10000",
+                "-o", bc.with_suffix(".elf"), bc)
+
 
 if __name__ == "__main__":
     main()

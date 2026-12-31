@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(selected.language, "RISCV:LE:32:default:gcc");
         assert_eq!(selected.pointer_bytes, 4);
         assert_eq!(selected.instruction_alignment, 2);
-        assert!(selected.type_abi().is_err());
+        assert_eq!(selected.type_abi().unwrap().language(), selected.language);
         for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
             bytes[36..40].copy_from_slice(&flags.to_le_bytes());
             assert!(target(&bytes).unwrap_err().contains("ILP32D"));
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(selected.language, "RISCV:LE:64:default:gcc");
         assert_eq!(selected.instruction_alignment, 2);
         assert_eq!(selected.pointer_bytes, 8);
-        assert!(selected.type_abi().is_err());
+        assert_eq!(selected.type_abi().unwrap().language(), selected.language);
         for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
             bytes[48..52].copy_from_slice(&flags.to_le_bytes());
             assert!(target(&bytes).unwrap_err().contains("LP64D"));

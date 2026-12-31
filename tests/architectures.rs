@@ -259,3 +259,98 @@ fn arm_thumb_and_interworking() {
         round_trip(api, project, 0x10000, name != "mixed.elf");
     }
 }
+
+#[test]
+#[ignore = "requires Clang and LLD RISC-V fixture outputs"]
+fn riscv_manual_signatures_replay_through_the_real_worker() {
+    use ghidra_rust::project::ProjectData;
+    use ghidra_rust::session::BinaryProtection;
+    use ghidra_rust::signatures::*;
+    for name in ["proto32.elf", "proto64.elf"] {
+        let dir = tempfile::tempdir().unwrap();
+        let original = fixture(name);
+        let project = dir.path().join("source.grproj");
+        let edited = dir.path().join("edited.grproj");
+        let restored = dir.path().join("restored.grproj");
+        let mut api = open(
+            Input::Binary(original.clone()),
+            Options {
+                output_project: Some(project.clone()),
+                ..Default::default()
+            },
+        );
+        let meta = info(&mut api);
+        let entry = meta
+            .functions
+            .iter()
+            .find(|f| f.name == "weighted")
+            .unwrap()
+            .address;
+        assert_eq!(entry, meta.entry);
+        api.execute(Command::SaveProject {
+            embed_binary: false,
+        })
+        .unwrap();
+        drop(api);
+        let mut loaded = ProjectData::load(&project).unwrap();
+        loaded.accept_opened(&meta, None).unwrap();
+        let ty = |base| SignatureType {
+            base,
+            pointer_depth: 0,
+        };
+        let mut manual = FunctionSignature {
+            function: entry,
+            engine: SIGNATURE_FINGERPRINT.into(),
+            abi: current_abi(&meta).unwrap(),
+            convention: CallingConvention::Riscv,
+            arguments: ArgumentMode::Standard,
+            type_context: String::new(),
+            return_type: ty(SignatureBase::F64),
+            parameters: [
+                ("factor", SignatureBase::F32),
+                ("reading", SignatureBase::I32),
+                ("extra", SignatureBase::F64),
+            ]
+            .into_iter()
+            .map(|(name, base)| SignatureParameter {
+                name: name.into(),
+                ty: ty(base),
+            })
+            .collect(),
+        };
+        manual.bind_types(&loaded.data.types).unwrap();
+        loaded
+            .data
+            .set_signature(entry, Some(manual.clone()))
+            .unwrap();
+        let protection = BinaryProtection::open(&original)
+            .unwrap()
+            .bind_snapshot(&meta)
+            .unwrap();
+        loaded.data.save(&edited, &protection, true).unwrap();
+        let mut api = open(
+            Input::Project {
+                path: edited,
+                external_binary: None,
+            },
+            Options {
+                output_project: Some(restored.clone()),
+                ..Default::default()
+            },
+        );
+        let result = function(&mut api, entry);
+        exact_mapping(&result);
+        for parameter in ["factor", "reading", "extra"] {
+            assert!(result.text.contains(parameter), "{name}: {}", result.text);
+        }
+        round_trip(api, restored.clone(), entry, true);
+        assert_eq!(
+            ProjectData::load(&restored)
+                .unwrap()
+                .data
+                .session
+                .signatures,
+            [manual]
+        );
+    }
+}

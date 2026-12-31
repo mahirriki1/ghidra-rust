@@ -21,6 +21,8 @@ impl CallingConvention {
                         | Abi::Aarch64Default
                         | Abi::Aarch64Apple
                         | Abi::Aarch64Windows
+                        | Abi::Riscv32D
+                        | Abi::Riscv64D
                 ) =>
             {
                 CallingConvention::Default

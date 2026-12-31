@@ -133,6 +133,22 @@ const TARGETS: [Target; Abi::ALL.len()] = [
         arch: "arm64",
         pointer: 8,
     },
+    Target {
+        abi: Abi::Riscv32D,
+        triple: "riscv32-linux-gnu",
+        ms: false,
+        authority: Authority::Clang,
+        arch: "riscv32",
+        pointer: 4,
+    },
+    Target {
+        abi: Abi::Riscv64D,
+        triple: "riscv64-linux-gnu",
+        ms: false,
+        authority: Authority::Clang,
+        arch: "riscv64",
+        pointer: 8,
+    },
 ];
 
 fn target_of(abi: Abi) -> &'static Target {
@@ -2915,6 +2931,7 @@ fn cl_dialect_flags(suite: Suite, t: &Target) -> Option<Vec<String>> {
 
 fn clang_lines(clang: &str, source: &Path, corpus: &Corpus, t: &Target) -> Result<Lines, String> {
     let dump = run(Command::new(clang)
+        .arg("--no-default-config")
         .args(clang_flags(corpus.suite, t))
         .arg(source))?;
     parse_clang(&dump, corpus, t)
@@ -3040,7 +3057,7 @@ fn compilers_agree_with_port() {
     let mut checked = Vec::new();
 
     let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
-    let clang_version = tool_version(&clang, &["--version"]);
+    let clang_version = tool_version(&clang, &["--no-default-config", "--version"]);
     let cl = if cfg!(windows) { cl_banner() } else { None };
 
     match mode {
@@ -3094,6 +3111,12 @@ fn compilers_agree_with_port() {
                 "regenerated {} Clang files from {version}; native cl files untouched",
                 corpora.len() * targets.len()
             );
+            // A single cross target can be regenerated on a host with
+            // only a Clang frontend. The offline corpus comparison checks
+            // all generated files, including the newly written target.
+            if filter.is_some() {
+                return;
+            }
         }
         Mode::WriteCl(arch) => {
             let (banner, abi) = cl

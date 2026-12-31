@@ -61,10 +61,8 @@ impl Run {
                 if !self.entry_ready() {
                     return Ok(Step::Mixed(stage));
                 }
-                if self.app.type_action_available(false).is_ok() || self.entry % 4 != 2 {
-                    return Err(
-                        "RV64 used an unavailable type ABI or lost halfword alignment".into(),
-                    );
+                if self.app.type_action_available(false).is_err() || self.entry % 4 != 2 {
+                    return Err("RV64 lost its type ABI or lost halfword alignment".into());
                 }
                 self.check_mapping_and_pin()?;
                 self.edit("RV64 tab");

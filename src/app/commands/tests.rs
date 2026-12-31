@@ -154,7 +154,7 @@ fn evidence_action_uses_the_header_state_and_respects_hidden_panes() {
 }
 
 #[test]
-fn riscv_unsupported_actions_do_not_restart_or_mutate_the_program() {
+fn riscv_exposes_types_and_keeps_debug_recovery_disabled() {
     check_riscv_actions(crate::architecture::RV32);
     check_riscv_actions(crate::architecture::RV64);
 }
@@ -166,18 +166,17 @@ fn check_riscv_actions(architecture: &str) {
     app.info.as_mut().unwrap().architecture = architecture.into();
     let before = (app.revision, app.worker_epoch, app.use_debug_info);
     use listing_commands::Action as Draft;
+    let message = app.action_available(Action::UseDebugInfo).unwrap_err();
+    app.run_action(Action::UseDebugInfo, &ctx);
+    assert_eq!(app.status, message);
     for action in [
-        Action::UseDebugInfo,
-        Action::ApplyType,
         Action::Types,
         Action::ListingDraft(Draft::Data),
         Action::ListingDraft(Draft::Array),
         Action::ListingDraft(Draft::Pointer),
         Action::ListingDraft(Draft::String),
     ] {
-        let message = app.action_available(action).unwrap_err();
-        app.run_action(action, &ctx);
-        assert_eq!(app.status, message);
+        assert!(app.action_available(action).is_ok(), "{action:?}");
     }
     assert!(app.file_job.is_none() && app.type_manager.is_none() && !app.listing_edit.active());
     assert!(

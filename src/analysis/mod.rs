@@ -1099,7 +1099,7 @@ impl LoadedProgram {
             warning(
                 &mut info.warnings,
                 format!(
-                    "Experimental {abi} ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported."
+                    "Experimental {abi} with RVC. DWARF recovery, extended instructions and import-thunk recovery are unsupported."
                 ),
             );
         }
