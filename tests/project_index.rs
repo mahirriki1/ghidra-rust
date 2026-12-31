@@ -540,6 +540,110 @@ fn large_manual_signature_state_replays_in_one_worker_transaction() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires the MSVC and Clang PEs built from tests/fixtures/sample.c"]
+fn native_project_index_preserves_compiled_function_names_and_calls() {
+    // Exercise ordinary runtime metadata and direct calls with debug replay
+    // both off and on. The generated dense fixture deliberately omits them.
+    for (variable, debug) in [
+        ("GHIDRA_RUST_TEST_PE", false),
+        ("GHIDRA_RUST_TEST_PE_DWARF", true),
+    ] {
+        let image = PathBuf::from(std::env::var_os(variable).expect("Build sample.c first"));
+        let hash = ghidra_rust::session::fingerprint(&image).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("sample.grproj");
+        let settings = || Options {
+            use_debug_info: Some(debug),
+            ..Default::default()
+        };
+        let mut session = Analyzer::open(
+            Input::Binary(image.clone()),
+            worker(),
+            Options {
+                output_project: Some(project.clone()),
+                ..settings()
+            },
+        )
+        .unwrap();
+        let Output::Info { info, .. } = session.execute(Command::Info {}).unwrap() else {
+            panic!("missing compiled inventory");
+        };
+        assert_eq!(info.sha256, hash);
+        let owner = info
+            .functions
+            .iter()
+            .find(|f| f.name == "branch_loop")
+            .unwrap()
+            .address;
+        save(&mut session, true);
+        drop(session);
+
+        let mode = Mode::ListingAndCode;
+        let index =
+            Analyzer::index_project(&project, None, worker(), settings(), mode, |_| {}).unwrap();
+        let progress = index.progress();
+        eprintln!("{variable} {progress:?}");
+        assert_eq!(
+            (progress.total, progress.committed),
+            (info.functions.len(), info.functions.len())
+        );
+        drop(index);
+        let session = Analyzer::open(
+            Input::Project {
+                path: project.clone(),
+                external_binary: None,
+            },
+            worker(),
+            settings(),
+        )
+        .unwrap();
+        let index = session.read_index(&project, mode, |_| {}).unwrap();
+        assert_eq!(index.progress().restored, progress.committed);
+        let entry = index.load(owner).unwrap().expect("indexed branch_loop");
+        assert_eq!(entry.view.address, owner);
+        assert!(
+            entry
+                .decompiled
+                .as_deref()
+                .is_some_and(|s| s.contains("branch_loop"))
+        );
+        let search = index
+            .search(
+                &Search {
+                    query: "branch_loop".into(),
+                    source: Source::Pseudocode,
+                    case_sensitive: true,
+                },
+                &Default::default(),
+                |_| {},
+            )
+            .unwrap();
+        assert!(search.hits.iter().any(|h| h.owner == owner));
+        let main = info.functions.iter().find(|f| f.name == "main");
+        if debug {
+            assert!(main.is_some(), "the Clang fixture exports main");
+        }
+        if let Some(main) = main {
+            let page = index.references(Direction::Incoming, owner, None).unwrap();
+            let direct = page
+                .rows
+                .iter()
+                .find(|r| r.owner == main.address && r.kind == ReferenceKind::Call)
+                .expect("direct call in main");
+            let main = index.load(main.address).unwrap().unwrap();
+            assert!(
+                main.view
+                    .calls
+                    .iter()
+                    .any(|c| c.address == direct.site && c.target == Some(owner))
+            );
+        }
+        assert_eq!(ghidra_rust::session::fingerprint(&image).unwrap(), hash);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "paired repeated saves, original embedded PE, one test thread"]
 fn measure_index_checkpoint_windows() {
     use ghidra_rust::model::FileIdentity;
