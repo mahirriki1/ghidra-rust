@@ -182,8 +182,10 @@ all fields.
 Click **Apply** to recheck the retained image or images and validate the
 complete edit. Changing a program, selection or relevant analysis during
 review can invalidate the proposals. Run the review again in that case.
-Undo restores the previous records in one step. Save the destination
-project to keep the changes.
+Undo restores the previous records in one step. Review compares the applied
+values in the program. At the same editing address, pending drafts for
+comments and markings stay local. Applying one later can replace a transferred
+value. Save the destination project to keep the changes.
 
 One review supports up to 4,096 fields and 1 MiB of proposed values.
 The current and proposed records must each fit within a 2 MiB undo

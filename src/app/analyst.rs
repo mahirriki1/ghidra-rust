@@ -61,6 +61,54 @@ impl Editor {
         self.tags = self.marks.tags.join(", ");
     }
 
+    /// During transfer, Undo and Redo only refresh fields the editor
+    /// still shows as they were in the project. Drafts stay local.
+    pub(super) fn refresh_after_transfer(
+        &mut self,
+        ctx: &egui::Context,
+        active: &mut String,
+        before: Option<&Annotation>,
+        after: Option<&Annotation>,
+    ) {
+        let empty = Annotation::default();
+        let old = before.unwrap_or(&empty);
+        let new = after.unwrap_or(&empty);
+        for kind in CommentKind::ALL {
+            if kind.field(old) == kind.field(new) {
+                continue;
+            }
+            let draft = if self.kind == kind {
+                &mut *active
+            } else {
+                &mut self.drafts[kind as usize]
+            };
+            if draft.as_str() == kind.field(old) {
+                kind.field(new).clone_into(draft);
+                clear_input(ctx, comment_id(kind));
+            }
+        }
+        let old = &old.marks;
+        let new = &new.marks;
+        if old.bookmark != new.bookmark && self.marks.bookmark == old.bookmark {
+            self.marks.bookmark.clone_from(&new.bookmark);
+            clear_input(ctx, egui::Id::unique(CATEGORY));
+            clear_input(ctx, egui::Id::unique(DESCRIPTION));
+        }
+        if self.marks.address_color == old.address_color {
+            self.marks.address_color = new.address_color;
+        }
+        if self.marks.function_color == old.function_color {
+            self.marks.function_color = new.function_color;
+        }
+        if old.tags != new.tags {
+            self.marks.tags.clone_from(&new.tags);
+            if self.tag_list() == old.tags {
+                self.tags = new.tags.join(", ");
+                clear_input(ctx, egui::Id::unique(TAGS));
+            }
+        }
+    }
+
     fn change(&mut self, kind: CommentKind, active: &mut String) {
         if kind != self.kind {
             self.drafts[self.kind as usize] = std::mem::take(active);
@@ -69,14 +117,21 @@ impl Editor {
         }
     }
 
+    fn tag_list(&self) -> Vec<String> {
+        if self.tags.trim().is_empty() {
+            return Vec::new();
+        }
+        self.tags
+            .split(',')
+            .take(MAX_TAGS + 1)
+            .map(|t| t.trim().to_owned())
+            .collect()
+    }
+
     fn collect_marks(&self, function: bool) -> Result<Markings, String> {
         let mut marks = self.marks.clone();
         if function {
-            marks.tags = if self.tags.trim().is_empty() {
-                Vec::new()
-            } else {
-                self.tags.split(',').map(|t| t.trim().to_owned()).collect()
-            };
+            marks.tags = self.tag_list();
         }
         marks.validate()?;
         Ok(marks)
@@ -482,6 +537,47 @@ mod tests {
         assert!(!app.focus_comment);
         assert!(app.current_comment_address().is_none());
         assert_eq!(app.analyst.focus_marks, None);
+    }
+
+    #[test]
+    fn transferred_colors_and_tags_do_not_discard_a_pending_bookmark() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut text = String::new();
+        let before = Annotation {
+            marks: Markings {
+                tags: vec!["left".into(), "center".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        editor.load(Some(&before), &mut text);
+        editor.tags = "left,center".into();
+        editor.marks.bookmark = Some(Bookmark {
+            category: "Local".into(),
+            text: "draft".into(),
+        });
+        editor.marks.address_color = Some([5, 4, 3]);
+        let incoming = Annotation {
+            marks: Markings {
+                tags: vec!["right".into()],
+                function_color: Some([60, 70, 80]),
+                address_color: Some([1, 2, 3]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        editor.refresh_after_transfer(&ctx, &mut text, Some(&before), Some(&incoming));
+        let draft = editor.collect_marks(true).unwrap();
+        assert_eq!(draft.bookmark.unwrap().text, "draft");
+        assert_eq!(draft.function_color, incoming.marks.function_color);
+        assert_eq!(draft.address_color, Some([5, 4, 3]));
+        assert_eq!(draft.tags, incoming.marks.tags);
+        editor.tags = "pending".into();
+        editor.refresh_after_transfer(&ctx, &mut text, Some(&incoming), Some(&before));
+        assert_eq!(editor.collect_marks(true).unwrap().tags, ["pending"]);
+        // Losing an inventory entry temporarily hides the tag input.
+        assert_eq!(editor.collect_marks(false).unwrap().tags, before.marks.tags);
     }
 
     #[test]

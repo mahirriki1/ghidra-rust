@@ -165,6 +165,46 @@ fn a_late_discovery_cannot_reverse_transferred_names_or_their_undo_and_redo() {
 }
 
 #[test]
+fn changes_at_the_same_address_refresh_clean_fields_and_preserve_independent_drafts() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let pc = 0x1000;
+    app.comment_draft_address = Some(pc);
+    app.comment_edit = "in progress".into();
+    app.switch_comment_kind(CommentKind::Pre);
+    app.comment_edit = "pending pre".into();
+    let mut proposals = Candidates::default();
+    for kind in [CommentKind::Post, CommentKind::Pre] {
+        add(
+            &mut proposals,
+            pc,
+            Field::Comment(kind, "transferred".into()),
+        );
+    }
+    let batch = prepared(&app, values(proposals));
+    let inverse = app.swap_annotations(batch, &ctx);
+    app.record_edit(inverse);
+    let verify = |app: &mut DesktopApp, expected: &str| {
+        assert_eq!(app.comment_draft_address, Some(pc));
+        app.switch_comment_kind(CommentKind::Pre);
+        assert_eq!(app.comment_edit, "pending pre");
+        app.switch_comment_kind(CommentKind::EndOfLine);
+        assert_eq!(app.comment_edit, "in progress");
+        app.switch_comment_kind(CommentKind::Post);
+        assert_eq!(app.comment_edit, expected);
+        assert_eq!(
+            app.note_at(pc).map_or("", |a| a.pre_comment.as_str()),
+            expected
+        );
+    };
+    verify(&mut app, "transferred");
+    app.undo(&ctx);
+    verify(&mut app, "");
+    app.redo(&ctx);
+    verify(&mut app, "transferred");
+}
+
+#[test]
 fn a_stale_or_oversized_batch_never_partially_changes_the_program() {
     let mut app = keyboard_app();
     let mut proposals = Candidates::default();

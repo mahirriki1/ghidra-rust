@@ -150,6 +150,14 @@ impl DesktopApp {
                 Some(next) => session.annotations.insert(pc, next),
                 None => session.annotations.remove(&pc),
             };
+            if self.comment_draft_address == Some(pc) {
+                self.analyst.refresh_after_transfer(
+                    ctx,
+                    &mut self.comment_edit,
+                    change.note.as_ref(),
+                    session.annotations.get(&pc),
+                );
+            }
             if let Some(name) = &mut change.name
                 && let Some(info) = self.info.as_mut()
                 && let Ok(index) = info.functions.binary_search_by_key(&pc, |f| f.address)
@@ -161,12 +169,6 @@ impl DesktopApp {
         session.upgrade_version();
         self.program.evidence.replace_annotations();
         self.annotation_edited();
-        if self
-            .comment_draft_address
-            .is_some_and(|pc| batch.affected().any(|address| pc == address))
-        {
-            self.comment_draft_address = None;
-        }
         if !renamed.is_empty() {
             if self
                 .view()
