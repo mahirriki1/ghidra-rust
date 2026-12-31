@@ -172,6 +172,37 @@ fn first_save_rejects_an_in_place_edit_with_the_original_timestamp_but_save_as_w
 }
 
 #[test]
+fn renames_and_aliases_cannot_bypass_the_checkpoint_conflict_guard() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut data, guard) = sample(dir.path());
+        let path = dir.path().join("original.grproj");
+        let alias = dir.path().join("alias.grproj");
+        let writer = ProjectWriter::default();
+        writer.save(&data, &path, &guard, true).unwrap();
+        let (_, opened) = ProjectWriter::load(&path).unwrap();
+        if replace {
+            // Another writer publishes a replacement first. Both names now
+            // lead to the replacement, which has a new identity.
+            data.session.annotations.get_mut(&0x1000).unwrap().comment = "concurrent".into();
+            data.save(&path, &guard, true).unwrap();
+            fs::hard_link(&path, &alias).unwrap();
+        } else {
+            // The old name disappeared. The actual observed file changed.
+            fs::rename(&path, &alias).unwrap();
+            fs::write(&alias, b"other contents").unwrap();
+        }
+        let expected = fs::read(&alias).unwrap();
+        data.session.annotations.get_mut(&0x1000).unwrap().comment = "stale".into();
+        for saving in [&writer, &opened] {
+            let error = saving.save(&data, &alias, &guard, true).unwrap_err();
+            assert!(error.contains("changed on disk"), "{error}");
+            assert_eq!(fs::read(&alias).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn abrupt_exit_after_sync_keeps_the_last_published_project_and_annotations() {
     const CHILD: &str = "GHIDRA_RUST_TEST_CHECKPOINT_CRASH_PARENT";
     const STOP: i32 = 74;

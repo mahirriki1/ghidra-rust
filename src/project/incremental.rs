@@ -35,6 +35,7 @@ enum Origin {
 }
 
 pub(super) struct Published {
+    identity: FileIdentity,
     seal: Seal,
     records: Fingerprints,
     image: Option<String>,
@@ -125,6 +126,7 @@ impl Witness {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Staged<'a> {
     pub(super) base: Option<&'a Published>,
     // Keep the inspected file alive through the final identity check. It
@@ -183,7 +185,38 @@ fn copy_and_hash(
     }
 }
 
+fn path_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    #[cfg(windows)]
+    {
+        crate::windows::file_identity(&crate::windows::open_for_identity(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        FileIdentity::from_metadata(&fs::symlink_metadata(path)?)
+            .ok_or_else(|| std::io::Error::other("Cannot identify project file"))
+    }
+}
+
 impl Basis {
+    /// Save As can name the same checkpoint through a hard link, a renamed
+    /// file, or a different spelling on Windows. Check both the observed
+    /// identity and the current directory entry after a peer's replacement.
+    fn matches(&self, path: &Path) -> Result<bool, String> {
+        if self.path == path {
+            return Ok(true);
+        }
+        let target = match path_identity(path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("Cannot identify project destination: {e}")),
+        };
+        let original = match &self.origin {
+            Origin::Opened(witness, _) => witness.identity,
+            Origin::Published(published) => published.identity,
+        };
+        Ok(target == original || path_identity(&self.path).ok() == Some(target))
+    }
+
     pub(super) fn seal(
         path: &Path,
         temporary: &File,
@@ -193,6 +226,8 @@ impl Basis {
         Ok(Self {
             path: path.to_owned(),
             origin: Origin::Published(Published {
+                identity: FileIdentity::from_file(temporary)
+                    .ok_or("No checkpoint file identity")?,
                 seal: copy_and_hash(temporary, &mut std::io::sink(), None)?,
                 records,
                 image: image.map(str::to_owned),
@@ -208,11 +243,9 @@ impl Batch<'_> {
         file: &mut File,
         basis: Option<&'a Basis>,
     ) -> Result<Staged<'a>, String> {
-        let Some(saved) = basis.filter(|b| b.path == path) else {
-            return Ok(Staged {
-                base: None,
-                source: None,
-            });
+        let saved = match basis {
+            Some(saved) if saved.matches(path)? => saved,
+            _ => return Ok(Staged::default()),
         };
         if !path
             .try_exists()

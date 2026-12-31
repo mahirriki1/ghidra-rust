@@ -165,8 +165,10 @@ Repeated manual saves by the same writer can reuse unchanged records in
 a private copy of the last successful snapshot. The writer checks the
 copy against a digest retained in this session before using it as a
 writable database. An unexpected change to that checkpoint stops the
-save. Save to a separate path to preserve both versions. Changing the
-destination or embedding mode starts a complete snapshot. The input
+save. A renamed checkpoint or a hard link to it still receives the
+conflict checks. Use Save As with a separate file to preserve both
+versions. Changing the destination file or embedding mode starts a
+complete snapshot. The input
 is independently verified even when reusing an embedded image.
 
 Every save still stages a complete file, checks the schema and record
