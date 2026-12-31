@@ -89,6 +89,33 @@ python -I -B scripts/benchmark-desktop.py --pair target/before target/after --la
 python -I -B scripts/benchmark-desktop.py --pair target/before target/after --large --resources --repeats 3
 ```
 
+Use `--scale` in place of `--large` to include both 8 MiB data layouts
+alongside the small, expanded and large inputs. For a comparison that
+also isolates individual operations, add `--with-hot-paths` to **both**
+staging commands. This freezes an additional release library test executable
+and records digests of that executable, the scenario and its worker. Keep
+these test programs out of application packages.
+
+```powershell
+python -I -B scripts/benchmark-hot-paths.py target/before target/after --repeats 9
+```
+
+The [operation runner](../scripts/benchmark-hot-paths.py) alternates the
+two builds after a warm-up pair. It checks exact hits on an 8 MiB buffer,
+validates 262,144 functions and groups 16,384 references, exercises name
+and hexadecimal address filters, and measures successful and rejected
+reservations in a 4,096-entry cache with one pinned result. It reports
+how many entries remain available after pressure. The byte-transfer test
+reads 8 MiB through the production client in 64 KiB requests and checks
+every reply against the generated fixture. Worker startup is outside this
+interval. The JSON includes MiB/s for each byte workload and host CPU use
+over each complete probe process.
+Filter counts refer to the original inventory, including for a refinement
+that can reuse earlier matches. The runner reports milliseconds and fails
+if fewer entries survive or a median exceeds the baseline by more than
+20%, 0.1 ms and three baseline median absolute deviations, with the candidate
+slower in at least 90% of all pairwise comparisons.
+
 Both builds must have the same native scenario. The runner checks the
 executable digests, runner, Rust compiler, flags, display and fixture
 identity. Each build gets one uncounted warm-up on the small input.
@@ -104,6 +131,20 @@ To verify local fixture reproducibility before measuring, set
 This opt-in test builds each input in two different temporary directories
 and compares both the image SHA-256 and linker symbol addresses.
 
+For a Windows smoke test of interactive filtering, use the original
+`sample.c` PE and matching test worker from the [Windows build](windows.md).
+Set `GHIDRA_RUST_TEST_PE` and, for a library-only run, point
+`GHIDRA_RUST_TEST_WORKER` at that worker. Run the native viewport in its
+own test process so it has one event loop.
+
+```powershell
+cargo test --locked --lib --features test-hooks native_windows_open_filter_and_navigate -- --ignored --test-threads=1
+```
+
+This check launches a binary, feeds only the test viewport a mixed-case
+function name in two steps, replaces it with a hexadecimal address and
+requires navigation to the exported function. It skips desktop preferences.
+
 ## Workload
 
 Each round launches a fresh desktop on two inputs in order. Linux uses
@@ -114,6 +155,10 @@ and 2 MiB of mapped data. `--large` adds a third input with the same extra
 functions and 32 MiB of mapped data. The harness builds them locally and
 never executes them. A large data region exercises reading, hashing, scans,
 project I/O and memory. It does not simulate 32 MiB of executable code.
+The `--scale` inputs include two additional runs with the same 1,024
+extra functions and 8 MiB of mapped data. One has long zero-filled regions
+like the 2 and 32 MiB cases. The other uses deterministic nonzero data
+to exercise the full-copy path. Compare each build on the same layout.
 
 1. Launch the application with the fixture path. Dismiss the first-open
    analysis prompt. Wait for the selected instruction of `main` to be fully
@@ -151,6 +196,8 @@ dropped, panicking, mixed-process or truncated trace fails the run.
 | `listing_ms`, `first_code_ms` | Launch to the first usable listing and the first pass with both listing and pseudocode |
 | `listing_to_code_ms` | Additional wait for pseudocode from the listing marker, including scheduling and UI work. This can be zero if both arrive in one pass. |
 | `initial_open_ms` | Initial worker Open dispatch through desktop reply adoption |
+| `initial_to_reader_ms`, `initial_adoption_wait_ms`, `initial_adoption_ms` | Dispatch to reader validation, waiting for adoption and the adoption itself. Reopen has the same breakdown. |
+| `initial_pre_window` | The launch task adopted the validated Open before handing the app to eframe |
 | `initial_worker_ms`, `reopen_worker_ms` | Client setup, including protected input, worker process creation and transport setup, before dispatch |
 | `initial_spawn_ms`, `reopen_spawn_ms` | Process creation within client setup, including Windows job setup or launching bubblewrap |
 | `initial_worker_open`, `reopen_worker_open` | Windows worker's own Open, engine and scan-copy times and logical byte counts, joined by worker PID |
@@ -172,6 +219,12 @@ Open times overlap other metrics. The three reopen components sum to
 `reopen_ms`. Search timings exclude typing and opening the dialog.
 On a command-line binary launch, worker setup and Open may overlap creation
 of the native window. The dispatch deadline still starts when Open is sent.
+On Windows a short-lived task can adopt the initial reply and start the
+first Graph before eframe takes ownership. It only accepts a current
+successful binary Open with at most 4,096 functions and 256 sections.
+The handoff leaves late, stale, larger or unsuccessful replies in the
+normal queue. Use `listing_ms` and `first_code_ms` to assess what a person
+can see. A shorter adoption wait alone does not establish an earlier draw.
 After attaching the window the desktop polls the ordinary worker queue
 once so an already validated reply can begin setting up the listing.
 The first pass can also take a ready small Graph reply after layout and
@@ -271,6 +324,11 @@ private commit across the desktop and descendants at each snapshot. Working
 set includes resident shared pages in each process. Private commit can
 include pages outside RAM. The sampler records both values and the number
 of live processes at each independent peak. Neither value is Linux PSS.
+The raw resource rows also split each peak and the loaded sample into
+`desktop_*` and `children_*` fields in KiB. The two components come from
+the same observation. Check the process count before attributing the
+entire children component to a single worker. Independent process maxima
+cannot be summed to reconstruct a simultaneous tree peak.
 The desktop window manager, GPU allocations outside the tree and the
 observer are outside the totals. Job limits and watchdogs remain active.
 Windows workers have no filesystem or network sandbox.

@@ -16,8 +16,12 @@ class HotPathTests(unittest.TestCase):
         rows = [*lines, "cache_survivors 2048"]
         parsed = probe.parse("\n".join(rows))
         self.assertEqual(parsed["milliseconds"]["worker_bytes"], 0.25)
+        self.assertEqual(parsed["mib_per_second"], {
+            "literal": 32000, "wildcard": 32000, "folded": 32000, "worker_bytes": 32000,
+        })
         self.assertEqual(parsed["cache_survivors"], 2048)
         for invalid in [rows[1:], rows[:-1], [*rows, rows[0]], [*rows, rows[-1]],
+                        [*rows, "hot_path other 1 1"], ["hot_path literal 8388608 0", *rows[1:]],
                         ["hot_path literal 1 250000", *rows[1:]], [*lines, "cache_survivors 99999"]]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 probe.parse("\n".join(invalid))

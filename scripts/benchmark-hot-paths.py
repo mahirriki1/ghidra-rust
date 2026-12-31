@@ -19,6 +19,7 @@ require = desktop.require
 WORK = {"literal": 8 << 20, "wildcard": 8 << 20, "folded": 8 << 20, "worker_bytes": 8 << 20,
         "inventory_validation": 262144, "reference_index": 16384, "filter_first": 262144,
         "filter_hex": 262144, "filter_hex_next": 262144, "cache_evict": 4096, "cache_rejected": 4096}
+BYTE_WORK = ("literal", "wildcard", "folded", "worker_bytes")
 
 
 def staged(path):
@@ -42,7 +43,8 @@ def parse(output):
     require(elapsed.keys() == WORK.keys(), "incomplete workload")
     counts = re.findall(r"cache_survivors (\d+)", output)
     require(len(counts) == 1 and 1 <= int(counts[0]) <= WORK["cache_rejected"], "invalid cache evidence")
-    return {"milliseconds": elapsed, "cache_survivors": int(counts[0])}
+    throughput = {key: (WORK[key] / 2**20) * 1000 / elapsed[key] for key in BYTE_WORK}
+    return {"milliseconds": elapsed, "mib_per_second": throughput, "cache_survivors": int(counts[0])}
 
 
 def compare(pair, repeats):
@@ -61,12 +63,14 @@ def compare(pair, repeats):
             for position, index in enumerate((0, 1) if i % 2 else (1, 0), 1):
                 exe, probe, _ = builds[index]
                 env["GHIDRA_RUST_HOT_WORKER"] = str(exe)
+                before = desktop.resources.cpu_times()
                 text = subprocess.check_output([probe, "app::tests::performance::hot_path_", "--ignored",
                                                 "--nocapture", "--test-threads=1"], env=env, text=True,
                                                cwd=folder, timeout=120)
+                load = desktop.resources.busy_percent(before, desktop.resources.cpu_times())
                 result = parse(text)
                 if i:
-                    results[index].append(dict(result, order=position))
+                    results[index].append(dict(result, order=position, host_busy_percent=load))
         require(desktop.digest(binary) == identity["input_sha256"], "fixture changed")
     for index, path in enumerate(pair):
         require(staged(path) == builds[index], "build changed")
