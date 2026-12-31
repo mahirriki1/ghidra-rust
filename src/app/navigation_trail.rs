@@ -410,12 +410,9 @@ mod tests {
                 |_| app.history_window(&ctx),
             );
         };
-        let tap = |key, modifiers, repeated| {
-            let mut event = key_event(key, modifiers);
+        let tap = |key, modifiers| {
+            let event = key_event(key, modifiers);
             let mut release = event.clone();
-            if let Event::Key { repeat, .. } = &mut event {
-                *repeat = repeated;
-            }
             if let Event::Key { pressed, .. } = &mut release {
                 *pressed = false;
             }
@@ -424,14 +421,17 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, Vec::new());
         }
-        frame(&mut app, tap(Key::Enter, Modifiers::NONE, false));
-        frame(&mut app, tap(Key::ArrowUp, Modifiers::CTRL, false));
-        frame(&mut app, tap(Key::ArrowDown, Modifiers::NONE, true));
+        frame(&mut app, tap(Key::Enter, Modifiers::NONE));
+        frame(&mut app, tap(Key::ArrowUp, Modifiers::CTRL));
         assert_eq!(app.history_index, 0);
         assert!(app.history_dialog.as_ref().unwrap().cursor.is_none());
-        frame(&mut app, tap(Key::ArrowDown, Modifiers::NONE, false));
+        // egui derives repeat from the set of keys already held. Keep Down
+        // pressed across frames and release only after its second press.
+        frame(&mut app, vec![key_event(Key::ArrowDown, Modifiers::NONE)]);
         assert_eq!(app.history_dialog.as_ref().unwrap().cursor, Some(0));
-        frame(&mut app, tap(Key::Enter, Modifiers::NONE, false));
+        frame(&mut app, tap(Key::ArrowDown, Modifiers::NONE));
+        assert_eq!(app.history_dialog.as_ref().unwrap().cursor, Some(0));
+        frame(&mut app, tap(Key::Enter, Modifiers::NONE));
         assert!(app.history_dialog.is_none());
         assert_eq!(app.history_index, 1);
         assert_eq!(app.hex.location(), Some((0x1040, 6)));

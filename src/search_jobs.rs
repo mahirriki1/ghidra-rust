@@ -814,10 +814,10 @@ mod tests {
     }
 
     #[test]
-    fn text_search_finds_both_comment_kinds_in_address_and_kind_order() {
+    fn text_search_finds_all_comment_kinds_in_address_and_kind_order() {
         let mut store = FunctionResults::default();
-        // Every annotation has both kinds: twice MAX_SEARCH_CAPTURE_RECORDS
-        // and more, so capture resumes across frames and the kind boundary.
+        // Fill every kind across multiple capture frames. Resuming at a
+        // kind boundary must not skip the last address or duplicate hits.
         let max = crate::session::MAX_ANNOTATIONS as u64;
         let annotations: BTreeMap<u64, Annotation> = (0..max)
             .map(|address| {
@@ -832,6 +832,16 @@ mod tests {
                         "日 Needle".into()
                     } else {
                         format!("p{address}")
+                    },
+                    post_comment: if needle {
+                        "🎯 NEEDLE".into()
+                    } else {
+                        format!("after{address}")
+                    },
+                    plate_comment: if needle {
+                        "Needle heading".into()
+                    } else {
+                        format!("plate{address}")
                     },
                     ..Default::default()
                 };
@@ -852,10 +862,9 @@ mod tests {
         while !capture.step(&input, Duration::from_secs(60), &mut admit) {
             frames += 1;
         }
-        assert!(frames >= 2);
-        // Every record of both kinds was accepted, none omitted as out of
-        // order or over the source cap.
-        assert_eq!(capture.builder.records(), 2 * max as usize);
+        let count = 4 * max as usize;
+        assert!(frames >= count.div_ceil(MAX_SEARCH_CAPTURE_RECORDS) - 1);
+        assert_eq!(capture.builder.records(), count);
         let corpus = capture.into_builder().finish(
             None,
             None,
@@ -891,7 +900,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        use crate::search_text::TextSourceKey::{Comment, PreComment};
+        use crate::search_text::TextSourceKey::{Comment, PlateComment, PostComment, PreComment};
         let hits: Vec<_> = result
             .hits
             .iter()
@@ -902,8 +911,12 @@ mod tests {
             [
                 (Comment(0x10), Some(0x10), 3..9),
                 (PreComment(0x10), Some(0x10), 4..10),
+                (PostComment(0x10), Some(0x10), 5..11),
+                (PlateComment(0x10), Some(0x10), 0..6),
                 (Comment(max - 1), Some(max - 1), 3..9),
                 (PreComment(max - 1), Some(max - 1), 4..10),
+                (PostComment(max - 1), Some(max - 1), 5..11),
+                (PlateComment(max - 1), Some(max - 1), 0..6),
             ]
         );
     }

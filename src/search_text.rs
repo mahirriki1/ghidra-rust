@@ -1225,7 +1225,8 @@ mod tests {
             }
             accepted += 1;
         }
-        assert!(accepted > 128 && accepted < 512); // Live comments can exceed the 8 MiB file cap.
+        // Stress the corpus budget independently of the session payload limit.
+        assert!(accepted > 128 && accepted < 512);
         assert!(capture.bytes() <= MAX_SEARCH_CORPUS_BYTES);
         let result = search(
             &mut store,

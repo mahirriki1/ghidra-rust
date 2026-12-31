@@ -386,7 +386,7 @@ pub struct TextHitRow {
     pub range: TextRange,
     pub snippet: String,
     pub origin: TextOrigin,
-    /// For comment hits: `end_of_line` (the session's `comment`) , pre, post or plate.
+    /// For comment hits, `end_of_line` (the session's `comment` key), pre, post or plate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_kind: Option<&'static str>,
 }
