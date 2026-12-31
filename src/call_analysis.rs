@@ -83,25 +83,16 @@ pub fn validate_inventory(
     }
     validate_functions(functions, MAX_FUNCTION_NAME_BYTES, true)?;
     // Both lists are ordered. Walk the validated, non-overlapping sections
-    // once, retaining alignment and complete file-backed span checks.
-    if !functions.is_empty() {
-        let Some((_, alignment)) = crate::architecture::properties(&info.architecture) else {
+    // once. Let the same predicate as individual references decide which
+    // alignment and complete file-backed span the selected section needs.
+    let mut sections = info.sections.iter().peekable();
+    let mut current: &[SectionInfo] = &[];
+    for function in functions {
+        while let Some(section) = sections.next_if(|s| s.address <= function.address) {
+            current = std::slice::from_ref(section);
+        }
+        if !code_address_in_sections(current, &info.architecture, function.address) {
             return Err("Invalid analysis function inventory".into());
-        };
-        let mut sections = info.sections.iter().peekable();
-        let mut section = None;
-        for function in functions {
-            while sections
-                .peek()
-                .is_some_and(|s| s.address <= function.address)
-            {
-                section = sections.next();
-            }
-            if !function.address.is_multiple_of(alignment)
-                || !section.is_some_and(|s| s.executable && s.backs(function.address, alignment))
-            {
-                return Err("Invalid analysis function inventory".into());
-            }
         }
     }
     if data {
@@ -412,6 +403,27 @@ mod tests {
         invalid = info.clone();
         invalid.functions.reverse();
         assert!(report.validate(&invalid, &invalid.functions).is_err());
+    }
+
+    #[test]
+    fn inventory_without_data_still_needs_complete_code_in_each_section() {
+        let (mut info, _) = fixture();
+        let mut next = info.sections[0].clone();
+        next.address = 0x1200;
+        next.file_offset = info.file_len;
+        next.file_size = 6;
+        info.file_len += next.file_size;
+        info.sections.push(next);
+        let mut functions = info.functions.clone();
+        functions[1].address = 0x1200;
+        validate_inventory(&info, &functions, false).unwrap();
+        for address in [0x1100, 0x11fc, 0x1202, 0x1204, 0x1300] {
+            functions[1].address = address;
+            assert!(validate_inventory(&info, &functions, false).is_err());
+        }
+        functions[1].address = 0x1200;
+        info.sections[1].executable = false;
+        assert!(validate_inventory(&info, &functions, false).is_err());
     }
 
     #[test]
