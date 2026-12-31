@@ -60,6 +60,9 @@ actions! {
     ApplyType, "Edit", "Set data type…", Chord::plain(Key::T);
     Comment, "Edit", "Edit comment…", Chord::plain(Key::Semicolon);
     PreComment, "Edit", "Edit pre comment…", Chord::plain(Key::Semicolon).shifted();
+    PostComment, "Edit", "Edit post comment…";
+    PlateComment, "Edit", "Edit plate comment…";
+    EditMarks, "Edit", "Edit bookmark, colors and tags…";
     GoTo, "Navigation", "Go to…", Chord::plain(Key::G);
     History, "Navigation", "Navigation history…";
     Back, "Navigation", "Back", Chord::alt(Key::ArrowLeft);
@@ -228,7 +231,8 @@ impl DesktopApp {
                 true
             }
             Rename => self.selected.is_some(),
-            Comment | PreComment => {
+            EditMarks => self.current_comment_address().is_some(),
+            Comment | PreComment | PostComment | PlateComment => {
                 self.selected.is_some()
                     || matches!(self.comment_origin, super::CommentOrigin::CodeLine(_))
             }
@@ -313,10 +317,10 @@ impl DesktopApp {
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
             Comment => self.begin_comment_edit(),
-            PreComment => {
-                self.begin_comment_edit();
-                self.switch_comment_kind(crate::session::CommentKind::Pre);
-            }
+            PreComment => self.begin_comment_kind(CommentKind::Pre),
+            PostComment => self.begin_comment_kind(CommentKind::Post),
+            PlateComment => self.begin_comment_kind(CommentKind::Plate),
+            EditMarks => self.begin_markings_edit(),
             GoTo => self.begin_go_to(),
             History => self.show_history(),
             Back | Forward => self.history_step(action == Forward, context),
@@ -483,7 +487,17 @@ impl DesktopApp {
             ui.menu_button("Listing actions", |ui| {
                 self.items(ui, &listing_commands::Action::ALL.map(ListingDraft));
             });
-            self.items(ui, &[ApplyType, Comment, PreComment]);
+            self.items(
+                ui,
+                &[
+                    ApplyType,
+                    Comment,
+                    PreComment,
+                    PostComment,
+                    PlateComment,
+                    EditMarks,
+                ],
+            );
         });
         ui.menu_button("Navigation", |ui| {
             self.items(ui, &[GoTo, Back, Forward, History, Xrefs, FollowPointer]);

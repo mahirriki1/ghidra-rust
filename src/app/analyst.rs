@@ -37,6 +37,7 @@ pub(super) struct Editor {
     drafts: [String; 4],
     marks: Markings,
     tags: String,
+    focus_marks: Option<u64>,
 }
 
 impl Default for Editor {
@@ -46,6 +47,7 @@ impl Default for Editor {
             drafts: Default::default(),
             marks: Default::default(),
             tags: String::new(),
+            focus_marks: None,
         }
     }
 }
@@ -83,7 +85,16 @@ impl Editor {
 
 impl DesktopApp {
     pub(super) fn switch_comment_kind(&mut self, kind: CommentKind) {
+        self.analyst.focus_marks = None;
         self.analyst.change(kind, &mut self.comment_edit);
+    }
+
+    pub(super) fn begin_markings_edit(&mut self) {
+        if let Some(pc) = self.current_comment_address() {
+            self.annotations_open = true;
+            self.focus_comment = false;
+            self.analyst.focus_marks = Some(pc);
+        }
     }
 
     pub(super) fn comment_kind_picker(&mut self, ui: &mut egui::Ui) {
@@ -128,10 +139,16 @@ impl DesktopApp {
             ui.weak("This address is outside mapped memory.");
             return;
         }
+        let focus = self.analyst.focus_marks.take() == Some(address);
         let marks = &mut self.analyst.marks;
         ui.horizontal_wrapped(|ui| {
             let mut bookmarked = marks.bookmark.is_some();
-            if ui.checkbox(&mut bookmarked, "Bookmark").changed() {
+            let bookmark = ui.checkbox(&mut bookmarked, "Bookmark");
+            if focus {
+                bookmark.request_focus();
+                bookmark.scroll_to_me(Some(egui::Align::Center));
+            }
+            if bookmark.changed() {
                 marks.bookmark = bookmarked.then(|| Bookmark {
                     category: "Review".into(),
                     text: String::new(),
@@ -394,6 +411,37 @@ mod tests {
         assert_eq!(app.comment_edit, "after");
         app.switch_comment_kind(CommentKind::EndOfLine);
         assert_eq!(app.comment_edit, "beside draft");
+    }
+
+    #[test]
+    fn edit_commands_use_the_clicked_line_and_never_create_an_implicit_mark() {
+        use crate::app::commands::Action;
+        let mut app = semantic_app();
+        let ctx = egui::Context::default();
+        let entry = app.selected;
+        app.select_decompiled_line(0, None);
+        assert_eq!(app.current_comment_address(), Some(0x1004));
+        for (action, kind) in [
+            (Action::PostComment, CommentKind::Post),
+            (Action::PlateComment, CommentKind::Plate),
+            (Action::PreComment, CommentKind::Pre),
+            (Action::Comment, CommentKind::EndOfLine),
+        ] {
+            app.run_action(action, &ctx);
+            assert!(app.focus_comment);
+            assert_eq!(app.analyst.kind, kind);
+            assert_eq!(app.current_comment_address(), Some(0x1004));
+        }
+        app.run_action(Action::EditMarks, &ctx);
+        assert_eq!(app.analyst.focus_marks, Some(0x1004));
+        assert!(!app.focus_comment);
+        assert_eq!(app.selected, entry);
+        assert!(!app.dirty());
+        app.select_decompiled_line(1, None);
+        app.run_action(Action::PostComment, &ctx);
+        assert!(!app.focus_comment);
+        assert!(app.current_comment_address().is_none());
+        assert_eq!(app.analyst.focus_marks, None);
     }
 
     #[test]

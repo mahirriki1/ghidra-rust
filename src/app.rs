@@ -2993,7 +2993,11 @@ impl DesktopApp {
 
     /// `;` and Edit → Edit comment…: focus the comment of the current target.
     fn begin_comment_edit(&mut self) {
-        self.switch_comment_kind(CommentKind::EndOfLine);
+        self.begin_comment_kind(CommentKind::EndOfLine);
+    }
+
+    fn begin_comment_kind(&mut self, kind: CommentKind) {
+        self.switch_comment_kind(kind);
         if self.current_comment_address().is_some() {
             self.annotations_open = true;
             self.focus_comment = true;

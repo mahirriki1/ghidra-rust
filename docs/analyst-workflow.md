@@ -7,7 +7,9 @@ Select an instruction, function entry or mapped data address. The editor
 shows the comment address separately if it differs from the selection.
 Each comment kind has a separate draft and text undo history at that
 address. **Apply comment** changes only the displayed kind. Apply drafts
-before changing address. An empty comment clears that kind.
+before changing address. An empty comment clears that kind. The **Edit**
+menu and command palette offer all four comment kinds and **Edit bookmark,
+colors and tags…**. Bind the unassigned actions in **Configure shortcuts…**.
 
 - **End of line** (`;`) follows the printed statement. If several
   instructions on one statement have end-of-line notes, they appear above
