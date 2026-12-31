@@ -459,6 +459,14 @@ including the warm-up. The report contains each measurement, the median
 and median absolute deviation. It also records host CPU usage over the
 whole driver launch, including verification and shutdown.
 
+For a compatibility check, stage both revisions with `--with-hot-paths`
+and supply `--client target/after/worker-profile.exe` together with
+`--compat-client target/before/worker-profile.exe`. After timing, the
+second client opens the very same file with each worker. All four
+combinations must agree on the full reply digest. The extra checks stay
+out of the timing distributions. Separate invocations recreate the input
+and can differ in both path and file identity even with identical bytes.
+
 - `worker_start` measures the client's input protection, process creation
   and channel setup. `worker_spawn` is the process creation portion.
 - `open_to_reader`, `graph_to_reader` and `decompile_to_reader` measure

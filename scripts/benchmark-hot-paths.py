@@ -27,12 +27,14 @@ WORK = {**dict.fromkeys(BYTE_WORK, 8 << 20),
 def staged(path):
     exe, meta = desktop.staged(path)
     probe = exe.with_name("hot-paths.exe" if desktop.WINDOWS else "hot-paths")
+    client = exe.with_name("worker-profile.exe" if desktop.WINDOWS else "worker-profile")
     info = exe.with_name("hot-paths.json")
     require(info.stat().st_size < 1024, "oversized probe metadata")
     evidence = json.loads(info.read_bytes(), object_pairs_hook=desktop.gate.unique_object)
     require(isinstance(evidence, dict) and isinstance(evidence.get("original_scenario_sha256"), str)
             and re.fullmatch("[a-f0-9]{64}", evidence["original_scenario_sha256"]), "invalid original test digest")
     require(evidence == dict(test_sha256=desktop.digest(probe), desktop_sha256=meta["executable_sha256"],
+                             client_sha256=desktop.digest(client),
                              original_scenario_sha256=evidence["original_scenario_sha256"],
                              scenario_sha256=desktop.digest(desktop.ROOT / desktop.PROBES)),
             "staged probe, worker or workload changed")

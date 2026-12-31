@@ -577,17 +577,19 @@ def build_info(source=ROOT, revision=None):
     }
 
 
-def build_hot_paths(source):
+def build_probe(source, *, client=False):
     output = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/desktop-baseline/build")).resolve()
-    lines = command("cargo", "+1.98.1", "test", "--lib", "--no-run", "--release", "--locked",
+    action = ("build", "--example", "worker-profile") if client else ("test", "--lib", "--no-run")
+    target = "worker-profile" if client else "ghidra_rust"
+    lines = command("cargo", "+1.98.1", *action, "--release", "--locked",
                     "--features", "capture,performance", "--target-dir", output,
                     "--message-format=json-render-diagnostics", cwd=source)
-    tests = [r for r in map(json.loads, lines.splitlines()) if r.get("executable")
-             and r["target"]["name"] == "ghidra_rust" and r["profile"]["test"]]
-    require(len(tests) == 1 and sorted(tests[0]["features"]) == ["capture", "performance"]
-            and not tests[0]["profile"]["debug_assertions"]
-            and (source == ROOT or not tests[0]["fresh"]), "expected a fresh release library test")
-    return Path(tests[0]["executable"])
+    probes = [r for r in map(json.loads, lines.splitlines()) if r.get("executable")
+              and r["target"]["name"] == target and r["profile"]["test"] is (not client)]
+    require(len(probes) == 1 and sorted(probes[0]["features"]) == ["capture", "performance"]
+            and not probes[0]["profile"]["debug_assertions"]
+            and (source == ROOT or not probes[0]["fresh"]), f"expected a fresh release {target} probe")
+    return Path(probes[0]["executable"])
 
 
 PROBES = Path("src/app/tests/performance.rs")
@@ -632,13 +634,15 @@ def stage(directory, revision=None, *, hot_paths=False, overlay=False):
             require(digest(source / hook) == digest(ROOT / hook), "different native measurement scenario")
             exe, build_meta = build_info(source, commit)
             if hot_paths:
+                client = build_probe(source, client=True)
                 original, scenario = archive_probes(source, overlay)
-                tests = build_hot_paths(source)
+                tests = build_probe(source)
     else:
         exe, build_meta = build_info()
         if hot_paths:
+            client = build_probe(ROOT, client=True)
             original = scenario = digest(ROOT / PROBES)
-            tests = build_hot_paths(ROOT)
+            tests = build_probe(ROOT)
     directory.mkdir(parents=True)
     copy = directory / exe.name
     shutil.copy2(exe, copy)
@@ -650,9 +654,13 @@ def stage(directory, revision=None, *, hot_paths=False, overlay=False):
         probe = directory / ("hot-paths.exe" if WINDOWS else "hot-paths")
         shutil.copy2(tests, probe)
         require(digest(probe) == digest(tests), "library test changed while staging")
+        driver = directory / client.name
+        shutil.copy2(client, driver)
+        require(digest(driver) == digest(client), "worker client changed while staging")
         with (directory / "hot-paths.json").open("x", encoding="utf-8") as stream:
             json.dump(dict(test_sha256=digest(probe), desktop_sha256=digest(copy),
-                           original_scenario_sha256=original, scenario_sha256=scenario), stream)
+                           client_sha256=digest(driver), original_scenario_sha256=original,
+                           scenario_sha256=scenario), stream)
 
 
 def staged(directory):
@@ -953,7 +961,7 @@ def main():
     parser.add_argument("--large", action="store_true", help="also scan, save and reopen a 32 MiB mapped payload")
     parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--revision", help="stage a trusted local Git revision using git archive")
-    parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release library probes")
+    parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release probes and worker client")
     parser.add_argument("--overlay-hot-paths", action="store_true",
                         help="copy only today's ignored tests into the temporary revision archive")
     parser.add_argument("--format", choices=("table", "json"), default="table")

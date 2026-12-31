@@ -408,6 +408,19 @@ class StagedBuildTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "reused"):
                         desktop.build(Path("archive"))
 
+    def test_archived_release_probes_cannot_reuse_stale_builds_or_test_hook_features(self):
+        for client, target in [(True, "worker-profile"), (False, "ghidra_rust")]:
+            executable = dict(executable=target, target=dict(name=target), fresh=False,
+                              profile=dict(test=not client, debug_assertions=False), features=["capture", "performance"])
+            with patch.object(desktop, "command", return_value=json.dumps(executable)):
+                self.assertEqual(desktop.build_probe(Path("archive"), client=client), Path(target))
+            for change in [dict(fresh=True), dict(features=["capture", "performance", "test-hooks"]),
+                           dict(profile=dict(test=client, debug_assertions=False))]:
+                with self.subTest(client=client, change=change), patch.object(
+                        desktop, "command", return_value=json.dumps({**executable, **change})):
+                    with self.assertRaisesRegex(ValueError, "fresh release"):
+                        desktop.build_probe(Path("archive"), client=client)
+
     def test_archive_overlay_is_explicit_and_never_targets_the_working_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp)

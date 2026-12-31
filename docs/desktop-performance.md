@@ -92,9 +92,18 @@ python -I -B scripts/benchmark-desktop.py --pair target/before target/after --la
 Use `--scale` in place of `--large` to include both 8 MiB data layouts
 alongside the small, expanded and large inputs. For a comparison that
 also isolates individual operations, add `--with-hot-paths` to **both**
-staging commands. This freezes an additional release library test executable
-and records digests of that executable, the scenario and its worker. Keep
-these test programs out of application packages.
+staging commands. This freezes the release library test and the
+[worker-profile client](desktop-profiling.md#compare-engine-image-loading).
+Keep the additional executables with `hot-paths.json` for comparison and
+out of application packages.
+
+By default the ignored operation tests must match in both revisions.
+To measure an older compatible revision with newer tests, add
+`--overlay-hot-paths` to its `--revision` and `--with-hot-paths` command.
+This copies only [the test module](../src/app/tests/performance.rs) into
+the private archive after building the original desktop and client.
+The manifest records both the original and measured test digests.
+The desktop scenario must still match exactly.
 
 ```powershell
 python -I -B scripts/benchmark-hot-paths.py target/before target/after --repeats 9
@@ -102,17 +111,23 @@ python -I -B scripts/benchmark-hot-paths.py target/before target/after --repeats
 
 The [operation runner](../scripts/benchmark-hot-paths.py) alternates the
 two builds after a warm-up pair. It checks exact hits on an 8 MiB buffer,
-validates 262,144 functions and groups 16,384 references, exercises name
-and hexadecimal address filters, and measures successful and rejected
-reservations in a 4,096-entry cache with one pinned result. It reports
-how many entries remain available after pressure. The byte-transfer test
+including long near-misses, validates 262,144 functions and groups 16,384
+references in ordered and shuffled target order. It records the allocation
+capacity of the row vectors in both directions, excluding map nodes and
+payloads. It exercises name and hexadecimal address filters and measures
+successful and rejected reservations in a 4,096-entry cache with one pinned
+result. It reports how many entries remain available after pressure.
+A second cache workload fills 1,024 graph and pseudocode pairs, takes
+128 bounded snapshots, keeps 128 pairs pinned and admits 512 more graphs.
+The charges are simulated. An additional 8,192 lookups verify survivors.
+The byte-transfer test
 reads 8 MiB through the production client in 64 KiB requests and checks
 every reply against the generated fixture. Worker startup is outside this
 interval. The JSON includes MiB/s for each byte workload and host CPU use
 over each complete probe process.
 Filter counts refer to the original inventory, including for a refinement
 that can reuse earlier matches. The runner reports milliseconds and fails
-if fewer entries survive or a median exceeds the baseline by more than
+if fewer entries survive, index row capacity grows, or a median exceeds the baseline by more than
 20%, 0.1 ms and three baseline median absolute deviations, with the candidate
 slower in at least 90% of all pairwise comparisons.
 
