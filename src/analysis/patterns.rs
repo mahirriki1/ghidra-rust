@@ -226,7 +226,7 @@ mod tests {
                 instruction_alignment: 1,
                 format: object::BinaryFormat::Elf,
             },
-            snapshot: Arc::from(bytes),
+            snapshot: crate::analysis::snapshot::Image::Direct(Arc::from(bytes)),
             pe_ranges: vec![],
             pe_imports: BTreeMap::new(),
             upx_packed: false,

@@ -87,10 +87,9 @@ enum SignatureState {
 pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
-    // The engine currently takes ownership of a Vec, so the immutable scan snapshot
-    // duplicates at most 128 MiB. Both copies originate from exactly the hashed bytes.
-    // This favors consistent analysis over live file reads; engine snapshot sharing is future work.
-    snapshot: Arc<[u8]>,
+    // The loader owns its own Vec. Retain the same hashed bytes for independent
+    // scans, storing large zero-filled ranges implicitly between requests.
+    snapshot: snapshot::Image,
     pe_ranges: Vec<(u64, u64)>,
     pe_imports: BTreeMap<u64, String>,
     upx_packed: bool,
@@ -1100,9 +1099,12 @@ impl LoadedProgram {
         }
         info.source_identity = FileIdentity::from_file(&file);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
-        let staged = snapshot::Staged::capture(&bytes);
+        let mut snapshot = snapshot::Image::capture(&bytes);
         #[cfg(feature = "performance")]
-        crate::performance::event("open_snapshot_staged_bytes", staged.staged_bytes() as u64);
+        crate::performance::event(
+            "open_snapshot_staged_bytes",
+            snapshot.payload_bytes() as u64,
+        );
         snapshot_time.finish(bytes.len() as u64);
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = crate::pe::parse(&bytes, &info.sections)?;
@@ -1128,9 +1130,6 @@ impl LoadedProgram {
             return Err("Engine image initialization is incomplete.".into());
         }
         arch.builder = None;
-        let rebuilding = crate::performance::span("open_snapshot_expand");
-        let snapshot = staged.finish();
-        rebuilding.finish(snapshot.len() as u64);
         // Logical payloads, excluding allocator capacity and temporary copies.
         #[cfg(feature = "performance")]
         {
@@ -1208,7 +1207,7 @@ impl LoadedProgram {
                     }),
             );
         }
-        if !upx_packed {
+        if !upx_packed && info.format == "ELF" {
             no_return.inspect_elf(&program, &info, &snapshot);
         }
         let marked = crate::no_return::mark_engine(&mut program, &no_return);
@@ -1300,6 +1299,12 @@ impl LoadedProgram {
                 _ => (),
             }
         }
+        snapshot.release();
+        #[cfg(feature = "performance")]
+        crate::performance::event(
+            "open_snapshot_retained_bytes",
+            snapshot.payload_bytes() as u64,
+        );
         Ok(Self {
             macho_legacy,
             native,
@@ -2931,6 +2936,16 @@ impl LoadedProgram {
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
     ) -> Result<Response, String> {
+        let result = self.execute_request(request, progress);
+        self.snapshot.release();
+        result
+    }
+
+    fn execute_request(
+        &mut self,
+        request: Request,
+        progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
+    ) -> Result<Response, String> {
         if self.signature_state == SignatureState::Installing {
             return Err("Failed signature installation requires a fresh worker".into());
         }
@@ -4294,7 +4309,7 @@ fn bounded_name(name: &str) -> String {
 }
 
 fn read_virtual(
-    snapshot: &[u8],
+    snapshot: &snapshot::Image,
     sections: &[SectionInfo],
     address: u64,
     length: usize,
@@ -4307,21 +4322,34 @@ fn read_virtual(
         .ok_or("Byte range overflows address space")?;
     let mut output = vec![0; length];
     let mut written = 0;
+    let mut next = sections
+        .partition_point(|s| s.address <= address)
+        .saturating_sub(1);
     while written < length {
         let current = address + written as u64;
         let section = sections
-            .iter()
-            .find(|s| mapped(s, current))
+            .get(next)
+            .filter(|s| mapped(s, current))
             .ok_or_else(|| format!("Unmapped address {current:#x}; selection crosses a gap."))?;
+        next += 1;
         let offset = current - section.address;
         let count = (section.size - offset).min((length - written) as u64) as usize;
         let backed = section.file_size.saturating_sub(offset).min(count as u64) as usize;
         if backed > 0 {
-            let start = (section.file_offset + offset) as usize;
+            let start = section
+                .file_offset
+                .checked_add(offset)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("Section file offset overflows")?;
             let source = snapshot
-                .get(start..start + backed)
+                .range(
+                    start
+                        ..start
+                            .checked_add(backed)
+                            .ok_or("Section file offset overflows")?,
+                )
                 .ok_or("Section extends past immutable image snapshot")?;
-            output[written..written + backed].copy_from_slice(source);
+            output[written..written + backed].copy_from_slice(&source);
         }
         // Mapped uninitialized tails are zero-filled, unlike unmapped gaps.
         written += count;
@@ -4434,7 +4462,7 @@ pub(crate) mod tests {
             native: Default::default(),
             program: Program::from_raw_bytes(bytes.clone(), target.language, 0x1000).unwrap(),
             target,
-            snapshot: Arc::from(bytes),
+            snapshot: snapshot::Image::Direct(Arc::from(bytes)),
             info,
             pe_ranges: vec![],
             pe_imports: BTreeMap::new(),
@@ -5594,7 +5622,7 @@ pub(crate) mod tests {
             )
             .unwrap(),
             program,
-            snapshot: Arc::from(bytes),
+            snapshot: snapshot::Image::Direct(Arc::from(bytes)),
             info,
             pe_ranges: vec![(0x1000, 0x1005), (0x1010, 0x1016)],
             pe_imports: symbols.imports,
@@ -5990,8 +6018,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sparse_image_releases_scan_scratch_and_keeps_ranges_bound_to_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse");
+        let mut bytes = elf_fixture();
+        bytes.resize(2 << 20, 0);
+        bytes.extend_from_slice(b"end of unreferenced payload");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut loaded = LoadedProgram::open(path.to_str().unwrap()).unwrap();
+        let payload = loaded.snapshot.payload_bytes();
+        assert!(payload < bytes.len() / 4);
+        assert_eq!(loaded.info.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            loaded.snapshot.range(0..bytes.len()).unwrap().as_ref(),
+            bytes
+        );
+        let Response::Strings { strings, .. } = loaded.handle(Request::Strings).unwrap() else {
+            panic!("missing strings")
+        };
+        assert!(
+            strings
+                .iter()
+                .any(|s| s.address == 0x402000 && s.text == "fixture ASCII")
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        let Response::Bytes { bytes: actual, .. } = loaded
+            .handle(Request::Bytes {
+                address: 0x401000,
+                length: 13,
+            })
+            .unwrap()
+        else {
+            panic!("missing bytes")
+        };
+        assert_eq!(actual, &bytes[0x100..0x10d]);
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        assert!(
+            loaded
+                .handle(Request::Bytes {
+                    address: 0x400fff,
+                    length: 2
+                })
+                .is_err()
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+    }
+
+    #[test]
     fn mapped_reads_zero_fill_tails_and_refuse_gaps() {
-        let snapshot = [1, 2, 3, 4];
+        let snapshot = snapshot::Image::capture(&[1, 2, 3, 4]);
         let sections = [SectionInfo {
             name: "data".into(),
             address: 0x4000,

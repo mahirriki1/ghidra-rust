@@ -22,7 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("sample", "expanded")
 LARGE_CASES = (*CASES, "large")
-SCALE_CASES = (*CASES, "medium", "large")
+SCALE_CASES = (*CASES, "medium", "dense", "large")
 WINDOWS = sys.platform == "win32"
 FRAMES = 60
 FRAME_BUDGET_MS = 1000 / 60
@@ -148,7 +148,14 @@ def open_costs(records, start, end, *, reopening):
     result[prefix + "_to_reader_ms"] = (ready - request["start_us"]) / 1000
     result[prefix + "_adoption_wait_ms"] = (replies[0]["start_us"] - ready) / 1000
     result[prefix + "_adoption_ms"] = replies[0]["elapsed_us"] / 1000
+    early = [r for r in window if r["phase"] == "launch_open_adoption"]
+    if early:
+        require(not reopening and len(early) == 1
+                and ready <= early[0]["start_us"] <= replies[0]["start_us"]
+                and adopted <= early[0]["start_us"] + early[0]["elapsed_us"],
+                "invalid pre-window Open adoption")
     if not reopening:
+        result["initial_pre_window"] = bool(early)
         return result
     require(not any(r["phase"] in ("graph", "prepare_decompile", "decompile") for r in window),
             "saved view was recomputed on reopen")
@@ -252,21 +259,28 @@ def worker_open(records, pid, size):
 
     require(one("request_result_error")["value"] == 0, "worker Open failed")
     scan = one("open_snapshot_copy")
-    staged, expand_us = size, 0
-    if any(r["phase"] in ("open_snapshot_staged_bytes", "open_snapshot_expand") for r in prefix):
+    staged, retained, expand_us = size, size, 0
+    if any(r["phase"] in ("open_snapshot_staged_bytes", "open_snapshot_retained_bytes", "snapshot_expand")
+           for r in prefix):
         staged = one("open_snapshot_staged_bytes")["value"]
-        expanded = one("open_snapshot_expand")
-        require(0 <= staged <= size and expanded["value"] == size,
-                "inconsistent staged snapshot")
-        expand_us = expanded["elapsed_us"]
+        retained = one("open_snapshot_retained_bytes")["value"]
+        require(0 <= staged == retained <= size, "inconsistent staged snapshot")
+        if any(r["phase"] == "snapshot_expand" for r in prefix):
+            expanded = one("snapshot_expand")
+            require(staged < size and expanded["value"] == size, "inconsistent expanded snapshot")
+            expand_us = expanded["elapsed_us"]
     loader, builder = (one(key)["value"] for key in ("open_loader_bytes", "open_builder_bytes"))
+    registry = (one("open_language_registry")
+                if any(r["phase"] == "open_language_registry" for r in prefix) else None)
     require(size == scan["value"] == loader == one("open_read")["value"] and builder in (0, size),
             "inconsistent image byte counts")
     return {"open_ms": one("open")["elapsed_us"] / 1000,
             "engine_ms": one("open_engine_image")["elapsed_us"] / 1000,
+            "registry_ms": registry["elapsed_us"] / 1000 if registry else 0,
+            "registry_bytes": registry["value"] if registry else 0,
             "copy_ms": (scan["elapsed_us"] + expand_us) / 1000,
-            "scan_bytes": size, "staged_bytes": staged,
-            "loader_bytes": loader, "builder_bytes": builder, "duplicate_bytes": size + builder}
+            "scan_bytes": size, "staged_bytes": staged, "retained_snapshot_bytes": retained,
+            "loader_bytes": loader, "builder_bytes": builder, "duplicate_bytes": retained + builder}
 
 
 def process_trace(root, pid):
@@ -407,11 +421,15 @@ def resource_metrics(data, sampler):
 
 
 def validate_worker(data, size):
+    retained = field(data, "retained_snapshot_bytes") if "retained_snapshot_bytes" in data else size
+    registry_ms = field(data, "registry_ms") if "registry_ms" in data else 0
     require(field(data, "scan_bytes") == field(data, "loader_bytes") == size
-            and ("staged_bytes" not in data or 0 <= field(data, "staged_bytes") <= size)
+            and ("staged_bytes" not in data and retained == size
+                 or "staged_bytes" in data and 0 <= field(data, "staged_bytes") == retained <= size)
             and field(data, "builder_bytes") in (0, size)
-            and field(data, "duplicate_bytes") == size + data["builder_bytes"]
-            and field(data, "engine_ms") + field(data, "copy_ms") <= field(data, "open_ms"),
+            and field(data, "duplicate_bytes") == retained + data["builder_bytes"]
+            and ("registry_bytes" not in data or field(data, "registry_bytes") >= 0)
+            and field(data, "engine_ms") + field(data, "copy_ms") + registry_ms <= field(data, "open_ms"),
             "invalid worker Open evidence")
 
 
@@ -503,6 +521,7 @@ def validate(doc, *, comparison):
                 require(type(row.get("host_busy_percent")) in (int, float)
                         and 0 <= row["host_busy_percent"] <= 100, "invalid host load")
                 require(field(row, "cached_main") == inputs[name]["main"], "wrong cached destination")
+                require(type(row.get("initial_pre_window", False)) is bool, "invalid startup path")
                 require(row["cached_adoption_ms"] <= field(row, "cached_through_adoption_ms") <= row["cached_ms"],
                         "invalid cache setup interval")
                 require(0 < field(row, "initial_worker_ms") <= row["listing_ms"] - row["initial_open_ms"]
@@ -790,6 +809,8 @@ def summary(doc, baseline=None):
                 loads = [r["host_busy_percent"] for r in group]
                 case[prefix + "host_busy_percent"] = [min(loads), statistics.median(loads), max(loads)]
                 timings = ["initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"]
+                if all("initial_pre_window" in r for r in group):
+                    case[prefix + "pre_window_opens"] = sum(r["initial_pre_window"] for r in group)
                 for phase in ("initial", "reopen"):
                     if all(phase + "_to_reader_ms" in r for r in group):
                         timings.extend(phase + suffix for suffix in
@@ -880,6 +901,11 @@ def table(result):
                   f" duplicate image payload {opened['duplicate_bytes'] / 1024**2:.2f} MiB per worker")
             if "staged_bytes" in opened:
                 print(f"  Snapshot payload during engine setup {opened['staged_bytes'] / 1024**2:.2f} MiB")
+            if "registry_bytes" in opened:
+                print(f"  Repacked registry {opened['registry_bytes'] / 1024**2:.2f} MiB,"
+                      f" setup {opened['registry_ms']:.2f} ms")
+        if "pre_window_opens" in case:
+            print(f"  Open adopted before window handoff in {case['pre_window_opens']} runs")
         if case["analysis_partial"]:
             print("  Partial discovery in reference")
         if case["output_changes"]:
@@ -906,7 +932,7 @@ def main():
     parser.add_argument("--repeats", type=int, help="rounds per fixture, default 3 (9+ recommended)")
     parser.add_argument("--resources", action="store_true", help="sample memory and idle CPU instead of gating time")
     parser.add_argument("--large", action="store_true", help="also scan, save and reopen a 32 MiB mapped payload")
-    parser.add_argument("--scale", action="store_true", help="include both 8 and 32 MiB mapped payloads")
+    parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--revision", help="stage a trusted local Git revision using git archive")
     parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release library probes")
     parser.add_argument("--format", choices=("table", "json"), default="table")

@@ -36,7 +36,9 @@ impl LoadedProgram {
             .context_for_pattern(&request, &cached.pattern)?;
         let page = cached
             .domain
-            .scan(&self.snapshot, &cached.pattern, &context)?;
+            .scan_ranges(&cached.pattern, &context, |range| {
+                self.snapshot.range(range)
+            })?;
         Ok(Response::MemorySearch(page))
     }
 }

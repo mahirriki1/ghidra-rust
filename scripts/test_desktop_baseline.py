@@ -183,6 +183,18 @@ class DesktopTraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Open timing"):
             self.measure(rows)
 
+    def test_pre_window_marker_must_enclose_adoption_of_the_first_reply(self):
+        rows = records()
+        i = next(i for i, r in enumerate(rows) if r["phase"] == "gui_reply_adoption")
+        self.assertFalse(self.measure(rows)["initial_pre_window"])
+        marker = dict(rows[i], phase="launch_open_adoption")
+        rows.insert(i + 1, marker)
+        rows[-1]["value"] += 1
+        self.assertTrue(self.measure(rows)["initial_pre_window"])
+        marker["start_us"] += 1
+        with self.assertRaisesRegex(ValueError, "pre-window"):
+            self.measure(rows)
+
     def test_killed_worker_must_have_published_a_clean_open_for_its_own_image(self):
         def event(phase, value=0):
             return dict(phase=phase, pid=123, request=1, value=value,
@@ -198,11 +210,13 @@ class DesktopTraceTests(unittest.TestCase):
         def staged(*events):
             return desktop.worker_open(rows[:3] + list(events) + rows[3:], 123, 80)
         compact = event("open_snapshot_staged_bytes", 5)
-        expanded = event("open_snapshot_expand", 80)
-        self.assertEqual(staged(compact, expanded)["staged_bytes"], 5)
-        self.assertEqual(staged(compact, expanded)["copy_ms"], 0.04)
-        for bad in [(expanded,), (compact,), (compact, expanded, expanded),
-                    (dict(compact, value=81), expanded), (compact, dict(expanded, value=79))]:
+        retained = event("open_snapshot_retained_bytes", 5)
+        expanded = event("snapshot_expand", 80)
+        self.assertEqual(staged(compact, retained)["duplicate_bytes"], 5)
+        self.assertEqual(staged(compact, expanded, retained)["copy_ms"], 0.04)
+        for bad in [(expanded,), (compact,), (compact, expanded, expanded, retained),
+                    (dict(compact, value=81), retained), (compact, dict(expanded, value=79), retained),
+                    (compact, dict(retained, value=80))]:
             with self.assertRaises(ValueError):
                 staged(*bad)
         rows[4].update(value=80)

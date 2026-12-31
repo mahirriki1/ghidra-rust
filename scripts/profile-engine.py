@@ -131,6 +131,8 @@ def measure_client(client, exe, binary, address):
             opened = desktop.worker_open(worker, pid, binary.stat().st_size)
             payload = {key: value for key, value in opened.items() if key.endswith("_bytes")}
             times.update(open=opened["open_ms"], open_engine_image=opened["engine_ms"],
+                         open_language_registry=opened["registry_ms"],
+                         open_engine_and_registry=opened["engine_ms"] + opened["registry_ms"],
                          open_snapshot_copy=opened["copy_ms"])
         return out.strip().decode(), times, payload, load
 
@@ -171,7 +173,7 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeats", type=int, choices=range(1, 31), default=10)
     parser.add_argument("--large", action="store_true", help="also measure a 32 MiB mapped payload")
-    parser.add_argument("--scale", action="store_true", help="include both 8 and 32 MiB mapped payloads")
+    parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--client", type=Path, help="trusted worker-profile example, required on Windows")
     args = parser.parse_args()
     desktop.require_native_platform()

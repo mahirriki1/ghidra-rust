@@ -575,6 +575,17 @@ impl SearchDomain {
         pattern: &CompiledPattern,
         context: &SearchPageContext,
     ) -> Result<MemorySearchPage, String> {
+        self.scan_ranges(pattern, context, |range| {
+            snapshot.get(range).map(std::borrow::Cow::Borrowed)
+        })
+    }
+
+    pub(crate) fn scan_ranges<'a>(
+        &self,
+        pattern: &CompiledPattern,
+        context: &SearchPageContext,
+        read: impl Fn(std::ops::Range<usize>) -> Option<std::borrow::Cow<'a, [u8]>>,
+    ) -> Result<MemorySearchPage, String> {
         let timing = crate::performance::span("search_page_scan");
         let start = self.rank(context.cursor)?;
         let step_end = self.total.min(start.saturating_add(MAX_SEARCH_STEP_BYTES));
@@ -604,13 +615,12 @@ impl SearchDomain {
                 .file_offset
                 .checked_add(read_end)
                 .ok_or("Search file end overflow")?;
-            let bytes = snapshot
-                .get(
-                    usize::try_from(file_start).map_err(|_| "Search offset overflow")?
-                        ..usize::try_from(file_end).map_err(|_| "Search end overflow")?,
-                )
-                .ok_or("Search outside snapshot")?;
-            pattern.offsets(bytes, &mut allowance, |relative| {
+            let bytes = read(
+                usize::try_from(file_start).map_err(|_| "Search offset overflow")?
+                    ..usize::try_from(file_end).map_err(|_| "Search end overflow")?,
+            )
+            .ok_or("Search outside snapshot")?;
+            pattern.offsets(&bytes, &mut allowance, |relative| {
                 // read_end includes at most length - 1 bytes of lookahead.
                 let offset = begin + relative as u64;
                 debug_assert!(offset < fresh_end);
