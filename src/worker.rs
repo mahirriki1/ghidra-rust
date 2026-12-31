@@ -526,14 +526,12 @@ struct ResponseBuffer {
 
 impl Write for ResponseBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len()
-            > self
-                .limit
-                .unwrap_or(MAX_RESPONSE_BYTES)
-                .saturating_sub(self.bytes.len())
-        {
+        let limit = self.limit.unwrap_or(MAX_RESPONSE_BYTES);
+        if bytes.len() > limit.saturating_sub(self.bytes.len()) {
             return Err(io::Error::other("Response size limit exceeded"));
         }
+        crate::model::wire::reserve_frame(&mut self.bytes, bytes.len(), limit)
+            .map_err(io::Error::other)?;
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -821,6 +819,27 @@ mod tests {
             replies.last().unwrap().response,
             Response::Bytes { .. }
         ));
+    }
+
+    #[test]
+    fn full_decimal_byte_pages_keep_the_writer_allocation_for_the_next_request() {
+        let mut buffer = ResponseBuffer::default();
+        let mut output = Vec::new();
+        for id in [u64::MAX - 1, u64::MAX] {
+            let response = WorkerResponse {
+                id,
+                response: Response::Bytes {
+                    address: u64::MAX - MAX_BYTE_READ as u64,
+                    bytes: vec![255; MAX_BYTE_READ],
+                },
+            };
+            output.clear();
+            buffer.send(&mut output, response).unwrap();
+            assert_eq!(output.last(), Some(&b'\n'));
+            assert!(buffer.bytes.capacity() >= output.len());
+            assert!(buffer.bytes.capacity() <= crate::model::wire::REUSE_LIMIT);
+            assert_eq!(crate::bounded::check_reply(&output).unwrap().id, id);
+        }
     }
 
     #[test]

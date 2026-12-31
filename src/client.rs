@@ -1371,6 +1371,8 @@ fn read_frame(reader: &mut impl BufRead, limit: usize, mut line: Vec<u8>) -> Res
         if count > limit.saturating_sub(line.len()) {
             return Err("Worker response exceeded the 32 MiB limit".into());
         }
+        crate::model::wire::reserve_frame(&mut line, count, limit)
+            .map_err(|_| "Cannot allocate the worker response buffer")?;
         line.extend_from_slice(&buffer[..count]);
         reader.consume(count);
         if end.is_some() {
@@ -1841,6 +1843,35 @@ mod tests {
             response: decompiled(PrototypeSource::DebugInfo),
         };
         assert!(admit_reply(&queue, &forged).is_err());
+    }
+
+    #[test]
+    fn full_octet_pages_fit_reusable_storage_and_a_final_newline_stays_bounded() {
+        let mut page = serde_json::to_vec(&WorkerResponse {
+            id: u64::MAX,
+            response: crate::model::Response::Bytes {
+                address: u64::MAX - crate::model::MAX_BYTE_READ as u64,
+                bytes: vec![255; crate::model::MAX_BYTE_READ],
+            },
+        })
+        .unwrap();
+        page.push(b'\n');
+        let mut reader = BufReader::with_capacity(8192, page.as_slice());
+        let Frame::Line(frame) = bounded_line(&mut reader, MAX_RESPONSE).unwrap() else {
+            panic!("missing full byte page")
+        };
+        assert_eq!(frame, page);
+        assert!(frame.capacity() <= crate::model::wire::REUSE_LIMIT);
+
+        // The final byte can be a separate read at the frame limit.
+        let mut record = vec![b'x'; 1 << 20];
+        record.push(b'\n');
+        let mut reader = BufReader::with_capacity(8192, record.as_slice());
+        let Frame::Line(frame) = bounded_line(&mut reader, record.len()).unwrap() else {
+            panic!("missing the last byte")
+        };
+        assert_eq!(frame, record);
+        assert!(frame.capacity() <= record.len());
     }
 
     #[test]

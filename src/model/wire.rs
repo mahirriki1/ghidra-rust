@@ -8,7 +8,36 @@ use serde::{Deserialize, Serialize};
 
 /// Retain at most a full decimal byte page per pipe between requests.
 /// Larger inventories and decompilations release their buffers promptly.
-pub(crate) const REUSE_LIMIT: usize = 4 * super::MAX_BYTE_READ + 128;
+const ENVELOPE: usize = 128;
+pub(crate) const REUSE_LIMIT: usize = 4 * super::MAX_BYTE_READ + ENVELOPE;
+
+/// The caller checks the logical length before appending. Bound the
+/// capacity too. Ordinary doubling can skip straight past the reusable
+/// byte-page size, or allocate another 32 MiB for a final newline.
+#[inline]
+pub(crate) fn reserve_frame(
+    frame: &mut Vec<u8>,
+    additional: usize,
+    limit: usize,
+) -> Result<(), std::collections::TryReserveError> {
+    debug_assert!(additional <= limit.saturating_sub(frame.len()));
+    if additional <= frame.capacity() - frame.len() {
+        return Ok(());
+    }
+    let needed = frame.len() + additional;
+    let ceiling = if needed <= REUSE_LIMIT {
+        REUSE_LIMIT.min(limit)
+    } else {
+        limit
+    };
+    let doubled = frame.capacity().saturating_mul(2).max(64).max(needed);
+    let capacity = if doubled.saturating_add(ENVELOPE) >= ceiling {
+        ceiling
+    } else {
+        doubled
+    };
+    frame.try_reserve_exact(capacity - frame.len())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
