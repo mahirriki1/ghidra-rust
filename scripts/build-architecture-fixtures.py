@@ -94,6 +94,26 @@ def main():
             "macos", "11.0", "11.0", "-e", "_total_readings", "-o", out / f"{cpu}.macho", obj)
     for wide in [False, True]:
         universal(out, wide)
+    apple_variants(out, args.clang, args.rust_lld, source)
+
+
+def apple_variants(out, clang, linker, source):
+    obj = out / "pac.macho.o"
+    run(clang, "--no-default-config", "--target=arm64e-apple-macos11", "-O1",
+        "-ffreestanding", "-fno-stack-protector", "-mbranch-protection=pac-ret+leaf+b-key",
+        "-c", source, "-o", obj)
+    for arch, code, name in [("arm64e", obj, "arm64e-tagged"), ("arm64", out / "arm64.macho.o", "arm64v8-tagged")]:
+        # This LLD normalizes both linked headers to arm64 ALL. Retain the
+        # unsigned compiler output, then independently vary only the tag.
+        image = out / f"{arch}-unsigned.macho"
+        run(linker, "-flavor", "darwin", "-arch", arch, "-platform_version",
+            "macos", "11.0", "11.0", "-no_adhoc_codesign", "-e", "_total_readings", "-o", image, code)
+        tagged = bytearray(image.read_bytes())
+        subtype = struct.unpack_from("<I", code.read_bytes(), 8)[0] if arch == "arm64e" else 1
+        if subtype not in [1, 2, 0x80000002]:
+            raise ValueError("unrecognized Apple subtype")
+        struct.pack_into("<I", tagged, 8, subtype)
+        (out / f"{name}.macho").write_bytes(tagged)
 
 
 if __name__ == "__main__":

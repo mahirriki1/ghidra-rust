@@ -922,7 +922,7 @@ fn metadata_with_migration(
     if crate::packing::detect_upx_pe(&info.format, info.entry, &info.sections, bytes) {
         warning(&mut info.warnings, crate::packing::UPX_PACKED_WARNING);
     }
-    let macho_legacy = if macho && legacy_possible {
+    let macho_legacy = if macho && legacy_possible && !crate::architecture::expanded(&info) {
         Some(MachoLegacySections {
             entry: macho_entry(object.entry(), &legacy_sections)?,
             indices: legacy_sections
@@ -1143,10 +1143,16 @@ impl LoadedProgram {
         // This flag comes only from the freshly parsed immutable image, never a
         // saved project's warnings or cached analysis.
         let upx_packed = crate::packing::has_upx_warning(&info);
-        if target.name == "AArch64" {
+        if target.name == "AArch64" || crate::architecture::apple_variant(target.name) {
             warning(
                 &mut info.warnings,
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
+            );
+        }
+        if target.name == crate::architecture::ARM64E {
+            warning(
+                &mut info.warnings,
+                "arm64e uses the Apple Silicon model. PAC operations are symbolic. Signed pointers, authenticated indirect targets and chained fixups are not resolved.",
             );
         }
         if crate::architecture::is_powerpc(target.name) {
@@ -1246,6 +1252,9 @@ impl LoadedProgram {
         }
         if crate::architecture::is_arm(target.name) {
             arm::install(&mut program, &info)?;
+        }
+        if target.name == crate::architecture::ARM64E {
+            arm::show_pac(&mut program, &info)?;
         }
         if crate::architecture::expanded(&info) {
             boundaries::install_map(&mut program, &info, target.instruction_alignment)?;

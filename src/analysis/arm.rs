@@ -202,6 +202,49 @@ pub(super) fn install(program: &mut Program, info: &BinaryInfo) -> Result<(), St
     Ok(())
 }
 
+/// The Apple Silicon spec hides PAC by default. Retain the opaque
+/// operations and their writes instead of treating a signed value as plain.
+pub(super) fn show_pac(program: &mut Program, info: &BinaryInfo) -> Result<(), String> {
+    let arch = program.architecture();
+    let code = arch
+        .manager
+        .get_default_code_space()
+        .ok_or("Missing Apple code space")?;
+    let mut context = arch
+        .context
+        .as_ref()
+        .ok_or("Missing Apple translator context")?
+        .lock()
+        .map_err(|_| "Unavailable Apple translator context")?;
+    for section in info
+        .sections
+        .iter()
+        .filter(|s| s.executable && s.file_size != 0)
+    {
+        let first = Address::new(code.clone(), section.address);
+        let end = Address::new(
+            code.clone(),
+            section
+                .address
+                .checked_add(section.file_size)
+                .ok_or("Apple code span overflow")?,
+        );
+        for variable in ["ShowPAC", "PAC_clobber"] {
+            context
+                .set_variable_region(variable, &first, &end, 1)
+                .map_err(engine_error)?;
+            if context
+                .get_variable_value(variable, &first)
+                .map_err(engine_error)?
+                != 1
+            {
+                return Err("Apple translator did not preserve PAC operations".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

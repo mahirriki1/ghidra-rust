@@ -872,7 +872,9 @@ pub(crate) fn address_sinks(
             .into_iter()
             .map(str::to_owned)
             .collect(),
-        "AArch64" => (0..31).map(|n| format!("x{n}")).collect(),
+        "AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8 => {
+            (0..31).map(|n| format!("x{n}")).collect()
+        }
         name if crate::architecture::is_powerpc(name) => (3..32).map(|n| format!("r{n}")).collect(),
         name if crate::architecture::is_mips(name) => [
             "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
@@ -1187,7 +1189,7 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
     match info.architecture.as_str() {
         "x86" => Ok((1, 4)),
         "x86-64" => Ok((1, 8)),
-        "AArch64" => Ok((4, 8)),
+        "AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8 => Ok((4, 8)),
         name if crate::architecture::is_arm(name) => Ok((2, 4)),
         name if crate::architecture::is_mips(name) => Ok((4, 4)),
         crate::architecture::PPC64_LE => Ok((4, 8)),

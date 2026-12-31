@@ -753,3 +753,63 @@ fn incomplete_firmware_options_do_not_mix_inspection_help_into_errors() {
     );
     assert!(!message.contains("--inspect"));
 }
+
+#[test]
+#[ignore = "requires unsigned Clang and LLD Apple inputs with explicit subtype tags"]
+fn apple_variants_keep_authenticated_returns_and_exact_direct_calls() {
+    for (name, arch, entry, branch) in [
+        (
+            "arm64e-tagged.macho",
+            "Apple arm64e",
+            0x1000002a0,
+            0x1000002bc,
+        ),
+        (
+            "arm64v8-tagged.macho",
+            "Apple arm64v8",
+            0x10000029c,
+            0x1000002b4,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("apple.grproj");
+        let mut api = open(
+            Input::Binary(fixture(name)),
+            Options {
+                output_project: Some(project.clone()),
+                ..Default::default()
+            },
+        );
+        let image = info(&mut api);
+        assert_eq!(image.architecture, arch);
+        assert_eq!(image.entry, entry);
+        assert_eq!(
+            ghidra_rust::signatures::current_abi(&image).unwrap(),
+            "AARCH64:LE:64:AppleSilicon:default"
+        );
+        let leaf = function(&mut api, 0x100000290);
+        exact_mapping(&leaf);
+        if arch == "Apple arm64e" {
+            let instructions = &leaf.view.blocks[0].instructions;
+            assert_eq!(instructions[0].bytes, 0xd503237fu32.to_le_bytes());
+            assert_eq!(instructions.last().unwrap().address, 0x10000029c);
+            assert_eq!(
+                instructions.last().unwrap().bytes,
+                0xd65f0fffu32.to_le_bytes()
+            );
+            assert!(leaf.view.edges.is_empty());
+            assert!(image.warnings.iter().any(|w| w.contains("PAC")));
+        }
+        let code = function(&mut api, entry);
+        exact_mapping(&code);
+        assert!(
+            code.view
+                .calls
+                .iter()
+                .any(|c| c.address == branch && c.target == Some(0x100000290)),
+            "{code:#?}"
+        );
+        api.execute(Command::Discover {}).unwrap();
+        round_trip(api, project, entry, true);
+    }
+}

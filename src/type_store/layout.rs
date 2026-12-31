@@ -64,7 +64,9 @@ impl Abi {
             ("x86-64", Pe) => Abi::X64Windows,
             ("AArch64", Elf) => Abi::Aarch64Default,
             ("AArch64", Pe) => Abi::Aarch64Windows,
-            ("AArch64", MachO) => Abi::Aarch64Apple,
+            ("AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8, MachO) => {
+                Abi::Aarch64Apple
+            }
             (crate::architecture::RV32, Elf) => Abi::Riscv32D,
             (crate::architecture::RV64, Elf) => Abi::Riscv64D,
             (architecture, format) => {

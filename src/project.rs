@@ -296,7 +296,12 @@ impl LoadedProject {
             return Ok(());
         }
         let legacy = legacy
-            .filter(|_| fresh.format == "Mach-O" && self.data.info.format == "Mach-O")
+            .filter(|_| {
+                fresh.format == "Mach-O"
+                    && self.data.info.format == "Mach-O"
+                    && !crate::architecture::expanded(fresh)
+                    && !crate::architecture::expanded(&self.data.info)
+            })
             .ok_or("Project metadata does not match the freshly analyzed binary")?;
         validate_macho_legacy(fresh, legacy)?;
         let mut old = fresh.clone();
@@ -1448,6 +1453,9 @@ pub(crate) fn validate_info(
     }
     if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
         return Err("RV32 entry exceeds the 32-bit address space".into());
+    }
+    if crate::architecture::apple_variant(&info.architecture) && info.format != "Mach-O" {
+        return Err("Apple Silicon subtype requires a Mach-O image".into());
     }
     if crate::architecture::is_powerpc(&info.architecture)
         && (!matches!(info.format.as_str(), "ELF" | "Raw") || !info.entry.is_multiple_of(4))

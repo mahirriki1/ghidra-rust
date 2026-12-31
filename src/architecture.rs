@@ -4,6 +4,13 @@ use crate::model::{ArmMode, BinaryInfo, SectionInfo};
 use object::read::macho::MachHeader;
 use object::{Architecture, BinaryFormat, Object, ObjectSection};
 
+pub(crate) const ARM64_V8: &str = "Apple arm64v8";
+pub(crate) const ARM64E: &str = "Apple arm64e";
+
+pub(crate) fn apple_variant(name: &str) -> bool {
+    matches!(name, ARM64_V8 | ARM64E)
+}
+
 pub(crate) const PPC64_LE: &str = "PowerPC64 LE (ELFv2)";
 const PPC64_LE_LANGUAGE: &str = "PowerPC:LE:64:default:default";
 
@@ -149,6 +156,7 @@ pub(crate) fn expanded(info: &BinaryInfo) -> bool {
     is_arm(&info.architecture)
         || is_mips(&info.architecture)
         || is_powerpc(&info.architecture)
+        || apple_variant(&info.architecture)
         || !info.loader.automatic()
         || is_object(info)
 }
@@ -253,23 +261,28 @@ impl Target {
         if !image.is_little_endian() {
             return Err("Only little-endian executables are supported.".into());
         }
-        if let Some(sub) = image.sub_architecture() {
-            return Err(format!(
-                "Unsupported architecture variant {sub:?}; ARM64EC and arm64e are not supported yet."
-            ));
-        }
-        if image.architecture() == Architecture::Aarch64
+        // object 0.37 reports arm64e only for the unadorned value.
+        // Read the full subtype to reject unsupported capability bits,
+        // kernel ABIs and future versions of pointer authentication.
+        let aarch64 = if image.architecture() == Architecture::Aarch64
             && let object::File::MachO64(macho) = image
         {
-            // object 0.37 recognizes arm64e only when cpusubtype is exactly 2.
-            // Capability/version bits in the high byte must not bypass rejection.
-            let subtype = macho.macho_header().cpusubtype(macho.endian());
-            if subtype != object::macho::CPU_SUBTYPE_ARM64_ALL {
-                return Err(format!(
-                    "Unsupported Mach-O ARM64 subtype {subtype:#x}; only baseline arm64 is supported, not arm64e."
-                ));
+            match macho.macho_header().cpusubtype(macho.endian()) {
+                object::macho::CPU_SUBTYPE_ARM64_ALL => "AArch64",
+                object::macho::CPU_SUBTYPE_ARM64_V8 => ARM64_V8,
+                object::macho::CPU_SUBTYPE_ARM64E | 0x8000_0002 => ARM64E,
+                other => {
+                    return Err(format!(
+                        "Unsupported Mach-O ARM64 subtype or pointer authentication ABI {other:#x}"
+                    ));
+                }
             }
-        }
+        } else {
+            if let Some(sub) = image.sub_architecture() {
+                return Err(format!("Unsupported architecture variant {sub:?}"));
+            }
+            "AArch64"
+        };
         let pe = matches!(image.format(), BinaryFormat::Pe | BinaryFormat::Coff);
         let (name, language) = match image.architecture() {
             Architecture::I386 => {
@@ -294,7 +307,7 @@ impl Target {
                     BinaryFormat::MachO => "AARCH64:LE:64:AppleSilicon:default",
                     _ => "AARCH64:LE:64:v8A:default",
                 };
-                ("AArch64", language)
+                (aarch64, language)
             }
             Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
             Architecture::Arm => arm_target(image)?,
@@ -331,7 +344,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
     match name {
         "x86" => Some((4, 1)),
         "x86-64" => Some((8, 1)),
-        "AArch64" => Some((8, 4)),
+        "AArch64" | ARM64_V8 | ARM64E => Some((8, 4)),
         ARM | ARM_HF => Some((4, 2)),
         MIPS_LE => Some((4, 4)),
         PPC64_LE => Some((8, 4)),
@@ -489,14 +502,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_arm64ec_and_arm64e_including_capability_bits() {
+    fn apple_subtypes_preserve_abi_and_reject_kernel_unknown_and_arm64ec() {
         let (mut pe, _) = fixtures::pe();
         pe[0x84..0x86].copy_from_slice(&0xa641u16.to_le_bytes());
         assert!(target(&pe).unwrap_err().contains("Arm64EC"));
         let (mut macho, _) = fixtures::macho();
-        for subtype in [2u32, 0x80000002, 0x82000002, 1] {
+        for (subtype, name) in [(2u32, ARM64E), (0x80000002, ARM64E), (1, ARM64_V8)] {
             macho[8..12].copy_from_slice(&subtype.to_le_bytes());
-            assert!(target(&macho).unwrap_err().contains("arm64e"));
+            let selected = target(&macho).unwrap();
+            assert_eq!(selected.name, name);
+            assert_eq!(
+                selected.type_abi(),
+                Ok(crate::type_store::Abi::Aarch64Apple)
+            );
+        }
+        for subtype in [0x82000002u32, 0xc0000002, 0x80000001, 3] {
+            macho[8..12].copy_from_slice(&subtype.to_le_bytes());
+            assert!(target(&macho).unwrap_err().contains("subtype"));
         }
     }
 
