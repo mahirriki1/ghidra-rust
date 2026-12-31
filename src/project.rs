@@ -926,11 +926,8 @@ impl ProjectData {
         check()?;
         let source_hint = body.info.path.clone();
         let displayed_entry = body.view.as_ref().map(|view| view.address);
-        let local_context = if session.signatures.is_empty() {
-            String::new()
-        } else {
-            crate::signatures::state_digest(&session.signatures)
-        };
+        let local_fingerprint =
+            crate::semantic::local_fingerprint_for_signatures(!session.signatures.is_empty());
         // Changes to inferred call inputs or outputs do not alter the graph,
         // symbol or discovery rules. Earlier flow versions may reuse scans only.
         let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
@@ -956,14 +953,15 @@ impl ProjectData {
             || session.version < 4
                 && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
                 && (session.signatures.is_empty() || body.info.architecture != "x86");
-        let compatible =
-            version >= 4
-                && graph_compatible
-                && !stale_elf_flow
-                && storage_compatible
-                && body.semantics.locals.iter().all(|v| {
-                    v.identity.engine == crate::semantic::local_fingerprint(&local_context)
-                });
+        let compatible = version >= 4
+            && graph_compatible
+            && !stale_elf_flow
+            && storage_compatible
+            && body
+                .semantics
+                .locals
+                .iter()
+                .all(|v| v.identity.engine == local_fingerprint);
         let mut data = ProjectData {
             definitions,
             types,
@@ -1179,12 +1177,8 @@ impl ProjectData {
                 .validate_mappings(view.address, &self.mappings)?;
             addresses.insert(view.address);
         }
-        let context = if self.session.signatures.is_empty() {
-            String::new()
-        } else {
-            crate::signatures::state_digest(&self.session.signatures)
-        };
-        let local_fingerprint = crate::semantic::local_fingerprint(&context);
+        let local_fingerprint =
+            crate::semantic::local_fingerprint_for_signatures(!self.session.signatures.is_empty());
         for saved in &self.function_results {
             self.definitions.validate_view(&saved.view)?;
             self.definitions

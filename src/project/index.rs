@@ -128,7 +128,7 @@ pub(crate) struct Program {
     definitions: Definitions,
     addresses: Vec<u64>,
     manual: Vec<VerifiedBytes>,
-    fingerprint: String,
+    fingerprint: &'static str,
     ranges: MappedRanges,
     executable: super::ExecutableRanges,
 }
@@ -234,12 +234,7 @@ impl Projection {
             addresses: self.addresses,
             definitions: self.definitions,
             manual: self.manual,
-            fingerprint: (if self.signatures {
-                crate::semantic::SIGNATURE_LOCAL_FINGERPRINT
-            } else {
-                crate::semantic::LOCAL_FINGERPRINT
-            })
-            .to_owned(),
+            fingerprint: crate::semantic::local_fingerprint_for_signatures(self.signatures),
         })
     }
 }
