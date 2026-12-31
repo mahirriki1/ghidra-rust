@@ -134,6 +134,7 @@ impl MemorySearchSpec {
 /// Four-word Shift-And state; work per input byte is independent of pattern length.
 pub struct CompiledPattern {
     table: Box<[[u64; 4]; 256]>,
+    anchor: Option<(usize, bool)>,
     bytes: Vec<u8>,
     mask: Vec<u8>,
     folding: bool,
@@ -142,19 +143,34 @@ pub struct CompiledPattern {
 
 impl CompiledPattern {
     fn build(bytes: Vec<u8>, mask: Vec<u8>, folding: bool, utf16: bool) -> Self {
-        let mut table = Box::new([[0u64; 4]; 256]);
+        let mut wildcard = [0u64; 4];
+        for (i, &m) in mask.iter().enumerate() {
+            if m == 0 {
+                wildcard[i / 64] |= 1 << (i % 64);
+            }
+        }
+        let mut table = Box::new([wildcard; 256]);
+        let mut anchor = None;
         for (position, (&byte, &mask)) in bytes.iter().zip(&mask).enumerate() {
+            if mask == 0 {
+                continue;
+            }
             let alternate = folding
                 && byte.is_ascii_alphabetic()
                 && (!utf16 || (position % 2 == 0 && bytes.get(position + 1) == Some(&0)));
-            for candidate in 0..=255u8 {
-                if mask == 0 || candidate == byte || (alternate && candidate == (byte ^ 32)) {
-                    table[candidate as usize][position / 64] |= 1 << (position % 64);
-                }
+            let bit = 1 << (position % 64);
+            table[byte as usize][position / 64] |= bit;
+            if alternate {
+                table[(byte ^ 32) as usize][position / 64] |= bit;
+            }
+            // Prefer a nonzero literal over a byte common in padding and UTF-16.
+            if anchor.is_none_or(|(i, _)| bytes[i] == 0) {
+                anchor = Some((position, alternate));
             }
         }
         Self {
             table,
+            anchor,
             bytes,
             mask,
             folding,
@@ -169,6 +185,10 @@ impl CompiledPattern {
     }
 
     pub fn feed(&self, state: &mut [u64; 4], byte: u8) -> bool {
+        if self.len() <= 64 {
+            state[0] = ((state[0] << 1) | 1) & self.table[byte as usize][0];
+            return state[0] & (1 << (self.len() - 1)) != 0;
+        }
         let mut carry = 1;
         for (word, mask) in state.iter_mut().zip(self.table[byte as usize]) {
             let next = *word >> 63;
@@ -176,6 +196,53 @@ impl CompiledPattern {
             carry = next;
         }
         state[(self.len() - 1) / 64] & (1 << ((self.len() - 1) % 64)) != 0
+    }
+
+    /// Only a fully contained start is eligible. Scan for one required byte
+    /// first, then verify the candidate with the same masks as Shift-And.
+    /// A common anchor switches to linear streaming at the first untested
+    /// start. The shared verification allowance bounds extra work per page
+    /// even with many tiny sections and long, almost-matching patterns.
+    fn offsets(
+        &self,
+        data: &[u8],
+        allowance: &mut usize,
+        mut hit: impl FnMut(usize) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let Some(last) = data.len().checked_sub(self.len()) else {
+            return Ok(());
+        };
+        let mut next = 0;
+        if let Some((at, alternate)) = self.anchor {
+            let byte = self.bytes[at];
+            while next <= last && *allowance >= self.len() {
+                let possible = &data[next + at..=last + at];
+                let found = if alternate {
+                    memchr::memchr2(byte, byte ^ 32, possible)
+                } else {
+                    memchr::memchr(byte, possible)
+                };
+                let Some(skip) = found else { return Ok(()) };
+                next += skip;
+                *allowance -= self.len();
+                if data[next..next + self.len()]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &b)| self.table[b as usize][i / 64] & (1 << (i % 64)) != 0)
+                    && !hit(next)?
+                {
+                    return Ok(());
+                }
+                next += 1;
+            }
+        }
+        let mut state = [0; 4];
+        for (index, &byte) in data[next..].iter().enumerate() {
+            if self.feed(&mut state, byte) && !hit(next + index + 1 - self.len())? {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -385,11 +452,23 @@ impl SearchDomain {
     }
 
     pub fn request_context(&self, request: &Request) -> Result<SearchPageContext, String> {
+        let Request::SearchMemory { spec, .. } = request else {
+            return Err("Expected memory search request".into());
+        };
+        self.context_for_pattern(request, &spec.compile()?)
+    }
+
+    /// The worker has already checked equality with the cached specification.
+    pub(crate) fn context_for_pattern(
+        &self,
+        request: &Request,
+        pattern: &CompiledPattern,
+    ) -> Result<SearchPageContext, String> {
         let Request::SearchMemory {
             binding,
-            spec,
             cursor,
             remaining_results,
+            ..
         } = request
         else {
             return Err("Expected memory search request".into());
@@ -398,10 +477,9 @@ impl SearchDomain {
             return Err("Invalid memory search allowance".into());
         }
         self.rank(*cursor)?;
-        let pattern = spec.compile()?;
         Ok(SearchPageContext {
             binding: binding.clone(),
-            digest: self.digest(&binding.binary_sha256, &pattern)?,
+            digest: self.digest(&binding.binary_sha256, pattern)?,
             cursor: *cursor,
             remaining_results: *remaining_results,
             length: pattern.len() as u16,
@@ -501,9 +579,10 @@ impl SearchDomain {
         let start = self.rank(context.cursor)?;
         let step_end = self.total.min(start.saturating_add(MAX_SEARCH_STEP_BYTES));
         let limit = context.remaining_results.clamp(1, MAX_SEARCH_PAGE_RESULTS);
-        let mut hits = Vec::with_capacity(limit);
+        let mut hits = Vec::new();
         let mut end = step_end;
-        'sections: for (index, span) in self
+        let mut allowance = MAX_BYTE_READ;
+        for (index, span) in self
             .spans
             .iter()
             .enumerate()
@@ -531,30 +610,26 @@ impl SearchDomain {
                         ..usize::try_from(file_end).map_err(|_| "Search end overflow")?,
                 )
                 .ok_or("Search outside snapshot")?;
-            let mut state = [0; 4];
-            let mut consumed = 0u64;
-            for chunk in bytes.chunks(MAX_BYTE_READ) {
-                for &byte in chunk {
-                    consumed += 1;
-                    if pattern.feed(&mut state, byte) {
-                        let offset = begin + consumed - pattern.len() as u64;
-                        if offset >= fresh_end {
-                            continue;
-                        }
-                        hits.push(MemoryHit {
-                            address: span
-                                .address
-                                .checked_add(offset)
-                                .ok_or("Search address overflow")?,
-                            length: pattern.len() as u16,
-                            section_index: index as u16,
-                        });
-                        if hits.len() == limit {
-                            end = span.prefix + offset + 1;
-                            break 'sections;
-                        }
-                    }
+            pattern.offsets(bytes, &mut allowance, |relative| {
+                // read_end includes at most length - 1 bytes of lookahead.
+                let offset = begin + relative as u64;
+                debug_assert!(offset < fresh_end);
+                hits.push(MemoryHit {
+                    address: span
+                        .address
+                        .checked_add(offset)
+                        .ok_or("Search address overflow")?,
+                    length: pattern.len() as u16,
+                    section_index: index as u16,
+                });
+                if hits.len() == limit {
+                    end = span.prefix + offset + 1;
+                    return Ok(false);
                 }
+                Ok(true)
+            })?;
+            if hits.len() == limit {
+                break;
             }
         }
         let stop = if context.remaining_results == 0 && !hits.is_empty() {
@@ -610,6 +685,8 @@ pub enum SearchState {
 pub struct MemorySearchSession {
     domain: SearchDomain,
     spec: MemorySearchSpec,
+    spec_digest: String,
+    pattern_len: u16,
     binding: SearchBinding,
     cursor: SearchCursor,
     pending: Option<SearchPageContext>,
@@ -632,14 +709,15 @@ impl MemorySearchSession {
         if reservation.capacity() < MEMORY_SEARCH_RESERVATION_BYTES {
             return Err("Memory search reservation is too small".into());
         }
-        spec.compile()?;
-        let spec = spec.clone();
+        let pattern = spec.compile()?;
         if !valid_digest(&info.sha256) {
             return Err("Invalid search binary digest".into());
         }
         let domain = SearchDomain::new(&info.sections, info.file_len)?;
         let cursor = domain.start();
         Ok(Self {
+            spec_digest: domain.digest(&info.sha256, &pattern)?,
+            pattern_len: pattern.len() as u16,
             domain,
             spec,
             binding: SearchBinding {
@@ -692,13 +770,22 @@ impl MemorySearchSession {
         }
         self.binding.worker_epoch = worker_epoch;
         self.binding.page = self.attempts;
+        let remaining_results = MAX_SEARCH_RESULTS - self.hits.len();
         let request = Request::SearchMemory {
             binding: self.binding.clone(),
             spec: self.spec.clone(),
             cursor: self.cursor,
-            remaining_results: MAX_SEARCH_RESULTS - self.hits.len(),
+            remaining_results,
         };
-        self.pending = Some(self.domain.request_context(&request)?);
+        // The domain, normalized pattern and image digest never change within
+        // a session. Only the worker epoch, attempt and validated cursor move.
+        self.pending = Some(SearchPageContext {
+            binding: self.binding.clone(),
+            digest: self.spec_digest.clone(),
+            cursor: self.cursor,
+            remaining_results,
+            length: self.pattern_len,
+        });
         self.attempts += 1;
         self.work = self
             .work
@@ -863,6 +950,65 @@ mod tests {
             session.accept(page).unwrap();
         }
         session
+    }
+
+    #[test]
+    fn sparse_and_dense_scans_preserve_overlaps_across_the_streaming_cutover() {
+        // Every start has a matching anchor. Include a long almost-match
+        // and lengths straddling each machine-word boundary.
+        for len in [1, 2, 63, 64, 65, 127, 128, 129, 192, 255, 256] {
+            let mut data = vec![b'A'; 3000];
+            data[701] = b'b';
+            let mut mask = vec![255; len];
+            if len > 1 {
+                mask[0] = 0;
+            }
+            let spec = MemorySearchSpec {
+                pattern: MemoryPattern::Hex {
+                    bytes: vec![b'A'; len],
+                    mask,
+                },
+                match_case: true,
+            };
+            let expected: Vec<_> = data
+                .windows(len)
+                .enumerate()
+                .filter(|(_, window)| window[usize::from(len > 1)..].iter().all(|&b| b == b'A'))
+                .map(|(i, _)| i)
+                .collect();
+            for mut allowance in [0, len, 2 * len + 1, MAX_BYTE_READ] {
+                let mut actual = Vec::new();
+                spec.compile()
+                    .unwrap()
+                    .offsets(&data, &mut allowance, |i| {
+                        actual.push(i);
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert_eq!(actual, expected, "length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_pages_keep_case_folding_and_partial_unit_rules() {
+        for (spec, data) in [
+            (ascii("aBa", false), b"AbAbAaba".as_slice()),
+            (utf16("a", false), b"xA\0a\0A\x01a\0"),
+            (utf16("\u{141}", false), b"A\x01a\x01A\0"),
+            (MemorySearchSpec::hex("00 ?? 41").unwrap(), b"\0xA\0\0A"),
+            (MemorySearchSpec::hex("?? 00").unwrap(), b"\0\0\0"),
+        ] {
+            let expected = offsets(spec.clone(), data);
+            let results = collect(data, spec);
+            let actual: Vec<_> = results
+                .hits()
+                .iter()
+                .map(|h| h.address as usize - 0x1000)
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(results.state(), SearchState::Complete);
+        }
     }
 
     #[test]

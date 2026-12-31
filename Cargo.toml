@@ -24,6 +24,7 @@ flate2 = "1.1"
 ghidra-decompiler.workspace = true
 ghidra-rust-msvc-demangler = { path = "third_party/msvc-demangler" }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
+memchr = "2.8"
 object.workspace = true
 rusqlite = { version = "0.40.2", features = ["bundled", "limits", "hooks", "blob"] }
 rustc-demangle = "=0.1.28"

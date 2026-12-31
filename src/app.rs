@@ -129,6 +129,7 @@ mod program_cursor;
 mod program_listing;
 mod project_restore;
 mod pseudocode_folds;
+mod search_frame;
 mod type_manager;
 mod variable_uses;
 mod workspace;
@@ -10976,11 +10977,13 @@ impl DesktopApp {
         egui::Panel::bottom("status")
             .frame(theme::status_frame(ui.style()))
             .show(ui, |ui| self.status_bar(ui));
+        self.advance_ready_search(&context, redraw_deadline);
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
         self.mark_function_panes(&context, redraw_deadline);
         self.desktop_panes(ui);
+        self.advance_ready_search(&context, redraw_deadline);
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
             .open(&mut annotations_open)
@@ -11039,6 +11042,7 @@ impl DesktopApp {
         // navigates drops the follow instead of racing it.
         self.poll_cursor_follow(&context);
         crate::window_chrome::resize_borders(ui);
+        self.advance_ready_search(&context, redraw_deadline);
     }
 }
 
@@ -22199,6 +22203,52 @@ mod tests {
         app.open_search_result(3, &context);
         assert_eq!(app.data_location, Some((0x8004, 4)));
         assert_eq!(app.info.as_ref().unwrap().functions, functions);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interleaved_memory_poll_respects_the_frame_deadline_and_worker_epoch() {
+        let context = egui::Context::default();
+        let mut app = hex_app();
+        app.pending = None;
+        let image = marked_image();
+        let info = app.info.as_ref().unwrap();
+        let domain = crate::search::SearchDomain::new(&info.sections, info.file_len).unwrap();
+        app.start_memory_search(ascii("srch"), MemoryMode::Ascii, &context);
+        let epoch = app.worker_epoch;
+        let request = app
+            .searches
+            .memory_page()
+            .unwrap()
+            .1
+            .session
+            .as_mut()
+            .unwrap()
+            .next_request(epoch)
+            .unwrap()
+            .unwrap();
+        let page = memory_page(&domain, &request, &image);
+        let pending = search_pending(&app, request);
+        let reply = WorkerResponse {
+            id: pending.id,
+            response: Response::MemorySearch(page),
+        };
+        app.pending = Some(pending);
+        app.client = Some(WorkerClient::with_events(vec![(
+            Instant::now(),
+            WorkerEvent::Reply(Box::new(reply)),
+        )]));
+        app.advance_ready_search(&context, Instant::now());
+        assert!(app.pending.is_some());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        app.worker_epoch = epoch.wrapping_add(1);
+        app.advance_ready_search(&context, deadline);
+        assert!(app.pending.is_some());
+        assert!(memory_addresses(&app).is_empty());
+        app.worker_epoch = epoch;
+        app.advance_ready_search(&context, deadline);
+        assert!(app.pending.is_none());
+        assert!(!memory_addresses(&app).is_empty());
     }
 
     #[test]
