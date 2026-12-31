@@ -1744,14 +1744,21 @@ impl LoadedProgram {
     }
 
     /// The final reply of an ordinary request, cached when it is clean.
-    fn finish(&mut self, job: &PreparedJob, settled: &Settled, published: Published) -> Response {
+    fn finish(
+        &mut self,
+        job: &PreparedJob,
+        settled: &Settled,
+        mut published: Published,
+    ) -> Response {
         let warnings = self.debug_warnings(job, settled, &published.calls, &[]);
         let clean = warnings.is_empty();
         let cacheable = published.calls_complete;
-        let calls = published.calls.clone();
+        // Composition consumes only the display fields. Reuse the final
+        // render's owned call list for cache dependencies.
+        let calls = std::mem::take(&mut published.calls);
         let (text, mappings, semantics) = compose(published, &warnings, settled.debug_owned);
         if job.cacheable && clean && cacheable {
-            self.cache_final(job, &calls, &text, &mappings, &semantics);
+            self.cache_final(job, calls, &text, &mappings, &semantics);
         }
         Response::Decompiled {
             address: job.address,
@@ -1766,15 +1773,13 @@ impl LoadedProgram {
     fn cache_final(
         &mut self,
         job: &PreparedJob,
-        calls: &[u64],
+        mut dependencies: Vec<u64>,
         text: &str,
         mappings: &[CodeMapping],
         semantics: &crate::semantic::SemanticInfo,
     ) {
-        let mut dependencies = std::iter::once(job.address)
-            .chain(calls.iter().copied())
-            .chain(job.callees.iter().copied())
-            .collect::<Vec<_>>();
+        dependencies.push(job.address);
+        dependencies.extend_from_slice(&job.callees);
         dependencies.sort_unstable();
         dependencies.dedup();
         if dependencies
@@ -7058,6 +7063,7 @@ pub(crate) mod tests {
             .unwrap();
         // Exercise final publication independently of debug-index availability.
         job.cacheable = true;
+        job.callees = vec![0x1001, 0x1003];
         let mut check = |job: &PreparedJob, result: &Published, retained: bool| {
             loaded.results.clear();
             let Response::Decompiled {
@@ -7079,6 +7085,10 @@ pub(crate) mod tests {
                 retained
             );
             assert_eq!(loaded.results.bytes == 0, !retained);
+            if retained {
+                let dependencies = &loaded.results.entries.back().unwrap().dependencies;
+                assert!(dependencies.iter().map(|d| d.0).eq(0x1000..=0x1003));
+            }
         };
         let mut result = Published {
             text: "x".repeat(RESULT_CACHE_MAX_ENTRY - 16 * 1024),
@@ -7090,7 +7100,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             semantics: Default::default(),
-            calls: vec![],
+            calls: vec![0x1002, 0x1000, 0x1001],
             calls_complete: true,
         };
         check(&job, &result, true);
