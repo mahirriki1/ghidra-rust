@@ -1391,7 +1391,17 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     // No views, virtual tables, triggers, generated columns, or attacker SQL.
     // Only this exact ordinary table definition is accepted before reading it.
     let schema: Vec<(String, String, String, String)> = {
-        let mut statement = db.prepare("SELECT type,name,tbl_name,CASE WHEN length(sql)<=512 THEN sql ELSE NULL END FROM sqlite_schema LIMIT 2").map_err(sql_error)?;
+        // Cap the encoded bytes of every field before copying it into Rust.
+        // length(text) alone ignores any tail after an embedded NUL.
+        let mut statement = db
+            .prepare(
+                "SELECT CASE WHEN octet_length(type)<=32 THEN type END,
+                        CASE WHEN octet_length(name)<=32 THEN name END,
+                        CASE WHEN octet_length(tbl_name)<=32 THEN tbl_name END,
+                        CASE WHEN octet_length(sql)<=512 THEN sql END
+                   FROM sqlite_schema LIMIT 2",
+            )
+            .map_err(sql_error)?;
         statement
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -1907,16 +1917,25 @@ fn blob_properties(
     Ok(Some((rowid, length as usize)))
 }
 fn read_blob(db: &Connection, key: &str, maximum: usize) -> Result<Option<Vec<u8>>, String> {
-    if blob_properties(db, key, maximum)?.is_none() {
+    let Some((rowid, length)) = blob_properties(db, key, maximum)? else {
         return Ok(None);
     };
-    db.query_row(
-        "SELECT value FROM project_data WHERE key=?1",
-        [key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sql_error)
+    // Use the checked row directly. SELECT value would first materialize
+    // the entire record in SQLite and then copy it into the Rust buffer.
+    let blob = db
+        .blob_open("main", "project_data", "value", rowid, true)
+        .map_err(sql_error)?;
+    if blob.len() != length {
+        return Err(format!("Project {key} length changed during load"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| format!("Insufficient memory for project {key}"))?;
+    bytes.resize(length, 0);
+    blob.read_at_exact(&mut bytes, 0).map_err(sql_error)?;
+    blob.close().map_err(sql_error)?;
+    Ok(Some(bytes))
 }
 
 pub(crate) fn immutable_uri(path: &Path) -> Result<String, String> {
@@ -3515,6 +3534,22 @@ mod tests {
         let mut invalid = data.clone();
         invalid.info.sections[0].executable = false;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn project_records_preserve_empty_and_multi_page_blobs_with_nonsequential_rowids() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let value: Vec<_> = (0..=255u8).cycle().take(256 * 1024 + 3).collect();
+        db.execute(
+            "INSERT INTO project_data(rowid,key,value) VALUES (-7,'body',?1),(131071,'decompiled',X'')",
+            [&value],
+        )
+        .unwrap();
+        assert_eq!(read_blob(&db, "discovery", 0).unwrap(), None);
+        assert_eq!(read_blob(&db, "decompiled", 0).unwrap(), Some(Vec::new()));
+        assert!(read_blob(&db, "body", value.len() - 1).is_err());
+        assert_eq!(read_blob(&db, "body", value.len()).unwrap(), Some(value));
     }
 
     #[test]
