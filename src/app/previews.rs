@@ -135,7 +135,7 @@ impl DesktopApp {
                 address: target,
                 length: 1,
             }) {
-                ui.monospace(label);
+                ui.monospace(snippet(&label));
             }
             self.preview_note(ui, target);
         }

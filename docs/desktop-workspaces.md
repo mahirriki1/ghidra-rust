@@ -108,8 +108,11 @@ section to open its first byte in Hex, the function to revisit its entry,
 or the address to open **Navigation history…**. The history dialog also
 opens from the navigation menu. It searches up to 256 recorded destinations
 by address, view or symbol and distinguishes code, listing rows and Hex
-spans. Selecting an earlier row keeps the forward entries available.
-Turn off breadcrumbs in Appearance to hide the trail.
+spans. In the filter, press Up or Down to choose a row and Enter to
+visit it. A single match also opens directly with Enter. Selecting an
+earlier row keeps the forward entries available. The Hex breadcrumb follows
+the current page or selected span. Turn off breadcrumbs in Appearance to
+hide the trail.
 
 For opt-in recovery copies and reopening a copy without replacing your
 primary project, see [Autosave and recovery](analyst-workflow.md#autosave-and-recovery).

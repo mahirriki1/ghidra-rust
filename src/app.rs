@@ -7095,6 +7095,8 @@ impl DesktopApp {
             self.generation,
             self.revision,
             self.symbol_revision,
+            self.source_epochs.inventory,
+            self.selection_generation,
             self.history_index,
         )
             .hash(&mut hasher);
@@ -7186,7 +7188,10 @@ impl DesktopApp {
         let crate::linkage_ui::Place::Code(_) = place else {
             return None;
         };
-        let owner = self.observed_owner(address)?;
+        let owner = match self.indexed_mapping(address) {
+            Some(mapped) => self.owner_with_mapping(address, || mapped),
+            None => self.observed_owner(address),
+        }?;
         let function = function_at(&info.functions, owner)?;
         let name = crop(
             function_display(session, symbols, function).0,

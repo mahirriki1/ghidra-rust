@@ -7,20 +7,45 @@ pub(super) struct Journal {
     key: u64,
     labels: Vec<String>,
     filter: String,
+    rows: Vec<usize>,
+    cursor: Option<usize>,
     focus: bool,
 }
 
 impl Journal {
-    fn matching(&self) -> Vec<usize> {
+    fn refilter(&mut self) {
         let filter = self.filter.trim().to_lowercase();
-        self.labels
+        self.cursor = None;
+        self.rows = self
+            .labels
             .iter()
             .enumerate()
             .rev()
             .filter_map(|(index, label)| {
                 (filter.is_empty() || label.to_lowercase().contains(&filter)).then_some(index)
             })
-            .collect()
+            .collect();
+    }
+
+    /// Consume only plain, first presses while the query has focus. Tab
+    /// navigation and text editing in other controls remain with egui.
+    fn input(ui: &egui::Ui, id: egui::Id) -> Option<egui::Key> {
+        use commands::Chord;
+        use egui::Key::{ArrowDown, ArrowUp, Enter};
+        if !ui.memory(|m| m.has_focus(id)) {
+            return None;
+        }
+        ui.input_mut(|input| {
+            let (index, key) = input.events.iter().enumerate().find_map(|(i, event)| {
+                let chord = Chord::pressed(event)?;
+                [ArrowDown, ArrowUp, Enter]
+                    .into_iter()
+                    .find(|&k| chord == Chord::plain(k))
+                    .map(|k| (i, k))
+            })?;
+            input.events.remove(index);
+            Some(key)
+        })
     }
 }
 
@@ -28,6 +53,10 @@ impl DesktopApp {
     pub(super) fn show_history(&mut self) {
         if self.history.is_empty() {
             return;
+        }
+        // Index mapped instructions once for all 256 possible destinations.
+        if !self.semantic.mappings.is_empty() {
+            self.update_comment_rows();
         }
         let labels = self
             .history
@@ -39,11 +68,17 @@ impl DesktopApp {
                     Place::Code(_) => "Code".to_owned(),
                 };
                 let name = self.history_name(place).unwrap_or_default();
-                format!("{:#x}  {detail}    {}", place.address(), crop(&name, 120))
+                format!(
+                    "{:#x}  {detail}    {}",
+                    place.address(),
+                    theme::display_label(&crop(&name, 120))
+                )
             })
             .collect();
         self.history_dialog = Some(Journal {
             key: self.history_key(),
+            rows: (0..self.history.len()).rev().collect(),
+            cursor: None,
             labels,
             filter: String::new(),
             focus: true,
@@ -64,56 +99,77 @@ impl DesktopApp {
         let modal = egui::Modal::new(egui::Id::unique("navigation-history")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 46.).clamp(230., 660.));
             ui.heading("Navigation history");
+            let id = egui::Id::unique("navigation-query");
+            let key = Journal::input(ui, id);
             let query = ui.add(
                 TextEdit::singleline(&mut journal.filter)
+                    .id(id)
                     .char_limit(120)
                     .desired_width(f32::INFINITY)
                     .hint_text("Filter by address, symbol, or view"),
             );
-            if std::mem::take(&mut journal.focus) {
+            let opening = std::mem::take(&mut journal.focus);
+            if opening {
                 query.request_focus();
             }
-            let rows = journal.matching();
-            if query.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && rows.len() == 1
-            {
-                chosen = rows.first().copied();
+            if query.changed() {
+                journal.refilter();
+            }
+            let rows = &journal.rows;
+            let mut reveal = (query.changed() || opening).then_some(0);
+            if let Some(last) = rows.len().checked_sub(1) {
+                match key {
+                    Some(egui::Key::ArrowDown) => {
+                        journal.cursor = Some(journal.cursor.map_or(0, |row| (row + 1).min(last)));
+                        reveal = journal.cursor;
+                    }
+                    Some(egui::Key::ArrowUp) => {
+                        journal.cursor =
+                            Some(journal.cursor.map_or(last, |row| row.saturating_sub(1)));
+                        reveal = journal.cursor;
+                    }
+                    Some(egui::Key::Enter) => {
+                        chosen = journal.cursor.or((last == 0).then_some(0)).map(|i| rows[i]);
+                    }
+                    _ => {}
+                }
             }
             ui.weak(format!(
                 "{} of {} destinations · newest first",
                 rows.len(),
                 journal.labels.len()
             ));
-            ScrollArea::vertical()
-                .max_height(
-                    (ctx.content_rect().height() - 178.)
-                        .max(42.)
-                        .min(ctx.content_rect().height() * 0.58),
-                )
-                .show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
-                    for &index in &rows[range] {
-                        let current = index == self.history_index;
-                        let label = &journal.labels[index];
-                        let direction = match index.cmp(&self.history_index) {
-                            std::cmp::Ordering::Less => "Back   ",
-                            std::cmp::Ordering::Equal => "Current",
-                            std::cmp::Ordering::Greater => "Forward",
-                        };
-                        let row = egui::Button::selectable(
-                            current,
-                            RichText::new(format!("{direction}   {label}")).monospace(),
-                        )
-                        .truncate();
-                        if ui
-                            .add_sized([ui.available_width(), theme::ROW_HEIGHT], row)
-                            .on_hover_text(label)
-                            .clicked()
-                        {
-                            chosen = Some(index);
-                        }
+            let height = (ctx.content_rect().height() - 178.)
+                .max(42.)
+                .min(ctx.content_rect().height() * 0.58);
+            let mut list = ScrollArea::vertical().max_height(height);
+            if let Some(row) = reveal {
+                let y = row as f32 * (theme::ROW_HEIGHT + ui.spacing().item_spacing.y);
+                list = list.vertical_scroll_offset((y - height * 0.45).max(0.));
+            }
+            list.show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
+                for &index in &rows[range] {
+                    let current = index == self.history_index;
+                    let label = &journal.labels[index];
+                    let direction = match index.cmp(&self.history_index) {
+                        std::cmp::Ordering::Less => "Back   ",
+                        std::cmp::Ordering::Equal => "Current",
+                        std::cmp::Ordering::Greater => "Forward",
+                    };
+                    let row = egui::Button::selectable(
+                        journal.cursor.map_or(current, |at| rows[at] == index),
+                        RichText::new(format!("{direction}   {label}")).monospace(),
+                    )
+                    .truncate();
+                    if ui
+                        .add_sized([ui.available_width(), theme::ROW_HEIGHT], row)
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        chosen = Some(index);
                     }
-                });
+                }
+            });
             ui.separator();
             close = ui.button("Close").clicked();
         });
@@ -129,7 +185,7 @@ impl DesktopApp {
     /// Never turn a data selection or an arbitrary byte near a function into
     /// a code destination. Prefer evidence from the exact visible view.
     fn crumb_owner(&self, address: u64) -> Option<u64> {
-        if self.data_location.is_some() {
+        if self.data_location.is_some() || self.hex_crumb().is_some() {
             return None;
         }
         self.info
@@ -137,28 +193,50 @@ impl DesktopApp {
             .and_then(|info| function_at(&info.functions, address))
             .map(|f| f.address)
             .or_else(|| {
-                self.owner_with_mapping(address, || {
-                    self.comment_rows_key
-                        == Some((
-                            self.generation,
-                            self.selection_generation,
-                            self.revision,
-                            self.symbol_revision,
-                        ))
-                        && self.comment_rows.contains_mapped_pc(address)
-                })
+                self.owner_with_mapping(address, || self.indexed_mapping(address).unwrap_or(false))
             })
     }
 
+    pub(super) fn indexed_mapping(&self, address: u64) -> Option<bool> {
+        (self.comment_rows_key
+            == Some((
+                self.generation,
+                self.selection_generation,
+                self.revision,
+                self.symbol_revision,
+            )))
+        .then(|| self.comment_rows.contains_mapped_pc(address))
+    }
+
+    fn hex_crumb(&self) -> Option<Place> {
+        if self.tab != Tab::Hex {
+            return None;
+        }
+        let (address, length) = self.hex.location()?;
+        Some(Place::Data { address, length })
+    }
+
+    fn crumb_section(info: &BinaryInfo, address: u64) -> Option<&SectionInfo> {
+        let sections = &info.sections;
+        let index = sections
+            .partition_point(|s| s.address <= address)
+            .checked_sub(1)?;
+        let section = &sections[index];
+        (section.file_offset_at(address)? < info.file_len).then_some(section)
+    }
+
     pub(super) fn breadcrumbs(&mut self, ui: &mut egui::Ui, width: f32) {
-        let Some(address) = self.selected.or_else(|| self.view().map(|v| v.address)) else {
+        let Some(address) = self
+            .function_step_origin()
+            .or_else(|| self.view().map(|v| v.address))
+        else {
             return;
         };
         let Some(info) = self.info.as_ref() else {
             return;
         };
         let owner = self.crumb_owner(address);
-        let section = info.sections.iter().take(512).find(|s| s.backs(address, 1));
+        let section = Self::crumb_section(info, address);
         let mut section_click = None;
         let mut entry_click = None;
         let mut history = false;
@@ -174,7 +252,7 @@ impl DesktopApp {
                 if width > 285.
                     && let Some(section) = section
                 {
-                    let button = egui::Button::new(crop(&section.name, 24))
+                    let button = egui::Button::new(theme::display_label(&crop(&section.name, 24)))
                         .frame(false)
                         .truncate();
                     if ui
@@ -197,9 +275,10 @@ impl DesktopApp {
                 if ui.available_width() > address_width + 68.
                     && let Some(entry) = owner
                 {
-                    let name = self
-                        .function_names(entry)
-                        .map_or_else(|| format!("{entry:#x}"), |(label, _)| crop(label, 80));
+                    let name = self.function_names(entry).map_or_else(
+                        || format!("{entry:#x}"),
+                        |(label, _)| theme::display_label(&crop(label, 80)),
+                    );
                     let button = egui::Button::new(&name).frame(false).truncate();
                     if ui
                         .add_sized(
@@ -223,7 +302,11 @@ impl DesktopApp {
             },
         );
         if let Some(address) = section_click {
-            self.record_destination(Place::Data { address, length: 1 }, address);
+            self.record_departure(
+                self.hex_crumb(),
+                Place::Data { address, length: 1 },
+                address,
+            );
             self.open_data(address, 1, ui.ctx());
         } else if let Some(entry) = entry_click {
             self.navigate(entry, true, ui.ctx());
@@ -256,12 +339,102 @@ mod tests {
         assert!(app.navigation_commands_blocked());
         let journal = app.history_dialog.as_mut().unwrap();
         journal.filter = "0X1040".into();
-        assert_eq!(journal.matching(), [1, 0]);
+        journal.refilter();
+        assert_eq!(journal.rows, [1, 0]);
         journal.filter = "hex".into();
-        assert_eq!(journal.matching(), [1]);
+        journal.refilter();
+        assert_eq!(journal.rows, [1]);
         app.revision += 1;
         app.history_window(&egui::Context::default());
         assert!(app.history_dialog.is_none());
         assert_eq!(app.history_index, 0);
+    }
+
+    #[test]
+    fn breadcrumbs_follow_the_hex_cursor_beyond_the_first_512_sections() {
+        let mut app = keyboard_app();
+        let info = app.info.as_mut().unwrap();
+        info.sections = (0..640)
+            .map(|n| SectionInfo {
+                address: 0x1000 + n * 32,
+                size: 32,
+                file_offset: n * 32,
+                file_size: 16,
+                executable: false,
+                name: format!("part_{n}"),
+            })
+            .collect();
+        info.file_len = 640 * 32;
+        let base = info.sections.last().unwrap().address;
+        let address = base + 3;
+        let section = DesktopApp::crumb_section(info, address).unwrap();
+        assert_eq!(section.name, "part_639");
+        assert!(DesktopApp::crumb_section(info, base + 16).is_none());
+        app.hex.go_to_span(address, 5, &info.sections);
+        assert_eq!(app.selected, Some(0x1000));
+        app.tab = Tab::Hex;
+        assert_eq!(app.function_step_origin(), Some(address));
+        assert_eq!(app.hex_crumb(), Some(Place::Data { address, length: 5 }));
+        assert_eq!(app.crumb_owner(0x1000), None);
+        app.tab = Tab::Listing;
+        assert!(app.hex_crumb().is_none());
+        assert_eq!(app.crumb_owner(0x1000), Some(0x1000));
+    }
+
+    #[test]
+    fn history_keys_require_an_explicit_choice_and_preserve_the_exact_span() {
+        use crate::app::tests::{key_event, test_ui};
+        use egui::{Event, Key, Modifiers};
+        let mut app = keyboard_app();
+        app.history = vec![
+            Place::Data {
+                address: 0x1004,
+                length: 5,
+            },
+            Place::Data {
+                address: 0x1040,
+                length: 6,
+            },
+        ];
+        let original = app.history.clone();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        app.show_history();
+        let frame = |app: &mut DesktopApp, events| {
+            test_ui(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| app.history_window(&ctx),
+            );
+        };
+        let tap = |key, modifiers, repeated| {
+            let mut event = key_event(key, modifiers);
+            let mut release = event.clone();
+            if let Event::Key { repeat, .. } = &mut event {
+                *repeat = repeated;
+            }
+            if let Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            vec![event, release]
+        };
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        frame(&mut app, tap(Key::Enter, Modifiers::NONE, false));
+        frame(&mut app, tap(Key::ArrowUp, Modifiers::CTRL, false));
+        frame(&mut app, tap(Key::ArrowDown, Modifiers::NONE, true));
+        assert_eq!(app.history_index, 0);
+        assert!(app.history_dialog.as_ref().unwrap().cursor.is_none());
+        frame(&mut app, tap(Key::ArrowDown, Modifiers::NONE, false));
+        assert_eq!(app.history_dialog.as_ref().unwrap().cursor, Some(0));
+        frame(&mut app, tap(Key::Enter, Modifiers::NONE, false));
+        assert!(app.history_dialog.is_none());
+        assert_eq!(app.history_index, 1);
+        assert_eq!(app.hex.location(), Some((0x1040, 6)));
+        assert_eq!(app.history, original);
     }
 }

@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 mod dialogs;
 mod keys;
-use keys::Chord;
-pub(super) use keys::{Bindings, Override};
+pub(super) use keys::{Bindings, Chord, Override};
 
 pub(super) fn plain_escape(event: &egui::Event) -> bool {
     Chord::pressed(event) == Some(Chord::plain(Key::Escape))
