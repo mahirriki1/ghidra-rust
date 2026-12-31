@@ -589,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_big_endian_ilp32_arm_thumb_and_other_processors() {
+    fn rejects_aarch64_endian_and_width_mismatches_and_missing_elf_abi_flags() {
         // Minimal ELF headers need no cross compiler or executable sections to
         // exercise architecture/ABI selection before the engine is initialized.
         for (class, little, machine, message) in [

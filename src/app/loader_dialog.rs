@@ -410,9 +410,11 @@ mod tests {
         // The analyst can enter a valid map, but its bytes were never verified.
         let loader = Loader::raw(failed.cpu, &failed.entry, &failed.map).unwrap();
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             assert!(failed.settings(ui).is_none())
-        });
+        })
+        .textures_delta
+        .clear();
         let mut app = crate::app::tests::keyboard_app();
         app.binary_path = Some(path.clone());
         app.project_path = None;
@@ -429,9 +431,11 @@ mod tests {
         assert!(app.status.contains("verify"));
 
         let mut fresh = Dialog::raw_selected(path.clone());
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             assert_eq!(fresh.settings(ui), Some(Ok(loader.clone())));
-        });
+        })
+        .textures_delta
+        .clear();
         let choice = Selection {
             loader: loader.clone(),
             source: fresh.source,

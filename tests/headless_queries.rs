@@ -983,7 +983,14 @@ fn explicit_firmware_modes_bound_manual_edits_and_project_replay() {
         console.schema = Schema::v2();
         assert_eq!(console.error(select(0x1002, 0x1006)), "invalid_request");
         console.error(select(0x2002, 0x2004)); // wide Thumb ADD
-        console.ok(select(0x1000, 0x100c));
+        // The raw entry already has a function. Arbitrary disassembly
+        // must not replace it. Set its exact body as an explicit edit.
+        let mut main = select(0x1000, 0x100c);
+        assert_eq!(console.error(main.clone()), "invalid_request");
+        main["edit"]["operation"] = json!("function");
+        main["edit"]["entry"] = json!(0x1000);
+        main["edit"]["create"] = json!(false);
+        console.ok(main);
         console.ok(select(0x2002, 0x200a));
         let step = |op| json!({"kind":"edit_listing","edit":{"operation":op}});
         assert_eq!(console.ok(step("undo"))["can_redo"], true);

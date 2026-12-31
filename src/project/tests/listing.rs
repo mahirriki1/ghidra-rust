@@ -288,40 +288,62 @@ fn tampered_listing_records_old_version_downgrades_and_stale_views_fail_closed()
 }
 
 #[test]
-fn code_only_edits_require_no_type_abi_and_an_undo_can_save_legacy_formats_again() {
-    let directory = tempfile::tempdir().unwrap();
-    let (mut data, guard) = sample(directory.path());
-    let path = directory.path().join("code.grproj");
-    // Every supported container now has a type ABI, including x64 Mach-O.
-    // A synthetic untyped project still exercises layout-independent edits.
-    data.info.format = "Raw".into();
-    assert!(type_abi(&data.info).is_err());
-    let edit = data
-        .definitions
-        .prepare(
-            data.info.clone(),
-            data.types.clone(),
-            Change::Clear(Span {
-                start: 0x1008,
-                end: 0x100a,
-            }),
-            &[],
-            data.view.iter(),
-            None,
-        )
-        .unwrap();
-    data.definitions = edit.definitions;
-    data.save(&path, &guard, true).unwrap();
-    let loaded = ProjectData::load(&path).unwrap();
-    assert_eq!(loaded.data.definitions.digest(), data.definitions.digest());
-    let edits = edit
-        .undo
-        .unwrap()
-        .undo(data.info.clone(), data.types.clone())
-        .unwrap();
-    data.definitions = edits.definitions;
-    data.save(&path, &guard, true).unwrap();
-    let db = Connection::open(&path).unwrap();
-    assert_eq!(verify_database(&db).unwrap(), UNTYPED_VERSION);
-    assert!(read_blob(&db, "listing", 4096).unwrap().is_none());
+fn code_only_edits_require_no_type_abi_and_an_undo_preserves_the_required_version() {
+    for firmware in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, guard) = sample(directory.path());
+        let path = directory.path().join("code.grproj");
+        if firmware {
+            // A real untyped mapping must survive undo even with no listing
+            // records left. A plain linked x64 image can return to v6.
+            let loader =
+                crate::loader::Loader::raw("arm", "0x1000", "thumb .text 0 0x1000 14").unwrap();
+            let (target, _, sections) = loader.raw_layout(data.info.file_len).unwrap();
+            data.info.loader = loader;
+            data.info.format = "Raw".into();
+            data.info.architecture = target.name.into();
+            data.info.sections = sections;
+            assert!(type_abi(&data.info).is_err());
+        }
+        let edit = data
+            .definitions
+            .prepare(
+                data.info.clone(),
+                data.types.clone(),
+                Change::Clear(Span {
+                    start: 0x1008,
+                    end: 0x100a,
+                }),
+                &[],
+                data.view.iter(),
+                None,
+            )
+            .unwrap();
+        data.definitions = edit.definitions;
+        data.save(&path, &guard, true).unwrap();
+        let loaded = ProjectData::load(&path).unwrap();
+        assert_eq!(loaded.data.definitions.digest(), data.definitions.digest());
+        let edits = edit
+            .undo
+            .unwrap()
+            .undo(data.info.clone(), data.types.clone())
+            .unwrap();
+        data.definitions = edits.definitions;
+        data.save(&path, &guard, true).unwrap();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            verify_database(&db).unwrap(),
+            if firmware {
+                records::MAPPED_VERSION
+            } else {
+                UNTYPED_VERSION
+            }
+        );
+        assert!(read_blob(&db, "listing", 4096).unwrap().is_none());
+        drop(db);
+        assert_eq!(
+            ProjectData::load(&path).unwrap().data.info.loader,
+            data.info.loader
+        );
+    }
 }

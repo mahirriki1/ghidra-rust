@@ -32,7 +32,7 @@ fn first_apply_previews_a_self_pointer_for_the_binary_abi() {
     let live = ProjectTypes::default();
     for abi in Abi::ALL {
         let width = match abi {
-            Abi::X86Gcc | Abi::X86Darwin | Abi::X86Windows => 4,
+            Abi::X86Gcc | Abi::X86Darwin | Abi::X86Windows | Abi::Riscv32D => 4,
             _ => 8,
         };
         let draft = node(&live, ROOT);
