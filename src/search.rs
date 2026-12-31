@@ -231,7 +231,24 @@ impl CompiledPattern {
             return Ok(());
         };
         let mut next = 0;
-        if let Some((at, alternate)) = self.anchor {
+        if self.len() > 64 && !self.folding && self.mask.iter().all(|&m| m == 255) {
+            // A frequent first byte can send a long near-miss through
+            // multiword Shift-And on every byte. Find the entire literal
+            // instead. Resume one byte after each start for overlaps and
+            // charge repeated lookahead to the same page allowance.
+            let finder = memchr::memmem::Finder::new(&self.bytes);
+            while next <= last && *allowance >= self.len() {
+                let Some(skip) = finder.find(&data[next..]) else {
+                    return Ok(());
+                };
+                next += skip;
+                *allowance -= self.len();
+                if !hit(next)? {
+                    return Ok(());
+                }
+                next += 1;
+            }
+        } else if let Some((at, alternate)) = self.anchor {
             let byte = self.bytes[at];
             while next <= last && *allowance >= self.len() {
                 let possible = &data[next + at..=last + at];
@@ -980,6 +997,42 @@ mod tests {
             session.accept(page).unwrap();
         }
         session
+    }
+
+    #[test]
+    fn long_literals_keep_overlapping_hits_after_the_page_allowance_is_spent() {
+        for len in [65, 128, 256] {
+            let needle = "A".repeat(len);
+            let compiled = ascii(&needle, true).compile().unwrap();
+            let mut input = vec![b'A'; len * 5 + 1];
+            input[len * 2] = b'B';
+            let expected: Vec<_> = input
+                .windows(len)
+                .enumerate()
+                .filter_map(|(i, bytes)| (bytes == needle.as_bytes()).then_some(i))
+                .collect();
+            for mut allowance in [0, len, 2 * len + 1, MAX_BYTE_READ] {
+                let mut hits = Vec::new();
+                compiled
+                    .offsets(
+                        Chunk::Data(std::borrow::Cow::Borrowed(&input)),
+                        &mut allowance,
+                        |at| {
+                            hits.push(at);
+                            Ok(true)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(hits, expected);
+            }
+            let mut across = vec![b'B'; MAX_SEARCH_STEP_BYTES as usize + len];
+            let first = MAX_SEARCH_STEP_BYTES as usize - 1;
+            across[first..].fill(b'A');
+            let session = collect(&across, ascii(&needle, true));
+            assert_eq!(session.hits().len(), 2);
+            assert_eq!(session.hits()[0].address, 0x1000 + first as u64);
+            assert_eq!(session.hits()[1].address, session.hits()[0].address + 1);
+        }
     }
 
     #[test]
