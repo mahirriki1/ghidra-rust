@@ -4,6 +4,19 @@ These original fixtures exercise the loader and worker. Build generated files
 under ignored `target/` or a temporary directory. Open them for analysis
 without running them.
 
+## Optional Ghidra export check
+
+[AnalystMarksFixture.java](AnalystMarksFixture.java) exercises only the
+XML writer in [ExportAnalystMarks.java](../../scripts/ghidra/ExportAnalystMarks.java).
+Compile both files with UTF-8 source encoding, annotation processing
+disabled and the installed Ghidra 12.2 library jars on the classpath.
+Use a temporary class directory. Run the AnalystMarksFixture class with
+a new temporary XML path as its only argument. The driver checks invalid
+tags, the field count cap and refusal to overwrite an existing path.
+Point GHIDRA_RUST_TEST_GHIDRA_MARKS at that file and run the ignored
+library test optional_script_interoperates_with_the_review_parser to
+check the RGB value and escaped Unicode tags in the desktop reader.
+
 ## Generated performance inputs
 
 [desktop.c](desktop.c) is a freestanding x86-64 workload with a branch,

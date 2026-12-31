@@ -287,7 +287,9 @@ impl DesktopApp {
         let initial_dir = self.dialog_directory();
         self.file_task(ctx, move || {
             let result = request_file(&sender, FileDialogKind::OpenGhidraXml, initial_dir)
-                .map(|file| ghidra::load(&file, &architecture).map(Stage::Review))
+                .map(|file| {
+                    ghidra::load(&file, &architecture, &binding.target.hash).map(Stage::Review)
+                })
                 .transpose();
             FileEvent::Transfer(Box::new(Reply { binding, result }))
         });

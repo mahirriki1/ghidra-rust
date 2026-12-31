@@ -1,4 +1,4 @@
-//! Restricted Ghidra 12.2 PROGRAM XML. The official writer prepends its
+//! Ghidra 12.2 PROGRAM XML and optional selected marks. Ghidra prepends its
 //! PROGRAM.DTD. Remove its inert declarations before the event reader runs.
 //! Never resolve entities, open referenced memory files or infer a rebase.
 use super::*;
@@ -8,12 +8,14 @@ use xml::{
     reader::{ParserConfig, XmlEvent},
 };
 
+mod marks;
+
 const MAX_XML: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_EVENTS: usize = 500_000;
 const MAX_DTD: usize = 64 * 1024;
 
-pub(super) fn load(path: &Path, architecture: &str) -> Result<Incoming, String> {
+pub(super) fn load(path: &Path, architecture: &str, hash: &str) -> Result<Incoming, String> {
     let file = crate::session::open_regular_file(path, MAX_XML)?;
     let mut data = String::new();
     file.take(MAX_XML + 1)
@@ -22,12 +24,31 @@ pub(super) fn load(path: &Path, architecture: &str) -> Result<Incoming, String> 
     if data.len() as u64 > MAX_XML {
         return Err("Ghidra XML exceeds 16 MiB".into());
     }
-    parse(data, architecture)
+    parse_for_image(data, architecture, hash)
 }
 
 fn remove_declarations(data: &mut String) -> Result<(), String> {
     const ERROR: &str = "Only inert PROGRAM element and attribute declarations are supported";
     if let Some(start) = data.find("<!DOCTYPE") {
+        // A note may itself contain example XML. Never delete a declaration
+        // from inside the document (including CDATA or quoted source text).
+        if start > MAX_DTD {
+            return Err(ERROR.into());
+        }
+        let mut prolog = data[..start].trim_start_matches('\u{feff}').trim_start();
+        while !prolog.is_empty() {
+            let (open, close) = if prolog.starts_with("<!--") {
+                ("<!--", "-->")
+            } else {
+                ("<?", "?>")
+            };
+            prolog = prolog
+                .strip_prefix(open)
+                .and_then(|s| s.split_once(close))
+                .ok_or(ERROR)?
+                .1
+                .trim_start();
+        }
         let rest = data[start..]
             .strip_prefix("<!DOCTYPE PROGRAM [")
             .ok_or(ERROR)?;
@@ -113,6 +134,8 @@ fn processor(attrs: &[OwnedAttribute], architecture: &str) -> Result<(), String>
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Program,
+    Marks,
+    Mark,
     Comments,
     Bookmarks,
     Symbols,
@@ -128,7 +151,7 @@ struct Text {
     value: String,
 }
 
-fn parse(mut data: String, architecture: &str) -> Result<Incoming, String> {
+fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<Incoming, String> {
     remove_declarations(&mut data)?;
     let reader = ParserConfig::new()
         .max_entity_expansion_depth(0)
@@ -176,7 +199,18 @@ fn parse(mut data: String, architecture: &str) -> Result<Incoming, String> {
                         source = Some(format!("Ghidra XML · {label} · image base {base}"));
                         Node::Program
                     }
-                    (None, _) => return Err("Choose a Ghidra PROGRAM XML export".into()),
+                    (None, "GHIDRA_RUST_MARKS") if source.is_none() => {
+                        source = Some(marks::header(&attributes, architecture, hash)?);
+                        Node::Marks
+                    }
+                    (None, _) => {
+                        return Err("Choose a Ghidra PROGRAM or selected marks XML export".into());
+                    }
+                    (Some(Node::Marks), kind) => {
+                        marks::field(kind, &attributes, &mut proposals)?;
+                        Node::Mark
+                    }
+                    (Some(Node::Mark), _) => return Err("Nested selected mark".into()),
                     (Some(Node::Program), "PROCESSOR") => {
                         processor(&attributes, architecture)?;
                         Node::Other
@@ -235,6 +269,9 @@ fn parse(mut data: String, architecture: &str) -> Result<Incoming, String> {
                 path.push(node);
             }
             XmlEvent::Characters(s) | XmlEvent::CData(s) | XmlEvent::Whitespace(s) => {
+                if matches!(path.last(), Some(Node::Marks | Node::Mark)) && !s.trim().is_empty() {
+                    return Err("Unexpected text in selected marks".into());
+                }
                 if let Some(current) = &mut text {
                     if current.value.len().saturating_add(s.len())
                         > crate::session::MAX_COMMENT_BYTES
@@ -270,6 +307,10 @@ fn parse(mut data: String, architecture: &str) -> Result<Incoming, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(data: String, architecture: &str) -> Result<Incoming, String> {
+        parse_for_image(data, architecture, &"12".repeat(32))
+    }
 
     #[test]
     fn original_export_shape_keeps_unicode_entities_and_user_symbols_but_never_follows_paths() {
@@ -320,6 +361,9 @@ mod tests {
             r#"<!DOCTYPE PROGRAM SYSTEM "file:///never"><PROGRAM/>"#,
             r#"<!DOCTYPE PROGRAM [<!ENTITY x "abc">]><PROGRAM>&x;</PROGRAM>"#,
             "<PROGRAM><COMMENTS><COMMENT TYPE=\"pre\"><XML/></COMMENT></COMMENTS></PROGRAM>",
+            r#"<PROGRAM><COMMENTS><COMMENT TYPE="pre" ADDRESS="1"><![CDATA[
+              before <!DOCTYPE PROGRAM [<!ELEMENT PROGRAM ANY>]> after
+            ]]></COMMENT></COMMENTS></PROGRAM>"#,
             "<PROGRAM/><PROGRAM/>",
             "<PROJECT/>",
             "<PROGRAM><COMMENTS>",
@@ -386,7 +430,7 @@ mod tests {
     fn official_export_header_accepts_original_comment_fixture() {
         let path =
             std::env::var_os("GHIDRA_RUST_TEST_GHIDRA_XML").expect("set Ghidra XML fixture path");
-        let data = load(Path::new(&path), "x86-64").unwrap();
+        let data = load(Path::new(&path), "x86-64", &"12".repeat(32)).unwrap();
         let item = data
             .proposals
             .entries

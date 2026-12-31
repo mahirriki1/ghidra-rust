@@ -121,8 +121,29 @@ The import runs in a background file job. It accepts the inert PROGRAM
 element and attribute declarations used by the exporter. External entities
 and unsupported declarations are rejected. It never follows paths in the
 XML. Native Ghidra project databases, packed programs, memory contents,
-analysis results, data types, prototypes, local names, function tags and
-Ghidra-specific colors are outside this import.
+analysis results, data types, prototypes and local names are outside this
+import.
+
+### Optional Ghidra tags and colors
+
+Ghidra 12.2 omits function tags and listing background colors from its
+standard PROGRAM XML. To transfer these separately, open **Script Manager**
+in Ghidra and add the folder containing
+[ExportAnalystMarks.java](../scripts/ghidra/ExportAnalystMarks.java) to
+its script directories. Select up to 65,536 addresses in the listing,
+including the entries of any tagged functions. Run **ExportAnalystMarks**
+and choose a new XML file. The script reads the selection without
+changing the program. It requires a recorded executable SHA-256.
+
+Choose **File → Import Ghidra XML…** in ghidra-rust and open this file.
+The importer checks the declared digest and processor against the open
+program. A matching declaration does not authenticate the file. Check
+the image base and destinations before accepting any changes. Tags
+require an existing function entry. Each colored address counts as one
+field. RGB colors become address colors, with no inferred function
+ranges or transparency. Overlay and non-default address spaces are
+skipped. Export smaller selections if a review would exceed its limits.
+The desktop does not load Ghidra or require Java.
 
 ## Moving notes to another build
 

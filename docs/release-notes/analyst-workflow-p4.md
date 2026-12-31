@@ -17,6 +17,8 @@
 - Import selected comments, bookmarks and primary user-defined names
   from Ghidra PROGRAM XML for review at absolute addresses. The reader
   ignores referenced memory files and cannot open native project databases.
+  An optional Ghidra script exports selected function tags and address
+  colors for the same review process.
 - Compare the structure of resident, freshly computed functions across
   builds. Inspect corresponding instructions and selectively transfer
   annotations in one undoable edit. Repeated or unresolved structures
