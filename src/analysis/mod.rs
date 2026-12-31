@@ -1098,6 +1098,15 @@ impl LoadedProgram {
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
             );
         }
+        if crate::architecture::is_mips(target.name) {
+            if !info.entry.is_multiple_of(4) {
+                return Err("Unaligned MIPS32 entry. Compressed modes are unsupported.".into());
+            }
+            warning(
+                &mut info.warnings,
+                "Experimental MIPS32 O32. Ordinary delay slots are shown separately. Annulled or nested slots, PIC target recovery and type editing are unsupported.",
+            );
+        }
         if crate::architecture::is_riscv(target.name) {
             let abi = if target.pointer_bytes == 4 {
                 "RV32 ILP32D"

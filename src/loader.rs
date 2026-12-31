@@ -43,7 +43,9 @@ pub struct Region {
     pub size: u64,
 }
 
-pub const RAW_TARGETS: &[&str] = &["x86", "x86-64", "arm", "armhf", "aarch64", "rv32d", "rv64d"];
+pub const RAW_TARGETS: &[&str] = &[
+    "x86", "x86-64", "arm", "armhf", "aarch64", "rv32d", "rv64d", "mipsel",
+];
 
 fn number(text: &str) -> Result<u64, String> {
     let text = text.trim();

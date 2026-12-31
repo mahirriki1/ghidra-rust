@@ -224,7 +224,8 @@ impl Selection {
 
 fn check_unit(info: &BinaryInfo, pc: u64, len: usize) -> Result<Span, String> {
     if !(1..=MAX_INSTRUCTION_BYTES).contains(&len)
-        || (info.architecture == "AArch64" && len != 4)
+        || (crate::architecture::properties(&info.architecture).is_some_and(|(_, n)| n == 4)
+            && len != 4)
         || ((crate::architecture::is_riscv(&info.architecture)
             || crate::architecture::is_arm(&info.architecture))
             && !matches!(len, 2 | 4))

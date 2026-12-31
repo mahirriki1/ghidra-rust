@@ -1449,6 +1449,13 @@ pub(crate) fn validate_info(
     if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
         return Err("RV32 entry exceeds the 32-bit address space".into());
     }
+    if crate::architecture::is_mips(&info.architecture)
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || info.entry > u64::from(u32::MAX)
+            || info.entry % 4 != 0)
+    {
+        return Err("Invalid MIPS O32 format or entry address".into());
+    }
     let arm = crate::architecture::is_arm(&info.architecture);
     if arm
         && (!matches!(info.format.as_str(), "ELF" | "Raw")

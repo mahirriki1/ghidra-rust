@@ -2,7 +2,50 @@
 //! Keep this narrower than the engine's embedded processor catalog.
 use crate::model::{ArmMode, BinaryInfo, SectionInfo};
 use object::read::macho::MachHeader;
-use object::{Architecture, BinaryFormat, Object};
+use object::{Architecture, BinaryFormat, Object, ObjectSection};
+
+pub(crate) const MIPS_LE: &str = "MIPS32 LE (O32)";
+const MIPS_LE_LANGUAGE: &str = "MIPS:LE:32:default:default";
+
+pub(crate) fn is_mips(name: &str) -> bool {
+    name == MIPS_LE
+}
+
+fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    use object::elf::*;
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("MIPS requires ELF32 O32".into());
+    };
+    let recognized = EF_MIPS_ARCH | EF_MIPS_ABI | EF_MIPS_NOREORDER | EF_MIPS_PIC | EF_MIPS_CPIC;
+    if image.is_64()
+        || !matches!(e_flags & EF_MIPS_ARCH, EF_MIPS_ARCH_32 | EF_MIPS_ARCH_32R2)
+        || e_flags & EF_MIPS_ABI != EF_MIPS_ABI_O32
+        || e_flags & !recognized != 0
+    {
+        return Err(format!(
+            "Expected MIPS32 or MIPS32r2 O32, found flags {e_flags:#x}"
+        ));
+    }
+    // Verify any ABI supplement as well. A regular ELF header can still
+    // describe MIPS16, microMIPS or a different FPU register organisation.
+    if let Some(section) = image.section_by_name(".MIPS.abiflags") {
+        let flags = section.data().map_err(|e| e.to_string())?;
+        if flags.len() != 24
+            || flags[..2] != [0, 0]
+            || flags[2] != 32
+            || !matches!(flags[3], 1 | 2)
+            || flags[4] != 1
+            || flags[5] != 1
+            || flags[6] != 0
+            || !matches!(flags[7], 1 | 5)
+            || flags[8..16] != [0; 8]
+            || flags[20..] != [0; 4]
+        {
+            return Err("Unsupported MIPS32 ISA extension or floating-point ABI".into());
+        }
+    }
+    Ok((MIPS_LE, MIPS_LE_LANGUAGE))
+}
 
 pub(crate) const ARM: &str = "ARM32";
 pub(crate) const ARM_HF: &str = "ARM32 hard-float";
@@ -54,6 +97,9 @@ pub(crate) fn valid_encoding(info: &BinaryInfo, pc: u64, bytes: &[u8]) -> bool {
             section.backs(pc, bytes.len() as u64) && arm_instruction(section.arm_mode, pc, bytes)
         });
     }
+    if properties(&info.architecture).is_some_and(|(_, n)| n == 4) {
+        return pc.is_multiple_of(4) && bytes.len() == 4;
+    }
     !is_riscv(&info.architecture) || rv_instruction(bytes)
 }
 
@@ -74,7 +120,10 @@ pub(crate) fn is_object(info: &BinaryInfo) -> bool {
 }
 
 pub(crate) fn expanded(info: &BinaryInfo) -> bool {
-    is_arm(&info.architecture) || !info.loader.automatic() || is_object(info)
+    is_arm(&info.architecture)
+        || is_mips(&info.architecture)
+        || !info.loader.automatic()
+        || is_object(info)
 }
 
 /// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
@@ -114,6 +163,9 @@ pub(crate) fn section_end(name: &str, address: u64, size: u64) -> Result<u64, &'
     if name == RV32 && end > 1 << 32 {
         return Err("RV32 section exceeds the 32-bit address space");
     }
+    if is_mips(name) && end > 1 << 32 {
+        return Err("MIPS section exceeds the 32-bit address space");
+    }
     if is_arm(name) && end > 1 << 32 {
         return Err("ARM section exceeds the 32-bit address space");
     }
@@ -151,6 +203,7 @@ impl Target {
             "armhf" => (ARM_HF, ARM_LANGUAGE),
             "rv32d" => (RV32, RV32_LANGUAGE),
             "rv64d" => (RV64, RV64_LANGUAGE),
+            "mipsel" => (MIPS_LE, MIPS_LE_LANGUAGE),
             _ => {
                 return Err(format!(
                     "Unknown firmware architecture. Choose {}",
@@ -217,6 +270,7 @@ impl Target {
             }
             Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
             Architecture::Arm => arm_target(image)?,
+            Architecture::Mips => mips_target(image)?,
             other => {
                 return Err(format!(
                     "Unsupported architecture {other:?} for this image class and ABI."
@@ -250,6 +304,7 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
         "x86-64" => Some((8, 1)),
         "AArch64" => Some((8, 4)),
         ARM | ARM_HF => Some((4, 2)),
+        MIPS_LE => Some((4, 4)),
         RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
         _ => None,
@@ -266,7 +321,7 @@ pub(crate) fn supports_debug_info(name: &str) -> bool {
 }
 
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
-    if language.starts_with("AARCH64:") {
+    if language.starts_with("AARCH64:") || language.starts_with("MIPS:") {
         4
     } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE | ARM_LANGUAGE) {
         2

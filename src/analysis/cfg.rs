@@ -13,6 +13,9 @@ use crate::model::*;
 
 pub(super) struct Decoded {
     pub(super) instruction: Instruction,
+    // A delay slot belongs to the same transfer. It is displayed at its
+    // physical address and has no independent fallthrough in this path.
+    delay: Option<Instruction>,
     pub(super) next: Vec<(Option<u64>, EdgeKind)>,
     pub(super) terminal: bool,
 }
@@ -445,14 +448,64 @@ impl Walk {
                     continue;
                 }
             };
-            if pcode.address != address || pcode.length != instruction.length {
+            let delayed = program.language_id().starts_with("MIPS:") && pcode.length == 8;
+            if pcode.address != address || (pcode.length != instruction.length && !delayed) {
                 warning(
                     warnings,
                     format!("Instruction/p-code length mismatch at {address:#x}."),
                 );
                 continue;
             }
-            if let Some(data) = data.as_mut() {
+            let mut delay = None;
+            let mut next_address = next_address;
+            if delayed {
+                let slot = next_address;
+                let Some(after) = slot.checked_add(4) else {
+                    warning(warnings, "Delay slot address overflow.");
+                    continue;
+                };
+                if *remaining == 0
+                    || !executable(sections, slot, 4)
+                    || !definitions.allows_pc(entry, slot)
+                    || !definitions.allows_instruction(entry, slot, after)
+                    || is_function(slot)
+                    || !self.visited.insert(slot)
+                {
+                    warning(
+                        warnings,
+                        format!("Unavailable or ambiguous delay slot at {slot:#x}."),
+                    );
+                    continue;
+                }
+                *remaining -= 1;
+                let Some(decoded) = program
+                    .disassemble(slot, 1)
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .filter(|i| i.address == slot && i.bytes.len() == 4 && i.length == 4)
+                else {
+                    warning(warnings, format!("Cannot decode delay slot at {slot:#x}."));
+                    continue;
+                };
+                // The combined p-code has only the transfer PC. Re-read
+                // the slot alone for address evidence so its memory accesses
+                // are never attributed to the branch or call.
+                if let Some(data) = data.as_mut()
+                    && let Ok(code) = program.pcode(slot, 1)
+                    && let [code] = code.as_slice()
+                    && code.address == slot
+                    && code.length == 4
+                {
+                    data.inspect(entry, code, &decoded.mnemonic);
+                }
+                next_address = after;
+                delay = Some(Instruction {
+                    address: slot,
+                    bytes: decoded.bytes,
+                    mnemonic: decoded.mnemonic,
+                    operands: decoded.operands,
+                });
+            } else if let Some(data) = data.as_mut() {
                 data.inspect(entry, &pcode, &instruction.mnemonic);
             }
             let call_start = self.calls.len();
@@ -529,6 +582,7 @@ impl Walk {
                         mnemonic: instruction.mnemonic,
                         operands: instruction.operands,
                     },
+                    delay,
                     next,
                     terminal,
                 },
@@ -542,7 +596,13 @@ impl Walk {
     pub(super) fn intervals(&self) -> Vec<(u64, u64)> {
         self.nodes
             .iter()
-            .map(|(&address, node)| (address, address + node.instruction.bytes.len() as u64))
+            .flat_map(|(&address, node)| {
+                std::iter::once((address, address + node.instruction.bytes.len() as u64)).chain(
+                    node.delay
+                        .iter()
+                        .map(|slot| (slot.address, slot.address + slot.bytes.len() as u64)),
+                )
+            })
             .collect()
     }
 
@@ -737,6 +797,15 @@ impl Walk {
                     break;
                 }
                 block.instructions.push(node.instruction.clone());
+                if let Some(slot) = &node.delay {
+                    block.instructions.push(slot.clone());
+                    if leaders.contains(&slot.address) {
+                        warning(
+                            warnings,
+                            "A delay slot is also a branch target. Its standalone path was not followed.",
+                        );
+                    }
+                }
                 if !node.terminal
                     && node.next.len() == 1
                     && let Some(next) = node.next[0].0

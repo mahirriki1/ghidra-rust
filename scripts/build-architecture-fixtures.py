@@ -51,6 +51,15 @@ def main():
                 "-fno-asynchronous-unwind-tables", "-c", source,
                 "-o", out / f"rel-{cpu}.{extension}")
 
+    risc = [
+        ("mipsel", "mipsel-linux-gnu", "elf32ltsmip",
+         ["-march=mips32r2", "-mabi=32", "-Xclang", "-target-feature", "-Xclang", "+noabicalls"]),
+    ]
+    for name, triple, emulation, flags in risc:
+        bc = out / f"{name}.bc"
+        run(*clang, f"--target={triple}", *flags, "-c", "-emit-llvm", source, "-o", bc)
+        run(*link, "-m", emulation, "--image-base=0", "--lto-O1", "-o", bc.with_suffix(".elf"), bc)
+
 
 if __name__ == "__main__":
     main()

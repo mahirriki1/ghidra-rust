@@ -480,3 +480,104 @@ fn malformed_object_tables_and_targets_fail_in_the_worker() {
         assert!(error.to_string().contains(message), "{error}");
     }
 }
+
+fn mips_delay_slots(name: &str, architecture: &str, be: bool) {
+    let file = fixture(name);
+    let original = std::fs::read(&file).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("slots.grproj");
+    let mut api = open(
+        Input::Binary(file.clone()),
+        Options {
+            output_project: Some(project.clone()),
+            ..Default::default()
+        },
+    );
+    let meta = info(&mut api);
+    assert_eq!(meta.architecture, architecture);
+    assert_eq!(meta.entry, 0x10010);
+    // Clang placed the final result assignment in the return delay slot.
+    let leaf = function(&mut api, 0x10000);
+    exact_mapping(&leaf);
+    let instructions: Vec<_> = leaf
+        .view
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .collect();
+    assert_eq!(
+        instructions.iter().map(|i| i.address).collect::<Vec<_>>(),
+        [0x10000, 0x10004, 0x10008, 0x1000c]
+    );
+    let slot = 0x24220007u32;
+    assert_eq!(
+        instructions[3].bytes,
+        if be {
+            slot.to_be_bytes()
+        } else {
+            slot.to_le_bytes()
+        }
+    );
+    assert!(
+        leaf.text.contains('7') && leaf.text.contains("return"),
+        "{}",
+        leaf.text
+    );
+    let caller = function(&mut api, meta.entry);
+    exact_mapping(&caller);
+    let calls = &caller.view.calls;
+    assert_eq!(calls.len(), 1, "{caller:#?}");
+    assert_eq!(
+        (calls[0].address, calls[0].target),
+        (0x1002c, Some(0x10000))
+    );
+    let block = caller
+        .view
+        .blocks
+        .iter()
+        .find(|b| b.address == 0x10010)
+        .unwrap();
+    assert_eq!(block.instructions.last().unwrap().address, 0x10018);
+    for target in [0x1001c, 0x10024] {
+        assert!(
+            caller
+                .view
+                .edges
+                .iter()
+                .any(|e| e.source == 0x10010 && e.target == Some(target)),
+            "{caller:#?}"
+        );
+    }
+    api.execute(Command::Discover {}).unwrap();
+    round_trip(api, project, meta.entry, be);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires the original MIPS32r2 O32 fixture"]
+fn mipsel_slot_addresses_are_separate_from_the_transfer() {
+    mips_delay_slots("mipsel.elf", "MIPS32 LE (O32)", false);
+}
+
+#[test]
+fn missing_mips_slot_does_not_decode_through_a_gap_or_zero_fill() {
+    use ghidra_rust::loader::Loader;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mips.bin");
+    std::fs::write(&path, 0x03e00008u32.to_le_bytes()).unwrap();
+    let loader = Loader::raw("mipsel", "0x1000", "code text 0 0x1000 4").unwrap();
+    let mut api = open(
+        Input::Binary(path),
+        Options {
+            loader,
+            ..Default::default()
+        },
+    );
+    assert!(
+        api.execute(Command::Function {
+            address: 0x1000,
+            refresh: true
+        })
+        .is_err()
+    );
+}
