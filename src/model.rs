@@ -12,12 +12,14 @@ pub const MAX_SEARCH_PATTERN_BYTES: usize = 256;
 pub const MAX_SEARCH_RESULTS: usize = 10_000;
 pub const MAX_SEARCH_PAGE_RESULTS: usize = 256;
 pub const MAX_SEARCH_STEP_BYTES: u64 = 1024 * 1024;
-pub const MAX_SEARCH_STEPS: u64 = 192;
+// Full-domain scans plus bounded result and section restarts.
+pub const MAX_SEARCH_STEPS: u64 =
+    crate::analysis::MAX_IMAGE_BYTES.div_ceil(MAX_SEARCH_STEP_BYTES) + 64;
 pub const MAX_MEMORY_SEARCH_REPLY_BYTES: usize = 32 * 1024;
 
 pub const MAX_STRING_RESULTS: usize = 10_000;
 /// Function inventory ceiling shared by loaders, worker replies, projects, and
-/// reference validation. Large x64 PEs near the 128 MiB input limit can carry
+/// reference validation. Large x64 PEs near the image size limit can carry
 /// over 260,000 runtime functions. Discovery has its own smaller work budgets.
 pub const MAX_FUNCTIONS: usize = 262_144;
 pub const MAX_FUNCTION_NAME_BYTES: usize = 256;
@@ -99,7 +101,8 @@ pub const MAX_PATTERN_MATCHES: usize =
 pub const MAX_PATTERN_VALIDATIONS: usize = 128;
 /// Parent-accepted replies that perform pattern cursor work. Coverage-only
 /// preparation is accounted separately by its distinct function identities.
-/// A maximum-size image needs at most 128 ordinary 1 MiB scan replies.
+/// An image can consume the entire cursor allowance. Extra match resumes
+/// can therefore leave partial coverage on the largest files.
 pub const MAX_PATTERN_CURSOR_STEPS: usize = 256;
 /// Cursor replies that claim an uncharged match-point resume. Keeping this
 /// separate prevents coverage preparation from replenishing the smaller bound.

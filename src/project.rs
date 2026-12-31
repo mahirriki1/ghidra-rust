@@ -52,7 +52,7 @@ const INDIRECT_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-ma
 pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1-x64-flow-v3:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
-const MAX_PROJECT: u64 = 224 * 1024 * 1024;
+const MAX_PROJECT: u64 = crate::resources::PROJECT_BYTES;
 const LARGE_EMBEDDED_IMAGE: u64 = 8 * 1024 * 1024;
 /// A full function inventory uses about 1.3 million metadata nodes.
 const MAX_JSON_NODES: usize = 3_000_000;
@@ -164,7 +164,7 @@ impl CachedListing {
 pub fn prepare_functions(data: &mut ProjectData) -> Vec<PreparedFunction> {
     use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
     use crate::result_store::Retained;
-    let mut remaining = crate::result_store::RESULT_STORE_BUDGET / 2;
+    let mut remaining = crate::resources::budgets().results / 2;
     let mut prepared = Vec::new();
     for saved in std::mem::take(&mut data.function_results) {
         if PreparedGraph::estimated_bytes(&saved.view) > remaining {
@@ -799,7 +799,10 @@ impl ProjectData {
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
         drop(reader);
         if copied > MAX_PROJECT {
-            return Err("Project exceeds the 224 MiB size limit".into());
+            return Err(format!(
+                "Project exceeds the {} MiB size limit",
+                MAX_PROJECT / (1024 * 1024)
+            ));
         }
         snapshot
             .flush()
@@ -1406,9 +1409,7 @@ pub(crate) fn validate_info(
 ) -> Result<MappedRanges, String> {
     bounded(info.sections.len(), MAX_SECTIONS, "Section count")?;
     bounded(info.warnings.len(), MAX_WARNINGS, "Warning count")?;
-    if info.file_len > MAX_BINARY as u64 {
-        return Err("Binary exceeds the 128 MiB size limit".into());
-    }
+    crate::resources::budgets().check_image(info.file_len)?;
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
     if crate::architecture::is_riscv(&info.architecture) && info.format != "ELF" {

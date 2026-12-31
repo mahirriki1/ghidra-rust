@@ -93,6 +93,61 @@ fn change(
 }
 
 #[test]
+fn multi_page_listing_round_trips_and_preserves_large_undo_and_redo() {
+    let mut image = info();
+    image.sections.truncate(1);
+    image.file_len = MAX_INSTRUCTIONS as u64 + 4;
+    image.sections[0].size = image.file_len;
+    image.sections[0].file_size = image.file_len;
+    let defs = Definitions::build(
+        Record {
+            runs: vec![(0x1001, MAX_INSTRUCTIONS as u16)],
+            lengths: vec![1; MAX_INSTRUCTIONS],
+            ..Default::default()
+        },
+        &image,
+    )
+    .unwrap();
+    let bytes = defs.encode().unwrap();
+    assert!(bytes.len() > crate::replay_frames::MAX_LINE);
+    let request = crate::model::WorkerRequest {
+        id: 4,
+        request: defs.sync_request(&image.sha256).unwrap(),
+    };
+    let wire = crate::replay_frames::encode(&request).unwrap();
+    let end = wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+    let mut remaining = &wire[end..];
+    let message = crate::replay_frames::receive(&wire[..end], &mut remaining, 3)
+        .unwrap()
+        .unwrap();
+    let Request::SyncListing {
+        listing, context, ..
+    } = message.request
+    else {
+        panic!("wrong replay")
+    };
+    let received = Definitions::build(listing, &image).unwrap();
+    assert_eq!(received.digest(), context);
+    assert!(remaining.is_empty());
+    let changed = change(
+        &received,
+        &image,
+        &ProjectTypes::default(),
+        Change::Clear(span(0x1002, 0x1004)),
+        &[],
+    )
+    .unwrap();
+    let undo = changed.undo.unwrap();
+    assert!(undo.bytes() <= HISTORY_BYTES);
+    let redo = undo.inverse(&changed.definitions, &image);
+    let restored = undo.undo(image.clone(), changed.types).unwrap();
+    assert_eq!(restored.definitions.encode().unwrap(), bytes);
+    let applied = redo.restore(image, restored.types, true).unwrap();
+    assert!(applied.definitions.unit_at(0x1002).is_none());
+    assert_eq!(applied.definitions.digest(), changed.definitions.digest());
+}
+
+#[test]
 fn indirect_call_invalidation_covers_the_exact_pointer_span_and_target() {
     let mut image = info();
     image.functions.push(FunctionInfo {
@@ -259,7 +314,7 @@ fn edit_before_an_omitted_call_retires_its_partial_graph_and_evidence_only() {
 }
 
 #[test]
-fn targeted_refresh_invalidates_consumers_beyond_its_walk_budget() {
+fn targeted_refresh_queues_consumers_across_requests_without_unrelated_seeds() {
     use crate::model::{AddressAnalysis, AddressReference, MAX_ANALYSIS_FUNCTIONS};
     let mut image = info();
     image.functions = (0..MAX_ANALYSIS_FUNCTIONS + 2)
@@ -303,10 +358,11 @@ fn targeted_refresh_invalidates_consumers_beyond_its_walk_budget() {
         Some(&report),
     );
     let seeds = impact.seeds(&image.functions, &Definitions::default());
-    assert_eq!(seeds.len(), MAX_ANALYSIS_FUNCTIONS);
+    assert_eq!(seeds.len(), MAX_ANALYSIS_FUNCTIONS + 1);
     assert!(impact.graphs.is_empty());
     let last = image.functions[MAX_ANALYSIS_FUNCTIONS].address;
-    assert!(!seeds.contains(&last) && impact.affects(last));
+    assert!(seeds.contains(&last) && impact.affects(last));
+    assert!(!seeds.contains(&(last + 1)));
     assert!(!impact.affects(last + 1));
 }
 

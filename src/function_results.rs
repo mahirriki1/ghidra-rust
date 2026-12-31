@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
 use crate::model::{FunctionInfo, Request};
 use crate::result_store::{
-    Admission, DecompileKey, FunctionKey, MetadataOwner, ProgramContext, RESULT_STORE_BUDGET,
-    ResultOrigin, ResultStore, Retained, Shared, StoreCounters, StoreUsage,
+    Admission, DecompileKey, FunctionKey, MetadataOwner, ProgramContext, ResultOrigin, ResultStore,
+    Retained, Shared, StoreCounters, StoreUsage,
 };
 use crate::semantic::LocalRename;
 use crate::signatures::FunctionSignature;
@@ -172,7 +172,7 @@ pub struct FunctionResults {
 
 impl Default for FunctionResults {
     fn default() -> Self {
-        Self::new(RESULT_STORE_BUDGET)
+        Self::new(crate::resources::budgets().results)
     }
 }
 
@@ -216,6 +216,10 @@ impl FunctionResults {
             self.refresh = self.refresh.wrapping_add(1);
             self.publish_context();
         }
+    }
+
+    pub(crate) fn signature_digest(&self) -> &str {
+        &self.signature_state
     }
 
     pub fn set_debug_state(&mut self, state: &str) {

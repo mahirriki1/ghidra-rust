@@ -20,7 +20,7 @@ pub(super) struct Msf<'a> {
 
 impl<'a> Msf<'a> {
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        if !bytes.starts_with(SIGNATURE) || bytes.len() as u64 > crate::analysis::MAX_IMAGE_BYTES {
+        if !bytes.starts_with(SIGNATURE) || bytes.len() as u64 > crate::resources::COMPANION_BYTES {
             return None;
         }
         let block = u32_at(bytes, 32)? as usize;

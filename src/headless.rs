@@ -1640,7 +1640,7 @@ impl Analyzer {
         if self.data.session.signatures.is_empty() {
             String::new()
         } else {
-            crate::signatures::state_digest(&self.data.session.signatures)
+            self.results.signature_digest().to_owned()
         }
     }
 

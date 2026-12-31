@@ -239,9 +239,7 @@ impl BinaryProtection {
             .metadata()
             .map_err(|e| format!("Cannot inspect binary: {e}"))?
             .len();
-        if length > crate::analysis::MAX_IMAGE_BYTES {
-            return Err("Binary exceeds the 128 MiB size limit".into());
-        }
+        crate::resources::budgets().check_image(length)?;
         Ok(length)
     }
 
@@ -250,9 +248,7 @@ impl BinaryProtection {
         destination: &mut impl Write,
         length: u64,
     ) -> Result<String, String> {
-        if length > crate::analysis::MAX_IMAGE_BYTES {
-            return Err("Binary exceeds the 128 MiB size limit".into());
-        }
+        crate::resources::budgets().check_image(length)?;
         let mut hash = Sha256::new();
         let mut offset = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
@@ -1044,15 +1040,22 @@ mod tests {
         let error = serde_json::from_slice::<Session>(&serde_json::to_vec(&session).unwrap())
             .unwrap_err()
             .to_string();
-        assert!(error.contains("64-element limit"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "{}-element limit",
+                crate::signatures::MAX_SIGNATURES
+            )),
+            "{error}"
+        );
         session.signatures = vec![signature(0x1000)];
         let parameter = session.signatures[0].parameters[0].clone();
         session.signatures[0].parameters = vec![parameter; crate::signatures::MAX_PARAMETERS + 1];
         assert!(serde_json::from_slice::<Session>(&serde_json::to_vec(&session).unwrap()).is_err());
-        session.signatures = (0..9)
+        session.signatures = (0..=crate::signatures::MAX_TOTAL_PARAMETERS
+            / crate::signatures::MAX_PARAMETERS)
             .map(|i| {
-                let mut signature = signature(0x1000 + i);
-                signature.parameters = (0..32)
+                let mut signature = signature(0x1000 + i as u64);
+                signature.parameters = (0..crate::signatures::MAX_PARAMETERS)
                     .map(|p| {
                         let mut parameter = signature.parameters[0].clone();
                         parameter.name = format!("arg{p}");

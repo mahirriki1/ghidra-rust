@@ -17,11 +17,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub const MAX_INSTRUCTIONS: usize = 4 * MAX_GRAPH_INSTRUCTIONS;
+// Shared across runs, never per range. The worker still decodes at most
+// MAX_GRAPH_INSTRUCTIONS per edit, and all text shares MAX_TEXT.
+pub const MAX_INSTRUCTIONS: usize = 16 * MAX_GRAPH_INSTRUCTIONS;
 pub const MAX_PARTS: usize = 128;
-pub(crate) const MAX_RANGES: usize = 1024;
-/// A canonical definition document fits one existing 60 KiB worker frame.
-pub(crate) const MAX_DOCUMENT: usize = 48 * 1024;
+pub(crate) const MAX_RANGES: usize = 4096;
+pub(crate) const MAX_DOCUMENT: usize = crate::replay_frames::DOCUMENT;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 pub(crate) const HISTORY_LIMIT: usize = 32;
 const HISTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -308,6 +309,8 @@ struct Index {
     units: BTreeMap<u64, u64>,
     bodies: BTreeMap<u64, Vec<Span>>,
     digest: String,
+    // Undo holds only these canonical bytes, never the rebuilt interval indexes.
+    encoded: Arc<[u8]>,
 }
 
 /// An immutable project snapshot. Cheap clones share all indexes.
@@ -329,17 +332,11 @@ impl Definitions {
         &self.0.digest
     }
 
-    pub(crate) fn history_bytes(&self) -> usize {
-        // Include sparse tree nodes as well as the compact record.
-        256 + self.0.units.len() * 128
-            + (self.0.record.cleared.len() + self.0.record.removed.len() + self.0.record.runs.len())
-                * 64
-            + self.0.record.bodies.len() * 384
-            + self.0.record.formats.len() * 64
-    }
-
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&self.0.record).map_err(|e| e.to_string())
+        if self.is_empty() {
+            return serde_json::to_vec(&self.0.record).map_err(|e| e.to_string());
+        }
+        Ok(self.0.encoded.to_vec())
     }
 
     pub(crate) fn decode(bytes: &[u8], info: &BinaryInfo) -> Result<Self, String> {
@@ -349,7 +346,7 @@ impl Definitions {
         let record = serde_json::from_slice(bytes)
             .map_err(|e| format!("Invalid listing definitions: {e}"))?;
         let defs = Self::build(record, info)?;
-        if defs.is_empty() || defs.encode()? != bytes {
+        if defs.is_empty() || defs.0.encoded.as_ref() != bytes {
             return Err("Missing or noncanonical listing definitions".into());
         }
         Ok(defs)
@@ -372,7 +369,10 @@ impl Definitions {
         }
         let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_DOCUMENT {
-            return Err("Listing definitions exceed the 48 KiB project limit".into());
+            return Err(format!(
+                "Listing definitions exceed the {} KiB project limit",
+                MAX_DOCUMENT / 1024
+            ));
         }
         let mut units = BTreeMap::new();
         let mut lengths = record.lengths.iter();
@@ -487,7 +487,8 @@ impl Definitions {
             record,
             units,
             bodies,
-            digest: format!("{:x}", Sha256::digest(bytes)),
+            digest: format!("{:x}", Sha256::digest(&bytes)),
+            encoded: bytes.into(),
         })))
     }
 

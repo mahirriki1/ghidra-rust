@@ -38,7 +38,7 @@ const MAX_CRYPTO_RESULTS: usize = 10_000;
 const SCAN_CHUNK: usize = 256 * 1024;
 const MAX_STRING_PREVIEW: usize = 512;
 /// Largest executable the worker opens.
-pub const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = crate::resources::IMAGE_BYTES;
 
 /// Shared limits of one Program-listing request; tests narrow them.
 #[derive(Clone, Copy)]
@@ -87,7 +87,7 @@ pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
     // The engine currently takes ownership of a Vec, so the immutable scan snapshot
-    // duplicates at most 128 MiB. Both copies originate from exactly the hashed bytes.
+    // duplicates at most MAX_IMAGE_BYTES. Both copies originate from exactly the hashed bytes.
     // This favors consistent analysis over live file reads; engine snapshot sharing is future work.
     snapshot: Arc<[u8]>,
     pe_ranges: Vec<(u64, u64)>,
@@ -108,6 +108,7 @@ pub struct LoadedProgram {
     linkage: Option<crate::linkage::LinkageTable>,
     search: Option<search::CachedSearch>,
     signatures: Vec<crate::signatures::FunctionSignature>,
+    signature_digest: String,
     applied_signatures: BTreeSet<u64>,
     signature_state: SignatureState,
     types: crate::type_replay::Receiver,
@@ -1054,14 +1055,15 @@ impl LoadedProgram {
         if !file_metadata.is_file() {
             return Err("Choose a regular executable file.".into());
         }
-        if file_metadata.len() > MAX_IMAGE_BYTES {
-            return Err("This prototype limits executable files to 128 MiB.".into());
-        }
+        crate::resources::budgets().check_image(file_metadata.len())?;
         // Reserve once. One extra byte detects growth without letting a
         // changing file double the allocation at the end of a large read.
         let reading = crate::performance::span("open_read");
         let length = file_metadata.len();
-        let mut bytes = Vec::with_capacity(length as usize + 1);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length as usize + 1)
+            .map_err(|_| "Insufficient worker memory for the input image")?;
         (&mut file)
             .take(length + 1)
             .read_to_end(&mut bytes)
@@ -1310,6 +1312,7 @@ impl LoadedProgram {
             linkage: None,
             search: None,
             signatures: Vec::new(),
+            signature_digest: String::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: SignatureState::Fresh,
             types: Default::default(),
@@ -1388,9 +1391,13 @@ impl LoadedProgram {
     /// exact, acknowledged formal types and ordinals in semantic metadata.
     fn formal_signature(&self, address: u64, semantics: &mut crate::semantic::SemanticInfo) {
         if self.applied_signatures.contains(&address)
-            && let Some(signature) = self.signatures.iter().find(|s| s.function == address)
+            && let Ok(index) = self
+                .signatures
+                .binary_search_by_key(&address, |s| s.function)
         {
-            semantics.prototype = Some(crate::signatures::InferredSignature::formal(signature));
+            semantics.prototype = Some(crate::signatures::InferredSignature::formal(
+                &self.signatures[index],
+            ));
         }
     }
 
@@ -1420,11 +1427,7 @@ impl LoadedProgram {
         self.resolve_import_thunks(address)?;
         imports.finish(0);
         let _rendering = crate::performance::span("decompile_render");
-        let context = if self.signatures.is_empty() {
-            String::new()
-        } else {
-            crate::signatures::state_digest(&self.signatures)
-        };
+        let context = self.signature_digest.clone();
         let owned = self.applied_signatures.contains(&address);
         let active = self.debug.active();
         let client_skip = active && self.debug_skip.contains(&address);
@@ -3223,7 +3226,7 @@ impl LoadedProgram {
             Request::SyncSignatures {
                 binary_sha256,
                 context,
-                signatures,
+                mut signatures,
             } => {
                 self.require_listing_types()?;
                 crate::signatures::validate_signatures(&signatures)?;
@@ -3273,6 +3276,12 @@ impl LoadedProgram {
                             .is_err()
                     })
                     .collect();
+                // Validate and install in the submitted order. The identity digest
+                // is order-independent. Index the committed records once for renders.
+                signatures.sort_unstable_by_key(|s| s.function);
+                if !signatures.is_empty() {
+                    self.signature_digest.clone_from(&context);
+                }
                 self.signatures = signatures;
                 self.signature_state = SignatureState::Applied;
                 Ok(Response::SignaturesSynced {
@@ -4417,6 +4426,7 @@ pub(crate) mod tests {
             linkage: None,
             search: None,
             signatures: Vec::new(),
+            signature_digest: String::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: SignatureState::Fresh,
             types: Default::default(),
@@ -5577,6 +5587,7 @@ pub(crate) mod tests {
             linkage: None,
             search: None,
             signatures: Vec::new(),
+            signature_digest: String::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: SignatureState::Fresh,
             types: Default::default(),
@@ -6145,7 +6156,7 @@ pub(crate) mod tests {
             .set_len(MAX_IMAGE_BYTES + 1)
             .unwrap();
         let error = LoadedProgram::open(path.to_str().unwrap()).err().unwrap();
-        assert!(error.contains("128 MiB"));
+        assert!(error.contains("image budget"));
         std::fs::remove_file(path).unwrap();
     }
 
