@@ -87,10 +87,14 @@ state. The operating system controls detached window placement.
 ## Appearance and navigation
 
 **View → Appearance…** sets the desktop scale (75–200%) and seven syntax
-colors. Choose Carbon, Ocean or High contrast, or edit each color using
-the swatches. The preview shows how the colors work together. Apply to all
-open programs with **Apply and save**. Semantic highlights and symbol-use
-underlines remain visible. Use **Restore defaults** to reset the draft.
+colors. Select Carbon, Ocean or High contrast, or use the swatches and
+six-digit RGB fields. Check the live syntax preview, enter a theme name
+and choose **Add theme** to keep a palette. You can update or remove up
+to eight saved palettes. Switching palettes keeps scale, breadcrumb and
+preview settings. **Restore defaults** resets the draft and keeps saved
+palettes. **Apply and save** commits all changes for this desktop, including
+theme additions and removals. **Cancel** discards them. Semantic highlights
+and symbol-use underlines remain visible.
 
 Function rows and call targets preview short excerpts from resident results.
 Reference rows show the exact source instruction when available. Hovering

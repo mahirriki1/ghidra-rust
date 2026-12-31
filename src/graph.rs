@@ -777,7 +777,9 @@ impl GraphCanvas {
                         ),
                         0.0,
                         match line.kind {
-                            RowKind::Comment if per_mark == 1 => theme::SYNTAX_COMMENT,
+                            RowKind::Comment if per_mark == 1 => {
+                                palette.color(theme::SYNTAX_COMMENT)
+                            }
                             _ => theme::MUTED.gamma_multiply(0.6),
                         },
                     );

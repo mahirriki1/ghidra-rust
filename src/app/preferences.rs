@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
 };
-use theme::syntax::Appearance;
+use theme::syntax::{Appearance, AppearanceEditor, Themes};
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod native;
@@ -24,6 +24,8 @@ struct Settings {
     shortcuts: Vec<Override>,
     #[serde(default)]
     appearance: Option<Appearance>,
+    #[serde(default, skip_serializing_if = "Themes::is_empty")]
+    themes: Themes,
     #[serde(default)]
     layouts: docks::Layouts,
     #[serde(default)]
@@ -36,6 +38,7 @@ pub(super) struct Snapshot {
     previous: Option<Vec<u8>>,
     bindings: Bindings,
     appearance: Appearance,
+    themes: Themes,
     layouts: docks::Layouts,
     extensions: extensions::Catalog,
 }
@@ -52,7 +55,7 @@ pub(super) enum Change {
 
 pub(super) struct Preferences {
     current: Option<Box<Snapshot>>,
-    editor: Option<Appearance>,
+    editor: Option<AppearanceEditor>,
     apply_scale: bool,
     loading: Option<Receiver<Job>>,
 }
@@ -96,7 +99,12 @@ impl Preferences {
     }
 
     pub fn edit_appearance(&mut self) {
-        self.editor = Some(self.appearance());
+        let themes = self
+            .current
+            .as_ref()
+            .map(|s| s.themes.clone())
+            .unwrap_or_default();
+        self.editor = Some(AppearanceEditor::new(self.appearance(), themes));
     }
 
     pub fn editing_appearance(&self) -> bool {
@@ -215,6 +223,16 @@ fn lock_previous(
 
 const CHANGED: &str = "Desktop preferences changed on disk. Restart before saving.";
 
+// Internally tagged search operations can otherwise buffer unknown subtrees.
+// Enforce the same limits on writes so a combined set of layouts, themes and
+// extensions can always be read on the next launch.
+fn validate_document(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Desktop preferences exceed 64 KiB".into());
+    }
+    crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)
+}
+
 impl Snapshot {
     fn load(path: PathBuf) -> Job {
         let previous = read(&path)?;
@@ -224,15 +242,15 @@ impl Snapshot {
             ..Self::default()
         };
         if let Some(bytes) = &settings.previous {
-            // Internally tagged search operations can otherwise buffer unknown
-            // subtrees before serde rejects their fields.
-            crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)?;
+            validate_document(bytes)?;
             let data: Settings = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             match (data.version, data.appearance) {
-                (1, None) => {}
+                (1, None) if data.themes.is_empty() => {}
                 (VERSION, Some(appearance)) => {
                     appearance.validate()?;
+                    data.themes.validate()?;
                     settings.appearance = appearance;
+                    settings.themes = data.themes;
                 }
                 _ => {
                     return Err(format!(
@@ -257,14 +275,13 @@ impl Snapshot {
         let contents = serde_json::to_vec_pretty(&Settings {
             version: VERSION,
             appearance: Some(self.appearance),
+            themes: self.themes.clone(),
             shortcuts: self.bindings.overrides(),
             layouts: self.layouts.clone(),
             extensions: self.extensions.clone(),
         })
         .map_err(|e| e.to_string())?;
-        if contents.len() as u64 > MAX_BYTES {
-            return Err("Desktop preferences exceed 64 KiB".into());
-        }
+        validate_document(&contents)?;
         let dir = path.parent().ok_or("Missing preferences directory")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let dir = dir.canonicalize().map_err(|e| e.to_string())?;
@@ -380,20 +397,23 @@ impl DesktopApp {
             ui.heading("Appearance");
             ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 160.).max(110.))
-                .show(ui, |ui| editor.editor(ui));
+                .show(ui, |ui| editor.show(ui));
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                save = ui.button("Apply and save").clicked();
+                save = ui
+                    .add_enabled(editor.valid(), egui::Button::new("Apply and save"))
+                    .clicked();
                 cancel = ui.button("Cancel").clicked();
                 if ui.button("Restore defaults").clicked() {
-                    editor = Appearance::default();
+                    editor.defaults();
                 }
             });
         });
         if !cancel && !modal.should_close() {
             if save {
                 if let Some(mut next) = self.preferences.current.clone() {
-                    next.appearance = editor;
+                    next.appearance = editor.current;
+                    next.themes = editor.themes;
                     self.save_preferences(next, Change::Appearance, ctx);
                     ctx.request_repaint();
                 }
@@ -552,6 +572,25 @@ mod tests {
         assert!(!restored.appearance.previews);
         let mut contents: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        contents["themes"] = serde_json::json!([{
+            "name": "Copper", "colors": contents["appearance"]["colors"]
+        }]);
+        fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        let mut with_theme = Snapshot::load(path.clone()).unwrap();
+        with_theme.appearance.zoom = 140;
+        with_theme.save(&Default::default()).unwrap();
+        let reopened = Snapshot::load(path.clone()).unwrap();
+        assert!(!reopened.themes.is_empty());
+        assert_eq!(reopened.appearance.zoom, 140);
+        assert_eq!(reopened.bindings.get(Action::Save), None);
+        for other in ["cOPPer", "Ocean", "  "] {
+            let mut duplicate = contents.clone();
+            let mut name = contents["themes"][0].clone();
+            name["name"] = other.into();
+            duplicate["themes"].as_array_mut().unwrap().push(name);
+            fs::write(&path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+            assert!(Snapshot::load(path.clone()).is_err());
+        }
         contents["appearance"]["zoom"] = 0.into();
         fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         assert!(Snapshot::load(path).is_err());

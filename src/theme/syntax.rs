@@ -3,6 +3,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod editor;
+pub(crate) use editor::{AppearanceEditor, Themes};
+
 const BASE: [Color32; 7] = [
     TEXT,
     SYNTAX_KEYWORD,
@@ -51,7 +54,12 @@ impl Appearance {
     }
 
     pub fn install(self, ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("syntax-palette"), self));
+        ctx.data_mut(|d| {
+            let key = egui::Id::unique("syntax-palette");
+            if d.get_temp::<Self>(key) != Some(self) {
+                d.insert_temp(key, self);
+            }
+        });
     }
 
     pub fn get(ui: &Ui) -> Self {
@@ -74,84 +82,6 @@ impl Appearance {
                 section.format.color = self.color(section.format.color);
             }
         }
-    }
-
-    pub fn editor(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Desktop scale");
-            ui.add(
-                egui::Slider::new(&mut self.zoom, 75..=200)
-                    .suffix("%")
-                    .step_by(5.0),
-            );
-        });
-        ui.checkbox(
-            &mut self.previews,
-            "Show function, variable and reference previews",
-        );
-        ui.checkbox(&mut self.breadcrumbs, "Show navigation breadcrumbs");
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Syntax colors");
-            if ui.button("Carbon").clicked() {
-                self.colors = Self::default().colors;
-            }
-            if ui.button("High contrast").clicked() {
-                self.colors = [
-                    [255, 255, 255],
-                    [255, 171, 247],
-                    [255, 222, 112],
-                    [122, 213, 255],
-                    [255, 160, 128],
-                    [199, 178, 255],
-                    [161, 222, 177],
-                ];
-            }
-            if ui.button("Ocean").clicked() {
-                self.colors = [
-                    [222, 236, 247],
-                    [116, 214, 223],
-                    [153, 186, 255],
-                    [118, 221, 176],
-                    [239, 183, 205],
-                    [241, 205, 144],
-                    [145, 172, 191],
-                ];
-            }
-        });
-        egui::Grid::new("syntax-edit")
-            .num_columns(3)
-            .show(ui, |ui| {
-                for (label, color) in LABELS.into_iter().zip(&mut self.colors) {
-                    ui.label(label);
-                    ui.color_edit_button_srgb(color).on_hover_text(label);
-                    let [r, g, b] = *color;
-                    ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
-                    ui.end_row();
-                }
-            });
-        egui::Frame::new()
-            .fill(VIEW)
-            .inner_margin(8.)
-            .show(ui, |ui| {
-                let mut job = egui::text::LayoutJob::default();
-                for (text, color) in [
-                    ("int ", 2),
-                    ("count", 3),
-                    (" = ", 0),
-                    ("limit", 4),
-                    (" + ", 0),
-                    ("1", 5),
-                    (";  ", 0),
-                    ("// preview\n", 6),
-                    ("return ", 1),
-                    ("count", 4),
-                    (";", 0),
-                ] {
-                    job.append(text, 0., mono_format(self.color(BASE[color])));
-                }
-                ui.label(job);
-            });
     }
 }
 

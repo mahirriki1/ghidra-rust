@@ -8,9 +8,11 @@
 - Move trees, sidebar, decompiler and individual listing, graph and
   analysis tabs to any edge or a detached window. Save placements in
   named presets and group the panels again from Desktop layouts.
-- Choose syntax colors and scale in Appearance. Browse exact navigation
-  history with a filter, jump from breadcrumbs and preview cached functions,
-  variables and reference sites without starting new analysis.
+- Set the desktop scale and preview seven syntax colors in Appearance.
+  Use swatches or RGB values and save up to eight named palettes.
+- Browse exact navigation history with a filter, jump from breadcrumbs
+  and preview cached functions, variables and reference sites without
+  starting new analysis.
 - Opt into periodic recovery projects per open program. Keep applied
   annotations, types, prototypes and listing edits in a separate copy
   with optional embedded bytes. Reopen explicitly as an unsaved project.

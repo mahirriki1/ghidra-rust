@@ -8230,6 +8230,7 @@ impl DesktopApp {
     }
 
     fn annotation_browser(&mut self, ui: &mut egui::Ui) {
+        let palette = self.preferences.appearance();
         self.update_comment_rows();
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -8319,7 +8320,8 @@ impl DesktopApp {
                             }
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(entry.text()).color(theme::SYNTAX_COMMENT),
+                                    RichText::new(entry.text())
+                                        .color(palette.color(theme::SYNTAX_COMMENT)),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
@@ -9653,6 +9655,7 @@ impl DesktopApp {
     }
 
     fn data_references_panel(&mut self, ui: &mut egui::Ui, scope: Option<(u64, bool)>) {
+        let palette = self.preferences.appearance();
         let context = ui.ctx().clone();
         let Some(index) = &self.call_index else {
             theme::empty_state(ui, "Data references not analyzed");
@@ -9792,7 +9795,7 @@ impl DesktopApp {
                         let reference = &report.data.as_ref()?.references[i];
                         let (kind, color) = match reference.access {
                             DataAccess::Read => ("Read", theme::EDGE_TRUE),
-                            DataAccess::Write => ("Write", theme::SYNTAX_VARIABLE),
+                            DataAccess::Write => ("Write", palette.color(theme::SYNTAX_VARIABLE)),
                         };
                         (
                             reference.function,
@@ -9813,7 +9816,7 @@ impl DesktopApp {
                             None,
                             reference.provenance,
                             "Address",
-                            theme::SYNTAX_KEYWORD,
+                            palette.color(theme::SYNTAX_KEYWORD),
                         )
                     }
                 };
@@ -9866,7 +9869,7 @@ impl DesktopApp {
                     ui,
                     cell(target_x, source_x - target_x),
                     RichText::new(format!("{destination:x}")).monospace(),
-                    theme::SYNTAX_CONSTANT,
+                    palette.color(theme::SYNTAX_CONSTANT),
                 );
                 let name = self.reference_name(function);
                 theme::cell_text(
@@ -9947,6 +9950,7 @@ impl DesktopApp {
     }
 
     fn references_panel(&mut self, ui: &mut egui::Ui) {
+        let palette = self.preferences.appearance();
         let context = ui.ctx().clone();
         let mut open = None;
         ui.horizontal_wrapped(|ui| {
@@ -10193,7 +10197,7 @@ impl DesktopApp {
                     ui,
                     cell(function_x, site_x - function_x),
                     RichText::new(format!("{counterpart:x} {}", crop(shown, 60))).monospace(),
-                    theme::SYNTAX_FUNCTION,
+                    palette.color(theme::SYNTAX_FUNCTION),
                 );
                 theme::cell_text(
                     ui,
@@ -10273,6 +10277,7 @@ impl DesktopApp {
     }
 
     fn main_tabs(&mut self, ui: &mut egui::Ui, pane: Option<theme::DockPane>) {
+        let palette = self.preferences.appearance();
         if self.tab == Tab::Search && self.searches.current.is_none() {
             self.tab = Tab::Listing;
         }
@@ -10798,13 +10803,13 @@ impl DesktopApp {
                             ui,
                             rect.with_min_x(rect.left() + type_x),
                             RichText::new(&string.encoding).monospace(),
-                            theme::SYNTAX_TYPE,
+                            palette.color(theme::SYNTAX_TYPE),
                         );
                         theme::cell_text(
                             ui,
                             rect.with_min_x(rect.left() + text_x),
                             RichText::new(crop(&string.text, 240)).monospace(),
-                            theme::SYNTAX_CONSTANT,
+                            palette.color(theme::SYNTAX_CONSTANT),
                         );
                         let source = MenuSource::StringRow {
                             index: rows[index],
@@ -10898,7 +10903,7 @@ impl DesktopApp {
                             ui,
                             cell(algorithm_x, signature_x - algorithm_x),
                             RichText::new(&hit.algorithm).monospace(),
-                            theme::SYNTAX_TYPE,
+                            palette.color(theme::SYNTAX_TYPE),
                         );
                         theme::cell_text(
                             ui,
@@ -10910,7 +10915,7 @@ impl DesktopApp {
                             ui,
                             cell(size_x, 10.0 * glyph),
                             RichText::new(hit.length.to_string()).monospace(),
-                            theme::SYNTAX_CONSTANT,
+                            palette.color(theme::SYNTAX_CONSTANT),
                         );
                         if response.clicked() {
                             read = Some((hit.address, hit.length));
