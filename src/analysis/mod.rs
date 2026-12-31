@@ -6041,6 +6041,26 @@ pub(crate) mod tests {
             loaded.snapshot.range(0..bytes.len()).unwrap().as_ref(),
             bytes
         );
+        // The first linkage request parses the contiguous image before it
+        // can reject a cursor from another table. A refused request must
+        // release that scratch too, while the published table stays usable.
+        assert!(
+            loaded
+                .handle(Request::Linkage {
+                    cursor: 1,
+                    digest: None,
+                })
+                .unwrap_err()
+                .contains("current table")
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        assert!(matches!(
+            loaded.handle(Request::Linkage {
+                cursor: 0,
+                digest: None,
+            }),
+            Ok(Response::Linkage { .. })
+        ));
         let Response::Strings { strings, .. } = loaded.handle(Request::Strings).unwrap() else {
             panic!("missing strings")
         };
@@ -6093,6 +6113,31 @@ pub(crate) mod tests {
                 .contains("gap")
         );
         assert!(read_virtual(&snapshot, &sections, 0x4000, MAX_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn mapped_reads_follow_virtual_order_even_with_aliased_file_bytes() {
+        let mut input = vec![0; 2 << 20];
+        input[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let image = snapshot::Image::capture(&input);
+        let section = |address, file_offset| SectionInfo {
+            name: "data".into(),
+            address,
+            size: 3,
+            file_offset,
+            file_size: 2,
+            executable: false,
+        };
+        let mut sections = [section(0x1000, 2), section(0x1003, 0), section(0x1006, 2)];
+        assert_eq!(
+            read_virtual(&image, &sections, 0x1001, 8).unwrap(),
+            [4, 0, 1, 2, 0, 3, 4, 0]
+        );
+        assert_eq!(read_virtual(&image, &sections, 0x1006, 2).unwrap(), [3, 4]);
+        sections[2].address += 1;
+        assert!(read_virtual(&image, &sections, 0x1001, 8).is_err());
+        assert!(read_virtual(&image, &sections, 0xfff, 2).is_err());
+        assert!(read_virtual(&image, &sections, u64::MAX, 2).is_err());
     }
 
     #[test]
