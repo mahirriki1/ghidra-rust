@@ -236,7 +236,7 @@ try {
     Assert-NoTestHooks $bundledHeadless
     foreach ($relative in @('README.md', 'LICENSE', 'NOTICE', 'docs/releases.md', 'docs/windows.md', 'docs/linux.md',
                             'docs/crypto-signatures.md', 'docs/architectures.md', 'docs/headless.md',
-                            'docs/analysis.md', 'docs/tracing.md')) {
+                            'docs/analysis.md', 'docs/large-analysis.md', 'docs/tracing.md')) {
         Copy-BundleFile (Join-Path $repository $relative) (Join-Path $bundle $relative)
     }
     $images = Join-Path $repository 'docs/images'

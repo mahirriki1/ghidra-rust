@@ -1,5 +1,8 @@
 /target/
 *.grtrace
+*.grproj
+*.grindex/
+.grproj-*/
 /tests/fixtures/ghidra-rust-sample
 __pycache__/
 *.pyc
