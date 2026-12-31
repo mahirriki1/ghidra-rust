@@ -873,6 +873,37 @@ fn big_endian_elf_uses_native_slots_and_calls_and_refuses_abi_flags() {
 }
 
 #[test]
+#[ignore = "requires the original Clang MIPS32 fixtures"]
+fn renamed_mips_abi_supplements_cannot_hide_unknown_flags() {
+    use object::{Object, ObjectSection};
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["mips.elf", "mipsel.elf"] {
+        let mut bytes = std::fs::read(fixture(name)).unwrap();
+        let obj = object::File::parse(bytes.as_slice()).unwrap();
+        let sec = obj.section_by_name(".MIPS.abiflags").unwrap();
+        let (offset, len) = sec.file_range().unwrap();
+        assert_eq!(len, 24);
+        let flag = if obj.is_little_endian() { 16 } else { 19 };
+        let name_offset = bytes
+            .windows(14)
+            .position(|w| w == b".MIPS.abiflags")
+            .unwrap();
+        bytes[name_offset + 1] = b'X';
+        bytes[offset as usize + flag] = 0x80;
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let error = Analyzer::open(
+            Input::Binary(path),
+            Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+            Options::default(),
+        )
+        .err()
+        .expect("unsupported supplement was admitted");
+        assert!(error.to_string().contains("MIPS32"), "{error}");
+    }
+}
+
+#[test]
 fn big_endian_firmware_strings_keep_unaligned_virtual_addresses() {
     use ghidra_rust::loader::Loader;
     let dir = tempfile::tempdir().unwrap();

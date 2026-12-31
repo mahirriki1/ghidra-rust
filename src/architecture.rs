@@ -68,10 +68,52 @@ fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str),
             "Expected MIPS32 or MIPS32r2 O32, found flags {e_flags:#x}"
         ));
     }
-    // Verify any ABI supplement as well. A regular ELF header can still
-    // describe MIPS16, microMIPS or a different FPU register organisation.
-    if let Some(section) = image.section_by_name(".MIPS.abiflags") {
-        let flags = section.data().map_err(|e| e.to_string())?;
+    // Inspect both headers. An ABI supplement can survive removal or
+    // renaming of the conventional section, and neither header can veto
+    // a conflicting ABI in the other.
+    use object::read::elf::{ProgramHeader, SectionHeader};
+    const SHT_MIPS_ABIFLAGS: u32 = 0x7000_002a;
+    let object::File::Elf32(elf) = image else {
+        return Err("MIPS requires ELF32 O32".into());
+    };
+    if elf.elf_section_table().len() > crate::model::MAX_SECTIONS
+        || elf.elf_program_headers().len() > crate::model::MAX_SECTIONS
+    {
+        return Err("MIPS32 header limit exceeded".into());
+    }
+    let mut supplement = None;
+    for section in elf.sections() {
+        let header = section.elf_section_header();
+        if header.sh_type(elf.endian()) == SHT_MIPS_ABIFLAGS
+            || section.name_bytes().ok() == Some(b".MIPS.abiflags".as_slice())
+        {
+            if supplement.is_some() {
+                return Err("Duplicate MIPS32 ABI supplement".into());
+            }
+            supplement = Some(section.data().map_err(|e| e.to_string())?);
+        }
+    }
+    let mut seen_segment = false;
+    for segment in elf.elf_program_headers() {
+        if segment.p_type(elf.endian()) != PT_MIPS_ABIFLAGS {
+            continue;
+        }
+        let data = segment
+            .data(elf.endian(), elf.data())
+            .map_err(|_| "Invalid MIPS32 ABI segment")?;
+        if seen_segment || data.len() != 24 || supplement.is_some_and(|old| old != data) {
+            return Err("Conflicting MIPS32 ABI supplement".into());
+        }
+        seen_segment = true;
+        supplement = Some(data);
+    }
+    if let Some(flags) = supplement {
+        // AFL_FLAGS1_ODDSPREG is the sole defined flags1 bit.
+        let odd = if image.is_little_endian() {
+            1u32.to_le_bytes()
+        } else {
+            1u32.to_be_bytes()
+        };
         if flags.len() != 24
             || flags[..2] != [0, 0]
             || flags[2] != 32
@@ -81,6 +123,7 @@ fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str),
             || flags[6] != 0
             || !matches!(flags[7], 1 | 5)
             || flags[8..16] != [0; 8]
+            || flags[16..20] != [0; 4] && flags[16..20] != odd
             || flags[20..] != [0; 4]
         {
             return Err("Unsupported MIPS32 ISA extension or floating-point ABI".into());
