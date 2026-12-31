@@ -111,3 +111,21 @@ class EngineProfile(unittest.TestCase):
         self.assertEqual(result["worker_image_payloads"], [{"duplicate_bytes": 2}, {"duplicate_bytes": 1}])
         with self.assertRaisesRegex(ValueError, "unstable image ownership"):
             self.compare(rows[:-1] + [rows[0]])
+
+    def test_client_pairs_fix_the_worker_and_keep_timings_and_registry_sizes_separate(self):
+        fixture = Path("only-this-file.exe")
+        info = {"branch": 10, "input_sha256": "hash"}
+        with self.assertRaisesRegex(ValueError, "fixed worker"):
+            engine.compare(["older", "current"], 2, None, "sample", "new", "old", pair_clients=True)
+        sequence = ["new", "old", "old", "new", "new", "old"]
+        rows = [("same", {"open": 100 if i < 2 else i}, {"registry_bytes": int(driver == "new")}, i)
+                for i, driver in enumerate(sequence)]
+        with patch.object(engine.desktop, "fixture", return_value=(fixture, info)) as make, \
+                patch.object(engine.desktop, "digest", return_value="hash"), \
+                patch.object(engine, "measure_client", side_effect=rows) as run:
+            result = engine.compare(["fixed", "fixed"], 2, None, "sample", "new", "old", pair_clients=True)
+        make.assert_called_once()
+        self.assertEqual([c.args for c in run.call_args_list], [(d, "fixed", fixture, 10) for d in sequence])
+        self.assertEqual(result["runs_ms"], [[{"open": 2}, {"open": 5}], [{"open": 3}, {"open": 4}]])
+        self.assertEqual(result["worker_image_payloads"], [{"registry_bytes": 0}, {"registry_bytes": 1}])
+        self.assertEqual(result["compatibility"], [])

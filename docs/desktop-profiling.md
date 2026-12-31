@@ -467,6 +467,15 @@ combinations must agree on the full reply digest. The extra checks stay
 out of the timing distributions. Separate invocations recreate the input
 and can differ in both path and file identity even with identical bytes.
 
+To isolate the effect of a Windows launcher's temporary language directory,
+pass the **same candidate worker path twice** with both clients and add
+`--pair-clients`. This separate run alternates the compatibility client
+and current client, in that order in the report. Verify the worker digest,
+the reply digest and the registry bytes for both groups. A launcher without
+a directory should report zero registry bytes. Check the worker's own
+engine and registry times to distinguish initialization from changes in
+launcher setup, transport and parsing.
+
 - `worker_start` measures the client's input protection, process creation
   and channel setup. `worker_spawn` is the process creation portion.
 - `open_to_reader`, `graph_to_reader` and `decompile_to_reader` measure
