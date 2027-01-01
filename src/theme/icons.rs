@@ -36,6 +36,8 @@ pub(crate) enum Icon {
     Remove,
     Swap,
     Compare,
+    Split,
+    More,
 }
 
 impl Icon {
@@ -103,6 +105,15 @@ impl Icon {
                 );
             };
             match self {
+                Self::Split => {
+                    frame(14., 12., 1);
+                    line(&[(0, -6), (0, 6)]);
+                }
+                Self::More => {
+                    for x in [-5., 0., 5.] {
+                        p.circle_filled(at(x, 0.), 1.35, color);
+                    }
+                }
                 Self::Swap => {
                     line(&[(-7, -3), (7, -3), (4, -6)]);
                     line(&[(7, 3), (-7, 3), (-4, 6)]);

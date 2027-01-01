@@ -20,7 +20,8 @@ limitations described here.
 1. [Launch or attach on Linux](linux.md#local-debugging) or
    [Windows](windows.md#local-debugging). Pause and select frame 0. Finish
    or cancel any pending edit preview.
-2. Choose the red circle (**Record paused stops…**). The default is 512 stops with no additional memory
+2. Choose the red circle on the bottom bar (**Record paused stops…**).
+   The default is 512 stops with no additional memory
    ranges. **+ Stack** follows the selected thread's stack pointer at each
    stop. **+ Address** reads the same hexadecimal address each time.
    Select up to four ranges of 1–256 bytes each.
@@ -29,9 +30,11 @@ limitations described here.
    Browsing the live listing, changing frames and refreshing the inspector
    do not add stops. Auto-continued logpoints and internal breakpoint
    maintenance are omitted.
-4. While paused, choose the clock (**Timeline**) to review stops or the
-   circled square (**End recording**)
-   to finish capture without resuming. The timeline opens even when the live
+4. While paused, click a marker on the bottom bar to inspect that stop
+   or choose the clock (**Timeline**) to review the recording. Hover over
+   the bar for stop details. The arrows move between recorded stops.
+   Choose the circled square (**End recording**) to finish capture
+   without resuming. The timeline opens even when the live
    inspector is collapsed. Returning to live debugging restores the inspector
    layout and normal **Follow RIP** behavior. You can still browse after exit.
 

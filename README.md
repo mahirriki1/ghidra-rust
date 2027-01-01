@@ -125,12 +125,19 @@ The experimental **Debug** tool can launch or attach to a local x86-64 process u
 **Only launch trusted targets.** They run with your permissions.
 Live register and memory edits can crash the process and have no undo.
 
-Use `F9` in **Live listing** to toggle a breakpoint. At a stop, inspect
-registers, watches, memory and stack frames. Open the same executable and
-enable **Follow RIP** to follow execution in the static views.
+At a stop, **Disassembly**, registers, watches, memory and the call stack
+share one workspace. Click the gutter or press `F9` on a selected instruction
+to toggle a breakpoint. The red count opens breakpoint management. Hover
+over a toolbar icon for its action and shortcut.
+
+Open the same executable and enable **Follow RIP** to see verified static
+pseudocode. On narrow windows, switch between **Disassembly** and **Decompiler**
+using the tabs. The layout menu also offers a code-only view and **Classic**.
+Use the **…** menu for output, memory maps and live edits.
 
 While paused on frame 0, choose **Record paused stops…**. The read-only
-**Timeline** compares captured states. Browsing it does not rewind execution.
+**Timeline** compares captured states. Select a marker on the bottom rail
+to inspect that recorded stop without rewinding execution.
 Exported `.grtrace` files are unencrypted and can contain sensitive data.
 [Recording and comparing stops](docs/tracing.md)
 

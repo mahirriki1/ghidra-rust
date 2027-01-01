@@ -7544,6 +7544,13 @@ impl DesktopApp {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
+            #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+            if self.live_debugger.compact() {
+                let enabled = !self.navigation_commands_blocked();
+                self.live_debugger.workspaces(ui, enabled);
+                self.live_debugger.controls(ui, enabled);
+                return;
+            }
             let spacing = ui.spacing().item_spacing.x;
             if Icon::Sidebar
                 .button(

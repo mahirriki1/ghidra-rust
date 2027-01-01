@@ -116,6 +116,85 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    /// Scrub the current recording only. A previous session or imported
+    /// trace must never masquerade as stops in the live process.
+    pub(super) fn rail(&mut self, ui: &mut Ui, trace: &Arc<Trace>, ready: bool) -> bool {
+        if !self
+            .current
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(&t.trace, trace))
+            || trace.stops.is_empty()
+        {
+            return false;
+        }
+        let count = trace.stops.len();
+        let mut go = None;
+        ui.add_enabled_ui(ready, |ui| {
+            if theme::icons::Icon::Timeline
+                .button(ui, "Recorded stops · read only", true, false)
+                .clicked()
+            {
+                go = Some(self.selected);
+            }
+            ui.monospace(format!("{} / {count}", self.selected + 1));
+            if theme::history_button_with_hint(
+                ui,
+                false,
+                self.selected > 0,
+                "Previous recorded stop",
+            )
+            .clicked()
+            {
+                go = self.selected.checked_sub(1);
+            }
+            let w = (ui.available_width() - 38.).max(10.);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(w, 22.), egui::Sense::click());
+            let x =
+                |i: usize| rect.left() + 5. + (w - 10.) * (i as f32) / (count - 1).max(1) as f32;
+            let y = rect.center().y;
+            let painter = ui.painter();
+            painter.hline(x(0)..=x(count - 1), y, egui::Stroke::new(1., theme::BORDER));
+            // At most one tick per 10 points, even for a long capture.
+            let stride = count.div_ceil(((w / 10.) as usize).max(1));
+            for i in (0..count).step_by(stride) {
+                let stop = &trace.stops[i];
+                let c = if stop.reason.contains("breakpoint") {
+                    theme::ERROR
+                } else {
+                    theme::MUTED
+                };
+                painter.circle_filled(egui::pos2(x(i), y), 3., c);
+            }
+            let selected = egui::pos2(x(self.selected), y);
+            painter.circle_filled(selected, 3., theme::ACCENT);
+            painter.circle_stroke(selected, 5., egui::Stroke::new(1., theme::ACCENT));
+            if let Some(pos) = response.hover_pos() {
+                let fraction = ((pos.x - rect.left() - 5.) / (w - 10.).max(1.)).clamp(0., 1.);
+                let i = (fraction * (count - 1) as f32).round() as usize;
+                if response.clicked() {
+                    go = Some(i);
+                }
+                response.on_hover_text(stop_caption(&trace.stops[i], 72));
+            }
+            if theme::history_button_with_hint(
+                ui,
+                true,
+                self.selected + 1 < count,
+                "Next recorded stop",
+            )
+            .clicked()
+            {
+                go = Some(self.selected + 1);
+            }
+        });
+        if let Some(i) = go.filter(|_| ready) {
+            self.selected = i;
+            self.enter();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn verifying(&self) -> bool {
         self.verified.busy()
     }

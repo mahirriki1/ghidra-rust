@@ -103,15 +103,19 @@ debugger uses the Windows debug API and DbgHelp and needs no GDB installation.
   **F10** to step over a call, and **Shift+F11** to step out when the caller
   can be unwound. **Shift+F5** terminates a launched program or detaches
   from an attached process. End the session before quitting.
-- Click the **Live listing** gutter or press **F9** on a selected instruction.
+- Click the **Disassembly** gutter or press **F9** on a selected instruction.
+  The red count opens **Breakpoints**. Right-click an instruction for
+  **Run to cursor** and breakpoint options.
   **Breakpoints** accepts a runtime address starting with `0x` or a simple
   function name available to DbgHelp. Up to 64 software breakpoints can
   be enabled, disabled or removed. They temporarily replace a byte with
   INT3 while running. Use instruction boundaries. Avoid self-modifying code.
   **Run to cursor** uses one slot for a different instruction with no
   existing point. An intervening visible stop cancels that destination.
-- The lower panel shows general registers and flags, a 256-byte memory
-  page, threads, the call stack and loaded modules. Selecting a caller
+- The live workspace shows general registers and flags, a 256-byte memory
+  page, threads and the call stack. Drag the dividers to resize panes.
+  The layout menu includes **Classic** for the original docked inspector.
+  Open **…** for loaded modules, the memory map, edits and output. Selecting a caller
   changes the listing. Registers and stack memory still refer to the live
   thread. **Output** shows the last 32 KiB of logpoint messages and debug
   strings sent through `OutputDebugString`, including after exit until the
@@ -128,7 +132,7 @@ debugger uses the Windows debug API and DbgHelp and needs no GDB installation.
 
 ### Breakpoint options and live inspection
 
-Select **Breakpoint options** in the live listing or enter a `0x` runtime
+Right-click an instruction for **Breakpoint options** or enter a `0x` runtime
 address in **Breakpoints**. Compare a general register or `eflags` with a
 hex value such as `rcx==0x29`. **Skip** ignores the first N matching hits.
 **Once** removes the point on its first qualifying hit. **Log only** records
@@ -136,7 +140,7 @@ the point ID and RIP and continues. Relaunch restores eligible unconsumed
 rules and starts the skip count again. Symbol names support ordinary points
 only. Windows has no hardware breakpoints or data watchpoints.
 
-**Map** shows committed regions, with limits of 8,192 rows and 32,768
+**… → Memory map** shows committed regions, with limits of 8,192 rows and 32,768
 queries. A partial map is marked. Click a base for memory or **Code** for
 an executable region. In **Modules**, **Entry** opens the live entry point
 when available. **Static** checks an entry, executable region base or
@@ -144,14 +148,16 @@ selected live instruction against the open PE. It disables Follow RIP
 and requires an exact verified instruction. Browsing leaves sampled
 execution counts unchanged.
 
-**Watches** evaluates up to 16 distinct expressions of at most 96 ASCII
+Click **+** in **Watches** to add an expression. Right-click a watch to
+remove it. Click a value to inspect memory at that address.
+The debugger evaluates up to 16 distinct expressions of at most 96 ASCII
 characters each. Use a register or number with one optional checked offset
 such as `RSP + 0x20`. Numbers default to decimal. Brackets such as
 `[RSP + 8]` read one little-endian eight-byte value. Unreadable results
 show as unavailable. Watches do not stop the program.
 
-**Edits** requires frame 0. Choose the pencil beside a register or **Edit** on a memory row
-or enter the destination directly. Enter a hex value for a general register
+**Edits** requires frame 0. Right-click a register or a writable memory row
+or enter the destination directly under **… → Edits**. Enter a hex value for a general register
 or `eflags` (only CF, PF, AF, ZF, SF and OF may change). For memory, use a
 `0x` address and 1–32 hex byte pairs in one committed private
 `PAGE_READWRITE` region. Executable, image and shared pages are excluded.
@@ -187,6 +193,7 @@ try {
         if ($LASTEXITCODE) { throw 'Fixture compilation failed' }
     } finally { Pop-Location }
     cargo test --locked --test windows_debugger -- --ignored --test-threads=1
+    cargo test --locked --lib native_debugger_workspace_steps_at_entry -- --ignored --test-threads=1
 } finally {
     $env:GHIDRA_RUST_DEBUG_FIXTURE = $previous
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
