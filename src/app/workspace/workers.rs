@@ -173,9 +173,8 @@ mod tests {
                 }
                 // Force cleanup to straddle normal return from the test host.
                 thread::sleep(Duration::from_millis(150));
-                peer.stop_and_wait().unwrap();
                 fs::write(root.join("cancelled"), []).unwrap();
-                drop(reservation);
+                reservation.reap(peer).unwrap();
             });
             if retired {
                 Workers::default().retire(primary);

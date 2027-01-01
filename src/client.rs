@@ -1073,10 +1073,16 @@ impl WorkerClient {
 
     /// Update jobs call this off the GUI thread before replacing the executable.
     /// Keep the extracted-image lease until the child has actually been reaped.
-    pub fn stop_and_wait(mut self) -> Result<(), String> {
+    pub fn stop_and_wait(self) -> Result<(), String> {
+        self.stop_and_reap().map(drop)
+    }
+
+    /// The returned process is already dead. Its private staging lease
+    /// can be expensive to release even after the source is no longer in use.
+    fn stop_and_reap(mut self) -> Result<Option<Child>, String> {
         self.peer_slot.stop_and_wait()?;
-        if let Some(mut child) = self.child.take() {
-            let killed = kill_worker(&mut child);
+        if let Some(child) = self.child.as_mut() {
+            let killed = kill_worker(child);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 match child.try_wait() {
@@ -1085,7 +1091,6 @@ impl WorkerClient {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     result => {
-                        self.child = Some(child);
                         return Err(format!(
                             "Cannot stop and reap the analysis worker for update: {result:?}"
                         ));
@@ -1094,7 +1099,7 @@ impl WorkerClient {
             }
         }
         self.source_lease = None;
-        Ok(())
+        Ok(self.child.take())
     }
 }
 

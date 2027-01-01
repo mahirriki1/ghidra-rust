@@ -1302,7 +1302,8 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
     let changes = write.ok(apply(token));
     assert_eq!(changes["changes"], last["changes"]);
     assert_eq!(write.error(apply(token)), "invalid_request");
-    assert_eq!(write.ok(function.clone())["analysis"]["cache_hit"], false);
+    let refreshed = write.ok(function.clone());
+    assert_eq!(refreshed["analysis"]["cache_hit"], false);
     assert_eq!(
         write.ok(json!({"kind":"debug_types","source":"companion","selected":selected}))["changes"],
         0
@@ -1333,7 +1334,10 @@ fn local_debug_review_is_paged_bound_and_requires_host_authorization() {
         saved["analysis"]["text"]
             .as_str()
             .unwrap()
-            .contains("quantity")
+            .contains("quantity"),
+        "After type import: {}. Reopened: {}",
+        refreshed["analysis"],
+        saved["analysis"]
     );
     same.finish();
 

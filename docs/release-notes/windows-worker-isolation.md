@@ -17,3 +17,9 @@
   disposable reader. A search shares one reader across pages. Opening an
   indexed function may take longer because it starts a reader. The host
   still validates the returned data and manages index files.
+- Keep optional Windows x64 debug diagnostics on the existing stderr pipe.
+  Isolated workers no longer write profiling traces into a host directory.
+- Let a new optional debug render start once the preceding peer exits,
+  while Windows removes that peer's temporary profile. This keeps profile
+  deletion from spending the next request's setup budget. Busy systems can
+  still report a setup timeout and show inferred names.

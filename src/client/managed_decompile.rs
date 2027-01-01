@@ -697,6 +697,8 @@ pub(crate) struct PeerSlot(Arc<PeerSlotState>);
 #[derive(Default)]
 struct PeerSlotState {
     active: Mutex<Option<Arc<AtomicBool>>>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cleaning_profile: Mutex<()>,
     reaped: Condvar,
     /// The image's recent setup sample.
     setup: Mutex<Option<SetupSample>>,
@@ -825,6 +827,28 @@ pub(crate) struct PeerReservation {
 impl PeerReservation {
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl PeerReservation {
+    pub(crate) fn reap(self, client: WorkerClient) -> Result<(), String> {
+        let child = client.stop_and_reap()?;
+        self.after_reap(|| drop(child));
+        Ok(())
+    }
+
+    /// Only after confirmed process exit. At most one previous profile
+    /// cleanup can overlap the next peer. If it is still outstanding, hold
+    /// the reservation throughout this cleanup to bound outstanding work.
+    fn after_reap(self, cleanup: impl FnOnce()) {
+        let slot = self.slot.clone();
+        if let Ok(_guard) = slot.0.cleaning_profile.try_lock() {
+            drop(self);
+            cleanup();
+        } else {
+            cleanup();
+        }
     }
 }
 
@@ -1101,9 +1125,16 @@ pub(crate) fn start_peer(
                 wake();
             }
             let reap = Instant::now();
-            drop(peer);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(client) = peer.0.take() {
+                let _ = reservation.reap(client);
+            }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            {
+                drop(peer);
+                drop(reservation);
+            }
             crate::performance::interval("sibling_reap", reap, Instant::now(), 0);
-            drop(reservation);
         })
         .map_err(|error| format!("Cannot start debug peer thread: {error}"))?;
     Ok(PeerRun {
@@ -1836,6 +1867,18 @@ mod tests {
             (outcome.0, outcome.1, Instant::now())
         });
         (waited, handle)
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn managed_scheduler_reaped_peer_does_not_block_on_profile_cleanup_or_queue_more() {
+        let slot = PeerSlot::default();
+        let first = slot.try_reserve().unwrap();
+        first.after_reap(|| {
+            let second = slot.try_reserve().unwrap();
+            second.after_reap(|| assert!(slot.try_reserve().is_err()));
+        });
+        assert!(slot.try_reserve().is_ok());
     }
 
     #[test]
