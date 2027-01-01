@@ -10,6 +10,13 @@ pub(crate) struct Prepared {
     pub file: Arc<File>,
 }
 pub(crate) fn prepare(path: &Path) -> Result<Prepared, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(file) = crate::windows::isolation::analysis::input(true) {
+        return Ok(Prepared {
+            path: path.to_owned(),
+            file: Arc::new(file?),
+        });
+    }
     let path = if path.is_absolute() {
         path.to_owned()
     } else {

@@ -4,7 +4,11 @@ fn main() {
     windows_icon_resource();
     println!("cargo:rustc-check-cfg=cfg(worker_sla)");
     #[cfg(any(target_os = "linux", windows))]
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok(env::consts::OS) {
+    // The x64 Windows AppContainer uses the embedded language registry.
+    // Do not provision a writable host language directory for it.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok(env::consts::OS)
+        && !(cfg!(windows) && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64"))
+    {
         prepare_worker_languages();
         println!("cargo:rustc-cfg=worker_sla");
     }

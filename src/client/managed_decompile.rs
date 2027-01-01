@@ -821,6 +821,13 @@ pub(crate) struct PeerReservation {
     cancel: Arc<AtomicBool>,
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+impl PeerReservation {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for PeerReservation {
     fn drop(&mut self) {
         let mut active = self

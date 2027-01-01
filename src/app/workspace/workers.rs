@@ -42,7 +42,19 @@ impl Start {
 }
 
 fn wait(completion: Option<&Completion>) -> Result<(), String> {
-    completion.map_or(Ok(()), |done| done.wait().clone())
+    let Some(done) = completion else {
+        return Ok(());
+    };
+    let start = Instant::now();
+    loop {
+        if let Some(result) = done.get() {
+            return result.clone();
+        }
+        if start.elapsed() >= DEADLINE {
+            return Err("Timed out waiting for program worker cleanup".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl Workers {
@@ -117,6 +129,122 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn immediate_exit_drains_both_reapers_and_cancelled_peer() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::{fs, thread};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        const ROOT: &str = "GHIDRA_RUST_TEST_REAPER_ROOT";
+        let start = Instant::now();
+        let pause = || {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let primary = WorkerClient::start_using_executable(
+                Default::default(),
+                &root.join("original.elf"),
+                &test_worker().unwrap(),
+            )
+            .unwrap();
+            let launch = primary.peer_launch();
+            let reservation = launch.slot.try_reserve().unwrap();
+            let peer = WorkerClient::start_peer(&launch).unwrap();
+            let workers = [primary.isolation_details(), peer.isolation_details()];
+            fs::write(root.join("workers"), serde_json::to_vec(&workers).unwrap()).unwrap();
+            fs::write(root.join("ready"), []).unwrap();
+            while !root.join("exit").exists() {
+                pause();
+            }
+            let retired = root.join("retire").exists();
+            thread::spawn(move || {
+                while !reservation.is_cancelled() {
+                    if start.elapsed() >= Duration::from_secs(30) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // Force cleanup to straddle normal return from the test host.
+                thread::sleep(Duration::from_millis(150));
+                peer.stop_and_wait().unwrap();
+                fs::write(root.join("cancelled"), []).unwrap();
+                drop(reservation);
+            });
+            if retired {
+                Workers::default().retire(primary);
+            } else {
+                drop(primary);
+            }
+            return;
+        }
+        for retire in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(
+                root.join("original.elf"),
+                crate::analysis::tests::elf_fixture(),
+            )
+            .unwrap();
+            if retire {
+                fs::write(root.join("retire"), []).unwrap();
+            }
+            let mut host = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::workspace::workers::tests::immediate_exit_drains_both_reapers_and_cancelled_peer", "--test-threads=1", "--nocapture"])
+                .env(ROOT, root)
+                .spawn().unwrap();
+            while !root.join("ready").exists() {
+                assert!(host.try_wait().unwrap().is_none());
+                pause();
+            }
+            let workers: [(u32, PathBuf); 2] =
+                serde_json::from_slice(&fs::read(root.join("workers")).unwrap()).unwrap();
+            let packages =
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+            let mut handles = Vec::new();
+            let mut paths = Vec::new();
+            for (pid, staging) in workers {
+                // SAFETY: open for observation only and own the successful result.
+                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                assert!(!raw.is_null());
+                // SAFETY: OpenProcess just returned a fresh handle.
+                handles.push(unsafe { OwnedHandle::from_raw_handle(raw) });
+                paths.push(packages.join(staging.file_name().unwrap()));
+                paths.push(staging);
+            }
+            assert!(paths.iter().all(|path| path.is_dir()), "{paths:?}");
+            fs::write(root.join("exit"), []).unwrap();
+            let status = loop {
+                if let Some(status) = host.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() >= Duration::from_secs(30) {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    panic!("Test host failed to exit");
+                }
+                pause();
+            };
+            assert!(status.success());
+            for handle in handles {
+                // SAFETY: the test still owns the process synchronization handle.
+                assert_eq!(
+                    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+                    WAIT_OBJECT_0
+                );
+            }
+            assert!(root.join("cancelled").is_file(), "{paths:?}");
+            for path in paths {
+                assert!(!path.try_exists().unwrap(), "Left behind {path:?}");
+            }
+        }
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]

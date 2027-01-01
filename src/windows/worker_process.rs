@@ -1,7 +1,9 @@
 //! Creates workers already in their own resource and lifetime job.
 
 use super::Handle;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(any(test, not(target_arch = "x86_64")))]
+use std::ffi::OsString;
 use std::io::{self, PipeReader, PipeWriter};
 use std::marker::PhantomData;
 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle, process::ExitStatusExt};
@@ -26,9 +28,12 @@ pub(crate) struct WorkerProcess {
     pub(crate) stderr: Option<PipeReader>,
     #[cfg(worker_sla)]
     language: Option<crate::worker::LanguageLease>,
+    #[cfg(any(test, target_arch = "x86_64"))]
+    isolated: Option<isolation::analysis::Lease>,
 }
 
 impl WorkerProcess {
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     pub(crate) fn spawn<'a>(
         exe: &Path,
         arguments: impl IntoIterator<Item = &'a OsStr>,
@@ -109,6 +114,8 @@ impl WorkerProcess {
         drop(Handle::new(process.hThread));
         Ok(Self {
             process: process_handle?,
+            #[cfg(any(test, target_arch = "x86_64"))]
+            isolated: None,
             job,
             id: process.dwProcessId,
             stdin: Some(stdin),
@@ -121,6 +128,11 @@ impl WorkerProcess {
 
     pub(crate) fn id(&self) -> u32 {
         self.id
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn isolation_path(&self) -> std::path::PathBuf {
+        self.isolated.as_ref().unwrap().path()
     }
 
     #[cfg(all(test, worker_sla))]
@@ -175,6 +187,7 @@ fn wait_for_exit(process: &Handle, timeout: u32) -> io::Result<Option<ExitStatus
 
 // Fresh, case-insensitively sorted Unicode block. Do not copy the desktop's
 // entire environment (including credentials and unrelated test controls).
+#[cfg(any(test, not(target_arch = "x86_64")))]
 fn worker_environment(
     #[cfg(worker_sla)] language: Option<&crate::worker::LanguageLease>,
 ) -> Vec<u16> {
@@ -384,7 +397,16 @@ mod tests {
     use super::*;
     use std::io::{IsTerminal, Read, Write};
 
-    #[cfg(any(worker_sla, feature = "test-hooks"))]
+    #[cfg(target_arch = "x86_64")]
+    fn isolated_worker(binary: &Path, extra: &[&str]) -> WorkerProcess {
+        let mut command = std::process::Command::new(crate::app::test_worker().unwrap());
+        command
+            .args(["--analysis-worker", crate::worker::BOUND_ARGUMENT])
+            .args(extra);
+        isolation::analysis::start(&command, &std::fs::File::open(binary).unwrap(), None).unwrap()
+    }
+
+    #[cfg(any(worker_sla, target_arch = "x86_64", feature = "test-hooks"))]
     fn open_image(child: &mut WorkerProcess, id: u64, binary: &Path, architecture: &str) {
         use crate::model::{MAX_REPLY_BYTES, Request, Response, WorkerRequest, WorkerResponse};
         use std::io::{BufRead, BufReader};
@@ -421,6 +443,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("original.elf");
         std::fs::write(&path, crate::analysis::tests::elf_fixture()).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let mut child = isolated_worker(&path, &["--test-debug-fault=prepare-exit@0x401000"]);
+        #[cfg(not(target_arch = "x86_64"))]
         let mut child = WorkerProcess::spawn(
             &crate::app::test_worker().unwrap(),
             [
@@ -537,9 +562,9 @@ mod tests {
         std::process::exit(73);
     }
 
-    #[cfg(worker_sla)]
+    #[cfg(any(worker_sla, target_arch = "x86_64"))]
     #[test]
-    fn repeated_worker_shutdown_releases_jobs_and_language_leases() {
+    fn repeated_worker_shutdown_releases_jobs_and_private_files() {
         fn handles() -> u32 {
             let mut count = 0;
             // SAFETY: the current process pseudo-handle is valid and the
@@ -556,11 +581,17 @@ mod tests {
         std::fs::write(&binary, &image).unwrap();
         let mut samples = Vec::new();
         for run in 0..8 {
+            #[cfg(target_arch = "x86_64")]
+            let mut child = isolated_worker(&binary, &[]);
+            #[cfg(not(target_arch = "x86_64"))]
             let mut child = WorkerProcess::spawn(
                 &crate::app::test_worker().unwrap(),
                 ["--analysis-worker", crate::worker::BOUND_ARGUMENT].map(OsStr::new),
             )
             .unwrap();
+            #[cfg(target_arch = "x86_64")]
+            let lease = child.isolation_path();
+            #[cfg(not(target_arch = "x86_64"))]
             let lease = child.language_path();
             open_image(&mut child, 1, &binary, "x86-64");
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -589,13 +620,39 @@ mod tests {
                 .expect("worker did not exit");
             assert_eq!(status.success(), run % 2 != 0);
             drop(child);
-            assert!(!lease.exists());
+            assert!(!lease.try_exists().unwrap());
             // The harness may run other tests concurrently. Compare these
             // process-wide samples only on an isolated single-threaded run.
             samples.push((limits.PeakProcessMemoryUsed, handles()));
         }
         eprintln!("(peak worker commit bytes, host handles after close): {samples:?}");
         assert_eq!(std::fs::read(binary).unwrap(), image);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn isolated_open_uses_only_brokered_image_and_rejects_unrestricted_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("selected.elf");
+        let other = root.path().join("other.elf");
+        std::fs::write(&image, crate::analysis::tests::elf_fixture()).unwrap();
+        std::fs::write(&other, crate::architecture::fixtures::elf(true).0).unwrap();
+        let mut child = isolated_worker(&image, &[]);
+        // The path carried in the protocol cannot redirect a bound read.
+        open_image(&mut child, 1, &other, "x86-64");
+        open_image(&mut child, 2, &image, "x86-64");
+        assert!(child.wait().unwrap().success());
+        for args in [vec![], vec![crate::worker::ISOLATED_ANALYSIS]] {
+            let mut arguments = vec!["--analysis-worker"];
+            arguments.extend(args);
+            arguments.push(crate::worker::BOUND_ARGUMENT);
+            let mut raw = WorkerProcess::spawn(
+                &crate::app::test_worker().unwrap(),
+                arguments.into_iter().map(OsStr::new),
+            )
+            .unwrap();
+            assert!(!raw.wait_for_exit(10_000).unwrap().unwrap().success());
+        }
     }
 
     #[cfg(worker_sla)]

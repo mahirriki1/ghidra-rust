@@ -1152,8 +1152,9 @@ conversion of packed programs and local project copies.
 | PE PDB or Mach-O dSYM companion file | 128 MiB |
 | Worker request | 30 seconds wall time, including progress messages |
 
-Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs
-limit resources and leave filesystem and network access available. Use
+Linux isolates the analysis worker with bubblewrap. On Windows x64, managed
+analysis workers run in separate AppContainers without network capabilities.
+Windows jobs and watchdogs also limit resources. Use
 trusted Windows inputs. SQLite parses projects in the desktop process.
 Windows x64 desktop trace Open and Compare use a disposable AppContainer.
 Linux reads traces in the desktop. Use trusted files even when a binary

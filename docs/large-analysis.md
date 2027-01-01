@@ -204,8 +204,8 @@ detect damage. They cannot authenticate saved analysis or guarantee that
 a search filter from an untrusted source is complete.
 
 Use trusted projects and inputs. Project parsing runs in the host.
-Windows jobs and watchdogs limit resource use while leaving filesystem
-and network access available. Linux analysis retains its bubblewrap
+Windows x64 runs managed analysis workers in disposable AppContainers
+with job limits and watchdogs. Linux analysis retains its bubblewrap
 requirements. See [resource limits and trust boundaries](analysis.md#resource-limits-and-trust-boundaries).
 
 ## Rust host API

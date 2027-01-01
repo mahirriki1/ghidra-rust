@@ -1,5 +1,7 @@
 //! Native launch gate for a worker without network or file capabilities.
 use super::*;
+pub(crate) mod analysis;
+mod shutdown;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek};
 use std::os::windows::fs::OpenOptionsExt;
@@ -285,6 +287,7 @@ struct Container {
     profile: Profile,
     pins: Vec<File>,
     directory: tempfile::TempDir,
+    lifetime: shutdown::Lifetime,
 }
 
 fn pin_directory(path: &Path) -> io::Result<File> {
@@ -302,7 +305,21 @@ fn pin_directory(path: &Path) -> io::Result<File> {
 }
 
 impl Container {
+    fn for_program(executable: &Path) -> io::Result<Self> {
+        let mut container = Self::new()?;
+        let mut program = File::open(executable)?;
+        crate::windows::verify_regular_file(&program)?;
+        container.copy(
+            &mut program,
+            "child.exe",
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            u64::MAX,
+        )?;
+        Ok(container)
+    }
+
     fn new() -> io::Result<Self> {
+        let lifetime = shutdown::Lifetime::begin()?;
         let parent = std::path::absolute(std::env::temp_dir())?;
         crate::windows::validate_local_path(&parent)?;
         let chain: Vec<_> = parent.ancestors().collect();
@@ -325,6 +342,7 @@ impl Container {
             profile,
             pins,
             directory,
+            lifetime,
         })
     }
 
@@ -451,16 +469,27 @@ impl Container {
         };
         // Windows remaps the profile and temporary directories at launch.
         let mut env = Vec::new();
+        let budgets = crate::resources::budgets();
         for key in [
             "APPDATA",
+            crate::resources::IMAGE_SETTING,
+            crate::resources::RESULTS_SETTING,
             "LOCALAPPDATA",
             "SystemRoot",
             "TEMP",
             "TMP",
             "USERPROFILE",
         ] {
-            let value =
-                std::env::var_os(key).ok_or_else(|| io::Error::other(format!("Missing {key}")))?;
+            let value = match key {
+                crate::resources::IMAGE_SETTING => {
+                    (budgets.image / (1024 * 1024)).to_string().into()
+                }
+                crate::resources::RESULTS_SETTING => {
+                    (budgets.results / (1024 * 1024)).to_string().into()
+                }
+                _ => std::env::var_os(key)
+                    .ok_or_else(|| io::Error::other(format!("Missing {key}")))?,
+            };
             env.extend(key.encode_utf16());
             env.push(b'=' as u16);
             env.extend(value.encode_wide());
@@ -511,6 +540,7 @@ impl Container {
         Ok(WorkerProcess {
             process,
             job,
+            isolated: None,
             id: info.dwProcessId,
             stdin: Some(stdin),
             stdout: Some(stdout),
@@ -531,17 +561,7 @@ pub(crate) fn parse<T: Send + 'static>(
     receive: impl FnOnce(PipeReader) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let fail = |error| format!("Cannot run isolated reader: {error}");
-    let mut container = Container::new().map_err(fail)?;
-    let mut program = File::open(executable).map_err(fail)?;
-    crate::windows::verify_regular_file(&program).map_err(fail)?;
-    container
-        .copy(
-            &mut program,
-            "child.exe",
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            u64::MAX,
-        )
-        .map_err(fail)?;
+    let mut container = Container::for_program(executable).map_err(fail)?;
     container
         .copy(&mut input, "snapshot", FILE_GENERIC_READ, maximum)
         .map_err(fail)?;
@@ -592,6 +612,12 @@ pub(crate) fn parse<T: Send + 'static>(
 }
 
 pub(crate) fn snapshot() -> Result<std::path::PathBuf, String> {
+    let directory = verify_current()?;
+    crate::limits::begin_request()?;
+    Ok(directory.join("snapshot"))
+}
+
+fn verify_current() -> Result<std::path::PathBuf, String> {
     crate::limits::configure_worker()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = exe.parent().ok_or("Missing isolation directory")?;
@@ -600,8 +626,7 @@ pub(crate) fn snapshot() -> Result<std::path::PathBuf, String> {
     // SAFETY: GetCurrentProcess is a pseudo handle for this process.
     sid.verify(unsafe { GetCurrentProcess() }, Policy::Restricted)
         .map_err(|e| e.to_string())?;
-    crate::limits::begin_request()?;
-    Ok(directory.join("snapshot"))
+    Ok(directory.to_owned())
 }
 
 #[cfg(test)]
