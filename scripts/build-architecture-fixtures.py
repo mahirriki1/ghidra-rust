@@ -53,10 +53,11 @@ def main():
     out.mkdir(exist_ok=False, parents=True)
     if args.javac:
         run(args.javac, "--release", "17", "-g:none", "-proc:none", "-d", out,
-            SOURCES / "Readings.java")
+            SOURCES / "Readings.java", SOURCES / "Fields.java")
     if args.csc:
-        run(args.csc, "/nologo", "/target:library", "/optimize+", "/debug-",
-            f"/out:{out / 'Readings.dll'}", SOURCES / "Readings.cs")
+        for name in ["Readings", "Fields"]:
+            run(args.csc, "/nologo", "/target:library", "/optimize+", "/debug-",
+                f"/out:{out / name}.dll", SOURCES / f"{name}.cs")
     clang = [args.clang, "--no-default-config", "-O1", "-ffreestanding",
              "-fno-stack-protector", "-fno-pic"]
     link = [args.rust_lld, "-flavor", "gnu", "-e", "total_readings", "-Ttext=0x10000"]
@@ -74,13 +75,14 @@ def main():
     # Some Windows Clang distributions include the target frontend but
     # omit the corresponding machine backend. LLD uses LLVM's LTO backend.
     for width, abi in [(32, "ilp32d"), (64, "lp64d")]:
-        for prefix, src, entry in [
-            ("rv", "riscv_calls.c", "reading_total"),
-            ("proto", "prototype_abi.c", "weighted"),
+        for prefix, src, entry, flags in [
+            ("rv", "riscv_calls.c", "reading_total", []),
+            ("proto", "prototype_abi.c", "weighted", []),
+            ("dwarf", "architectures/riscv_debug.c", "adjust_tick", ["-g", "-gdwarf-4"]),
         ]:
             bc = out / f"{prefix}{width}.bc"
             run(*clang, f"--target=riscv{width}-linux-gnu", f"-march=rv{width}gc",
-                f"-mabi={abi}", "-fno-optimize-sibling-calls", "-c", "-emit-llvm",
+                f"-mabi={abi}", *flags, "-fno-optimize-sibling-calls", "-c", "-emit-llvm",
                 SOURCES.parent / src, "-o", bc)
             run(args.rust_lld, "-flavor", "gnu", "-m", f"elf{width}lriscv",
                 "-e", entry, "--lto-O1", "-Ttext=0x10000",
@@ -113,6 +115,27 @@ def main():
         universal(out, wide)
     apple_variants(out, args.clang, args.rust_lld, source)
     data_references(out, clang, args.rust_lld)
+    for width, abi in [(32, "ilp32d"), (64, "lp64d")]:
+        riscv_objects(out, clang, args.rust_lld, width, abi)
+
+
+def riscv_objects(out, clang, linker, width, abi):
+    target = [f"--target=riscv{width}-linux-gnu", f"-march=rv{width}gc", f"-mabi={abi}"]
+    link = [linker, "-flavor", "gnu", "-m", f"elf{width}lriscv", "--no-relax"]
+    for prefix, source, flags in [
+        ("abs", "riscv_object.c", ["-mcmodel=medlow", "-mno-relax"]),
+        ("pcrel", "riscv_object.c", ["-mcmodel=medany"]),
+        ("unresolved", "arithmetic.c", ["-DRELOCATABLE"]),
+    ]:
+        bc = out / f"{prefix}-rv{width}.bc"
+        obj = bc.with_suffix(".o")
+        run(*clang, *target, *flags, "-fno-optimize-sibling-calls",
+            "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-emit-llvm",
+            "-c", SOURCES / source, "-o", bc)
+        run(*link, "--lto-O1", "-r", "-o", obj, bc)
+        if prefix != "unresolved":
+            run(*link, "-e", "read_channel", "--image-base=0",
+                "-Ttext=0x10000", "-Tdata=0x11000", "-o", bc.with_suffix(".elf"), obj)
 
 
 def data_references(out, clang, linker):
