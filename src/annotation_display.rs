@@ -416,7 +416,7 @@ pub(crate) fn annotation_hover(note: &Annotation) -> Option<String> {
     if !note.plate_comment.is_empty() {
         parts.push(format!("Plate · {}", hover_text(&note.plate_comment)));
     }
-    if !note.marks.is_empty() {
+    if !note.marks.is_empty() || note.has_evidence() {
         parts.push(mark_summary(note));
     }
     (!parts.is_empty()).then(|| parts.join("\n"))
@@ -425,6 +425,21 @@ pub(crate) fn annotation_hover(note: &Annotation) -> Option<String> {
 pub(crate) fn mark_summary(note: &Annotation) -> String {
     let marks = &note.marks;
     let mut parts = Vec::new();
+    if let Some(r) = &note.region {
+        parts.push(format!(
+            "Reviewed region {} · {:#x} bytes · {}",
+            r.name, r.length, r.permissions
+        ));
+    }
+    for r in &note.analyst_refs {
+        parts.push(format!(
+            "Analyst {} → {:#x} · operand {}{}",
+            r.kind,
+            r.to,
+            r.operand,
+            if r.primary { " · primary" } else { "" }
+        ));
+    }
     if let Some(bookmark) = &marks.bookmark {
         parts.push(format!(
             "★ Bookmark · {}  {}",

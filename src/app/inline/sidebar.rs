@@ -66,6 +66,33 @@ impl DesktopApp {
         let mut jump = None;
         let mut resume = None;
         let enabled = !self.navigation_commands_blocked();
+        if let Some(pc) = self.current_comment_address()
+            && let Some(note) = self.session.as_ref().and_then(|s| s.annotations.get(&pc))
+            && note.has_evidence()
+        {
+            ui.collapsing(format!("Analyst evidence at {pc:#x}"), |ui| {
+                if let Some(r) = &note.region {
+                    ui.label(format!(
+                        "{} · {:#x} bytes · {}",
+                        r.name, r.length, r.permissions
+                    ));
+                }
+                for r in &note.analyst_refs {
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Link::new(format!(
+                                "{} → {:#x} · operand {}",
+                                r.kind, r.to, r.operand
+                            )),
+                        )
+                        .clicked()
+                    {
+                        jump = Some(r.to);
+                    }
+                }
+            });
+        }
         let q = self.notes.query.trim().to_lowercase();
         let drafts = self
             .notes
@@ -105,6 +132,7 @@ impl DesktopApp {
                 if bookmarks
                     || !note.has_comment()
                     || !note.marks.is_empty()
+                    || note.has_evidence()
                     || !note.label.is_empty()
                 {
                     index.filtered.push((i, None));
@@ -143,7 +171,7 @@ impl DesktopApp {
                             .and_then(|s| s.annotations.get(&entry.address));
                         let snippet = match (kind, note) {
                             (Some(k), Some(note)) => preview(k.field(note), 160),
-                            (None, Some(note)) if !note.marks.is_empty() => {
+                            (None, Some(note)) if !note.marks.is_empty() || note.has_evidence() => {
                                 crate::annotation_display::mark_summary(note)
                             }
                             _ => entry.text(),

@@ -6,7 +6,12 @@ use crate::type_store::{BuiltinId, Composite, Field, Kind, Ty, TypeRecord};
 
 #[test]
 fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
-    use crate::session::CommentKind;
+    for version in [6, 7] {
+        check_styled(version);
+    }
+}
+fn check_styled(expected: u32) {
+    use crate::session::{AnalystReference, CommentKind, ReviewedRegion};
     let dir = tempfile::tempdir().unwrap();
     let (mut data, guard) = sample_with_data(dir.path());
     add(&mut data);
@@ -17,8 +22,21 @@ fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
     note.function_note = "**Local** investigation".into();
     note.note_colors[CommentKind::Plate as usize] = Some([11, 22, 33]);
     note.note_colors[CommentKind::Function as usize] = Some([44, 55, 66]);
+    if expected == 7 {
+        note.region = Some(ReviewedRegion {
+            name: ".sample".into(),
+            length: 1,
+            permissions: "rx".into(),
+        });
+        note.analyst_refs.push(AnalystReference {
+            to: pc,
+            kind: "READ".into(),
+            operand: -1,
+            primary: true,
+        });
+    }
     data.session.upgrade_version();
-    assert_eq!(data.session.version, 6);
+    assert_eq!(data.session.version, expected);
     let sidecar = dir.path().join("notes.json");
     data.session.save(&sidecar, &guard).unwrap();
     let restored = Session::load(&sidecar, &data.info.sha256).unwrap();
@@ -26,14 +44,14 @@ fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
     assert_eq!(restored.signatures, data.session.signatures);
     for embedded in [false, true] {
         let path = dir.path().join(format!("styled-{embedded}.grproj"));
-        for bad in [None, Some(5), Some(7), Some(6)] {
+        for bad in [None, Some(expected - 1), Some(8), Some(expected)] {
             data.save(&path, &guard, embedded).unwrap();
             assert_eq!(version(&path), 9);
             if let Some(v) = bad {
                 let db = Connection::open(&path).unwrap();
                 rewrite_json(&db, "annotations", |value| {
                     value["version"] = v.into();
-                    if v == 6 {
+                    if v == expected {
                         value["signatures"] = serde_json::json!(data.session.signatures);
                     }
                 });
@@ -44,7 +62,7 @@ fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
                 );
             } else {
                 let session = ProjectData::load(&path).unwrap().data.session;
-                assert_eq!(session.version, 6);
+                assert_eq!(session.version, expected);
                 assert_eq!(session.annotations, restored.annotations);
                 assert_eq!(session.signatures, restored.signatures);
             }

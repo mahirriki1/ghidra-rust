@@ -360,8 +360,58 @@ pub struct Annotation {
     pub note_colors: [Option<[u8; 3]>; 5],
     #[serde(default, skip_serializing_if = "Markings::is_empty")]
     pub marks: Markings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ReviewedRegion>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, MAX_ANALYST_REFS>"
+    )]
+    pub analyst_refs: Vec<AnalystReference>,
     #[serde(deserialize_with = "deserialize_decoded")]
     pub decoded: Vec<DecodedAnnotation>,
+}
+
+pub const MAX_ANALYST_REFS: usize = 16;
+
+/// Analyst evidence only. Never consulted by the loader or the CFG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedRegion {
+    pub name: String,
+    pub length: u64,
+    pub permissions: String,
+}
+impl ReviewedRegion {
+    pub(crate) fn valid(&self) -> bool {
+        self.length != 0
+            && !self.name.trim().is_empty()
+            && self.name.len() <= 128
+            && !self.name.chars().any(crate::theme::label_control)
+            && matches!(
+                self.permissions.as_str(),
+                "" | "r" | "w" | "x" | "rw" | "rx" | "wx" | "rwx"
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalystReference {
+    pub to: u64,
+    pub operand: i32,
+    pub kind: String,
+    pub primary: bool,
+}
+impl AnalystReference {
+    pub(crate) fn valid(&self) -> bool {
+        (-1..=255).contains(&self.operand)
+            && (1..=32).contains(&self.kind.len())
+            && self
+                .kind
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }
 }
 
 fn no_note_colors(colors: &[Option<[u8; 3]>; 5]) -> bool {
@@ -382,10 +432,14 @@ impl Annotation {
         }
         Ok(())
     }
+    pub(crate) fn has_evidence(&self) -> bool {
+        self.region.is_some() || !self.analyst_refs.is_empty()
+    }
     pub(crate) fn bytes(&self) -> usize {
         self.payload_bytes()
             + self.decoded.len() * std::mem::size_of::<DecodedAnnotation>()
             + self.marks.tags.len() * std::mem::size_of::<String>()
+            + self.analyst_refs.len() * std::mem::size_of::<AnalystReference>()
     }
 
     fn payload_bytes(&self) -> usize {
@@ -396,6 +450,15 @@ impl Annotation {
             + self.plate_comment.len()
             + self.function_note.len()
             + self.marks.payload_bytes()
+            + self
+                .region
+                .as_ref()
+                .map_or(0, |r| r.name.len() + r.permissions.len())
+            + self
+                .analyst_refs
+                .iter()
+                .map(|r| r.kind.len())
+                .sum::<usize>()
             + self
                 .decoded
                 .iter()
@@ -419,7 +482,10 @@ impl Annotation {
 
     /// Decoded buffers alone do not mark a new address in Program Listing.
     pub(crate) fn has_listing_mark(&self) -> bool {
-        !self.label.is_empty() || !self.comment.is_empty() || self.has_markup()
+        !self.label.is_empty()
+            || !self.comment.is_empty()
+            || self.has_markup()
+            || self.has_evidence()
     }
 
     pub(crate) fn empty(&self) -> bool {
@@ -559,7 +625,9 @@ impl Session {
 
     /// Minimum format that can preserve every annotation in this session.
     pub fn needed_version(&self) -> u32 {
-        if self.annotations.values().any(Annotation::needs_styles) {
+        if self.annotations.values().any(Annotation::has_evidence) {
+            7
+        } else if self.annotations.values().any(Annotation::needs_styles) {
             6
         } else if self.annotations.values().any(Annotation::has_markup) {
             5
@@ -728,6 +796,19 @@ impl Session {
             }
         }
         for (&address, annotation) in &self.annotations {
+            if annotation
+                .region
+                .as_ref()
+                .is_some_and(|r| !ranges.contains_span(address, r.length))
+                || (!annotation.analyst_refs.is_empty()
+                    && (!ranges.contains(address)
+                        || annotation
+                            .analyst_refs
+                            .iter()
+                            .any(|r| !ranges.contains(r.to))))
+            {
+                return Err("Analyst reference or region outside mapped memory".into());
+            }
             if !annotation.marks.is_empty() && !ranges.contains(address) {
                 return Err("Bookmark or color is outside mapped memory".into());
             }
@@ -838,9 +919,9 @@ impl Session {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=6) {
+        if !matches!(self.version, 1..=7) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 6)",
+                "Unsupported session version {} (expected 1 to 7)",
                 self.version
             ));
         }
@@ -851,6 +932,7 @@ impl Session {
         if self.version < needed {
             return Err(match needed {
                 6 => "Function notes and note colors require version 6".into(),
+                7 => "Analyst references and regions require version 7".into(),
                 5 => "Analyst annotations require version 5".into(),
                 4 => "Extended prototypes require session version 4".into(),
                 _ => {
@@ -888,6 +970,19 @@ impl Session {
             )?;
             annotation.marks.validate()?;
             annotation.check_styles()?;
+            if annotation.region.as_ref().is_some_and(|r| !r.valid())
+                || annotation.analyst_refs.len() > MAX_ANALYST_REFS
+                || annotation.analyst_refs.iter().any(|r| !r.valid())
+                || annotation.analyst_refs.windows(2).any(|w| w[0] >= w[1])
+                || annotation.analyst_refs.iter().enumerate().any(|(i, r)| {
+                    annotation.analyst_refs[..i].iter().any(|prev| {
+                        prev.operand == r.operand
+                            && (prev.to == r.to || (prev.primary && r.primary))
+                    })
+                })
+            {
+                return Err("Invalid analyst region or unordered references".into());
+            }
             if annotation.decoded.len() > MAX_DECODED_PER_ANNOTATION {
                 return Err("Annotation exceeds the 32 decoded results limit".into());
             }
@@ -1411,7 +1506,7 @@ mod tests {
             "above"
         );
         assert_eq!(write(6, pre).unwrap().version, 6);
-        let error = write(7, pre).unwrap_err();
+        let error = write(8, pre).unwrap_err();
         assert!(error.contains("Unsupported session version"), "{error}");
         let error = write(
             1,
@@ -1898,7 +1993,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 7, u32::MAX] {
+        for version in [0, 8, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1958,7 +2053,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 7;
+        replacement.version = 8;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
