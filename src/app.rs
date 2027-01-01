@@ -153,7 +153,7 @@ enum CommentOrigin {
     /// The selected machine address.
     #[default]
     AddressSelection,
-    /// The address whose comment renders above the clicked decompiler line;
+    /// The comment anchor for the clicked decompiler line.
     /// `None` forbids falling back to the selected address.
     CodeLine(Option<u64>),
     /// A deliberate Hex byte click. Only an actual span can own the edit,
@@ -3034,8 +3034,9 @@ impl DesktopApp {
         self.linkage_focus = false;
         self.xref_choices = None;
         self.pending_comment_scroll = None;
-        // A row-only click names a comment line, not a rename target.
-        self.decompiler_rename_context = byte.is_some();
+        // Even a row-only click belongs to the decompiler. Keep L and type
+        // edits from falling through to a stale listing or Hex selection.
+        self.decompiler_rename_context = true;
         self.selected_global = byte.and_then(|byte| self.semantics().global_at(byte).copied());
         let token = byte
             .and_then(|byte| self.semantics().token_at(byte))
@@ -16481,9 +16482,8 @@ mod tests {
         assert!(app.comment_rows.comment_rows.contains_key(&0x1008));
         assert_eq!(app.decompiled(), original_source);
 
-        // Multi-line source distinguishes the header from the statement: a
-        // mapped entry's note sits above its statement, an unmapped entry's
-        // above the declaration, and each later note above its own line.
+        // Single EOL notes follow their mapped statement. Only an unmapped
+        // entry puts its note above the declaration.
         for entry_mapped in [true, false] {
             let mut app = multiline_comment_app(entry_mapped);
             for (address, comment) in [(0x1000, "entry note"), (0x1008, "fourth note")] {
@@ -17272,7 +17272,7 @@ mod tests {
         .unwrap();
         assert_eq!(app.selected, Some(0x1000));
 
-        // A mapped token selects its instruction; `;` comments above its line.
+        // A mapped token selects its instruction and `;` comments on its line.
         let output = frames.run(&mut app, vec![]);
         frames.click(&mut app, text_position(&output, "    return café", 4));
         assert_eq!(app.selected, Some(0x100c));
@@ -17308,8 +17308,7 @@ mod tests {
         assert_eq!(line_comments(&mut app, 4), [0x1008]);
         assert_eq!(line_comments(&mut app, 5), [0x100c]);
 
-        // Unused row width beside the mapped entry statement: its note sits
-        // above that statement, not the function header.
+        // Unused row width beside the mapped entry targets that statement.
         let output = frames.run(&mut app, vec![]);
         let row = text_rect(&output, "  int café = 1;");
         frames.click(&mut app, egui::pos2(row.right() + 40.0, row.center().y));
@@ -17742,7 +17741,7 @@ mod tests {
     }
 
     #[test]
-    fn row_only_clicks_leave_l_on_the_selected_address() {
+    fn row_only_clicks_never_redirect_l_to_a_previous_selection() {
         let mut frames = DesktopFrames::new();
         let mut app = multiline_comment_app(true);
         let rename_target = |app: &DesktopApp| match app.browser_dialog.as_ref().map(|d| &d.kind) {
@@ -17754,16 +17753,16 @@ mod tests {
             let row = text_rect(&output, "    café = café");
             frames.click(app, egui::pos2(row.right() + 40.0, row.center().y));
             assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1008)));
-            assert!(!app.decompiler_rename_context && app.selected_local.is_none());
+            assert!(app.decompiler_rename_context && app.selected_local.is_none());
         };
 
-        // Selected in the Listing; a click beside a statement keeps L there.
+        // A line comment can be edited without renaming the previous instruction.
         app.select_instruction(0x1000);
         beside(&mut frames, &mut app);
         frames.key(&mut app, egui::Key::L);
-        assert_eq!(rename_target(&app), Some(0x1000));
-        frames.key(&mut app, egui::Key::Escape);
         assert!(app.browser_dialog.is_none());
+        assert!(app.status.contains("unsupported"));
+        assert_eq!(app.selected, Some(0x1000));
         frames.key(&mut app, egui::Key::Semicolon);
         let output = frames.run(&mut app, vec![]);
         assert_eq!(exact_text(&output, "Comment at 0x1008").len(), 1);
@@ -17797,6 +17796,10 @@ mod tests {
         assert_eq!(app.selected_local, Some(0));
         assert_eq!(app.selected, Some(0x1000));
         beside(&mut frames, &mut app);
+        frames.key(&mut app, egui::Key::L);
+        assert!(app.browser_dialog.is_none());
+        assert!(app.status.contains("unsupported"));
+        app.select_instruction(0x1000);
         frames.key(&mut app, egui::Key::L);
         assert_eq!(rename_target(&app), Some(0x1000));
     }
@@ -18793,8 +18796,8 @@ mod tests {
         );
         assert_eq!(app.session.as_ref().unwrap().version, 2);
         // Rendering while the replacement is pending must not reuse source rows
-        // from the old text. The returned offsets then place the same comment
-        // above the renamed statement without modifying the engine's source.
+        // from the old text. The returned offsets place the same EOL comment
+        // beside the renamed statement without modifying the engine's source.
         let mut output = context.run_ui(egui::RawInput::default(), |ui| app.side_panel(ui));
         output.textures_delta.clear();
         let renamed = original.replace("café", "local_value");
@@ -18825,16 +18828,14 @@ mod tests {
             &context,
         );
         let mut output = context.run_ui(egui::RawInput::default(), |ui| app.side_panel(ui));
+        output.textures_delta.clear();
         let rows = rendered_text(&output);
-        let comment = rows.iter().position(|row| row.contains("keep me")).unwrap();
-        let statement = rows
-            .iter()
-            .position(|row| row.contains("return local_value"))
-            .unwrap();
-        assert!(comment < statement);
+        let comment = text_rect(&output, "keep me");
+        let statement = text_rect(&output, "return local_value");
+        assert!(comment.left() >= statement.right());
+        assert!(statement.y_range().contains(comment.center().y));
         assert_eq!(rows.iter().filter(|row| row.contains("keep me")).count(), 1);
         assert_eq!(app.decompiled(), renamed);
-        output.textures_delta.clear();
         keyboard_frame(&context, &mut app, vec![]);
         keyboard_frame(
             &context,

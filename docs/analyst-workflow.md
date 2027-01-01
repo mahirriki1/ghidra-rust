@@ -31,8 +31,9 @@ Clicking a pseudocode line picks an address anchored to its first printed
 mapping. A mapped token takes precedence over other addresses on that line.
 Clicks in whitespace can set the comment target without selecting machine
 instructions. Blank lines and repeated-only mappings cannot borrow an old
-selection. Navigation or a new instruction selection returns editing to
-that address. Replacing the pseudocode invalidates the old line target.
+selection. Pressing **L** in whitespace cannot rename a previously selected
+variable or listing address. Select an instruction again to edit that address.
+Replacing the pseudocode invalidates the old line target.
 
 Click a hex or ASCII byte in **Hex** to edit comments and markings at that
 byte while keeping the instruction selection. For a Shift-selected range,
