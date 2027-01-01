@@ -208,6 +208,14 @@ pub(crate) fn is_object(info: &BinaryInfo) -> bool {
     matches!(info.format.as_str(), "ELF object" | "COFF object")
 }
 
+pub(crate) fn object_supported(architecture: &str, format: &str) -> bool {
+    match format {
+        "ELF object" => matches!(architecture, "x86" | "x86-64" | "AArch64" | RV32 | RV64),
+        "COFF object" => matches!(architecture, "x86" | "x86-64" | "AArch64"),
+        _ => false,
+    }
+}
+
 pub(crate) fn expanded(info: &BinaryInfo) -> bool {
     is_arm(&info.architecture)
         || is_mips(&info.architecture)

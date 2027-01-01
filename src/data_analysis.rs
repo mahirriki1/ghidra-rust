@@ -1279,8 +1279,16 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
         name if crate::architecture::is_mips(name) => Ok((4, 4)),
         crate::architecture::PPC64_LE => Ok((4, 8)),
         crate::architecture::PPC32_BE => Ok((4, 4)),
-        crate::architecture::RV32 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 4)),
-        crate::architecture::RV64 if matches!(info.format.as_str(), "ELF" | "Raw") => Ok((2, 8)),
+        crate::architecture::RV32
+            if matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object") =>
+        {
+            Ok((2, 4))
+        }
+        crate::architecture::RV64
+            if matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object") =>
+        {
+            Ok((2, 8))
+        }
         _ => Err("Unsupported data analysis architecture".into()),
     }
 }

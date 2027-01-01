@@ -2,6 +2,7 @@
 //! applying any of them. An undefined symbol never becomes a local call to
 //! the next instruction just because the assembler emitted a zero addend.
 mod arm64;
+mod riscv;
 
 use super::*;
 use crate::architecture::Target;
@@ -240,12 +241,26 @@ enum Fixup {
     Signed32,
     Abs64,
     Instruction(arm64::Field),
+    Riscv(riscv::Field, bool),
 }
 
 fn fixup(cpu: &str, flags: RelocationFlags) -> Result<Fixup, String> {
     use Fixup::*;
     use object::{elf::*, pe::*};
     let unknown = || format!("Unsupported object relocation for {cpu}: {flags:?}");
+    if crate::architecture::is_riscv(cpu)
+        && let RelocationFlags::Elf { r_type } = flags
+    {
+        return Ok(match r_type {
+            R_RISCV_32 => Abs32,
+            R_RISCV_64 => Abs64,
+            R_RISCV_32_PCREL => Pc32,
+            _ => Riscv(
+                riscv::Field::from_type(r_type).ok_or_else(unknown)?,
+                cpu == crate::architecture::RV32,
+            ),
+        });
+    }
     if cpu == "AArch64"
         && let Some(field) = arm64::Field::from_flags(flags)
     {
@@ -277,7 +292,11 @@ fn fixup(cpu: &str, flags: RelocationFlags) -> Result<Fixup, String> {
 
 impl Fixup {
     fn width(self) -> usize {
-        if matches!(self, Self::Abs64) { 8 } else { 4 }
+        match self {
+            Self::Abs64 => 8,
+            Self::Riscv(field, _) => field.width(),
+            _ => 4,
+        }
     }
 
     fn value(
@@ -287,13 +306,13 @@ impl Fixup {
         original: &[u8],
         reloc: &Relocation,
     ) -> Result<u64, String> {
-        let word = u32::from_le_bytes(original[..4].try_into().unwrap());
         let mut value = i128::from(target) + i128::from(reloc.addend());
         if reloc.has_implicit_addend() {
             value += match self {
                 Self::Abs64 => i128::from(i64::from_le_bytes(original.try_into().unwrap())),
                 Self::Instruction(_) => 0,
-                _ => i128::from(word as i32),
+                Self::Riscv(_, _) => return Err("RISC-V instruction requires RELA".into()),
+                _ => i128::from(i32::from_le_bytes(original.try_into().unwrap())),
             };
         }
         let overflow = "Object relocation overflows its encoded field";
@@ -304,7 +323,9 @@ impl Fixup {
             Self::Pc32 => {
                 u64::from(i32::try_from(value - i128::from(place)).map_err(|_| overflow)? as u32)
             }
+            Self::Riscv(field, rv32) => field.encode(original, place, value, rv32)?,
             Self::Instruction(field) => {
+                let word = u32::from_le_bytes(original.try_into().unwrap());
                 u64::from(field.encode(word, place, value, reloc.has_implicit_addend())?)
             }
         })
@@ -360,7 +381,25 @@ fn relocate(
             continue;
         };
         let mut fields = BTreeMap::new();
+        let rv = crate::architecture::is_riscv(&info.architecture);
+        let pairs = if rv {
+            riscv::Pairs::collect(section.relocations(), mapped.address, addresses)?
+        } else {
+            riscv::Pairs::default()
+        };
         for (offset, relocation) in section.relocations() {
+            if rv
+                && matches!(
+                    relocation.flags(),
+                    RelocationFlags::Elf {
+                        r_type: object::elf::R_RISCV_RELAX
+                    }
+                )
+            {
+                // Already checked against the preceding fixup. Do not shorten
+                // instructions or move any original labels.
+                continue;
+            }
             if patches.len() + unresolved >= MAX_RECORDS {
                 return Err("Object relocation limit exceeded".into());
             }
@@ -375,6 +414,9 @@ fn relocate(
                         .into(),
                 );
             }
+            if matches!(kind, Fixup::Riscv(_, _)) && (!mapped.executable || offset & 1 != 0) {
+                return Err("RISC-V fixup needs a halfword-aligned instruction".into());
+            }
             let size = kind.width();
             let end = offset
                 .checked_add(size as u64)
@@ -386,6 +428,24 @@ fn relocate(
                     .ok_or("Object relocation has an invalid symbol index")?,
                 RelocationTarget::Section(index) => sections.get(&index.0).map(|s| s.address),
                 _ => return Err("Unsupported object relocation target".into()),
+            };
+            let address = if matches!(
+                kind,
+                Fixup::Riscv(riscv::Field::Low { relative: true, .. }, _)
+            ) {
+                // A section-end symbol can share the synthetic address
+                // of the next section. A PCREL_LO12 label must actually
+                // belong to the section containing its matching AUIPC.
+                let RelocationTarget::Symbol(index) = relocation.target() else {
+                    return Err("RISC-V low relocation needs a local label".into());
+                };
+                let label = file.symbol_by_index(index).map_err(|e| e.to_string())?;
+                if label.section_index() != Some(section.index()) {
+                    return Err("RISC-V low relocation label crosses a section boundary".into());
+                }
+                pairs.low(address, relocation.addend())?
+            } else {
+                address
             };
             if fields.insert(offset, (end, address.is_none())).is_some() {
                 return Err("Duplicate object relocation".into());
@@ -452,8 +512,8 @@ pub(super) fn prepare(
         _ => return Err("Only ELF and COFF relocatable objects are supported".into()),
     };
     let target = Target::for_image(file)?;
-    if !matches!(target.name, "x86" | "x86-64" | "AArch64") || !file.is_little_endian() {
-        return Err("Relocatable objects require little-endian x86, x86-64 or AArch64".into());
+    if !crate::architecture::object_supported(target.name, format) || !file.is_little_endian() {
+        return Err("Unsupported relocatable object processor or byte order".into());
     }
     validate_tables(file, bytes)?;
     let sections = layout(file, bytes, target)?;

@@ -1452,12 +1452,12 @@ pub(crate) fn validate_info(
     bounded(info.architecture.len(), 128, "Architecture")?;
     info.loader.validate(info)?;
     if crate::architecture::is_object(info)
-        && !matches!(info.architecture.as_str(), "x86" | "x86-64" | "AArch64")
+        && !crate::architecture::object_supported(&info.architecture, &info.format)
     {
         return Err("Invalid relocatable object architecture".into());
     }
     if crate::architecture::is_riscv(&info.architecture)
-        && !matches!(info.format.as_str(), "ELF" | "Raw")
+        && !matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object")
     {
         return Err("RISC-V metadata requires an ELF image".into());
     }
