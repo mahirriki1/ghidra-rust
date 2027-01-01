@@ -243,7 +243,8 @@ fn desktop_apply_is_atomic_and_type_history_preserves_listing_and_annotations() 
             comment: "check tag".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let revision = app.revision;
     let selection = app.selection_generation;
     let source = app.decompiled().to_owned();
@@ -737,7 +738,7 @@ fn project_history_interleaves_annotations_and_types_without_crossing_a_new_bran
         comment: "keep me".into(),
         ..Default::default()
     };
-    app.edit_annotation(0x1001, annotation.clone());
+    app.edit_annotation(0x1001, annotation.clone()).unwrap();
     assert!(!app.manager_history_allowed(false));
     app.begin_type_manager();
     frame(&ctx, &mut app, vec![]);
@@ -769,14 +770,14 @@ fn project_history_interleaves_annotations_and_types_without_crossing_a_new_bran
     app.undo(&ctx);
     settle(&ctx, &mut app);
     assert!(app.types.can_redo());
-    app.edit_annotation(0x1002, annotation.clone());
+    app.edit_annotation(0x1002, annotation.clone()).unwrap();
     assert!(!app.can_redo_edit() && !app.types.can_redo());
     app.redo(&ctx);
     assert!(app.types.store().category(id).is_none());
-    app.edit_annotation(0x1003, annotation.clone());
+    app.edit_annotation(0x1003, annotation.clone()).unwrap();
     app.undo(&ctx);
     let rev = app.revision;
-    app.edit_annotation(0x1002, annotation);
+    app.edit_annotation(0x1002, annotation).unwrap();
     assert_eq!(app.revision, rev);
     assert!(app.can_redo_edit(), "no-op edits must preserve redo");
 }

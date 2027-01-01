@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 mod dialogs;
 mod keys;
-use keys::Chord;
-pub(super) use keys::{Bindings, Override};
+pub(super) use keys::{Bindings, Chord, Override};
 
 pub(super) fn plain_escape(event: &egui::Event) -> bool {
     Chord::pressed(event) == Some(Chord::plain(Key::Escape))
@@ -40,6 +39,7 @@ actions! {
     ConfigureKeys, "View", "Configure shortcuts…";
     Extensions, "Search", "Search extensions…";
     ComparePrograms, "Analysis", "Compare programs…";
+    Appearance, "View", "Appearance…";
     Layouts, "View", "Desktop layouts…";
     ClassicLayout, "View", "Restore classic layout";
     Open, "File", "Open binary…", Chord::ctrl(Key::O);
@@ -47,8 +47,10 @@ actions! {
     OpenProject, "File", "Open project…", Chord::ctrl(Key::O).shifted();
     Save, "File", "Save project…", Chord::ctrl(Key::S);
     SaveAs, "File", "Save project as…";
+    Recovery, "File", "Autosave and recovery…";
     ExportAnnotations, "File", "Export annotations (JSON)…";
     LoadAnnotations, "File", "Open annotations…";
+    ImportGhidra, "File", "Import Ghidra XML or project…";
     Close, "File", "Close binary", Chord::ctrl(Key::W);
     NextProgram, "Navigation", "Next program", Chord::ctrl(Key::PageDown);
     PreviousProgram, "Navigation", "Previous program", Chord::ctrl(Key::PageUp);
@@ -58,7 +60,12 @@ actions! {
     Rename, "Edit", "Rename function / label / local…", Chord::plain(Key::L);
     ApplyType, "Edit", "Set data type…", Chord::plain(Key::T);
     Comment, "Edit", "Edit comment…", Chord::plain(Key::Semicolon);
+    PreComment, "Edit", "Edit pre comment…", Chord::plain(Key::Semicolon).shifted();
+    PostComment, "Edit", "Edit post comment…";
+    PlateComment, "Edit", "Edit plate comment…";
+    EditMarks, "Edit", "Edit bookmark, colors and tags…";
     GoTo, "Navigation", "Go to…", Chord::plain(Key::G);
+    History, "Navigation", "Navigation history…";
     Back, "Navigation", "Back", Chord::alt(Key::ArrowLeft);
     Forward, "Navigation", "Forward", Chord::alt(Key::ArrowRight);
     PreviousFunction, "Navigation", "Previous function", Chord::ctrl(Key::ArrowUp);
@@ -181,11 +188,13 @@ impl DesktopApp {
                 Palette
                     | ConfigureKeys
                     | Extensions
+                    | Appearance
                     | Layouts
                     | ClassicLayout
                     | Open
                     | OpenMapped
                     | OpenProject
+                    | Recovery
                     | Help
                     | About
                     | Updates
@@ -204,6 +213,13 @@ impl DesktopApp {
             }
             Save | SaveAs | ExportAnnotations | LoadAnnotations => self.session.is_some(),
             Open | OpenMapped | OpenProject => return self.can_open_program(),
+            ImportGhidra if !self.sidecar_supported() => {
+                return Err(transfer::MIGRATION_LOADER_ERROR.into());
+            }
+            ImportGhidra => self.session.is_some() && self.binary_protection.is_some(),
+            // A broken or newer settings file disables writes. Analysts
+            // must still be able to select a recovery copy explicitly.
+            Recovery => !self.preferences.loading(),
             Close => return self.program_switchable(),
             NextProgram | PreviousProgram | ComparePrograms => {
                 self.program_switchable()?;
@@ -223,10 +239,16 @@ impl DesktopApp {
                 }
                 true
             }
-            Rename | Comment => self.selected.is_some(),
+            Rename => self.selected.is_some(),
+            EditMarks => self.current_comment_address().is_some(),
+            Comment | PreComment | PostComment | PlateComment => {
+                self.current_comment_address().is_some()
+                    || self.comment_origin == super::CommentOrigin::CodeLine(None)
+            }
             GoTo | Xrefs => true,
             ApplyType => return self.type_action_available(true),
             Types => return self.type_action_available(false),
+            History => !self.history.is_empty(),
             Back => self.history_index > 0,
             Forward => self.history_index + 1 < self.history.len(),
             NextFunction | PreviousFunction => {
@@ -258,7 +280,9 @@ impl DesktopApp {
             Refresh => self.graph.is_some(),
             Rediscover => self.discovery.is_some() || self.call_index.is_some(),
             Cancel => self.analysis_cancellable(),
-            ConfigureKeys | Layouts | ClassicLayout | Extensions => self.preferences.ready(),
+            ConfigureKeys | Appearance | Layouts | ClassicLayout | Extensions => {
+                self.preferences.ready()
+            }
             _ => true,
         };
         enabled
@@ -276,14 +300,17 @@ impl DesktopApp {
         match action {
             Palette => self.commands.dialog = Some(dialogs::Dialog::palette()),
             Extensions => self.extensions.open = true,
+            Appearance => self.preferences.edit_appearance(),
             ComparePrograms => self.open_comparison(),
             ConfigureKeys => {
                 self.commands.dialog = Some(dialogs::Dialog::editor(self.commands.bindings.clone()))
             }
+            Recovery => self.open_recovery_dialog(),
             Open => self.request_intent(Intent::OpenDialog, context),
             OpenMapped => self.choose_loader_input(context),
             OpenProject => self.request_intent(Intent::OpenProjectDialog, context),
             Save | SaveAs => self.save_project(action == SaveAs, context),
+            ImportGhidra => self.import_ghidra(context),
             ExportAnnotations => self.save_annotations(context),
             LoadAnnotations => self.request_intent(Intent::LoadAnnotations, context),
             Close => self.request_intent(Intent::Close, context),
@@ -299,17 +326,20 @@ impl DesktopApp {
             }
             Rename => self.begin_rename(),
             ApplyType => self.apply_selected_type(),
-            Comment => {
-                self.annotations_open = true;
-                self.focus_comment = true;
-            }
+            Comment => self.begin_comment_edit(),
+            PreComment => self.begin_comment_kind(CommentKind::Pre),
+            PostComment => self.begin_comment_kind(CommentKind::Post),
+            PlateComment => self.begin_comment_kind(CommentKind::Plate),
+            EditMarks => self.begin_markings_edit(),
             GoTo => self.begin_go_to(),
+            History => self.show_history(),
             Back | Forward => self.history_step(action == Forward, context),
             PreviousFunction | NextFunction => self.step_function(action == NextFunction, context),
             Xrefs => self.show_selection_xrefs(),
             SearchMemory => self.open_search_dialog(DialogKind::Memory),
             SearchText => self.open_search_dialog(DialogKind::Text),
             ToggleGraph => {
+                self.comment_origin = super::CommentOrigin::AddressSelection;
                 self.flush_cursor_follow(context);
                 self.tab = if self.tab == Tab::Listing {
                     Tab::Graph
@@ -318,6 +348,9 @@ impl DesktopApp {
                 };
             }
             Listing | Graph | Strings | Crypto | Decode | Hex | References | SearchResults => {
+                if matches!(action, Listing | Graph) {
+                    self.comment_origin = super::CommentOrigin::AddressSelection;
+                }
                 if action == Graph {
                     self.flush_cursor_follow(context);
                 }
@@ -327,7 +360,7 @@ impl DesktopApp {
                 }
             }
             Types => self.begin_type_manager(),
-            Annotations => self.annotations_open = !self.annotations_open,
+            Annotations => self.notes.sidebar = !self.notes.sidebar,
             Sidebar => self.docks.toggle_sidebar(),
             Layouts => self.edit_layouts(),
             ClassicLayout => self.restore_classic_layout(context),
@@ -407,7 +440,7 @@ impl DesktopApp {
                 continue;
             }
             let selected = match action {
-                Annotations => self.annotations_open,
+                Annotations => self.notes.sidebar,
                 Evidence => self.decompiler_evidence_open(),
                 AutoDecompile => self.auto_decompile,
                 UseDebugInfo => self.use_debug_info && self.debug_info_supported(),
@@ -447,13 +480,16 @@ impl DesktopApp {
         ui.menu_button("File", |ui| {
             self.items(ui, &[Open, OpenMapped, OpenProject]);
             ui.separator();
-            self.items(ui, &[Save, SaveAs]);
+            self.items(ui, &[Save, SaveAs, Recovery]);
             ui.add_enabled_ui(self.info.is_some() && self.file_job.is_none(), |ui| {
                 ui.checkbox(&mut self.embed_binary, "Include binary in project")
                     .on_hover_text("Embed binary for portability; otherwise locate it on reopen.");
             });
             ui.separator();
-            self.items(ui, &[ExportAnnotations, LoadAnnotations, Close]);
+            self.items(
+                ui,
+                &[ExportAnnotations, LoadAnnotations, ImportGhidra, Close],
+            );
         });
         ui.menu_button("Edit", |ui| {
             self.items(ui, &[Undo, Redo]);
@@ -462,10 +498,20 @@ impl DesktopApp {
             ui.menu_button("Listing actions", |ui| {
                 self.items(ui, &listing_commands::Action::ALL.map(ListingDraft));
             });
-            self.items(ui, &[ApplyType, Comment]);
+            self.items(
+                ui,
+                &[
+                    ApplyType,
+                    Comment,
+                    PreComment,
+                    PostComment,
+                    PlateComment,
+                    EditMarks,
+                ],
+            );
         });
         ui.menu_button("Navigation", |ui| {
-            self.items(ui, &[GoTo, Back, Forward, Xrefs, FollowPointer]);
+            self.items(ui, &[GoTo, Back, Forward, History, Xrefs, FollowPointer]);
             ui.separator();
             self.items(ui, &[PreviousFunction, NextFunction]);
             self.items(ui, &[PreviousProgram, NextProgram]);
@@ -476,7 +522,14 @@ impl DesktopApp {
         ui.menu_button("View", |ui| {
             self.items(
                 ui,
-                &[Palette, ConfigureKeys, Layouts, ClassicLayout, Sidebar],
+                &[
+                    Palette,
+                    ConfigureKeys,
+                    Appearance,
+                    Layouts,
+                    ClassicLayout,
+                    Sidebar,
+                ],
             );
             ui.separator();
             self.items(

@@ -43,6 +43,9 @@ desktop reads SQLite project files directly, so open only trusted projects.
    a comment at an address. Press `Ctrl+S` to save a [project](#projects).
 
 Press `F1` for active shortcuts or `Ctrl+Shift+P` to search commands.
+Use **File → Autosave and recovery…** to manage recovery copies.
+See the [analyst workflow](docs/analyst-workflow.md) for inline comments,
+annotation transfers and importing Ghidra XML or projects.
 
 ## What you can open
 

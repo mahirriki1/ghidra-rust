@@ -7,12 +7,13 @@ use std::{
     fs,
     io::{Read, Write},
 };
+use theme::syntax::{Appearance, AppearanceEditor, Themes};
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod native;
 
 const MAX_BYTES: u64 = 64 * 1024;
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const MAX_SHORTCUTS: usize = commands::Action::COUNT;
 
 #[derive(Deserialize, Serialize)]
@@ -21,6 +22,10 @@ struct Settings {
     version: u16,
     #[serde(deserialize_with = "crate::bounded::vec::<_, _, MAX_SHORTCUTS>")]
     shortcuts: Vec<Override>,
+    #[serde(default)]
+    appearance: Option<Appearance>,
+    #[serde(default, skip_serializing_if = "Themes::is_empty")]
+    themes: Themes,
     #[serde(default)]
     layouts: docks::Layouts,
     #[serde(default)]
@@ -32,6 +37,8 @@ pub(super) struct Snapshot {
     path: Option<PathBuf>,
     previous: Option<Vec<u8>>,
     bindings: Bindings,
+    appearance: Appearance,
+    themes: Themes,
     layouts: docks::Layouts,
     extensions: extensions::Catalog,
 }
@@ -40,6 +47,7 @@ type Job = Result<Box<Snapshot>, String>;
 
 pub(super) enum Change {
     Loaded,
+    Appearance,
     Layouts,
     Shortcuts,
     Extensions,
@@ -47,6 +55,8 @@ pub(super) enum Change {
 
 pub(super) struct Preferences {
     current: Option<Box<Snapshot>>,
+    editor: Option<AppearanceEditor>,
+    apply_scale: bool,
     loading: Option<Receiver<Job>>,
 }
 
@@ -55,12 +65,52 @@ impl Default for Preferences {
         // Tests and benchmark instances start with isolated in-memory defaults.
         Self {
             current: Some(Box::default()),
+            editor: None,
+            apply_scale: false,
             loading: None,
         }
     }
 }
 
 impl Preferences {
+    pub fn recovery_directory(&self) -> Result<PathBuf, String> {
+        let parent = self
+            .current
+            .as_ref()
+            .and_then(|s| s.path.as_ref())
+            .and_then(|p| p.parent())
+            .ok_or("Desktop settings directory is unavailable")?;
+        Ok(parent.join("recovery"))
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        self.current
+            .as_ref()
+            .map(|s| s.appearance)
+            .unwrap_or_default()
+    }
+
+    pub fn install_appearance(&mut self, ctx: &egui::Context) {
+        let current = self.appearance();
+        current.install(ctx);
+        if std::mem::take(&mut self.apply_scale) {
+            ctx.set_zoom_factor(f32::from(current.zoom) / 100.);
+        }
+    }
+
+    pub fn edit_appearance(&mut self) {
+        let themes = self
+            .current
+            .as_ref()
+            .map(|s| s.themes.clone())
+            .unwrap_or_default();
+        self.editor = Some(AppearanceEditor::new(self.appearance(), themes));
+    }
+
+    pub fn editing_appearance(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub fn layout_names(&self) -> impl Iterator<Item = &str> {
         self.current
             .iter()
@@ -173,6 +223,16 @@ fn lock_previous(
 
 const CHANGED: &str = "Desktop preferences changed on disk. Restart before saving.";
 
+// Internally tagged search operations can otherwise buffer unknown subtrees.
+// Enforce the same limits on writes so a combined set of layouts, themes and
+// extensions can always be read on the next launch.
+fn validate_document(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Desktop preferences exceed 64 KiB".into());
+    }
+    crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)
+}
+
 impl Snapshot {
     fn load(path: PathBuf) -> Job {
         let previous = read(&path)?;
@@ -182,15 +242,22 @@ impl Snapshot {
             ..Self::default()
         };
         if let Some(bytes) = &settings.previous {
-            // Internally tagged search operations can otherwise buffer unknown
-            // subtrees before serde rejects their fields.
-            crate::bounded::check_json(bytes, 4096, 3 * crate::model::MAX_SEARCH_PATTERN_BYTES)?;
+            validate_document(bytes)?;
             let data: Settings = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-            if data.version != VERSION {
-                return Err(format!(
-                    "Unsupported desktop settings version {}",
-                    data.version
-                ));
+            match (data.version, data.appearance) {
+                (1, None) if data.themes.is_empty() => {}
+                (VERSION, Some(appearance)) => {
+                    appearance.validate()?;
+                    data.themes.validate()?;
+                    settings.appearance = appearance;
+                    settings.themes = data.themes;
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid or unsupported desktop settings version {}",
+                        data.version
+                    ));
+                }
             }
             settings.bindings = Bindings::from_overrides(&data.shortcuts)?;
             data.layouts.validate()?;
@@ -207,14 +274,14 @@ impl Snapshot {
         };
         let contents = serde_json::to_vec_pretty(&Settings {
             version: VERSION,
+            appearance: Some(self.appearance),
+            themes: self.themes.clone(),
             shortcuts: self.bindings.overrides(),
             layouts: self.layouts.clone(),
             extensions: self.extensions.clone(),
         })
         .map_err(|e| e.to_string())?;
-        if contents.len() as u64 > MAX_BYTES {
-            return Err("Desktop preferences exceed 64 KiB".into());
-        }
+        validate_document(&contents)?;
         let dir = path.parent().ok_or("Missing preferences directory")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let dir = dir.canonicalize().map_err(|e| e.to_string())?;
@@ -284,6 +351,11 @@ impl DesktopApp {
                 if matches!(change, Change::Loaded | Change::Layouts) {
                     self.docks.restore(&settings.layouts);
                 }
+                if matches!(change, Change::Appearance)
+                    || matches!(change, Change::Loaded) && settings.appearance.zoom != 100
+                {
+                    self.preferences.apply_scale = true;
+                }
                 self.commands.bindings = settings.bindings.clone();
                 self.preferences.current = Some(settings);
                 if !matches!(change, Change::Loaded) {
@@ -312,6 +384,43 @@ impl DesktopApp {
         };
         settings.extensions = extensions;
         self.save_preferences(settings, Change::Extensions, context);
+    }
+
+    pub(super) fn appearance_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.preferences.editor.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("appearance")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(250., 445.));
+            ui.heading("Appearance");
+            ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 160.).max(110.))
+                .show(ui, |ui| editor.show(ui));
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                save = ui
+                    .add_enabled(editor.valid(), egui::Button::new("Apply and save"))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+                if ui.button("Restore defaults").clicked() {
+                    editor.defaults();
+                }
+            });
+        });
+        if !cancel && !modal.should_close() {
+            if save {
+                if let Some(mut next) = self.preferences.current.clone() {
+                    next.appearance = editor.current;
+                    next.themes = editor.themes;
+                    self.save_preferences(next, Change::Appearance, ctx);
+                    ctx.request_repaint();
+                }
+            } else {
+                self.preferences.editor = Some(editor);
+            }
+        }
     }
 
     pub(super) fn edit_layouts(&mut self) {
@@ -383,6 +492,154 @@ impl DesktopApp {
 mod tests {
     use super::*;
     use commands::Action;
+
+    #[test]
+    fn failed_settings_still_allow_explicit_recovery_without_writing_preferences() {
+        use crate::app::tests::{pointer_events, test_ui};
+        let mut app = DesktopApp::empty(None);
+        app.preferences.current = None;
+        app.finish_preferences(Err("Future settings".into()), Change::Loaded);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        app.run_action(Action::Recovery, &ctx);
+        assert!(app.recovery.editing());
+        let mut button = None;
+        for _ in 0..4 {
+            let frame = test_ui(&ctx, egui::RawInput::default(), |_| {
+                app.recovery_dialog(&ctx)
+            });
+            for clipped in frame.shapes {
+                if let egui::epaint::Shape::Text(text) = clipped.shape
+                    && text.galley.text() == "Recover a copy…"
+                {
+                    button = Some(text.pos + 0.5 * text.galley.size());
+                }
+            }
+        }
+        let _ = test_ui(
+            &ctx,
+            egui::RawInput {
+                events: pointer_events(button.expect("visible recovery button")),
+                ..Default::default()
+            },
+            |_| app.recovery_dialog(&ctx),
+        );
+        assert!(!app.recovery.editing());
+        assert!(app.file_job.is_some());
+        assert!(!app.preferences.ready());
+        // Dropping the chooser disconnects its sender and cancels the job.
+        app.file_dialogs = Default::default();
+        let event = app
+            .file_job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(event, FileEvent::Recover(Ok(None))));
+    }
+
+    #[test]
+    fn small_desktop_keeps_modal_actions_visible_with_long_paths_and_full_history() {
+        use crate::app::tests::{keyboard_app, test_ui};
+        for (dialog, required) in [
+            (Action::Recovery, &["Apply", "Recover a copy…", "Close"][..]),
+            (Action::Layouts, &["Apply and save", "Cancel"]),
+            (Action::Appearance, &["Apply and save", "Cancel"]),
+            (Action::History, &["Close"]),
+        ] {
+            let mut app = keyboard_app();
+            app.preferences.current.as_mut().unwrap().path =
+                Some(PathBuf::from("LongFolder".repeat(80)).join("desktop.json"));
+            app.history = (0x1000..0x1080)
+                .map(crate::linkage_ui::Place::Code)
+                .collect();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 275.));
+            match dialog {
+                Action::Recovery => app.open_recovery_dialog(),
+                Action::Layouts => app.edit_layouts(),
+                Action::Appearance => app.preferences.edit_appearance(),
+                Action::History => app.show_history(),
+                _ => unreachable!(),
+            }
+            let mut visible = Vec::new();
+            for _ in 0..4 {
+                let output = test_ui(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        ..Default::default()
+                    },
+                    |_| {
+                        app.recovery_dialog(&ctx);
+                        app.layout_dialog(&ctx);
+                        app.appearance_dialog(&ctx);
+                        app.history_window(&ctx);
+                    },
+                );
+                visible.clear();
+                for clipped in output.shapes {
+                    if let egui::epaint::Shape::Text(shape) = clipped.shape {
+                        let center = shape.pos + 0.5 * shape.galley.size();
+                        if bounds.contains(center) && clipped.clip_rect.contains(center) {
+                            visible.push(shape.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+            for text in required {
+                assert!(
+                    visible.iter().any(|label| label == text),
+                    "{dialog:?}: missing {text} in {visible:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn old_bindings_survive_appearance_upgrade_and_invalid_scales_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"shortcuts":[{"action":"save","key":"unbound"}]}"#,
+        )
+        .unwrap();
+        let mut next = Snapshot::load(path.clone()).unwrap();
+        assert_eq!(next.appearance, Appearance::default());
+        next.appearance.zoom = 130;
+        next.appearance.previews = false;
+        next.save(&Default::default()).unwrap();
+        let restored = Snapshot::load(path.clone()).unwrap();
+        assert_eq!(restored.bindings.get(Action::Save), None);
+        assert_eq!(restored.appearance.zoom, 130);
+        assert!(!restored.appearance.previews);
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        contents["themes"] = serde_json::json!([{
+            "name": "Copper", "colors": contents["appearance"]["colors"]
+        }]);
+        fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        let mut with_theme = Snapshot::load(path.clone()).unwrap();
+        with_theme.appearance.zoom = 140;
+        with_theme.save(&Default::default()).unwrap();
+        let reopened = Snapshot::load(path.clone()).unwrap();
+        assert!(!reopened.themes.is_empty());
+        assert_eq!(reopened.appearance.zoom, 140);
+        assert_eq!(reopened.bindings.get(Action::Save), None);
+        for other in ["cOPPer", "Ocean", "  "] {
+            let mut duplicate = contents.clone();
+            let mut name = contents["themes"][0].clone();
+            name["name"] = other.into();
+            duplicate["themes"].as_array_mut().unwrap().push(name);
+            fs::write(&path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+            assert!(Snapshot::load(path.clone()).is_err());
+        }
+        contents["appearance"]["zoom"] = 0.into();
+        fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert!(Snapshot::load(path).is_err());
+    }
 
     #[test]
     fn preferences_reopen_and_refuse_stale_writes_or_an_input_alias() {

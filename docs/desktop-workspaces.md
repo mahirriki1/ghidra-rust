@@ -49,15 +49,25 @@ change key bindings.
 
 The first launch uses the classic dark layout with trees and functions on
 the left, a central listing and analysis tabs, and a full-height decompiler
-on the right. Drag the splitters to resize. Drag a tree or function-list tab
-onto **Dock left** or **Dock right** to move the entire sidebar. Drag the
-**Decompiler** title to either side or **Dock below**. A highlighted area
-shows the destination. Escape or release outside a target to cancel.
-A regular click still selects a tab.
+on the right. Drag the splitters to resize. Drag a tree or function-list tab,
+the **Decompiler** title or any central tab to **Dock left**, **Dock right**,
+**Dock above**, **Dock below** or **Detach**. A highlighted area shows
+the destination. Escape or release outside a target to cancel. A regular
+click selects a tab.
 
-**View → Desktop layouts…** opens with the current arrangement. Use the
-dialog to choose the same positions, hide either pane, or swap the order
-of the tree and function list.
+**View → Desktop layouts…** opens with the current arrangement. Choose an
+edge or a detached window for each group. Choose **Group** for Trees to
+bring them back above or below the function list. Use **Group** for Analysis
+tabs to put them alongside Listing and Graph. The sidebar and decompiler
+can also be hidden. Detached panels have their own docking controls. Closing
+a detached window brings its group back into the main window.
+
+The **Annotations** row chooses where the editor opens. Its default
+**Window** floats inside the desktop. Choose an edge or **Detach** to
+keep notes beside other views. Use **View → Annotations** or an edit
+command to open it. **Hide** keeps the placement. Drag the docked title
+to **Window** to restore the original editor. Moving the panel keeps the
+current draft at the same address.
 
 - **Apply and save** remembers the active arrangement, including divider
   positions as fractions of the available area. Dragging alone changes the
@@ -72,8 +82,55 @@ of the tree and function list.
 - In the palette, type `layout` and part of a saved preset's name. Run
   **Apply layout** to make it the active arrangement across all programs.
 
-Pane placement uses fixed docking areas. Individual tabs stay in their
-group. There are no separate floating windows.
+**Individual panels** lets you place Listing, Function Graph, Strings,
+FindCrypt, Decode, Hex, References and Search independently. For example,
+move Function Graph below Listing to keep both visible. A separate
+Program Listing loads visible rows even with focus elsewhere. Drag the tab to
+**Group** or use its layout controls to return it to the original group.
+The Search panel is visible while results exist. Each window follows the
+active program and selection. The desktop saves the dock edge or detached
+state. The operating system controls detached window placement.
+
+To stack panels, dock a tab on an edge and drag another tab onto its
+header. Release when **Join** appears. For a detached window, use
+**Individual panels → Arrange** to join its existing tab. This menu also
+moves tabs earlier or later in the strip. Moving the original panel moves
+the whole stack. Moving a member separates that tab. **Group** on the
+original panel returns all members to their default groups. Save a named
+preset to reuse the order and membership.
+
+## Appearance and navigation
+
+**View → Appearance…** sets the desktop scale (75–200%) and seven syntax
+colors. Select Carbon, Ocean or High contrast, or use the swatches and
+six-digit RGB fields. Check the live syntax preview, enter a theme name
+and choose **Add theme** to keep a palette. You can update or remove up
+to eight saved palettes. Switching palettes keeps scale, breadcrumb and
+preview settings. **Restore defaults** resets the draft and keeps saved
+palettes. **Apply and save** commits all changes for this desktop, including
+theme additions and removals. **Cancel** discards them. Semantic highlights
+and symbol-use underlines remain visible.
+
+Function rows and call targets preview short excerpts from resident results.
+Reference rows show the exact source instruction when available. Hovering
+over a verified variable in pseudocode shows its line and up to three
+other lines from a bounded scan of matching symbol uses. These previews
+do not run analysis. Saved results retain a provenance label. Disable
+expanded previews in Appearance to keep the shorter tooltips.
+
+The toolbar shows a breadcrumb trail when space permits. Select the
+section to open its first byte in Hex, the function to revisit its entry,
+or the address to open **Navigation history…**. The history dialog also
+opens from the navigation menu. It searches up to 256 recorded destinations
+by address, view or symbol and distinguishes code, listing rows and Hex
+spans. In the filter, press Up or Down to choose a row and Enter to
+visit it. A single match also opens directly with Enter. Selecting an
+earlier row keeps the forward entries available. The Hex breadcrumb follows
+the current page or selected span. Turn off breadcrumbs in Appearance to
+hide the trail.
+
+For opt-in recovery copies and reopening a copy without replacing your
+primary project, see [Autosave and recovery](analyst-workflow.md#autosave-and-recovery).
 
 ## Open and switch programs
 
@@ -234,7 +291,30 @@ deleted files can no longer be protected.
      data. A resolver entry goes to the resolver. Forwarders and unresolved
      declarations have no destination. No library is opened or resolved.
      A refreshed declaration table requires a new comparison.
-9. Select a result and choose **Go to left** or **Go to right**. Outside a
+9. **Structure** matches worker-computed function graphs of the same
+   architecture. Open or refresh the functions you want in each program
+   before comparing. This table uses the displayed graph and other results
+   still in memory. It skips saved results, graphs with warnings and
+   entries outside the inventory. Each side contributes at most 128 graphs,
+   32,768 instructions, 65,536 edges and calls, and 2 MiB of instruction text.
+   The file pass checks every instruction against the retained image.
+
+   The matcher walks from the function entry in branch-role order. Block
+   addresses and storage order may differ. Both graphs must agree on
+   reachable control flow, call roles, mnemonics and operand forms. Numeric
+   literals are normalized, so constants, branch destinations and call
+   targets can change. Unresolved edges, ambiguous successors, disconnected
+   blocks and very small functions are excluded. A structure must occur
+   exactly once per side among **the graphs examined**. Other functions
+   outside the comparison can have the same structure.
+
+   Matching does not establish equivalent behavior. Filter by a name or
+   address on either side, or select **Changed encodings**. Names help
+   locate a candidate and play no part in matching. Select a pair and use
+   **Review annotations from left → right** or the reverse direction to
+   inspect individual addresses, values and instruction bytes. When an
+   underlying result changes, compare again.
+10. Select a result and choose **Go to left** or **Go to right**. Outside a
    focused control, move with Up, Down, Page Up, Page Down, Home and End.
    Press Enter to open the left side or Shift+Enter to open the right side.
    An unavailable destination stays disabled. Function
@@ -244,12 +324,16 @@ deleted files can no longer be protected.
    Instruction rows select an exact observed PC in Listing and update linked
    pseudocode when a mapping exists. Reopen the dialog to revisit a valid report.
 
-Comparison makes no annotation transfers and does not rewrite either image.
+Comparison leaves both images and annotations unchanged. Only an explicit
+[annotation review](analyst-workflow.md#review-and-apply) can change the
+destination program. Save the project to keep the accepted edits.
 
 ## Where settings live
 
-The desktop stores shortcuts, layout presets, active placement and installed
-search definitions together in a versioned JSON file.
+The desktop stores shortcuts, layout presets, active placement, appearance and
+installed search definitions together in a versioned JSON file. Version 1
+settings keep their bindings and layouts and receive default colors. The
+next explicit settings save writes version 2.
 
 - Windows uses `%LOCALAPPDATA%\ghidra-rust\desktop.json`.
 - Linux uses `$XDG_CONFIG_HOME/ghidra-rust/desktop.json` or

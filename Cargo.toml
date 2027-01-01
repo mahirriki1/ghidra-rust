@@ -30,6 +30,7 @@ rusqlite = { version = "0.40.2", features = ["bundled", "limits", "hooks", "blob
 rustc-demangle = "=0.1.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+xml-rs = "0.8.29"
 semver = "1"
 sha2 = "0.10"
 tempfile = "3"

@@ -11,6 +11,7 @@ enum Page {
     Exports,
     Names,
     Prefixes,
+    Structure,
     Instructions,
 }
 
@@ -20,6 +21,8 @@ pub(super) struct Table {
     prefix: String,
     names: NameFilter,
     moved_only: bool,
+    shape_filter: String,
+    changed_shapes: bool,
     changed_sections: bool,
     declaration_prefix: String,
     changed_declarations: bool,
@@ -100,6 +103,7 @@ impl Table {
             ui.selectable_value(&mut self.page, Page::Names, "Function names");
             ui.selectable_value(&mut self.page, Page::Prefixes, "Entry bytes");
             ui.selectable_value(&mut self.page, Page::Instructions, "Open functions");
+            ui.selectable_value(&mut self.page, Page::Structure, "Structure");
             if before != self.page {
                 self.row = 0;
                 self.reveal = true;
@@ -120,6 +124,7 @@ impl Table {
         let observed = &report.observed;
         let prefixes = &report.prefixes;
         let mut name_rows = &[][..];
+        let mut shape_rows = Vec::new();
         let sections = &report.sections;
         let declarations = match self.page {
             Page::Imports => Some(Declarations::Imports),
@@ -186,6 +191,45 @@ impl Table {
             } else {
                 sections.rows.len()
             }
+        } else if self.page == Page::Structure {
+            let shapes = &report.structure;
+            if let Some(reason) = shapes.reason {
+                ui.label(reason);
+                return None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                let filter = ui.add(
+                    TextEdit::singleline(&mut self.shape_filter)
+                        .char_limit(128)
+                        .desired_width(215.)
+                        .hint_text("Name or address on either side"),
+                );
+                let changed = ui.checkbox(&mut self.changed_shapes, "Changed encodings");
+                if filter.changed() || changed.changed() {
+                    self.row = 0;
+                    self.reveal = true;
+                }
+                let query = self.shape_filter.trim().to_lowercase();
+                shape_rows = shapes
+                    .pairs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, pair)| {
+                        pair.matches(&query, self.changed_shapes).then_some(index)
+                    })
+                    .collect();
+                ui.weak(format!(
+                    "{} of {} candidates · {} ambiguous shapes excluded",
+                    shape_rows.len(),
+                    shapes.pairs.len(),
+                    shapes.ambiguous
+                ));
+            });
+            ui.weak(format!(
+                "{} / {} computed graphs examined · {} / {} skipped. Equal shapes may differ in behavior.",
+                shapes.examined[0], shapes.examined[1], shapes.skipped[0], shapes.skipped[1]
+            ));
+            shape_rows.len()
         } else if self.page == Page::Instructions {
             if let Some(reason) = observed.reason {
                 ui.label(reason);
@@ -268,6 +312,8 @@ impl Table {
         };
         if count == 0 {
             ui.label(match self.page {
+                Page::Structure if !report.structure.pairs.is_empty() => "No candidates match the filter.",
+                Page::Structure => "No unique structural matches. Open or refresh functions in both programs and compare again.",
                 Page::Instructions => {
                     "No differences in the observed instruction bytes or offsets."
                 }
@@ -314,6 +360,13 @@ impl Table {
                 ("Left address / bytes", width * 0.23),
                 ("Right address / bytes", width * 0.49),
                 ("Observation", width * 0.75),
+            ]
+        } else if self.page == Page::Structure {
+            [
+                ("Left function", 0.),
+                ("Right function", width * 0.24),
+                ("Blocks / instructions", width * 0.48),
+                ("Equal encodings", width * 0.76),
             ]
         } else if self.page == Page::Instructions {
             [
@@ -364,6 +417,14 @@ impl Table {
                             pair.sides[0].as_ref().map(site).unwrap_or_default(),
                             pair.sides[1].as_ref().map(site).unwrap_or_default(),
                             pair.description().to_owned(),
+                        ]
+                    } else if self.page == Page::Structure {
+                        let pair = &report.structure.pairs[shape_rows[row]];
+                        [
+                            pair.captions[0].clone(),
+                            pair.captions[1].clone(),
+                            format!("{} / {}", pair.blocks, pair.sites.len()),
+                            format!("{} of {}", pair.identical, pair.sites.len()),
                         ]
                     } else if self.page == Page::Instructions {
                         let diff = &observed.rows[row];
@@ -488,6 +549,27 @@ impl Table {
                             &site.digest[..16]
                         ))
                         .on_hover_text(&site.digest);
+                    }
+                });
+                continue;
+            }
+            if self.page == Page::Structure {
+                let index = shape_rows[self.row];
+                let pair = &report.structure.pairs[index];
+                let entry = pair.entries[side];
+                ui.horizontal_wrapped(|ui| {
+                    if go(ui, true) {
+                        jump = Some((side, Destination::Function(entry)));
+                    }
+                    ui.monospace(format!("{entry:#x}"))
+                        .on_hover_text(&pair.captions[side]);
+                    let action = if side == 1 {
+                        "Review annotations from left → right"
+                    } else {
+                        "Review annotations from right → left"
+                    };
+                    if ui.button(action).clicked() {
+                        jump = Some((side, Destination::Transfer(index)));
                     }
                 });
                 continue;

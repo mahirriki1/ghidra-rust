@@ -16,7 +16,8 @@ fn program(name: &str, comment: &str) -> DesktopApp {
             comment: comment.into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     app
 }
 
@@ -33,6 +34,32 @@ fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<Event>) {
         },
         |ui| app.draw(ui),
     );
+}
+
+#[test]
+fn two_programs_with_the_same_addresses_keep_inline_notes_and_text_input_separate() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut app = program("left.exe", "left");
+    app.workspace
+        .parked
+        .push(Parked::new(1, program("right.exe", "right")));
+    for (id, text) in [(0, " first"), (1, " second")] {
+        if id != 0 {
+            app.activate_program(id, &ctx);
+        }
+        app.begin_comment_edit();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text(text.into())]);
+        assert!(app.notes.has_drafts());
+    }
+    for (id, saved, draft) in [(0, "left", "left first"), (1, "right", "right second")] {
+        app.activate_program(id, &ctx);
+        app.begin_comment_edit();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.comment_edit, draft);
+        assert_eq!(app.note_at(0x1000).unwrap().comment, saved);
+    }
 }
 
 #[test]
@@ -423,7 +450,8 @@ fn redo_belongs_to_the_program_and_the_listing_editor_blocks_workspace_commands(
             comment: "new right".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert!(!app.can_redo_edit());
     frame(&mut app, &ctx, key(Key::PageUp));
     assert_eq!(app.workspace.active, 0);
@@ -567,7 +595,7 @@ fn closing_the_only_program_releases_its_tables_and_filters_but_keeps_preference
     app.debug_skip.push(0x1000);
     app.string_filter = "secret".into();
     app.linkage_filters = ["one".into(), "two".into()];
-    app.comment_rows.addresses.insert(0x1000);
+    app.comment_rows.inline.insert(0, 0x1000);
     let widget = egui::Id::unique("private-widget");
     ctx.data_mut(|data| data.insert_temp(widget, "typed text".to_owned()));
     let mut keys = app.commands.bindings.clone();
@@ -583,7 +611,7 @@ fn closing_the_only_program_releases_its_tables_and_filters_but_keeps_preference
     assert!(app.debug_path.is_none() && app.debug_state.is_empty() && app.debug_skip.is_empty());
     assert!(app.function_filter.is_empty() && app.string_filter.is_empty());
     assert!(app.linkage_filters.iter().all(String::is_empty));
-    assert!(app.comment_rows.addresses.is_empty());
+    assert!(app.comment_rows.inline.is_empty());
     assert!(ctx.data(|data| data.get_temp::<String>(widget)).is_none());
     assert!(app.docks.sidebar_hidden());
     assert_eq!(app.commands.bindings, keys);

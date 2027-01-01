@@ -2,7 +2,7 @@
 //! bounded snapshots. Desktop entries hold only the matching transaction ID.
 use super::{DesktopApp, Edit, Request, edit_size, function_at};
 use eframe::egui;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 impl DesktopApp {
     pub(super) fn edit_stack(&self, redo: bool) -> &VecDeque<Edit> {
@@ -70,22 +70,36 @@ impl DesktopApp {
                         .get(&edit.address)
                         .map_or("", |a| a.label.as_str())
         });
-        let mut index = 0;
-        self.undo.retain(|edit| {
-            let after_conflict = last_conflict.is_none_or(|last| index > last);
-            index += 1;
-            if edit.listing.is_some() || edit.types.is_some() {
-                after_conflict
+        // Walk newest to oldest. Retiring a multi-address edit invalidates
+        // earlier edits to those records, including any overlapping batch,
+        // but an unrelated address still has an intact chain of inverses.
+        let mut affected = BTreeSet::new();
+        let changed = |pc: &u64| old.annotations.get(pc) != next.annotations.get(pc);
+        let mut retain = Vec::with_capacity(self.undo.len());
+        for (index, edit) in self.undo.iter().enumerate().rev() {
+            let keep = if edit.listing.is_some() || edit.types.is_some() {
+                last_conflict.is_none_or(|last| index > last)
             } else if edit.integer.is_some() {
                 true
             } else if edit.signature.is_some() {
                 !signatures_changed
             } else if edit.local.is_some() {
                 !locals_changed
+            } else if let Some(batch) = &edit.batch {
+                let conflict = batch
+                    .affected()
+                    .any(|pc| changed(&pc) || affected.contains(&pc));
+                if conflict {
+                    affected.extend(batch.affected());
+                }
+                !conflict
             } else {
-                old.annotations.get(&edit.address) == next.annotations.get(&edit.address)
-            }
-        });
+                !changed(&edit.address) && !affected.contains(&edit.address)
+            };
+            retain.push(keep);
+        }
+        self.undo
+            .retain(|_| retain.pop().expect("one decision per edit"));
         self.trim_history(false);
     }
 
@@ -172,6 +186,8 @@ impl DesktopApp {
             "constant display"
         } else if edit.signature.is_some() {
             "signature edit"
+        } else if edit.batch.is_some() {
+            "annotation transfer"
         } else if edit.local.is_some() {
             "local rename"
         } else {
@@ -206,6 +222,11 @@ impl DesktopApp {
         let Some(mut edit) = self.edit_stack_mut(redo).pop_back() else {
             return;
         };
+        if let Some(batch) = edit.batch.take() {
+            let inverse = self.swap_annotations(batch, context);
+            self.record_inverse(inverse, redo);
+            return;
+        }
         if let Some(change) = edit.integer.take() {
             edit.integer = Some(self.integer_formats.restore(change));
             self.record_inverse(edit, redo);
@@ -270,6 +291,7 @@ impl DesktopApp {
             redo,
         );
         self.editor_address = None;
+        self.comment_draft_address = None;
         self.annotation_edited();
         if rename {
             self.commit_function_name(address, &name);

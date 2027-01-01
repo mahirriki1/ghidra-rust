@@ -92,7 +92,7 @@ fn sidecars_preserve_independent_listing_steps_and_retire_conflicting_names() {
         comment: text.into(),
         ..Default::default()
     };
-    app.edit_annotation(0x1000, note("other"));
+    app.edit_annotation(0x1000, note("other")).unwrap();
     apply_known_change(&mut app, Change::Remove(0x1040));
     apply_known_change(
         &mut app,
@@ -101,8 +101,8 @@ fn sidecars_preserve_independent_listing_steps_and_retire_conflicting_names() {
             element: BuiltinId::UInt32,
         },
     );
-    app.edit_annotation(0x1004, note("old"));
-    app.edit_annotation(0x1008, note("later"));
+    app.edit_annotation(0x1004, note("old")).unwrap();
+    app.edit_annotation(0x1008, note("later")).unwrap();
     app.undo(&context);
     let mut session = app.session.clone().unwrap();
     import(&mut app, session.clone());
@@ -141,7 +141,8 @@ fn retired_type_snapshots_do_not_block_annotation_undo_or_revive_old_code() {
             comment: "unrelated".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     for change in [
         Change::Clear(Span {
             start: 0x1070,
@@ -707,8 +708,10 @@ fn real_worker_edit_refresh_discovery_undo_and_project_reopen() {
             label: "answer".into(),
             comment: "analyst note".into(),
             decoded: vec![],
+            ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let revision = app.revision;
     app.submit_listing_change(Change::Disassemble(select(first, first + 4)), &context);
     settle(&mut app);

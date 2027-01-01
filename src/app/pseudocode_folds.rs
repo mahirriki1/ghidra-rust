@@ -119,6 +119,14 @@ impl Folds {
         }
     }
 
+    pub(super) fn visible_row(&self, index: usize) -> Option<usize> {
+        if self.visible.is_empty() {
+            Some(index)
+        } else {
+            self.visible.binary_search(&index).ok()
+        }
+    }
+
     pub(super) fn row(&self, index: usize) -> usize {
         self.visible.get(index).copied().unwrap_or(index)
     }
@@ -298,7 +306,7 @@ mod tests {
             &BTreeMap::from([(
                 0x1004,
                 Annotation {
-                    comment: "mapped".into(),
+                    pre_comment: "mapped".into(),
                     ..Default::default()
                 },
             )]),

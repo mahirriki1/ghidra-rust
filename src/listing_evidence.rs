@@ -160,7 +160,7 @@ impl ListingEvidence {
         }
         if let Some(session) = session {
             for (&address, annotation) in session.annotations.iter().take(MAX_ANNOTATIONS) {
-                if !annotation.label.is_empty() || !annotation.comment.is_empty() {
+                if annotation.has_listing_mark() {
                     index.add_mark(address);
                 }
             }
@@ -199,7 +199,7 @@ impl ListingEvidence {
         }
     }
 
-    /// Add an annotation mark when either its label or comment is nonempty.
+    /// Add an annotation mark for a label, comment, bookmark, color or tag.
     /// Returns false for unmapped addresses or an exhausted annotation budget.
     pub fn add_mark(&mut self, address: u64) -> bool {
         if self.section(address).is_none() {
@@ -216,7 +216,7 @@ impl ListingEvidence {
         true
     }
 
-    /// Clear the annotation mark only after BOTH label and comment are empty.
+    /// Clear the annotation mark only after the last visible field is removed.
     /// Marks belonging to references, exports or legacy strings are preserved.
     pub fn remove_mark(&mut self, address: u64) {
         if let Some(flags) = self.marks.get_mut(&address)

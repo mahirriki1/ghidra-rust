@@ -347,7 +347,9 @@ fn sandboxed_linux_worker_and_embedded_project_round_trip() {
         Annotation {
             label: "saved_function".into(),
             comment: "Linux sandbox project 日本語".into(),
+            pre_comment: String::new(),
             decoded: vec![],
+            ..Default::default()
         },
     );
     let mut project = ProjectData {
@@ -1259,7 +1261,9 @@ fn demangled_cpp_names_keep_raw_identities_through_worker_and_project() {
         Annotation {
             label: "analyst_label".into(),
             comment: String::new(),
+            pre_comment: String::new(),
             decoded: vec![],
+            ..Default::default()
         },
     );
     let project = ProjectData {

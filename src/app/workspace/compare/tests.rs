@@ -3,6 +3,8 @@ use crate::app::tests::keyboard_app;
 use sha2::{Digest, Sha256};
 use std::fs;
 
+mod structural;
+
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 mod declared;
 
@@ -79,6 +81,28 @@ impl DesktopApp {
             .find(|p| p.name == "fixture_sum")
             .unwrap();
         assert_eq!(pair.description(), "Changed prefix");
+        // The worker decoded the same loop with a different starting sum.
+        // The entry encoding must remain distinguishable from the six
+        // instructions where the machine code really is unchanged.
+        let structure = &report.structure;
+        let sum = structure
+            .pairs
+            .iter()
+            .find(|pair| pair.entries == [entry; 2])
+            .unwrap_or_else(|| {
+                panic!(
+                    "Missing loop candidate: {:?}, examined {:?}, skipped {:?}",
+                    structure.reason, structure.examined, structure.skipped
+                )
+            });
+        assert_eq!(sum.identical, 6);
+        let mut sites = sum.sites.clone();
+        sites.sort_unstable();
+        assert_eq!(
+            sites,
+            (0..7).map(|i| [entry + i * 4; 2]).collect::<Vec<_>>()
+        );
+        assert!(sum.matches("fixture_sum", true));
         assert!(report.observed.current(self, dialog.ids));
         assert_eq!(report.observed.entries, [entry; 2]);
         assert_eq!(report.observed.rows.len(), 1);
@@ -182,6 +206,17 @@ impl DesktopApp {
             || report.prefixes.pairs.iter().any(images::PrefixPair::moved)
         {
             return Err("Appending a tail cannot move the shared program entries".into());
+        }
+        if !report
+            .structure
+            .pairs
+            .iter()
+            .any(|p| p.entries == [entry; 2] && p.identical == p.sites.len())
+        {
+            return Err(format!(
+                "Expected the fixture entry as a unique structural pair ({:?} examined, {:?} skipped, {:?})",
+                report.structure.examined, report.structure.skipped, report.structure.reason
+            ));
         }
         if report.observed.entries != [entry; 2]
             || report.observed.unchanged == 0

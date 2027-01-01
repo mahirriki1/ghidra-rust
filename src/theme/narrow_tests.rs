@@ -342,6 +342,7 @@ fn responsive_listing_paints_code_and_colors_inside_real_viewports() {
                                 mnemonic: "MOV",
                                 operands: "rax, [rip + café_very_long_operand_with_more_content]",
                                 callee: Some("Function"),
+                                comment_color: super::SYNTAX_COMMENT,
                                 comment: Some("comment"),
                             },
                         );
@@ -514,6 +515,7 @@ fn truncated_listing_addresses_keep_the_distinguishing_low_digits() {
                         mnemonic: "nop",
                         operands: "",
                         callee: None,
+                        comment_color: super::SYNTAX_COMMENT,
                         comment: None,
                     },
                 );

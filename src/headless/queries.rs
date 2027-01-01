@@ -386,6 +386,9 @@ pub struct TextHitRow {
     pub range: TextRange,
     pub snippet: String,
     pub origin: TextOrigin,
+    /// For comment hits, `end_of_line` (the session's `comment` key), pre, post or plate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_kind: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1514,8 +1517,20 @@ impl Analyzer {
                         TextSourceKey::Import(id) => (TextSource::Imports, Some(u64::from(id))),
                         TextSourceKey::Export(id) => (TextSource::Exports, Some(u64::from(id))),
                         TextSourceKey::Label(_) => (TextSource::Labels, None),
-                        TextSourceKey::Comment(_) => (TextSource::Comments, None),
+                        TextSourceKey::Comment(_)
+                        | TextSourceKey::PreComment(_)
+                        | TextSourceKey::PostComment(_)
+                        | TextSourceKey::PlateComment(_)
+                        | TextSourceKey::FunctionNote(_) => (TextSource::Comments, None),
                         TextSourceKey::String(index) => (TextSource::Strings, Some(index as u64)),
+                    };
+                    let comment_kind = match hit.key {
+                        TextSourceKey::Comment(_) => Some("end_of_line"),
+                        TextSourceKey::PreComment(_) => Some("pre"),
+                        TextSourceKey::PostComment(_) => Some("post"),
+                        TextSourceKey::PlateComment(_) => Some("plate"),
+                        TextSourceKey::FunctionNote(_) => Some("function"),
+                        _ => None,
                     };
                     TextHitRow {
                         source,
@@ -1532,6 +1547,7 @@ impl Analyzer {
                             TextProvenance::Live => TextOrigin::Computed,
                             TextProvenance::Saved => TextOrigin::Saved,
                         },
+                        comment_kind,
                     }
                 })
                 .collect(),

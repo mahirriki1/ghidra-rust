@@ -9,6 +9,7 @@ mod images;
 mod observed;
 mod panel;
 mod sections;
+mod structure;
 
 #[derive(PartialEq, Eq)]
 struct Version {
@@ -69,6 +70,7 @@ pub(super) struct Comparison {
 
 #[derive(Clone, Copy)]
 enum Destination {
+    Transfer(usize),
     Function(u64),
     Instruction {
         function: u64,
@@ -186,6 +188,7 @@ impl Comparison {
         }
         if let Stage::Ready(report) = &mut self.stage {
             report.observed.expire(app, self.ids);
+            report.structure.expire(app, self.ids);
             report.declarations.expire(app, self.ids);
         }
     }
@@ -218,6 +221,9 @@ impl Comparison {
             }
         };
         match to {
+            Destination::Transfer(row) => {
+                report.structure.review(app, self.ids, side, row, ctx)?;
+            }
             Destination::Declaration { kind, row } => {
                 let (item, place) = report
                     .declarations
@@ -272,18 +278,6 @@ impl Comparison {
 }
 
 impl DesktopApp {
-    fn program_by_id(&self, id: u64) -> Option<&Self> {
-        if id == self.workspace.active {
-            Some(self)
-        } else {
-            self.workspace
-                .parked
-                .iter()
-                .find(|slot| slot.id == id)
-                .map(|slot| slot.program.as_ref())
-        }
-    }
-
     pub(in crate::app) fn comparing(&self) -> bool {
         self.workspace.comparison.open
     }

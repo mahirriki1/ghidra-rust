@@ -7,6 +7,7 @@ use std::mem::swap;
 
 mod compare;
 mod dropped;
+pub(super) mod recovery;
 mod review;
 mod workers;
 
@@ -26,6 +27,8 @@ pub(super) fn file_label(path: &Path, width: usize) -> Option<String> {
 pub(super) struct Workspace {
     pub(super) workers: workers::Workers,
     comparison: compare::Comparison,
+    /// At most one partially copied inventory across all tabs.
+    recovery_capture: Option<recovery::Preparation>,
     /// Paths explicitly dropped by the user. No image data or open file jobs.
     dropped: Vec<PathBuf>,
     active: u64,
@@ -71,6 +74,7 @@ impl DesktopApp {
                 guards.binary(Some(source), None);
             }
         }
+        self.recovery.protect_source(&mut guards);
         for path in &self.workspace.dropped {
             guards.path(Some(path));
         }
@@ -78,9 +82,22 @@ impl DesktopApp {
             let program = &slot.program;
             guards.binary(program.binary_protection.as_ref(), program.info.as_ref());
             guards.path(program.project_path.as_ref());
+            program.recovery.protect_source(&mut guards);
             guards.path(program.session_path.as_ref());
         }
         guards
+    }
+
+    pub(super) fn program_by_id(&self, id: u64) -> Option<&Self> {
+        if id == self.workspace.active {
+            Some(self)
+        } else {
+            self.workspace
+                .parked
+                .iter()
+                .find(|slot| slot.id == id)
+                .map(|slot| slot.program.as_ref())
+        }
     }
 
     pub(super) fn active_program_id(&self) -> u64 {
@@ -385,6 +402,17 @@ impl DesktopApp {
         choice: loader_dialog::Selection,
         ctx: &egui::Context,
     ) {
+        self.open_program_source(path, project, choice, None, ctx);
+    }
+
+    fn open_program_source(
+        &mut self,
+        path: PathBuf,
+        project: bool,
+        choice: loader_dialog::Selection,
+        recovery: Option<Box<recovery::Source>>,
+        ctx: &egui::Context,
+    ) {
         if let Err(error) = self.program_switchable() {
             self.status = error;
             return;
@@ -413,6 +441,7 @@ impl DesktopApp {
                 ctx,
             );
         }
+        self.recovery.opening = recovery;
         if !choice.loader.automatic() {
             self.start_loaded_at(path, false, None, self.request_origin(), ctx, choice);
             return;
@@ -430,6 +459,9 @@ impl DesktopApp {
     pub(super) fn settle_program_open(&mut self, context: &egui::Context) {
         if self.file_job.is_some() || self.opening.is_some() {
             return;
+        }
+        if self.opening_project.is_none() {
+            self.recovery.finish_open_attempt();
         }
         if let Some(id) = self.workspace.fallback.take()
             && self.info.is_none()

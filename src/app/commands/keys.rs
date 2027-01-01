@@ -170,6 +170,19 @@ impl Bindings {
             };
             map.0.push((entry.action, key));
         }
+        // A saved override from before the pre-comment command takes
+        // precedence over its new default binding.
+        if !map
+            .0
+            .iter()
+            .any(|(action, _)| *action == Action::PreComment)
+            && map
+                .0
+                .iter()
+                .any(|(_, key)| *key == Action::PreComment.default_key())
+        {
+            map.0.push((Action::PreComment, None));
+        }
         // Validate the final map, so swapping two bindings is order independent.
         for action in Action::all() {
             if let Some(chord) = map.get(action) {
