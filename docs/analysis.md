@@ -1081,7 +1081,11 @@ checks file identity while the saved analysis retains its own provenance.
 **Export annotations (JSON)…** and **Open annotations…** support sidecars.
 Versions 1–4 remain readable. Sidecars keep signatures inline.
 Annotation version 5 adds pre, post and plate comments, bookmarks, tags
-and colors. It does not change the SQLite schema. Historical version 4
+and colors. Version 6 adds an independent `function_note` and optional
+`note_colors` in end-of-line, pre, post, plate and function order. Each
+color is either null or an RGB byte triple attached to nonempty text.
+Older sessions keep their version until a new field is needed. Both
+versions retain the existing SQLite schema. Historical version 4
 pre comments are migrated on read, including the earlier version 6 project
 format. A version 9 project with extended signatures still requires the
 separate prototypes record. Unknown annotation fields are rejected.

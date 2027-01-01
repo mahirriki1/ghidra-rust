@@ -2,14 +2,35 @@
 
 ## Comments, bookmarks and colors
 
-Use **View → Annotations** to browse or edit notes for the current program.
-Select an instruction, function entry or mapped data address. The editor
-shows the comment address separately if it differs from the selection.
-Each comment kind has a separate draft and text undo history at that
-address. **Apply comment** changes only the displayed kind. Apply drafts
-before changing address. An empty comment clears that kind. The **Edit**
-menu and command palette offer all four comment kinds and **Edit bookmark,
-colors and tags…**. Bind the unassigned actions in **Configure shortcuts…**.
+Select a Listing instruction or click a mapped Decompiler line. Press
+`;` to edit the end-of-line comment or `Shift+;` to start a pre comment.
+The editor opens beneath the row, with a warm edge and the exact target
+address. Hex and targets without a visible row use a floating editor.
+Use the kind selector to switch drafts at the same address. The **Edit**
+menu and command palette also offer all four comment kinds.
+
+Choose **Color** to set a note color or return to the theme default. The star toggles
+the address bookmark when you apply. Use **Preview** for `**bold**`,
+inline code between backticks and links to mapped addresses such as
+`0x401000`. Preview never opens external links or loads resources.
+Formatting and links are a bounded preview of the saved plain text.
+
+Press **Ctrl+Enter** or click **Apply comment** or **Update** to record
+the edit. **Delete** clears just that note and its color. **Undo** reverses
+the latest project edit. **Cancel** or **Esc** in the field discards the
+current draft. Switching kinds, navigating or changing program tabs never
+applies a draft. Keep up to 32 drafts per open program, one per address
+and kind. Drafts stay in memory and are excluded from project saves,
+exports and recovery. The desktop warns before discarding them on close.
+If the saved value changed while you were editing, copy your draft,
+cancel and reopen to review the current value.
+
+Toggle **View → Annotations** or the toolbar **Annotate** button. The
+searchable sidebar shows **All**, **Drafts** or **Bookmarks**. Select an
+address or snippet to jump. On narrow desktops the list floats. Choose
+**Manage…** to use the dockable editor, or **Edit bookmark, colors and
+tags…** to edit markings directly. Bind unassigned actions in
+**Configure shortcuts…**.
 
 - **End of line** (`;`) follows the printed statement. If several
   instructions on one statement have end-of-line notes, they appear above
@@ -17,6 +38,9 @@ colors and tags…**. Bind the unassigned actions in **Configure shortcuts…**.
 - **Pre** (`Shift+;`) appears above the statement.
 - **Post** appears below it.
 - **Plate** adds a heading before any pre comments.
+- **Function note** is a separate collapsible note above the pseudocode.
+  Add one there or choose the function note kind at a known entry.
+  An entry can have both a plate and a function note.
 
 Function Listing places plate and pre comments above an instruction,
 end-of-line text beside it and post comments below. Arrow keys move
@@ -53,12 +77,12 @@ debugger location. Hover and the annotation browser also identify markings
 in text. Screen readers can read the four comment previews, bookmark,
 tags and RGB values on instruction rows in both listing modes.
 
-Use the browser filter for an address, label, comment, bookmark category,
+In **Manage…**, use the browser filter for an address, label, comment, bookmark category,
 description or tag. Expand **Category and tag filters** to require exact,
 case-sensitive names. Combine filters to restrict the results or choose
 **Clear filters** to show all annotations. Select an
 address to revisit it or **Edit** to open its annotations. Program text
-search includes all four comment kinds. Undo and redo belong to the
+search includes the four comment kinds and function notes. Undo and redo belong to the
 current program. Save a project or export annotations to keep applied edits.
 
 ### Limits and compatibility
@@ -69,7 +93,8 @@ tags use up to 80 bytes each. Existing limits of 10,000 addresses and
 8 MiB of serialized annotation JSON apply across the collection.
 Function tags and colors retain their exact entry address. If a function
 disappears from the inventory, its marks do not move to another function.
-Versions 1–4 and the two historical uses of version 4 are described in
+A function note or per-note color requires annotation JSON version 6.
+Versions 1–5 and the two historical uses of version 4 are described in
 [Project formats](analysis.md#project-formats-and-saved-analysis).
 
 ## Autosave and recovery
@@ -172,7 +197,9 @@ explains which graphs qualify and how the matcher treats changed code.
 Select a pair and choose a review direction. The desktop activates the
 destination and shows the original and corresponding instructions. The
 proposal uses only exact instruction starts paired by the graph traversal.
-Tags and function colors require matching entries. Labels, comments,
+Tags, function colors and function notes require matching entries.
+Review each comment and its color together. Accepting default color clears
+the previous note color. Labels, comments,
 bookmarks and address colors can follow paired instructions. Decoded
 buffers, prototypes, local variables, types and listing definitions stay
 with the original program.
@@ -194,9 +221,9 @@ Click **Apply** to recheck the retained image or images and validate the
 complete edit. Changing a program, selection or relevant analysis during
 review can invalidate the proposals. Run the review again in that case.
 Undo restores the previous records in one step. Review compares the applied
-values in the program. At the same editing address, pending drafts for
-comments and markings stay local. Applying one later can replace a transferred
-value. Save the destination project to keep the changes.
+values in the program. Comment drafts stay local. If the same field changes
+during a transfer, reopen it to reconcile your text before applying.
+Save the destination project to keep the changes.
 
 One review supports up to 4,096 fields and 1 MiB of proposed values.
 The current and proposed records must each fit within a 2 MiB undo
