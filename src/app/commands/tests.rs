@@ -154,7 +154,7 @@ fn evidence_action_uses_the_header_state_and_respects_hidden_panes() {
 }
 
 #[test]
-fn riscv_exposes_types_and_keeps_debug_recovery_disabled() {
+fn riscv_exposes_types_and_limits_debug_recovery_to_linked_images() {
     check_riscv_actions(crate::architecture::RV32);
     check_riscv_actions(crate::architecture::RV64);
 }
@@ -164,11 +164,23 @@ fn check_riscv_actions(architecture: &str) {
     let mut app = keyboard_app();
     assert!(app.action_available(Action::UseDebugInfo).is_ok());
     app.info.as_mut().unwrap().architecture = architecture.into();
+    assert!(app.action_available(Action::UseDebugInfo).is_ok());
     let before = (app.revision, app.worker_epoch, app.use_debug_info);
     use listing_commands::Action as Draft;
+    app.info.as_mut().unwrap().loader = crate::loader::Loader::raw(
+        if architecture == crate::architecture::RV32 {
+            "rv32d"
+        } else {
+            "rv64d"
+        },
+        "4096",
+        "code flash 0 4096 8",
+    )
+    .unwrap();
     let message = app.action_available(Action::UseDebugInfo).unwrap_err();
     app.run_action(Action::UseDebugInfo, &ctx);
     assert_eq!(app.status, message);
+    app.info.as_mut().unwrap().loader = Default::default();
     for action in [
         Action::Types,
         Action::ListingDraft(Draft::Data),

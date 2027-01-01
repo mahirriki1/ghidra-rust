@@ -426,7 +426,7 @@ pub(crate) fn debug_supported(info: &BinaryInfo) -> bool {
 }
 
 pub(crate) fn supports_debug_info(name: &str) -> bool {
-    matches!(name, "x86" | "x86-64" | "AArch64")
+    matches!(name, "x86" | "x86-64" | "AArch64" | RV32 | RV64)
 }
 
 pub(crate) fn instruction_alignment(language: &str) -> u64 {

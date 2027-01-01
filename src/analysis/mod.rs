@@ -1194,7 +1194,7 @@ impl LoadedProgram {
             warning(
                 &mut info.warnings,
                 format!(
-                    "Experimental {abi} with RVC. DWARF recovery, extended instructions and import-thunk recovery are unsupported."
+                    "Experimental {abi} with RVC. DWARF prototypes require scalar register storage. Extended instructions and import-thunk recovery are unsupported."
                 ),
             );
         }

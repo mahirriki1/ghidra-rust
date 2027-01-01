@@ -40,9 +40,14 @@ impl Run {
             OpenRv => SelectRv,
             SelectRv => {
                 let info = self.app.info.as_ref().ok_or("Missing RV64 input")?;
-                if info.architecture != crate::architecture::RV64 || self.app.debug_info_supported()
+                if info.architecture != crate::architecture::RV64
+                    || !self.app.debug_info_supported()
+                    || self.app.debug_path.is_some()
+                    || !self.app.debug_state.is_empty()
                 {
-                    return Err("RV64 inherited the previous debug-info support".into());
+                    return Err(
+                        "RV64 lost embedded DWARF support or inherited debug records".into(),
+                    );
                 }
                 self.entry = info.entry + 22;
                 if !info
