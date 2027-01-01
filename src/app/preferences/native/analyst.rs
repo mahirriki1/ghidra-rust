@@ -45,6 +45,8 @@ pub(super) enum Workflow {
     UndoTransfer,
     Saved,
     Import,
+    MapXml,
+    PlanXml,
     CheckXml,
     Interval,
     Include,
@@ -460,7 +462,7 @@ impl Run {
                 self.click_control(
                     ctx,
                     if xml {
-                        "Apply 1 field"
+                        "Apply 3 fields"
                     } else {
                         "Apply 7 fields"
                     },
@@ -498,17 +500,30 @@ impl Run {
             }
             Import => {
                 self.app.run_action(commands::Action::ImportGhidra, ctx);
-                Review(true)
+                MapXml
+            }
+            MapXml | PlanXml => {
+                let id = egui::Id::unique("ghidra-migration");
+                if !ctx.memory(|m| m.top_modal_layer().is_some_and(|layer| layer.id == id)) {
+                    return Ok(wait);
+                }
+                if matches!(stage, MapXml) {
+                    self.click_control(ctx, "Prepare review")?;
+                    PlanXml
+                } else {
+                    self.click_control(ctx, "Review annotations and mappings")?;
+                    Review(true)
+                }
             }
             CheckXml => {
                 if dialog(ctx) {
                     return Ok(wait);
                 }
-                if self
-                    .app
-                    .note_at(self.entry)
-                    .is_none_or(|a| a.plate_comment != "Recovered from XML")
-                {
+                if self.app.note_at(self.entry).is_none_or(|a| {
+                    a.plate_comment != "Recovered from XML"
+                        || a.region.is_none()
+                        || a.analyst_refs.len() != 1
+                }) {
                     return Err("XML proposal was not applied".into());
                 }
                 self.app.run_action(commands::Action::Recovery, ctx);
@@ -561,10 +576,11 @@ impl Run {
                     || self.app.project_path.is_some()
                     || self.app.project_binary.is_none()
                     || self.comment() != Some("right comment")
-                    || self
-                        .app
-                        .note_at(self.entry)
-                        .is_none_or(|a| a.plate_comment != "Recovered from XML")
+                    || self.app.note_at(self.entry).is_none_or(|a| {
+                        a.plate_comment != "Recovered from XML"
+                            || a.region.is_none()
+                            || a.analyst_refs.len() != 1
+                    })
                 {
                     return Err("Autosave did not reopen as an independent unsaved copy".into());
                 }

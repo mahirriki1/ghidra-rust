@@ -175,7 +175,7 @@ impl Run {
             return Ok(());
         }
         let (kind, name) = match self.step {
-            Step::Workflow(Workflow::Review(true)) => (OpenGhidraXml, "export.xml"),
+            Step::Workflow(Workflow::MapXml) => (OpenGhidraXml, "export.xml"),
             Step::Mixed(stage) => stage.chooser()?,
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
@@ -605,7 +605,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
         .unwrap()
         .address();
     fs::write(root.join("export.xml"), format!(
-        r#"<PROGRAM NAME="original"><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" ENDIAN="little"/><COMMENTS><COMMENT TYPE="plate" ADDRESS="{export:X}">Recovered from XML</COMMENT></COMMENTS></PROGRAM>"#
+        r#"<PROGRAM NAME="original" IMAGE_BASE="140000000"><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" ENDIAN="little"/><COMMENTS><COMMENT TYPE="plate" ADDRESS="{export:X}">Recovered from XML</COMMENT></COMMENTS><MEMORY_MAP><MEMORY_SECTION NAME="review" START_ADDR="{export:X}" LENGTH="1" PERMISSIONS="rx"/></MEMORY_MAP><MARKUP><MEMORY_REFERENCE ADDRESS="{export:X}" TO_ADDRESS="{export:X}" USER_DEFINED="y" OPERAND_INDEX="0x1"/></MARKUP></PROGRAM>"#
     )).unwrap();
     fs::write(root.join("left.exe"), &raw).unwrap();
     fs::hard_link(root.join("left.exe"), root.join("left-alias.grproj")).unwrap();
