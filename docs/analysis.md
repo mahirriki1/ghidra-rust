@@ -715,9 +715,11 @@ per-function skip.
 | `Debug prototypes skipped for this function after a decompiler error` | The debug render failed in the engine; the inferred render is kept |
 | `Debug prototypes skipped for this function after a worker failure` | A skip saved by an earlier version |
 
-If Open fails or times out with debug info on, it is retried once with debug
-info off. The binary's warnings then say so, and projects keep the disabled
-setting until you turn it back on. If the retry also fails, nothing changes.
+If the worker exits or times out during Open with debug info on, the app
+tries once with debug info off. A successful fallback adds a warning and
+projects keep the disabled setting until you turn it back on. A rejected
+reply, an engine error or a lost response reader stops Open without a retry.
+An unsuccessful replacement Open leaves the previous debug setting intact.
 
 If the worker stops (including at its CPU limit) or times out before it
 returns usable pseudocode, the function is rendered once more in a fresh
@@ -726,6 +728,14 @@ cause, so no skip is recorded and the project is not marked modified.
 Rejected replies, engine errors, and cancellations are not retried, and
 navigating away drops a pending retry. Skips saved by earlier versions, up to
 1,024 functions, still apply. Turning **Use debug info** back on clears them.
+
+If an optional debug render loses its result, the inferred pseudocode stays
+available. The desktop also stops waiting for stalled graph layout after
+30 seconds and for pseudocode preparation at the request deadline. It
+discards late output from abandoned jobs. Navigate away and back, or use
+**Refresh function** when available to try the function again. These
+deadlines bound the wait for results. They cannot terminate a stuck thread
+inside the desktop or recover a blocked graphics driver.
 
 ### Caller evidence
 

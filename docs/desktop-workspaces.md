@@ -200,9 +200,11 @@ listing refresh keeps discovery on its usual polling schedule. Fast discovery
 batches group intermediate call progress updates. Each phase and the final
 counts still reach the desktop.
 
-Use **Analysis → Cancel analysis** to stop a pending worker start. The desktop
-cancels queued startup and waits for the file job to finish before allowing
-another file operation. If startup was already underway, it stops the late worker. Wait for a file operation, project restoration
+Use **Analysis → Cancel analysis** to stop a pending worker start. The
+file job can leave the wait for the previous worker as soon as you cancel.
+Otherwise it waits up to 30 seconds for cleanup. Later launches still
+require confirmed shutdown. If startup was already underway, the desktop
+stops the late worker. Wait for a file operation, project restoration
 or coverage verification to finish before switching programs. End a live debug session before switching
 away from its program. Updates require a single program.
 
