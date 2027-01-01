@@ -123,16 +123,16 @@ pub(super) fn snapshot(path: &Path) -> Option<(Vec<u8>, Arc<std::fs::File>)> {
     let prepared = super::companion_path::prepare(path).ok()?;
     let mut file = prepared.file.try_clone().ok()?;
     if !file.metadata().ok()?.is_file()
-        || file.metadata().ok()?.len() > crate::analysis::MAX_IMAGE_BYTES
+        || file.metadata().ok()?.len() > crate::resources::COMPANION_BYTES
     {
         return None;
     }
     let mut bytes = Vec::new();
     (&mut file)
-        .take(crate::analysis::MAX_IMAGE_BYTES + 1)
+        .take(crate::resources::COMPANION_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > crate::analysis::MAX_IMAGE_BYTES {
+    if bytes.len() as u64 > crate::resources::COMPANION_BYTES {
         return None;
     }
     Some((bytes, Arc::new(file)))
@@ -407,7 +407,7 @@ mod tests {
         std::fs::write(&path, image(1)).unwrap();
         assert!(read(&crate::architecture::fixtures::macho().0, &path).is_none());
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_len(crate::analysis::MAX_IMAGE_BYTES + 1).unwrap();
+        file.set_len(crate::resources::COMPANION_BYTES + 1).unwrap();
         assert!(read(&image(1), &path).is_none());
     }
 }

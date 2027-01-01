@@ -112,10 +112,12 @@ usable. If the desktop cannot confirm shutdown, save your work and restart
 before opening another worker.
 Revisiting a tab can start a fresh worker for a missing view. It verifies
 the input before using its results. Rerun an interrupted search or restart
-analysis as needed. Each tab has the existing 64 MiB function-result cache
-budget. Four caches can account for 256 MiB. Other desktop state, file
-buffers, background threads, the active worker, optional debug-info worker
-and coverage worker consume additional memory. A tab does not keep an idle
+analysis as needed. Each tab has a [configurable function-result cache](large-analysis.md#resource-budgets).
+At the default of 64 MiB per tab, four caches can account for 256 MiB.
+Other desktop state, file buffers, background threads, the active worker,
+optional debug-info, indexing and coverage workers consume additional
+memory. Switching tabs cancels background indexing and preserves completed
+pages for a later resume. A tab does not keep an idle
 analysis worker solely to make switching faster.
 
 When starting with a binary on the command line, the first frame can start

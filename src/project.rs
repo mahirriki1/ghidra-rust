@@ -2,8 +2,11 @@
 //!
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
+mod incremental;
+pub mod index;
 mod prototypes;
 mod records;
+pub use incremental::{ProjectWriter, SaveStats};
 
 use crate::discovery::{DISCOVERY_FINGERPRINT, DiscoverySnapshot};
 use crate::model::{
@@ -12,7 +15,7 @@ use crate::model::{
     MAX_GRAPH_INSTRUCTIONS, MAX_INSTRUCTION_BYTES, MAX_PROJECT_STRINGS, MAX_SECTIONS, MAX_WARNINGS,
     SectionInfo, StringEntry, validate_functions,
 };
-use crate::selection::{MappedRanges, validate_mappings};
+use crate::selection::{ExecutableRanges, MappedRanges, validate_mappings};
 use crate::session::{self, BinaryProtection, Session};
 use crate::type_store::{
     Abi, MAX_STORE_BYTES,
@@ -52,7 +55,7 @@ const INDIRECT_ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-ma
 pub const ENGINE_FINGERPRINT: &str = "ghidra-rust-project-v3-semantic-v1-mapping-v1-pe-v1-aarch64-v1-calls-v1-arm64pe-v1-inventory-v2-elfcrt-v1-switch-v2-noreturn-v2-macho-sections-v1-symbols-v2-preserved-rax-v1-arm64-args-v1-indirect-flow-v1-x64-flow-v3:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
 const MAX_BINARY: usize = crate::analysis::MAX_IMAGE_BYTES as usize;
 const MAX_BODY: usize = 48 * 1024 * 1024;
-const MAX_PROJECT: u64 = 224 * 1024 * 1024;
+const MAX_PROJECT: u64 = crate::resources::PROJECT_BYTES;
 const LARGE_EMBEDDED_IMAGE: u64 = 8 * 1024 * 1024;
 /// A full function inventory uses about 1.3 million metadata nodes.
 const MAX_JSON_NODES: usize = 3_000_000;
@@ -164,7 +167,7 @@ impl CachedListing {
 pub fn prepare_functions(data: &mut ProjectData) -> Vec<PreparedFunction> {
     use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
     use crate::result_store::Retained;
-    let mut remaining = crate::result_store::RESULT_STORE_BUDGET / 2;
+    let mut remaining = crate::resources::budgets().results / 2;
     let mut prepared = Vec::new();
     for saved in std::mem::take(&mut data.function_results) {
         if PreparedGraph::estimated_bytes(&saved.view) > remaining {
@@ -554,6 +557,18 @@ impl ProjectData {
         embed_binary: bool,
         guards: &crate::save_guards::Guards,
     ) -> Result<(), String> {
+        self.write_snapshot(path, protection, embed_binary, guards, None)
+            .map(|_| ())
+    }
+
+    fn write_snapshot(
+        &self,
+        path: &Path,
+        protection: &BinaryProtection,
+        embed_binary: bool,
+        guards: &crate::save_guards::Guards,
+        writer: Option<&mut Option<incremental::Basis>>,
+    ) -> Result<SaveStats, String> {
         self.validate()?;
         if let Some(discovery) = &self.discovery {
             discovery.validate(&self.info)?;
@@ -592,7 +607,7 @@ impl ProjectData {
                 listing.is_some() || prototypes.is_some() || sources.is_some(),
             )
         };
-        let body = Body {
+        let metadata = Body {
             listing_context: listing.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             type_context: types
                 .as_ref()
@@ -614,7 +629,8 @@ impl ProjectData {
             crypto_truncated: self.crypto_truncated,
             selected_address: self.selected_address,
         };
-        let body = encode(&body, MAX_BODY)?;
+        let body = encode(&metadata, MAX_BODY)?;
+        drop(metadata);
         check_json_budget(&body)?;
         // Metadata and discovery share one decoded-JSON budget.
         let discovery = self
@@ -632,171 +648,177 @@ impl ProjectData {
             MAX_FUNCTION_RESULTS,
         )?;
         check_function_json(&functions)?;
+        let batch = incremental::Batch {
+            records: [
+                (records::LISTING, listing.as_deref()),
+                (records::PROTOTYPES, prototypes.as_deref()),
+                ("types", types.as_deref()),
+                (records::TYPE_SOURCES, sources.as_deref()),
+                ("body", Some(body.as_slice())),
+                ("annotations", Some(annotations.as_slice())),
+                ("functions", Some(functions.as_slice())),
+                ("discovery", discovery.as_deref()),
+                ("decompiled", self.decompiled.as_deref().map(str::as_bytes)),
+            ]
+            .into_iter()
+            .filter_map(|(key, bytes)| bytes.map(|value| (key, value)))
+            .collect(),
+            image: embed_binary.then_some(self.info.sha256.as_str()),
+        };
         let destination = session::safe_destination(path, protection)?;
         protect_binary_destination(&destination, &self.info)?;
         guards.check(&destination)?;
         let directory = destination
             .parent()
             .ok_or("Project path has no directory")?;
-        let (temporary, file) = session::create_temporary(
-            directory,
-            destination
-                .file_name()
-                .ok_or("Project path must name a file")?,
+        // SQLite discovers journals by appending suffixes to the database
+        // name. Keep those files in a fresh private directory on the same
+        // volume as the destination, including when reusing a checkpoint.
+        let mut staging = tempfile::Builder::new();
+        staging.prefix(".grproj-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staging.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let staging = staging
+            .tempdir_in(directory)
+            .map_err(|e| format!("Cannot create project staging directory: {e}"))?;
+        let temporary = staging.path().join("snapshot");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            // Keep the original name pinned while SQLite has write access.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|e| format!("Cannot create project snapshot: {e}"))?;
+        let identity = crate::model::FileIdentity::from_file(&file)
+            .ok_or("Cannot identify project staging file")?;
+        let staged = batch.stage(
+            &destination,
+            &mut file,
+            writer.as_deref().and_then(Option::as_ref),
         )?;
-        drop(file);
-        let result = (|| {
-            let mut db = Connection::open_with_flags(
-                &temporary,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(sql_error)?;
-            // Incremental BLOB saves allocate the row and then fill it. Larger
-            // pages reduce I/O for both passes, but waste space on small files.
-            let page_size =
-                (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
-            configure_with_page_size(&db, false, page_size)?;
-            db.execute_batch(
-                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
-            )
-            .map_err(sql_error)?;
+        let saved = staged.base;
+        if embed_binary && saved.is_some() {
+            // Reuse never exempts the retained input from independent verification.
+            protection.copy_verified_snapshot(&mut std::io::sink(), self.info.file_len)?;
+        }
+        let mut db = Connection::open_with_flags(
+            &temporary,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_error)?;
+        // Incremental BLOB saves allocate the row and then fill it. Larger
+        // pages reduce I/O for both passes, but waste space on small files.
+        let page_size =
+            (embed_binary && self.info.file_len >= LARGE_EMBEDDED_IMAGE).then_some(64 * 1024);
+        configure_with_page_size(&db, false, page_size)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;
+                 PRAGMA secure_delete=ON;",
+        )
+        .map_err(sql_error)?;
+        if saved.is_none() {
+            if writer.is_some() {
+                db.execute_batch("PRAGMA auto_vacuum=FULL;")
+                    .map_err(sql_error)?;
+            }
             db.pragma_update(None, "application_id", APPLICATION_ID)
                 .map_err(sql_error)?;
-            db.pragma_update(None, "user_version", version)
-                .map_err(sql_error)?;
             db.execute_batch(SCHEMA).map_err(sql_error)?;
-            let transaction = db.transaction().map_err(sql_error)?;
-            if let Some(bytes) = &listing {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::LISTING, bytes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(prototypes) = &prototypes {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::PROTOTYPES, prototypes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(bytes) = &types {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('types',?1)",
-                        params![bytes.as_ref()],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(bytes) = &sources {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![records::TYPE_SOURCES, bytes],
-                    )
-                    .map_err(sql_error)?;
-            }
-            for (key, value) in [
-                ("body", body.as_slice()),
-                ("annotations", annotations.as_slice()),
-            ] {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES (?1,?2)",
-                        params![key, value],
-                    )
-                    .map_err(sql_error)?;
-            }
+        }
+        let transaction = db.transaction().map_err(sql_error)?;
+        transaction
+            .pragma_update(None, "user_version", version)
+            .map_err(sql_error)?;
+        let (stats, records) = batch.write(&transaction, saved, writer.is_some())?;
+        if embed_binary && saved.is_none() {
+            let length = i32::try_from(self.info.file_len)
+                .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
             transaction
                 .execute(
-                    "INSERT INTO project_data (key,value) VALUES ('functions',?1)",
-                    params![functions],
+                    "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
+                    params![rusqlite::blob::ZeroBlob(length)],
                 )
                 .map_err(sql_error)?;
-            if let Some(discovery) = &discovery {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('discovery',?1)",
-                        params![discovery],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if let Some(text) = &self.decompiled {
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('decompiled',?1)",
-                        params![text.as_bytes()],
-                    )
-                    .map_err(sql_error)?;
-            }
-            if embed_binary {
-                let length = i32::try_from(self.info.file_len)
-                    .map_err(|_| "Embedded binary length exceeds SQLite limits")?;
-                transaction
-                    .execute(
-                        "INSERT INTO project_data (key,value) VALUES ('binary',?1)",
-                        params![rusqlite::blob::ZeroBlob(length)],
-                    )
-                    .map_err(sql_error)?;
-                let mut blob = transaction
-                    .blob_open(
-                        "main",
-                        "project_data",
-                        "value",
-                        transaction.last_insert_rowid(),
-                        false,
-                    )
-                    .map_err(sql_error)?;
-                // A failed read, short write or final digest mismatch rolls
-                // back the transaction and discards the temporary database.
-                protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
-                blob.close().map_err(sql_error)?;
-            }
-            transaction.commit().map_err(sql_error)?;
-            db.close().map_err(|(_, error)| sql_error(error))?;
-            verify_written_database(&temporary)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&temporary)
-                .map_err(|e| format!("Cannot reopen project: {e}"))?;
-            #[cfg(unix)]
-            if let Ok(metadata) = fs::symlink_metadata(&destination) {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(
-                    metadata.permissions().mode() & 0o600,
-                ))
-                .map_err(|e| format!("Cannot protect project: {e}"))?;
-            }
-            file.sync_all()
-                .map_err(|e| format!("Cannot sync project: {e}"))?;
-            drop(file);
-            session::safe_destination(&destination, protection)?;
-            protect_binary_destination(&destination, &self.info)?;
-            guards.check(&destination)?;
-            session::atomic_replace(&temporary, &destination)
-                .map_err(|e| format!("Cannot replace project: {e}"))?;
-            if let Ok(file) = File::open(directory) {
-                let _ = file.sync_all();
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-            // SQLite rolls back on close. Remove only generated companion names.
-            let _ = fs::remove_file(format!("{}-journal", temporary.display()));
+            let mut blob = transaction
+                .blob_open(
+                    "main",
+                    "project_data",
+                    "value",
+                    transaction.last_insert_rowid(),
+                    false,
+                )
+                .map_err(sql_error)?;
+            // A failed read, short write or final digest mismatch rolls
+            // back the transaction and discards the temporary database.
+            protection.copy_verified_snapshot(&mut blob, self.info.file_len)?;
+            blob.close().map_err(sql_error)?;
         }
-        result
+        transaction.commit().map_err(sql_error)?;
+        db.close().map_err(|(_, error)| sql_error(error))?;
+        #[cfg(unix)]
+        if let Ok(metadata) = fs::symlink_metadata(&destination) {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(
+                metadata.permissions().mode() & 0o600,
+            ))
+            .map_err(|e| format!("Cannot protect project: {e}"))?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("Cannot sync project: {e}"))?;
+        drop(file);
+        let verified = verify_written_database(&temporary, identity)?;
+        let next = if writer.is_some() {
+            Some(incremental::Basis::seal(
+                &destination,
+                &verified,
+                records,
+                batch.image,
+            )?)
+        } else {
+            None
+        };
+        if session::safe_destination(&destination, protection)? != destination {
+            return Err("Project destination moved during save".into());
+        }
+        protect_binary_destination(&destination, &self.info)?;
+        guards.check(&destination)?;
+        staged.verify(&destination)?;
+        session::atomic_replace(&temporary, &destination)
+            .map_err(|e| format!("Cannot replace project: {e}"))?;
+        if let Ok(file) = File::open(directory) {
+            let _ = file.sync_all();
+        }
+        if let Some(basis) = writer {
+            *basis = next;
+        }
+        Ok(stats)
+    }
+
+    fn private_snapshot() -> Result<tempfile::NamedTempFile, String> {
+        // SQLite must not follow attacker-controlled journals, race concurrent
+        // edits, or open a FIFO through a replaced path.
+        tempfile::NamedTempFile::new()
+            .map_err(|e| format!("Cannot create private project snapshot: {e}"))
     }
 
     pub fn load(path: &Path) -> Result<LoadedProject, String> {
-        // Read a private bounded copy: SQLite must not follow attacker-controlled
-        // journals, race concurrent edits, or open a FIFO through a replaced path.
         let file = session::open_regular_file(path, MAX_PROJECT)?;
-        let mut snapshot = tempfile::NamedTempFile::new()
-            .map_err(|e| format!("Cannot create private project snapshot: {e}"))?;
+        let mut snapshot = Self::private_snapshot()?;
         let limited_file = file.take(MAX_PROJECT + 1);
         // Batch Windows reads and writes for large embedded projects. Keep
         // the length cap inside the reader and Linux's file-copy fast path.
@@ -808,8 +830,25 @@ impl ProjectData {
             .map_err(|e| format!("Cannot snapshot project: {e}"))?;
         drop(reader);
         if copied > MAX_PROJECT {
-            return Err("Project exceeds the 224 MiB size limit".into());
+            return Err(format!(
+                "Project exceeds the {} MiB size limit",
+                MAX_PROJECT / (1024 * 1024)
+            ));
         }
+        Self::load_snapshot(snapshot, None)
+    }
+
+    fn load_snapshot(
+        mut snapshot: tempfile::NamedTempFile,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<LoadedProject, String> {
+        let check = || -> Result<(), String> {
+            if cancelled.is_some_and(|stop| stop()) {
+                return Err("Project open cancelled".into());
+            }
+            Ok(())
+        };
+        check()?;
         snapshot
             .flush()
             .map_err(|e| format!("Cannot flush project snapshot: {e}"))?;
@@ -823,6 +862,7 @@ impl ProjectData {
         .map_err(sql_error)?;
         configure(&db, true)?;
         let version = verify_database(&db)?;
+        check()?;
         let body_bytes = read_blob(&db, "body", MAX_BODY)?.ok_or("Project metadata is missing")?;
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
@@ -834,6 +874,7 @@ impl ProjectData {
         // is needed to preserve the shared metadata/discovery budget.
         let discovery_budget = MAX_BODY - body_bytes.len();
         drop(body_bytes);
+        check()?;
         let definitions = if let Some(bytes) =
             read_blob(&db, records::LISTING, crate::listing_edits::MAX_DOCUMENT)?
         {
@@ -864,6 +905,7 @@ impl ProjectData {
                     .map_err(|e| format!("Invalid saved discovery: {e}"))
             })
             .transpose()?;
+        check()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
         let session = prototypes::load(&db, &annotations)?;
@@ -893,13 +935,11 @@ impl ProjectData {
         } else {
             Vec::new()
         };
+        check()?;
         let source_hint = body.info.path.clone();
         let displayed_entry = body.view.as_ref().map(|view| view.address);
-        let local_context = if session.signatures.is_empty() {
-            String::new()
-        } else {
-            crate::signatures::state_digest(&session.signatures)
-        };
+        let local_fingerprint =
+            crate::semantic::local_fingerprint_for_signatures(!session.signatures.is_empty());
         // Changes to inferred call inputs or outputs do not alter the graph,
         // symbol or discovery rules. Earlier flow versions may reuse scans only.
         let previous_engine = body.engine == PREVIOUS_ENGINE_FINGERPRINT;
@@ -930,14 +970,15 @@ impl ProjectData {
             || session.version < 4
                 && body.signature_fingerprint == crate::signatures::SIGNATURE_FINGERPRINT
                 && (session.signatures.is_empty() || body.info.architecture != "x86");
-        let compatible =
-            version >= 4
-                && graph_compatible
-                && !stale_elf_flow
-                && storage_compatible
-                && body.semantics.locals.iter().all(|v| {
-                    v.identity.engine == crate::semantic::local_fingerprint(&local_context)
-                });
+        let compatible = version >= 4
+            && graph_compatible
+            && !stale_elf_flow
+            && storage_compatible
+            && body
+                .semantics
+                .locals
+                .iter()
+                .all(|v| v.identity.engine == local_fingerprint);
         let mut data = ProjectData {
             definitions,
             types,
@@ -1032,6 +1073,7 @@ impl ProjectData {
             let mut buffer = [0_u8; 64 * 1024];
             let mut copied = 0usize;
             loop {
+                check()?;
                 let length = blob
                     .read(&mut buffer)
                     .map_err(|e| format!("Cannot read embedded binary: {e}"))?;
@@ -1127,13 +1169,19 @@ impl ProjectData {
         if let Some(address) = self.selected_address {
             mapped(&ranges, address)?;
         }
+        let executable = ExecutableRanges::new(&self.info.sections)?;
+        let checks = GraphChecks {
+            info: &self.info,
+            ranges: &ranges,
+            executable: &executable,
+            known: &|pc| crate::model::function_at(&self.info.functions, pc).is_some(),
+        };
         validate_function(
             self.view.as_ref(),
             &self.decompiled,
             &self.mappings,
             &self.semantics,
-            &self.info,
-            &ranges,
+            &checks,
         )?;
         bounded(
             self.function_results.len(),
@@ -1147,12 +1195,8 @@ impl ProjectData {
                 .validate_mappings(view.address, &self.mappings)?;
             addresses.insert(view.address);
         }
-        let context = if self.session.signatures.is_empty() {
-            String::new()
-        } else {
-            crate::signatures::state_digest(&self.session.signatures)
-        };
-        let local_fingerprint = crate::semantic::local_fingerprint(&context);
+        let local_fingerprint =
+            crate::semantic::local_fingerprint_for_signatures(!self.session.signatures.is_empty());
         for saved in &self.function_results {
             self.definitions.validate_view(&saved.view)?;
             self.definitions
@@ -1165,8 +1209,7 @@ impl ProjectData {
                 &saved.decompiled,
                 &saved.mappings,
                 &saved.semantics,
-                &self.info,
-                &ranges,
+                &checks,
             )?;
             if saved
                 .semantics
@@ -1231,14 +1274,24 @@ pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
         && a.sections == b.sections
 }
 
+// Share the exact same checks for live graphs, portable caches and index
+// pages. An index keeps sorted entry addresses without a second table of names.
+struct GraphChecks<'a> {
+    info: &'a BinaryInfo,
+    ranges: &'a MappedRanges,
+    executable: &'a ExecutableRanges,
+    known: &'a dyn Fn(u64) -> bool,
+}
+
 fn validate_function(
     view: Option<&FunctionView>,
     decompiled: &Option<String>,
     mappings: &[CodeMapping],
     semantics: &crate::semantic::SemanticInfo,
-    info: &BinaryInfo,
-    ranges: &MappedRanges,
+    checks: &GraphChecks<'_>,
 ) -> Result<(), String> {
+    let info = checks.info;
+    let ranges = checks.ranges;
     if decompiled
         .as_ref()
         .is_some_and(|s| s.len() > MAX_DECOMPILED_BYTES)
@@ -1268,7 +1321,7 @@ fn validate_function(
         return Err("Decompilation has no corresponding function view".into());
     }
     if let Some(view) = view {
-        validate_view(view, ranges, info)?;
+        validate_checked_view(view, checks)?;
         // Saved graphs have always required mapped exits and call sites.
         for edge in &view.edges {
             if let Some(target) = edge.target {
@@ -1377,7 +1430,17 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     // No views, virtual tables, triggers, generated columns, or attacker SQL.
     // Only this exact ordinary table definition is accepted before reading it.
     let schema: Vec<(String, String, String, String)> = {
-        let mut statement = db.prepare("SELECT type,name,tbl_name,CASE WHEN length(sql)<=512 THEN sql ELSE NULL END FROM sqlite_schema LIMIT 2").map_err(sql_error)?;
+        // Cap the encoded bytes of every field before copying it into Rust.
+        // length(text) alone ignores any tail after an embedded NUL.
+        let mut statement = db
+            .prepare(
+                "SELECT CASE WHEN octet_length(type)<=32 THEN type END,
+                        CASE WHEN octet_length(name)<=32 THEN name END,
+                        CASE WHEN octet_length(tbl_name)<=32 THEN tbl_name END,
+                        CASE WHEN octet_length(sql)<=512 THEN sql END
+                   FROM sqlite_schema LIMIT 2",
+            )
+            .map_err(sql_error)?;
         statement
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -1401,8 +1464,15 @@ fn verify_database(db: &Connection) -> Result<i64, String> {
     Ok(version)
 }
 
-fn verify_written_database(path: &Path) -> Result<(), String> {
-    let file = session::open_regular_file(path, MAX_PROJECT)?;
+fn verify_written_database(
+    path: &Path,
+    identity: crate::model::FileIdentity,
+) -> Result<File, String> {
+    use std::io::Seek;
+    let mut file = session::open_regular_file(path, MAX_PROJECT)?;
+    if crate::model::FileIdentity::from_file(&file) != Some(identity) {
+        return Err("Project staging file was replaced".into());
+    }
     let mut header = [0u8; 16];
     (&file)
         .read_exact(&mut header)
@@ -1424,6 +1494,7 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
         ("discovery", MAX_BODY),
         ("types", MAX_STORE_BYTES),
         (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
+        (records::LISTING, crate::listing_edits::MAX_DOCUMENT),
         (records::PROTOTYPES, crate::signatures::MAX_SIGNATURE_BYTES),
         ("functions", MAX_FUNCTION_RESULTS),
         ("annotations", session::MAX_SESSION_BYTES as usize),
@@ -1432,7 +1503,9 @@ fn verify_written_database(path: &Path) -> Result<(), String> {
     ] {
         blob_properties(&db, key, limit)?;
     }
-    Ok(())
+    file.rewind()
+        .map_err(|e| format!("Cannot rewind staged project: {e}"))?;
+    Ok(file)
 }
 
 /// Binary metadata bounds shared by projects and worker `Opened` replies.
@@ -1445,9 +1518,7 @@ pub(crate) fn validate_info(
 ) -> Result<MappedRanges, String> {
     bounded(info.sections.len(), MAX_SECTIONS, "Section count")?;
     bounded(info.warnings.len(), MAX_WARNINGS, "Warning count")?;
-    if info.file_len > MAX_BINARY as u64 {
-        return Err("Binary exceeds the 128 MiB size limit".into());
-    }
+    crate::resources::budgets().check_image(info.file_len)?;
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
     info.loader.validate(info)?;
@@ -1567,20 +1638,25 @@ pub(crate) fn persistable_view(view: &FunctionView, sections: &[SectionInfo]) ->
     let mut view = view.clone();
     // Invalid section metadata is rejected by the project validation itself.
     if let Ok(ranges) = MappedRanges::new(sections) {
-        let edges = view.edges.iter_mut().map(|edge| &mut edge.target);
-        let calls = view.calls.iter_mut().map(|call| &mut call.target);
-        for target in edges.chain(calls) {
-            if target.is_some_and(|address| !ranges.contains(address)) {
-                *target = None;
-            }
-        }
-        for edge in &mut view.edges {
-            if edge.target.is_none() {
-                edge.evidence = None;
-            }
-        }
+        normalize_exits(&mut view, &ranges);
     }
     view
+}
+
+/// The index owns each worker result and can normalize it in place.
+pub(crate) fn normalize_exits(view: &mut FunctionView, ranges: &MappedRanges) {
+    let edges = view.edges.iter_mut().map(|edge| &mut edge.target);
+    let calls = view.calls.iter_mut().map(|call| &mut call.target);
+    for target in edges.chain(calls) {
+        if target.is_some_and(|address| !ranges.contains(address)) {
+            *target = None;
+        }
+    }
+    for edge in &mut view.edges {
+        if edge.target.is_none() {
+            edge.evidence = None;
+        }
+    }
 }
 
 /// Structural graph bounds shared by projects and worker replies. Exits and
@@ -1591,6 +1667,20 @@ pub(crate) fn validate_view(
     ranges: &MappedRanges,
     info: &BinaryInfo,
 ) -> Result<(), String> {
+    validate_checked_view(
+        view,
+        &GraphChecks {
+            info,
+            ranges,
+            executable: &ExecutableRanges::new(&info.sections)?,
+            known: &|pc| crate::model::function_at(&info.functions, pc).is_some(),
+        },
+    )
+}
+
+fn validate_checked_view(view: &FunctionView, checks: &GraphChecks<'_>) -> Result<(), String> {
+    let info = checks.info;
+    let ranges = checks.ranges;
     bounded(view.blocks.len(), MAX_GRAPH_BLOCKS, "Basic block count")?;
     bounded(view.edges.len(), MAX_GRAPH_EDGES, "Edge count")?;
     bounded(view.calls.len(), MAX_GRAPH_CALLS, "Call count")?;
@@ -1602,7 +1692,7 @@ pub(crate) fn validate_view(
         .fold(0usize, usize::saturating_add);
     bounded(count, MAX_GRAPH_INSTRUCTIONS, "Instruction count")?;
     require_code_address(info, view.address)?;
-    let executable = crate::selection::ExecutableRanges::new(&info.sections)?;
+    let executable = checks.executable;
     for warning in &view.warnings {
         bounded(warning.len(), 4096, "Graph warning text")?;
     }
@@ -1675,7 +1765,7 @@ pub(crate) fn validate_view(
                     || call.no_return.is_some()
                     || sites[&call.address] != 1
                     || !matches!(fallthrough.get(&call.address), Some(Some(end)) if *end != hint.target && *end > call.address)
-                    || crate::model::function_at(&info.functions, hint.target).is_none()
+                    || !(checks.known)(hint.target)
                     || !crate::call_analysis::code_address(info, hint.target)
                     || hint.pointer_slot.is_some_and(|slot| {
                         !slot.is_multiple_of(pointer_bytes)
@@ -1908,16 +1998,25 @@ fn blob_properties(
     Ok(Some((rowid, length as usize)))
 }
 fn read_blob(db: &Connection, key: &str, maximum: usize) -> Result<Option<Vec<u8>>, String> {
-    if blob_properties(db, key, maximum)?.is_none() {
+    let Some((rowid, length)) = blob_properties(db, key, maximum)? else {
         return Ok(None);
     };
-    db.query_row(
-        "SELECT value FROM project_data WHERE key=?1",
-        [key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sql_error)
+    // Use the checked row directly. SELECT value would first materialize
+    // the entire record in SQLite and then copy it into the Rust buffer.
+    let blob = db
+        .blob_open("main", "project_data", "value", rowid, true)
+        .map_err(sql_error)?;
+    if blob.len() != length {
+        return Err(format!("Project {key} length changed during load"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| format!("Insufficient memory for project {key}"))?;
+    bytes.resize(length, 0);
+    blob.read_at_exact(&mut bytes, 0).map_err(sql_error)?;
+    blob.close().map_err(sql_error)?;
+    Ok(Some(bytes))
 }
 
 pub(crate) fn immutable_uri(path: &Path) -> Result<String, String> {
@@ -1950,7 +2049,8 @@ struct Capped {
 impl Write for Capped {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.maximum.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::other(
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
                 "Project record exceeds its size limit",
             ));
         }
@@ -1961,14 +2061,19 @@ impl Write for Capped {
         Ok(())
     }
 }
+impl Capped {
+    fn json<T: Serialize>(value: &T, maximum: usize) -> std::io::Result<Vec<u8>> {
+        let mut output = Self {
+            bytes: Vec::new(),
+            maximum,
+        };
+        serde_json::to_writer(&mut output, value)?;
+        Ok(output.bytes)
+    }
+}
+
 fn encode<T: Serialize>(value: &T, maximum: usize) -> Result<Vec<u8>, String> {
-    let mut output = Capped {
-        bytes: Vec::new(),
-        maximum,
-    };
-    serde_json::to_writer(&mut output, value)
-        .map_err(|e| format!("Cannot serialize project: {e}"))?;
-    Ok(output.bytes)
+    Capped::json(value, maximum).map_err(|e| format!("Cannot serialize project: {e}"))
 }
 
 /// Function records include pseudocode, whose string limit is larger than
@@ -1988,6 +2093,7 @@ fn check_json_budget(bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     mod extensions;
+    mod incremental;
     mod listing;
     mod prototypes;
     mod type_sources;
@@ -3596,6 +3702,22 @@ mod tests {
         let mut invalid = data.clone();
         invalid.info.sections[0].executable = false;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn project_records_preserve_empty_and_multi_page_blobs_with_nonsequential_rowids() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let value: Vec<_> = (0..=255u8).cycle().take(256 * 1024 + 3).collect();
+        db.execute(
+            "INSERT INTO project_data(rowid,key,value) VALUES (-7,'body',?1),(131071,'decompiled',X'')",
+            [&value],
+        )
+        .unwrap();
+        assert_eq!(read_blob(&db, "discovery", 0).unwrap(), None);
+        assert_eq!(read_blob(&db, "decompiled", 0).unwrap(), Some(Vec::new()));
+        assert!(read_blob(&db, "body", value.len() - 1).is_err());
+        assert_eq!(read_blob(&db, "body", value.len()).unwrap(), Some(value));
     }
 
     #[test]

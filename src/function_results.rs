@@ -8,7 +8,6 @@
 //! policy (such as a fresh, canonical engine context) belongs in
 //! [`FunctionResults::miss_requests`] alone.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
@@ -17,10 +16,10 @@ use sha2::{Digest, Sha256};
 use crate::function_presentation::{PreparedDecompilation, PreparedGraph};
 use crate::model::{FunctionInfo, Request};
 use crate::result_store::{
-    Admission, DecompileKey, FunctionKey, MetadataOwner, ProgramContext, RESULT_STORE_BUDGET,
-    ResultOrigin, ResultStore, Retained, Shared, StoreCounters, StoreUsage,
+    Admission, DecompileKey, FunctionKey, MetadataOwner, ProgramContext, ResultOrigin, ResultStore,
+    Retained, Shared, StoreCounters, StoreUsage,
 };
-use crate::semantic::LocalRename;
+use crate::semantic::{LocalIdentity, LocalRename};
 use crate::signatures::FunctionSignature;
 
 pub type FunctionStore = ResultStore<PreparedGraph, PreparedDecompilation>;
@@ -69,15 +68,24 @@ pub fn local_override_state(renames: &[LocalRename], function: u64) -> String {
     let mut records: Vec<_> = renames
         .iter()
         .filter(|rename| rename.identity.function == function)
-        .map(|rename| (&rename.identity, &rename.name))
+        .map(|rename| (&rename.identity, rename.name.as_str()))
         .collect();
+    records.sort_unstable();
+    override_digest(&records)
+}
+
+fn override_digest(records: &[(&LocalIdentity, &str)]) -> String {
     if records.is_empty() {
         return String::new();
     }
-    records.sort();
-    let bytes = serde_json::to_vec(&records).expect("Local overrides serialize");
-    format!("{:x}", Sha256::digest(bytes))
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, records).expect("Local overrides serialize");
+    format!("{:x}", digest.finalize())
 }
+
+// At most one fixed-length hex digest per edited function. Store them in
+// owner order so sparse edits don't need a tree node per owner.
+type LocalStates = Box<[(u64, Box<str>)]>;
 
 /// Content projections are built only when their inputs change. Neither lookup
 /// nor navigation walks the program inventory or all local override records.
@@ -87,9 +95,11 @@ struct Inputs {
 }
 
 struct InputState {
+    local_digest: [u8; 32],
     inventory: String,
     names: String,
-    locals: BTreeMap<u64, String>,
+    locals: LocalStates,
+    metadata_bytes: usize,
 }
 
 pub(crate) fn inventory_digests(functions: &[FunctionInfo]) -> (String, String) {
@@ -121,31 +131,44 @@ impl Inputs {
                 .plus(local.identity.engine.capacity())
                 .plus(local.identity.verification.capacity());
         }
-        // Temporary grouping/serialization and the completed digest map can
+        // Temporary sorted references and the completed digest table can
         // coexist with the input iterator backing. Report a conservative bound.
         bytes
             .total()
             .and_then(|bytes| bytes.checked_mul(2))
             .unwrap_or(usize::MAX)
     }
+}
 
-    fn digest(self) -> InputState {
+impl InputState {
+    fn compute(functions: &[FunctionInfo], renames: &[LocalRename]) -> Self {
         let _preparation = crate::performance::span("function_result_context_preparation");
-        let (inventory, names) = inventory_digests(&self.functions);
-        let mut grouped: BTreeMap<u64, Vec<LocalRename>> = BTreeMap::new();
-        for local in self.locals {
-            grouped
-                .entry(local.identity.function)
-                .or_default()
-                .push(local);
-        }
-        InputState {
+        let (inventory, names) = inventory_digests(functions);
+        let mut ordered: Vec<_> = renames
+            .iter()
+            .map(|rename| (&rename.identity, rename.name.as_str()))
+            .collect();
+        // Preserve the canonical identity/name order within each function.
+        ordered.sort_unstable_by_key(|&(id, name)| (id.function, id, name));
+        let mut digest = Sha256::new();
+        let mut bytes = 4096usize; // shared context and key bookkeeping
+        let locals: LocalStates = ordered
+            .chunk_by(|a, b| a.0.function == b.0.function)
+            .map(|records| {
+                let function = records[0].0.function;
+                let state = override_digest(records).into_boxed_str();
+                digest.update(function.to_le_bytes());
+                digest.update(state.as_bytes());
+                bytes = bytes.saturating_add(state.len());
+                (function, state)
+            })
+            .collect();
+        Self {
+            metadata_bytes: bytes.saturating_add(size_of_val(&*locals)),
             inventory,
             names,
-            locals: grouped
-                .into_iter()
-                .map(|(function, records)| (function, local_override_state(&records, function)))
-                .collect(),
+            locals,
+            local_digest: digest.finalize().into(),
         }
     }
 }
@@ -154,11 +177,13 @@ pub struct FunctionResults {
     store: FunctionStore,
     binary_sha256: String,
     signature_state: String,
+    signature_entries: Vec<u64>,
     listing_state: String,
     debug_state: String,
     inventory_state: String,
     function_name_state: String,
-    local_states: BTreeMap<u64, String>,
+    local_states: LocalStates,
+    local_digest: [u8; 32],
     // Only one request can be in flight. A refresh serial also conservatively
     // rejects a reply if another function was refreshed while it was running.
     refresh: u64,
@@ -172,7 +197,7 @@ pub struct FunctionResults {
 
 impl Default for FunctionResults {
     fn default() -> Self {
-        Self::new(RESULT_STORE_BUDGET)
+        Self::new(crate::resources::budgets().results)
     }
 }
 
@@ -182,13 +207,15 @@ impl FunctionResults {
             store: ResultStore::new(budget),
             binary_sha256: String::new(),
             signature_state: String::new(),
+            signature_entries: Vec::new(),
             listing_state: String::new(),
             debug_state: String::new(),
             inventory_state: String::new(),
             function_name_state: String::new(),
             refresh: 0,
             graph_epoch: 0,
-            local_states: BTreeMap::new(),
+            local_states: Default::default(),
+            local_digest: Default::default(),
             input_job: None,
             input_epoch: 0,
             next_inputs: None,
@@ -201,12 +228,13 @@ impl FunctionResults {
     pub fn open(&mut self, binary_sha256: &str, signatures: &[FunctionSignature]) {
         self.store.clear();
         self.refresh = self.refresh.wrapping_add(1);
-        self.local_states.clear();
+        self.local_states = Default::default();
+        self.local_digest = Default::default();
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.next_inputs = None;
         self.input_failed = false;
         self.binary_sha256 = binary_sha256.into();
-        self.signature_state = crate::signatures::state_digest(signatures);
+        self.set_signatures(signatures, crate::signatures::state_digest(signatures));
         self.publish_context();
     }
 
@@ -216,6 +244,24 @@ impl FunctionResults {
             self.refresh = self.refresh.wrapping_add(1);
             self.publish_context();
         }
+    }
+
+    // Older sidecars can be unordered. Keep their authored order intact and
+    // index only the committed addresses for repeated decompiler draws.
+    fn set_signatures(&mut self, signatures: &[FunctionSignature], digest: String) {
+        self.signature_state = digest;
+        self.signature_entries.clear();
+        self.signature_entries
+            .extend(signatures.iter().map(|s| s.function));
+        self.signature_entries.sort_unstable();
+    }
+
+    pub(crate) fn has_signature(&self, entry: u64) -> bool {
+        self.signature_entries.binary_search(&entry).is_ok()
+    }
+
+    pub(crate) fn signature_digest(&self) -> &str {
+        &self.signature_state
     }
 
     pub fn set_debug_state(&mut self, state: &str) {
@@ -232,18 +278,21 @@ impl FunctionResults {
         }
         self.store.clear();
         self.refresh = self.refresh.wrapping_add(1);
-        self.local_states.clear();
+        self.local_states = Default::default();
+        self.local_digest = Default::default();
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.next_inputs = None;
         self.input_failed = false;
         self.binary_sha256.clear();
+        self.signature_entries.clear();
+        self.signature_state.clear();
     }
 
     /// The committed signature state changed. Staged states never call this.
     pub fn signatures_committed(&mut self, signatures: &[FunctionSignature]) {
         let state = crate::signatures::state_digest(signatures);
         if state != self.signature_state {
-            self.signature_state = state;
+            self.set_signatures(signatures, state);
             self.changed(Invalidation::Signatures);
         }
     }
@@ -273,7 +322,10 @@ impl FunctionResults {
         match std::thread::Builder::new()
             .name("function-context".into())
             .spawn(move || {
-                let _ = sender.send((epoch, inputs.digest()));
+                let _ = sender.send((
+                    epoch,
+                    InputState::compute(&inputs.functions, &inputs.locals),
+                ));
             }) {
             Ok(_) => self.input_job = Some(receiver),
             Err(_) => self.input_failed = true,
@@ -300,19 +352,7 @@ impl FunctionResults {
                     self.start_inputs();
                     return false;
                 }
-                // Includes sparse local-state B-tree nodes and context/key
-                // bookkeeping. Payloads charge their own allocations separately.
-                if !self
-                    .store
-                    .set_metadata_bytes(MetadataOwner::LocalNames, 4096 + state.locals.len() * 2048)
-                {
-                    self.input_failed = true;
-                    return false;
-                }
-                self.inventory_state = state.inventory;
-                self.function_name_state = state.names;
-                self.local_states = state.locals;
-                return self.publish_context();
+                return self.adopt_inputs(state);
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.input_job = None;
@@ -323,8 +363,44 @@ impl FunctionResults {
         false
     }
 
+    fn adopt_inputs(&mut self, state: InputState) -> bool {
+        if !self
+            .store
+            .set_metadata_bytes(MetadataOwner::LocalNames, state.metadata_bytes)
+        {
+            self.input_failed = true;
+            return false;
+        }
+        self.inventory_state = state.inventory;
+        self.function_name_state = state.names;
+        self.local_states = state.locals;
+        self.local_digest = state.local_digest;
+        self.publish_context()
+    }
+
+    /// A fresh index session is already on the caller's background thread.
+    /// Borrow the inventory instead of cloning every name for another job.
+    pub(crate) fn prepare_index_inputs(
+        &mut self,
+        functions: &[FunctionInfo],
+        locals: &[LocalRename],
+    ) {
+        debug_assert!(!self.preparing());
+        self.adopt_inputs(InputState::compute(functions, locals));
+    }
+
+    pub(crate) fn local_digest(&self) -> [u8; 32] {
+        self.local_digest
+    }
+
+    pub(crate) fn local_state_ref(&self, address: u64) -> &str {
+        self.local_states
+            .binary_search_by_key(&address, |row| row.0)
+            .map_or("", |n| &*self.local_states[n].1)
+    }
+
     pub fn local_state(&self, address: u64) -> String {
-        self.local_states.get(&address).cloned().unwrap_or_default()
+        self.local_state_ref(address).to_owned()
     }
 
     /// Input projection changed; block hits until content digests are ready.
@@ -435,7 +511,7 @@ impl FunctionResults {
             .into_iter()
             .map(|(address, hit, state)| FunctionHit {
                 graph: hit.graph,
-                decompiled: (state == self.local_state(address))
+                decompiled: (state == self.local_state_ref(address))
                     .then_some(hit.decompiled)
                     .flatten(),
             })

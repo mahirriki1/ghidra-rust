@@ -25,10 +25,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-pub const MAX_SIGNATURES: usize = 64;
+// Storage is independent of the wire page size. Bound both the count of
+// symbols installed and the total work for arguments and nested types.
+pub const MAX_SIGNATURES: usize = 1024;
 pub const MAX_PARAMETERS: usize = 32;
-pub const MAX_TOTAL_PARAMETERS: usize = 256;
-pub const MAX_SIGNATURE_BYTES: usize = 48 * 1024;
+pub const MAX_TOTAL_PARAMETERS: usize = 4096;
+pub const MAX_SIGNATURE_BYTES: usize = crate::replay_frames::DOCUMENT;
 pub const MAX_POINTER_DEPTH: u8 = 4;
 pub const MAX_INFERRED_NOTES: usize = MAX_PARAMETERS + 8;
 pub const SIGNATURE_FINGERPRINT: &str = "signature-v1:268c3a406d8d964bc00ae2ead4d3e1e1373aaa27";
@@ -337,7 +339,10 @@ pub fn validate_signatures(signatures: &[FunctionSignature]) -> Result<(), Strin
         .len()
         > MAX_SIGNATURE_BYTES
     {
-        return Err("Function signatures exceed the 48 KiB limit".into());
+        return Err(format!(
+            "Function signatures exceed the {} KiB limit",
+            MAX_SIGNATURE_BYTES / 1024
+        ));
     }
     Ok(())
 }
@@ -364,12 +369,16 @@ pub(crate) fn valid_statuses(
     signatures: &[FunctionSignature],
     statuses: &[crate::model::SignatureStatus],
 ) -> bool {
+    if statuses.is_empty() {
+        return true;
+    }
+    let entries: BTreeSet<_> = signatures.iter().map(|s| s.function).collect();
     statuses.len() <= signatures.len()
         && statuses.windows(2).all(|w| w[0].function < w[1].function)
         && statuses.iter().all(|status| {
             !status.reason.trim().is_empty()
                 && status.reason.len() <= 1024
-                && signatures.iter().any(|s| s.function == status.function)
+                && entries.contains(&status.function)
         })
 }
 

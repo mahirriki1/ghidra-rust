@@ -89,7 +89,7 @@ impl DesktopApp {
     pub(super) fn committed_signature_context(&self) -> String {
         match &self.session {
             Some(session) if !session.signatures.is_empty() => {
-                signatures::state_digest(&session.signatures)
+                self.results.signature_digest().to_owned()
             }
             _ => String::new(),
         }

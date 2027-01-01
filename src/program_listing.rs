@@ -1265,14 +1265,15 @@ impl ListingCache {
             self.bytes -= old.bytes;
         }
         let bytes = body.bytes;
-        if bytes > LISTING_CACHE_BUDGET {
+        let budget = crate::resources::budgets().listing();
+        if bytes > budget {
             charge(self.bytes);
             return false;
         }
         self.bodies.insert(entry, Arc::new(body));
         self.bytes += bytes;
         loop {
-            if self.bytes <= LISTING_CACHE_BUDGET && charge(self.bytes) {
+            if self.bytes <= budget && charge(self.bytes) {
                 return self.bodies.contains_key(&entry);
             }
             let Some(victim) = self

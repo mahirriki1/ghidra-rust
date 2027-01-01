@@ -3,8 +3,7 @@
 use super::{Change, Definitions, Instruction, Span};
 use crate::function_presentation::PreparedDecompilation;
 use crate::model::{
-    BinaryInfo, CallAnalysis, FunctionInfo, FunctionView, MAX_ANALYSIS_FUNCTIONS,
-    MAX_INSTRUCTION_BYTES, function_at,
+    BinaryInfo, CallAnalysis, FunctionInfo, FunctionView, MAX_INSTRUCTION_BYTES, function_at,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -238,8 +237,8 @@ impl Impact {
         self.graphs.contains(&entry) || self.consumers.contains(&entry)
     }
 
-    /// Refresh a bounded set of owners. All affected records, even beyond
-    /// this cap, are invalidated. A full analysis can cover the remainder.
+    /// The unique eligible owners are bounded by the checked inventory.
+    /// Discovery::begin pages them under the normal per-request limits.
     pub(crate) fn seeds(&self, functions: &[FunctionInfo], definitions: &Definitions) -> Vec<u64> {
         self.graphs
             .iter()
@@ -248,7 +247,6 @@ impl Impact {
             .filter(|&entry| {
                 definitions.allows_entry(entry) && function_at(functions, entry).is_some()
             })
-            .take(MAX_ANALYSIS_FUNCTIONS)
             .collect()
     }
 }

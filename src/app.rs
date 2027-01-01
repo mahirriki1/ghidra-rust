@@ -128,6 +128,7 @@ mod loader_dialog;
 mod managed_upgrade;
 mod program_cursor;
 mod program_listing;
+mod project_index;
 mod project_restore;
 mod pseudocode_folds;
 mod type_manager;
@@ -869,6 +870,7 @@ enum FileEvent {
 
 struct ProjectOpen {
     project: LoadedProject,
+    project_writer: crate::project::ProjectWriter,
     cached_listing: crate::project::CachedListing,
     project_path: PathBuf,
     binary_path: PathBuf,
@@ -949,6 +951,9 @@ pub struct DesktopApp {
     pending_type_refresh: Option<u64>,
     session_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
+    project_writer: crate::project::ProjectWriter,
+    project_index: project_index::State,
+    index_tasks: project_index::Tasks,
     project_binary: Option<EmbeddedBinary>,
     opening_project: Option<Box<ProjectOpen>>,
     loader_dialog: Option<loader_dialog::Dialog>,
@@ -1247,6 +1252,9 @@ impl DesktopApp {
             pending_type_refresh: None,
             session_path: None,
             project_path: None,
+            project_writer: Default::default(),
+            project_index: Default::default(),
+            index_tasks: Default::default(),
             project_binary: None,
             opening_project: None,
             loader_dialog: None,
@@ -1481,6 +1489,11 @@ impl DesktopApp {
             self.updater.open = true;
             return;
         }
+        if self.index_tasks.busy() {
+            self.status = "Finish or cancel project indexing before installing an update".into();
+            self.updater.open = true;
+            return;
+        }
         if let Err(message) = self.workspace.workers.ready() {
             self.status = message;
             self.updater.open = true;
@@ -1521,6 +1534,8 @@ impl DesktopApp {
         self.types = Default::default();
         self.session_path = None;
         self.project_path = None;
+        self.project_writer = Default::default();
+        self.reset_project_index();
         self.project_binary = None;
         self.opening_project = None;
         self.revision = 0;
@@ -2728,6 +2743,13 @@ impl DesktopApp {
         // even when a cache hit sends nothing. A full hit never sends or
         // restarts a worker, even while another request is finishing.
         self.retire_function_work();
+        if matches!(intent, ScheduledAction::Ordinary)
+            && self.graph.is_none()
+            && self.code.is_none()
+            && self.read_indexed_function(address, state, context)
+        {
+            return;
+        }
         if requests.is_empty() && matches!(intent, ScheduledAction::Ordinary) {
             self.redraw_cached_function(context);
         }
@@ -2760,6 +2782,7 @@ impl DesktopApp {
         let Some(address) = self.view().map(|view| view.address) else {
             return;
         };
+        self.project_index.bypass(address);
         self.results.refresh(address);
         self.result_revision = self.result_revision.wrapping_add(1);
         // The refresh travels with the requests this action makes (initially
@@ -2772,6 +2795,7 @@ impl DesktopApp {
         let Some(address) = self.view().map(|view| view.address) else {
             return;
         };
+        self.project_index.bypass(address);
         self.results
             .refresh_decompilation(address, crate::function_results::Invalidation::Refresh);
         self.result_revision = self.result_revision.wrapping_add(1);
@@ -3624,6 +3648,10 @@ impl DesktopApp {
     /// Whether Analysis → Cancel analysis has work to stop, including a
     /// recovery whose replacement worker is still starting.
     fn analysis_cancellable(&self) -> bool {
+        self.current_index_job().is_some() || self.foreground_analysis_cancellable()
+    }
+
+    fn foreground_analysis_cancellable(&self) -> bool {
         self.pending.is_some()
             || self.discovery_running
             || self.discovery_job.is_some()
@@ -3632,6 +3660,15 @@ impl DesktopApp {
     }
 
     fn cancel_analysis(&mut self) {
+        if let Some(token) = self.current_index_job() {
+            token.cancel();
+            // A background-only cancellation must not retire the interactive
+            // worker or supersede an unrelated cold read on the current tab.
+            if self.opening.is_none() && !self.foreground_analysis_cancellable() {
+                self.status = "Cancelling project index job…".into();
+                return;
+            }
+        }
         // Stopping the worker also cancels a memory search and abandons a
         // starting replacement worker with its recovery.
         self.end_memory_search(SearchState::Canceled);
@@ -4213,6 +4250,8 @@ impl DesktopApp {
                     self.types = Default::default();
                     self.session_path = None;
                     self.project_path = None;
+                    self.project_writer = Default::default();
+                    self.reset_project_index();
                     self.project_binary = None;
                 }
                 let applied = self.adopt_listing_change();
@@ -5275,6 +5314,7 @@ impl DesktopApp {
         let revision = self.revision;
         let result_revision = self.result_revision;
         let previous = (!save_as).then(|| self.project_path.clone()).flatten();
+        let writer = self.project_writer.clone();
         let embedded = self.embed_binary;
         let mut additional = self.other_tab_guards();
         additional.path(self.session_path.as_ref());
@@ -5295,7 +5335,14 @@ impl DesktopApp {
                 .or_else(|| request_file(&sender, FileDialogKind::SaveProject, initial_dir));
             let result = path
                 .map(|path| {
-                    data.save_with_guards(&path, &protection, embedded, &additional.resolve()?)
+                    writer
+                        .save_with_guards(
+                            &data,
+                            &path,
+                            &protection,
+                            embedded,
+                            &additional.resolve()?,
+                        )
                         .map(|_| path)
                 })
                 .transpose();
@@ -5639,6 +5686,7 @@ impl DesktopApp {
     fn restore_project(&mut self, project: ProjectOpen, context: &egui::Context) {
         let ProjectOpen {
             project,
+            project_writer,
             project_path,
             discovery_index,
             function_results,
@@ -5655,7 +5703,9 @@ impl DesktopApp {
         // binary was closed while Hex or another analysis tab was active.
         self.tab = Tab::Listing;
         self.embed_binary = binary.is_some();
+        self.project_index.embedded = binary.is_some();
         self.project_binary = binary;
+        self.project_writer = project_writer;
         self.project_path = Some(project_path);
         self.cached_strings = cache_compatible && !data.strings.is_empty();
         self.cached_crypto = cache_compatible && !data.crypto.is_empty();
@@ -5725,7 +5775,8 @@ impl DesktopApp {
         let initial_dir = project_path.parent().map(std::path::Path::to_path_buf);
         self.file_task(context, move || {
             let result = (|| {
-                let mut project = ProjectData::load(&project_path)?;
+                let (mut project, project_writer) =
+                    crate::project::ProjectWriter::load(&project_path)?;
                 let binary_path = if let Some(binary) = &project.binary {
                     binary.path().to_owned()
                 } else {
@@ -5745,6 +5796,7 @@ impl DesktopApp {
                 let cached_listing = project.data.cached_listing()?;
                 let function_results = crate::project::prepare_functions(&mut project.data);
                 Ok(Some(Box::new(ProjectOpen {
+                    project_writer,
                     function_results,
                     cached_listing,
                     project,
@@ -5974,6 +6026,7 @@ impl DesktopApp {
                 Ok(Some(path)) => {
                     self.project_path = Some(path);
                     self.embed_binary = embedded;
+                    self.project_index.embedded = embedded;
                     self.saved_revision = revision;
                     self.saved_result_revision = result_revision;
                     self.status = "Project saved (.grproj)".into();
@@ -6331,12 +6384,13 @@ impl DesktopApp {
         });
     }
 
-    fn signature_context(&self) -> String {
-        self.session
-            .as_ref()
-            .filter(|session| !session.signatures.is_empty())
-            .map(|session| signatures::state_digest(&session.signatures))
-            .unwrap_or_default()
+    fn signature_status(&self, entry: u64) -> Option<&SignatureStatus> {
+        // Replay admission requires strictly ascending status addresses.
+        let i = self
+            .signature_unapplied
+            .binary_search_by_key(&entry, |s| s.function)
+            .ok()?;
+        self.signature_unapplied.get(i)
     }
 
     fn pump_signature_replay(&mut self) {
@@ -6583,11 +6637,7 @@ impl DesktopApp {
                 vec!["No inferred prototype. Choose types or refresh decompilation.".into()],
             )
         };
-        if let Some(status) = self
-            .signature_unapplied
-            .iter()
-            .find(|s| s.function == function)
-        {
+        if let Some(status) = self.signature_status(function) {
             notes.push(status.reason.clone());
         }
         let convention = saved
@@ -6673,7 +6723,12 @@ impl DesktopApp {
         context: &egui::Context,
     ) -> Result<(), String> {
         crate::semantic::validate_name(name)?;
-        if identity.engine != crate::semantic::local_fingerprint(&self.signature_context())
+        // Local identity depends on the committed session, even with a cold cache.
+        let has_signatures = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.signatures.is_empty());
+        if identity.engine != crate::semantic::local_fingerprint_for_signatures(has_signatures)
             || !self
                 .semantics()
                 .locals
@@ -8244,11 +8299,7 @@ impl DesktopApp {
             return;
         };
         ui.set_max_width(460.0);
-        if let Some(status) = self
-            .signature_unapplied
-            .iter()
-            .find(|s| s.function == entry)
-        {
+        if let Some(status) = self.signature_status(entry) {
             ui.colored_label(theme::WARNING, &status.reason);
         }
         ui.weak(format!("Saved prototype · {}", sig.convention.label()));
@@ -8430,18 +8481,10 @@ impl DesktopApp {
                 ui.add(egui::Label::new(RichText::new(format!("PDB · {name}")).weak()).truncate())
                     .on_hover_text(format!("{name}\n{}", source.description()));
             }
-            if let Some(status) = self
-                .signature_unapplied
-                .iter()
-                .find(|s| s.function == entry)
-            {
+            if let Some(status) = self.signature_status(entry) {
                 ui.colored_label(theme::WARNING, "Signature not applied")
                     .on_hover_text(&status.reason);
-            } else if self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.signatures.iter().any(|s| s.function == entry))
-            {
+            } else if self.results.has_signature(entry) {
                 ui.weak(if self.signature_replay.is_some() {
                     "Signature pending"
                 } else if self.client.is_none() {
@@ -11019,6 +11062,7 @@ impl DesktopApp {
         self.poll_files(&context);
         if !self.updater.installing() {
             self.poll_graph_preparation(&context);
+            self.poll_project_index(&context);
             self.poll_worker(&context);
         }
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -11073,6 +11117,7 @@ impl DesktopApp {
         self.layout_dialog(&context);
         self.extension_dialog(&context);
         self.comparison_dialog(&context);
+        self.project_index_window(&context);
         self.unsaved_window(&context);
         self.analyze_window(&context);
         self.file_dialogs.show(&context);
@@ -11114,6 +11159,7 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.index_tasks.shutdown();
         self.finish_program_workers();
     }
 
@@ -12359,6 +12405,27 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn unordered_signature_membership_tracks_only_the_open_committed_set() {
+        let mut results = crate::function_results::FunctionResults::default();
+        let first = test_signature();
+        let mut second = first.clone();
+        second.function += 0x100;
+        let mut signatures = vec![second.clone(), first.clone()];
+        results.open("fixture", &signatures);
+        assert!(results.has_signature(first.function));
+        assert!(results.has_signature(second.function));
+        signatures.reverse();
+        results.signatures_committed(&signatures);
+        assert!(results.has_signature(first.function));
+        signatures.pop();
+        results.signatures_committed(&signatures);
+        assert!(!results.has_signature(second.function));
+        assert!(results.has_signature(first.function));
+        results.close();
+        assert!(!results.has_signature(first.function));
     }
 
     fn signature_ack(
@@ -17562,6 +17629,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                project_writer: Default::default(),
                 cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,
@@ -17712,6 +17780,7 @@ mod tests {
         };
         app.restore_project(
             ProjectOpen {
+                project_writer: Default::default(),
                 cached_listing: Default::default(),
                 function_results: Vec::new(),
                 discovery_index: Some(Arc::new(crate::call_analysis::CallIndex::from_snapshot(
@@ -20187,6 +20256,7 @@ mod tests {
         }
         app.restore_project(
             ProjectOpen {
+                project_writer: Default::default(),
                 cached_listing: Default::default(),
                 project: LoadedProject {
                     data,
@@ -21523,6 +21593,7 @@ mod tests {
                 .to_owned();
             let mut app = DesktopApp::empty(None);
             app.opening_project = Some(Box::new(ProjectOpen {
+                project_writer: Default::default(),
                 cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project: loaded,
@@ -21927,6 +21998,7 @@ mod tests {
         app.session = Some(project.data.session.clone());
         app.restore_project(
             ProjectOpen {
+                project_writer: Default::default(),
                 cached_listing: Default::default(),
                 function_results: Vec::new(),
                 project,

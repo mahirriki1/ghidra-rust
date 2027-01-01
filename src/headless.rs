@@ -19,6 +19,7 @@ use crate::session::{BinaryProtection, Session};
 use serde::{Deserialize, Serialize};
 
 pub mod debug;
+mod index;
 pub mod listing;
 pub mod protocol;
 pub mod queries;
@@ -281,6 +282,13 @@ impl From<ResultOrigin> for Origin {
     }
 }
 
+struct WorkerRender {
+    text: String,
+    mappings: Vec<CodeMapping>,
+    semantics: crate::semantic::SemanticInfo,
+    recovered: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FunctionAnalysis {
     pub view: FunctionView,
@@ -379,6 +387,7 @@ pub struct Analyzer {
     debug_review_id: u64,
     worker: Option<ReapingWorker>,
     data: ProjectData,
+    project_writer: crate::project::ProjectWriter,
     /// The protection bound when the session opened. Replacement workers must
     /// verify the same source identity; checkpoints keep using this guard.
     protection: BinaryProtection,
@@ -670,14 +679,15 @@ fn replay_with_listing(
         status.manual_code = decoded.instructions;
         status.manual_data = decoded.data;
     }
-    let effective =
-        replay_functions(candidate.map_or(&data.info.functions, |edit| &edit.functions));
-    for chunk in sync_chunks(&effective) {
+    // Bound the projected spellings by one transport chunk. A long label
+    // can only shrink when converted to its UTF-8-safe worker spelling.
+    let functions = candidate.map_or(&data.info.functions, |edit| &edit.functions);
+    for chunk in sync_chunks(functions) {
         if !matches!(
             exchange(
                 worker,
                 Request::SyncFunctions {
-                    functions: chunk.to_vec()
+                    functions: replay_functions(chunk)
                 },
                 options
             )
@@ -742,7 +752,16 @@ impl Analyzer {
     /// must be trusted. Project source hints are never opened automatically.
     /// A startup error stops and reaps any worker before returning, so an
     /// extracted project image never outlives this call.
-    pub fn open(input: Input, executable: &Path, mut options: Options) -> Result<Self, Error> {
+    pub fn open(input: Input, executable: &Path, options: Options) -> Result<Self, Error> {
+        Self::open_session(input, executable, options, false)
+    }
+
+    fn open_session(
+        input: Input,
+        executable: &Path,
+        mut options: Options,
+        indexing: bool,
+    ) -> Result<Self, Error> {
         if options.worker_timeout.is_zero() || options.worker_timeout > WORKER_REQUEST_TIMEOUT {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
@@ -752,14 +771,28 @@ impl Analyzer {
         if options.cancellation.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
         }
-        let (project, path) = match input {
-            Input::Binary(path) => (None, path),
+        let (project, path, project_writer) = match input {
+            Input::Binary(path) => (None, path, Default::default()),
             Input::Project {
                 path,
                 external_binary,
             } => {
-                let project =
-                    ProjectData::load(&path).map_err(|e| Error::new(ErrorCode::Project, e))?;
+                let cancelled = || options.cancellation.is_cancelled();
+                let (project, writer) = if indexing {
+                    crate::project::ProjectWriter::load_until(&path, Some(&cancelled))
+                } else {
+                    crate::project::ProjectWriter::load(&path)
+                }
+                .map_err(|e| {
+                    Error::new(
+                        if cancelled() {
+                            ErrorCode::Cancelled
+                        } else {
+                            ErrorCode::Project
+                        },
+                        e,
+                    )
+                })?;
                 let binary = match (&project.binary, external_binary) {
                     (Some(binary), None) => binary.path().to_owned(),
                     (None, Some(path)) => path,
@@ -776,7 +809,7 @@ impl Analyzer {
                         ));
                     }
                 };
-                (Some(project), binary)
+                (Some(project), binary, writer)
             }
         };
         // Declared after `project` so every early return reaps the worker
@@ -795,6 +828,9 @@ impl Analyzer {
                 ErrorCode::InvalidRequest,
                 "Debug companions are unavailable with this loader",
             ));
+        }
+        if options.cancellation.is_cancelled() {
+            return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
         }
         let source = project.as_ref().and_then(|p| p.binary.clone());
         let enabled = options
@@ -834,7 +870,7 @@ impl Analyzer {
                 .map_err(|e| Error::new(ErrorCode::Project, e))?;
             if project.cache_compatible {
                 cache_compatible = true;
-                info.functions.clone_from(&project.data.info.functions);
+                info.functions = std::mem::take(&mut project.data.info.functions);
                 info.functions_truncated = project.data.info.functions_truncated;
             } else {
                 project
@@ -883,7 +919,7 @@ impl Analyzer {
                 .filter(|v| !v.label.is_empty())
             {
                 function.name.clone_from(&annotation.label);
-                if !cache_compatible {
+                if !cache_compatible && !indexing {
                     labelled.push(index);
                 }
             }
@@ -892,17 +928,38 @@ impl Analyzer {
         // the whole compatible inventory, or else only the entries a saved
         // label renamed (the label is project-supplied even when the cached
         // analysis was rebuilt).
-        let saved_functions = if cache_compatible {
+        let saved_functions = if indexing {
+            // The dedicated pass never serves name queries. Conservatively
+            // retain saved provenance without a second per-name lookup.
+            queries.adopt_saved(Vec::new(), None);
+            None
+        } else if cache_compatible {
             Some(queries.saved_keys(&data.info.functions))
         } else if labelled.is_empty() {
             None
         } else {
             Some(queries.saved_keys(labelled.iter().map(|&i| &data.info.functions[i])))
         };
-        let replay_status = replay(&mut worker, &data, &options)?;
-        data.cached_listing()
-            .and_then(|cache| cache.verify(&replay_status.manual_code))
+        let cached_listing = data
+            .cached_listing()
             .map_err(|message| Error::new(ErrorCode::Project, message))?;
+        if indexing {
+            // Portable records passed project validation. Keep just their
+            // manual byte requirements across the independent worker replay.
+            data.function_results = Vec::new();
+            data.view = None;
+            data.decompiled = None;
+            data.mappings = Vec::new();
+            data.semantics = Default::default();
+            data.discovery = None;
+            data.strings = Vec::new();
+            data.crypto = Vec::new();
+        }
+        let replay_status = replay(&mut worker, &data, &options)?;
+        cached_listing
+            .verify(&replay_status.manual_code)
+            .map_err(|message| Error::new(ErrorCode::Project, message))?;
+        drop(cached_listing);
         queries.opened(&data);
         let mut analyzer = Self {
             debug_summary: debug,
@@ -910,13 +967,18 @@ impl Analyzer {
             debug_review_id: 0,
             worker: Some(worker),
             history: Default::default(),
+            project_writer,
             data,
             protection,
             source,
             binary_path,
             executable: executable.to_owned(),
             options,
-            results: FunctionResults::default(),
+            results: if indexing {
+                FunctionResults::new(crate::resources::budgets().results.min(8 * 1024 * 1024))
+            } else {
+                FunctionResults::default()
+            },
             graph: None,
             code: None,
             discovery: None,
@@ -941,8 +1003,28 @@ impl Analyzer {
             analyzer.queries.adopt_saved(keys, charge);
         }
         analyzer.results.set_debug_state(&analyzer.data.debug_state);
-        analyzer.update_context();
-        analyzer.wait_context()?;
+        if indexing {
+            let deadline = Instant::now() + analyzer.options.worker_timeout;
+            analyzer
+                .results
+                .set_listing_state(analyzer.data.definitions.digest());
+            analyzer.results.prepare_index_inputs(
+                &analyzer.data.info.functions,
+                &analyzer.data.session.local_renames,
+            );
+            if analyzer.options.cancellation.is_cancelled() {
+                return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "Index context preparation timed out",
+                ));
+            }
+        } else {
+            analyzer.update_context();
+            analyzer.wait_context()?;
+        }
         for saved in crate::project::prepare_functions(&mut analyzer.data)
             .into_iter()
             .rev()
@@ -1345,7 +1427,8 @@ impl Analyzer {
                     &data.info.sections,
                 );
                 let functions = data.function_results.len() + usize::from(data.view.is_some());
-                data.save(path, &self.protection, embed_binary)
+                self.project_writer
+                    .save(&data, path, &self.protection, embed_binary)
                     .map_err(|e| Error::new(ErrorCode::Project, e))?;
                 Ok(Output::ProjectSaved { functions })
             }
@@ -1431,77 +1514,12 @@ impl Analyzer {
         let (code, code_origin) = if let Some(code) = hit.decompiled {
             code
         } else {
-            let renames = self
-                .data
-                .session
-                .local_renames
-                .iter()
-                .filter(|r| r.identity.function == address)
-                .cloned()
-                .collect::<Vec<_>>();
-            let cached = self.decision_book.cached(
-                self.worker
-                    .as_ref()
-                    .and_then(|worker| worker.managed_program.as_deref()),
-                address,
-                &renames,
-                refresh,
-            );
-            let request = |inference_only| {
-                crate::client::managed_decompile::prepare_request(
-                    address,
-                    renames.clone(),
-                    refresh,
-                    inference_only,
-                )
-                .map_err(|e| Error::new(ErrorCode::CommandFailed, e))
-            };
-            let mut dispatched = Instant::now();
-            let first = match cached {
-                Some(reply) => Ok(reply),
-                None => self.prepare(request(false)?),
-            };
-            let (reply, recovered) = match first {
-                Ok(reply) => (reply, false),
-                Err(Prepared::Stopped(_))
-                    if self.data.use_debug_info && !self.data.debug_state.is_empty() =>
-                {
-                    // The worker stopped before any baseline (an exit, such
-                    // as the CPU limit, or the wall deadline). That says
-                    // nothing about debug work, so no skip is recorded: one
-                    // fresh worker renders only ordinary inference. A
-                    // second failure is the command's error. A
-                    // cancellation never launches the replacement.
-                    if self.options.cancellation.is_cancelled() {
-                        return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
-                    }
-                    self.restart_worker(false)?;
-                    dispatched = Instant::now();
-                    (self.request(request(true)?)?, true)
-                }
-                Err(Prepared::Stopped(error) | Prepared::Failed(error)) => return Err(error),
-            };
-            let (actual, text, mappings, semantics) = match reply {
-                Response::Decompiled {
-                    address,
-                    text,
-                    mappings,
-                    semantics,
-                } => (address, text, mappings, semantics),
-                prepared @ Response::PreparedDecompile { .. } if !recovered => {
-                    let (text, mappings, semantics) =
-                        self.settle_prepared(address, renames, prepared, dispatched)?;
-                    (address, text, mappings, semantics)
-                }
-                _ => return self.unexpected(),
-            };
-            if actual != address {
-                return self.unexpected();
-            }
-            self.data
-                .definitions
-                .validate_mappings(address, &mappings)
-                .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+            let WorkerRender {
+                text,
+                mappings,
+                semantics,
+                recovered,
+            } = self.render_function(address, refresh)?;
             let code = PreparedDecompilation::validate(
                 address,
                 text,
@@ -1545,6 +1563,95 @@ impl Analyzer {
         self.data.selected_address = Some(address);
         Ok(Output::Function {
             analysis: Box::new(analysis),
+        })
+    }
+
+    /// Share the worker and debug-recovery policy with disk indexing.
+    /// Callers validate the final text and marks before adopting them.
+    fn render_function(&mut self, address: u64, refresh: bool) -> Result<WorkerRender, Error> {
+        // A published empty per-owner digest proves there are no overrides.
+        // An unavailable binding must still take the conservative full path.
+        let renames = if self.results.current_context().is_some()
+            && self.results.local_state_ref(address).is_empty()
+        {
+            Vec::new()
+        } else {
+            self.data
+                .session
+                .local_renames
+                .iter()
+                .filter(|r| r.identity.function == address)
+                .cloned()
+                .collect()
+        };
+        let cached = self.decision_book.cached(
+            self.worker
+                .as_ref()
+                .and_then(|worker| worker.managed_program.as_deref()),
+            address,
+            &renames,
+            refresh,
+        );
+        let request = |inference_only| {
+            crate::client::managed_decompile::prepare_request(
+                address,
+                renames.clone(),
+                refresh,
+                inference_only,
+            )
+            .map_err(|e| Error::new(ErrorCode::CommandFailed, e))
+        };
+        let mut dispatched = Instant::now();
+        let first = match cached {
+            Some(reply) => Ok(reply),
+            None => self.prepare(request(false)?),
+        };
+        let (reply, recovered) = match first {
+            Ok(reply) => (reply, false),
+            Err(Prepared::Stopped(_))
+                if self.data.use_debug_info && !self.data.debug_state.is_empty() =>
+            {
+                // The worker stopped before any baseline (an exit, such
+                // as the CPU limit, or the wall deadline). That says
+                // nothing about debug work, so no skip is recorded: one
+                // fresh worker renders only ordinary inference. A
+                // second failure is the command's error. A
+                // cancellation never launches the replacement.
+                if self.options.cancellation.is_cancelled() {
+                    return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+                }
+                self.restart_worker(false)?;
+                dispatched = Instant::now();
+                (self.request(request(true)?)?, true)
+            }
+            Err(Prepared::Stopped(error) | Prepared::Failed(error)) => return Err(error),
+        };
+        let (actual, text, mappings, semantics) = match reply {
+            Response::Decompiled {
+                address,
+                text,
+                mappings,
+                semantics,
+            } => (address, text, mappings, semantics),
+            prepared @ Response::PreparedDecompile { .. } if !recovered => {
+                let (text, mappings, semantics) =
+                    self.settle_prepared(address, renames, prepared, dispatched)?;
+                (address, text, mappings, semantics)
+            }
+            _ => return self.unexpected(),
+        };
+        if actual != address {
+            return self.unexpected();
+        }
+        self.data
+            .definitions
+            .validate_mappings(address, &mappings)
+            .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        Ok(WorkerRender {
+            text,
+            mappings,
+            semantics,
+            recovered,
         })
     }
 
@@ -1713,7 +1820,7 @@ impl Analyzer {
         if self.data.session.signatures.is_empty() {
             String::new()
         } else {
-            crate::signatures::state_digest(&self.data.session.signatures)
+            self.results.signature_digest().to_owned()
         }
     }
 

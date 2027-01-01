@@ -11,7 +11,10 @@ pub fn begin_request() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub fn configure_worker() -> Result<(), String> {
-    set_limit(libc::RLIMIT_AS, 2 * 1024 * 1024 * 1024)?;
+    set_limit(
+        libc::RLIMIT_AS,
+        crate::resources::WORKER_BYTES as libc::rlim_t,
+    )?;
     set_limit(libc::RLIMIT_CORE, 0)?;
     // SAFETY: prctl is called with the documented integer-only arguments for
     // PR_SET_NO_NEW_PRIVS; no pointers or borrowed Rust data cross this call.

@@ -18,8 +18,6 @@ use std::sync::{Arc, Mutex};
 
 /// The worker's largest encoded reply plus its newline.
 const MAX_RESPONSE: usize = crate::model::MAX_REPLY_BYTES + 1;
-/// The largest encoded request, below the worker's 64 KiB line limit.
-const MAX_REQUEST_BYTES: usize = 60 * 1024;
 
 pub enum WorkerEvent {
     Reply(Box<WorkerResponse>),
@@ -406,6 +404,13 @@ impl WorkerClient {
         let startup = crate::performance::span("worker_start");
         let protection_time = crate::performance::span("binary_protection");
         let protection = BinaryProtection::open(binary_path)?;
+        crate::resources::budgets().check_image(
+            protection
+                .retained_file()
+                .metadata()
+                .map_err(|e| format!("Cannot inspect input binary: {e}"))?
+                .len(),
+        )?;
         protection_time.finish(0);
         let binary_path = protection.path().to_owned();
         let (candidate, required) = match choice {
@@ -837,14 +842,10 @@ impl WorkerClient {
         };
         let purpose = ReplyPurpose::for_request(&request);
         let changes_program = request.changes_managed_program();
-        let mut bytes = serde_json::to_vec(&WorkerRequest {
+        let bytes = crate::replay_frames::encode(&WorkerRequest {
             id: self.next_id,
             request,
-        })
-        .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_REQUEST_BYTES {
-            return Err("Request is too large".into());
-        }
+        })?;
         if let Some(context) = next_signature_context {
             *self
                 .signature_context
@@ -874,7 +875,6 @@ impl WorkerClient {
                 started: false,
             });
         }
-        bytes.push(b'\n');
         // Publish before writing so the reader never sees an unsent reply id.
         self.sent.store(self.next_id, Ordering::Release);
         self.input.write(bytes)?;
@@ -1111,6 +1111,16 @@ fn worker_command(
         "/usr",
         "/usr",
     ]);
+    // Forward only the validated numerical limits through the clean sandbox.
+    let budgets = crate::resources::budgets();
+    for (name, bytes) in [
+        (crate::resources::IMAGE_SETTING, budgets.image),
+        (crate::resources::RESULTS_SETTING, budgets.results as u64),
+    ] {
+        command
+            .args(["--setenv", name])
+            .arg((bytes / (1024 * 1024)).to_string());
+    }
     // Preserve the host's loader layout: Arch's /lib64 resolves to /usr/lib,
     // whereas Ubuntu's resolves to /usr/lib64. Pointing both at /usr/lib makes
     // an Ubuntu-built worker fail before its first instruction executes.
