@@ -3,6 +3,8 @@
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
 mod incremental;
+#[cfg(test)]
+pub(crate) use incremental::EXIT_AT_PUBLICATION;
 pub mod index;
 mod prototypes;
 mod records;

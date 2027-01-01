@@ -1081,8 +1081,6 @@ pub struct DesktopApp {
     debug_path: Option<PathBuf>,
     debug_open_override: Option<bool>,
     debug_fallback_pending: bool,
-    /// `use_debug_info` before an Open fallback, restored if it fails too.
-    debug_open_restore: Option<bool>,
     use_debug_info: bool,
     debug_state: String,
     /// Functions rendered without debug prototypes (saved in the project by
@@ -1374,7 +1372,6 @@ impl DesktopApp {
             debug_path: None,
             debug_open_override: None,
             debug_fallback_pending: false,
-            debug_open_restore: None,
             use_debug_info: true,
             debug_state: String::new(),
             debug_skip: Vec::new(),
@@ -1771,6 +1768,7 @@ impl DesktopApp {
     /// Restarting to verify a retained snapshot may carry a deferred byte origin over
     /// the disposable worker boundary. Explicit stops use `stop_worker` above.
     fn stop_worker_inner(&mut self) {
+        self.debug_fallback_pending = false;
         self.launch_graph = None;
         self.workspace.workers.cancel_start();
         self.listing_edit.stopped();
@@ -1890,10 +1888,8 @@ impl DesktopApp {
             self.debug_path = None;
         }
         let project = self.opening_project.take();
-        if self.debug_open_override.is_none() {
-            self.debug_fallback_pending = false;
-        }
-        let enabled = self.debug_open_override.take().unwrap_or_else(|| {
+        let debug_override = self.debug_open_override.take();
+        let enabled = debug_override.unwrap_or_else(|| {
             if preserve {
                 self.use_debug_info
             } else {
@@ -1934,6 +1930,7 @@ impl DesktopApp {
             self.stop_worker();
         }
         self.discovery_bytes = bytes;
+        self.debug_fallback_pending = debug_override == Some(false);
         if let Some(queued) = queued {
             self.queue = queued;
         }
@@ -2008,10 +2005,6 @@ impl DesktopApp {
                 });
             FileEvent::WorkerStarted { epoch, result }
         });
-        if self.file_job.is_none() {
-            // The file thread could not start. No event will clear Opening.
-            self.abort_worker_start();
-        }
     }
 
     fn abort_worker_start(&mut self) {
@@ -3660,6 +3653,12 @@ impl DesktopApp {
         if !enabled {
             if self.debug_fallback_pending {
                 crate::debug_info::record_open_fallback(info);
+                // Do not change a live project's settings or dirty it until
+                // the replacement has verified the retained image.
+                if preserve && self.use_debug_info {
+                    self.use_debug_info = false;
+                    self.revision = self.revision.wrapping_add(1);
+                }
             } else if let Some(project) = &self.opening_project {
                 crate::debug_info::inherit_fallback(info, &project.project.data.info);
             } else if preserve && let Some(old) = &self.info {
@@ -3670,7 +3669,6 @@ impl DesktopApp {
                 .retain(|w| !crate::debug_info::is_fallback_warning(w));
         }
         self.debug_fallback_pending = false;
-        self.debug_open_restore = None;
         let (state, source, names) = debug
             .map(|d| (d.state, d.source, d.names))
             .unwrap_or_default();
@@ -3783,7 +3781,8 @@ impl DesktopApp {
     }
 
     fn foreground_analysis_cancellable(&self) -> bool {
-        self.pending.is_some()
+        self.opening.is_some()
+            || self.pending.is_some()
             || self.discovery_running
             || self.discovery_job.is_some()
             || self.analysis_plan.is_some()
@@ -3795,7 +3794,7 @@ impl DesktopApp {
             token.cancel();
             // A background-only cancellation must not retire the interactive
             // worker or supersede an unrelated cold read on the current tab.
-            if self.opening.is_none() && !self.foreground_analysis_cancellable() {
+            if !self.foreground_analysis_cancellable() {
                 self.status = "Cancelling project index job…".into();
                 return;
             }
@@ -3816,21 +3815,25 @@ impl DesktopApp {
     /// failed too is the ordinary error and changes no saved state.
     fn debug_retry_failed(&mut self) {
         self.sent_intent = None;
-        if let Some(previous) = self.debug_open_restore.take() {
-            self.use_debug_info = previous;
-            self.debug_fallback_pending = false;
-        }
+        self.debug_fallback_pending = false;
     }
 
     fn retry_debug_open(&mut self, context: &egui::Context) -> bool {
+        let Some(Request::Open { loader, debug, .. }) =
+            self.pending.as_ref().map(|pending| &pending.request)
+        else {
+            return false;
+        };
         if self.file_job.is_some()
-            || !self
-                .pending
+            || !debug.enabled
+            || self
+                .opening
                 .as_ref()
-                .is_some_and(|p| matches!(&p.request, Request::Open {debug, ..} if debug.enabled))
+                .is_none_or(|opening| !opening.preserve && opening.revision != self.revision)
         {
             return false;
         }
+        let loader = loader.clone();
         let Some(opening) = self.opening.take() else {
             return false;
         };
@@ -3838,23 +3841,21 @@ impl DesktopApp {
         let continue_discovery = self.discovery_running;
         self.stop_worker_inner();
         self.opening_project = project;
-        self.debug_open_restore = Some(self.use_debug_info);
-        self.use_debug_info = false;
-        if opening.preserve {
-            self.revision = self.revision.wrapping_add(1);
-        }
         self.debug_open_override = Some(false);
-        self.debug_fallback_pending = true;
         // A recovery bound to the lost replacement expires with it.
         let follow = opening
             .follow
             .filter(|follow| !matches!(follow.intent, ScheduledAction::Recover(_)));
-        self.start_open_at(
+        self.start_loaded_at(
             opening.path,
             opening.preserve,
             follow,
             opening.follow_origin,
             context,
+            loader_dialog::Selection {
+                loader,
+                source: opening.inspected,
+            },
         );
         self.resume_discovery_on_reopen(continue_discovery);
         self.status = "Worker stopped during Open; retrying with debug info disabled".into();
@@ -3925,12 +3926,8 @@ impl DesktopApp {
                             break;
                         }
                     }
-                    let stopped = self
-                        .client
-                        .as_ref()
-                        .and_then(WorkerClient::failure)
-                        .is_some_and(|kind| kind != crate::client::FailureKind::Rejected);
-                    if self.retry_debug_open(context)
+                    let stopped = self.client.as_ref().is_some_and(WorkerClient::process_lost);
+                    if (stopped && self.retry_debug_open(context))
                         || self.retry_debug_decompile(stopped, context)
                     {
                         break;
@@ -3944,7 +3941,7 @@ impl DesktopApp {
                     self.fail_pending_linkage();
                     self.fail_pending_search();
                     self.fail_pending_listing();
-                    self.stop_after_failure(resumable, context);
+                    self.stop_after_failure(stopped && resumable, context);
                     if signature_failure {
                         self.signature_error = Some(format!("Signature change failed: {error}"));
                     }
@@ -5565,7 +5562,7 @@ impl DesktopApp {
     /// Adopts finished presentation work still bound to the current state.
     fn poll_graph_preparation(&mut self, context: &egui::Context) {
         use graph_preparation::{Continuation, Output};
-        let Some((continuation, output, charge)) = self.graph_preparation.poll() else {
+        let Some((continuation, output, charge)) = self.graph_preparation.poll(context) else {
             return;
         };
         // Recheck context before either publishing output or reporting a job
@@ -6034,8 +6031,23 @@ impl DesktopApp {
                 context.request_repaint();
             }) {
             Ok(_) => self.file_job = Some(receiver),
-            Err(error) => self.status = format!("Cannot start file operation: {error}"),
+            Err(error) => {
+                self.file_operation_failed(format!("Cannot start file operation: {error}"))
+            }
         }
+    }
+
+    fn file_operation_failed(&mut self, error: String) {
+        if self.interrupt_recovery(&error) {
+            return;
+        }
+        if self.opening.is_some() && self.pending.is_none() {
+            self.abort_worker_start();
+        }
+        if let Some(intent) = self.after_save.take() {
+            self.intent = Some(intent);
+        }
+        self.status = error;
     }
 
     fn save_annotations(&mut self, context: &egui::Context) {
@@ -6128,11 +6140,7 @@ impl DesktopApp {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.file_job = None;
-                if self.opening.is_some() && self.pending.is_none() {
-                    self.abort_worker_start();
-                }
-                self.intent = self.after_save.take();
-                self.status = "File operation stopped unexpectedly".into();
+                self.file_operation_failed("File operation stopped unexpectedly".into());
                 return;
             }
         };
@@ -25577,6 +25585,60 @@ mod tests {
     }
 
     #[test]
+    fn rejected_or_disconnected_open_stops_without_fallback_or_discovery_restart() {
+        for disconnect in [false, true] {
+            let mut app = keyboard_app();
+            let context = egui::Context::default();
+            let events = if disconnect {
+                Vec::new()
+            } else {
+                vec![(Instant::now(), WorkerEvent::Failed("invalid Open".into()))]
+            };
+            let (mut client, _requests) = WorkerClient::with_queued_events(events);
+            if disconnect {
+                client.disconnect_reader();
+            }
+            app.client = Some(client);
+            app.use_debug_info = true;
+            let revision = app.revision;
+            let path = std::env::current_exe().unwrap();
+            app.binary_path = Some(path.clone());
+            app.opening = Some(Opening {
+                inspected: None,
+                path: path.clone(),
+                preserve: true,
+                follow: None,
+                revision,
+                follow_origin: app.request_origin(),
+            });
+            app.pending = Some(Pending::new(
+                1,
+                Request::Open {
+                    path: path.to_string_lossy().into_owned(),
+                    debug: Default::default(),
+                    loader: Default::default(),
+                },
+                Instant::now(),
+                app.request_origin(),
+                None,
+            ));
+            app.discovery_running = true;
+            for _ in 0..3 {
+                app.poll_worker(&context);
+                assert!(app.client.is_none() && app.pending.is_none());
+                assert!(app.opening.is_none() && app.file_job.is_none());
+                assert!(app.use_debug_info && !app.debug_fallback_pending);
+                assert_eq!(app.revision, revision);
+                assert!(!app.discovery_running);
+            }
+            assert!(
+                app.status
+                    .contains(if disconnect { "reader" } else { "invalid Open" })
+            );
+        }
+    }
+
+    #[test]
     fn open_failure_retries_once_with_debug_disabled() {
         // The retry starts a real worker.
         test_worker().unwrap_or_else(|error| panic!("{error}"));
@@ -25606,7 +25668,7 @@ mod tests {
             result: None,
         });
         assert!(app.retry_debug_open(&context));
-        assert!(!app.use_debug_info);
+        assert!(app.use_debug_info, "the replacement has not been verified");
         receive_worker_start(&mut app, &context);
         assert!(
             matches!(app.pending.as_ref().map(|p| &p.request),Some(Request::Open {debug,..}) if !debug.enabled)
@@ -25629,8 +25691,8 @@ mod tests {
         app.record_debug_open_outcome(&mut fresh, true, true, None);
         assert!(!crate::debug_info::has_open_fallback(&fresh));
         // A fallback Open that fails too restores the previous setting.
-        app.debug_open_restore = Some(true);
-        app.use_debug_info = false;
+        app.use_debug_info = true;
+        app.debug_fallback_pending = true;
         app.debug_retry_failed();
         assert!(app.use_debug_info && !app.debug_fallback_pending);
     }

@@ -223,11 +223,19 @@ or double-click it to maximize or restore. Drag the edges to resize.
 
 Each worker is created inside its own kill-on-close Job Object, so the job
 applies before the worker runs. The job limits it to one process and 2 GiB
-of process memory. The worker inherits only its protocol and diagnostic pipes
-and has no console. A watchdog limits CPU time per request and ends the worker
-with exit code 124, which the app reports as the CPU time limit. The worker
-retains filesystem and network access, and SQLite parses projects in the
-desktop. **Use trusted binaries and projects.**
+of process memory. Before accepting requests the worker verifies the job's
+limits, including kill-on-close and no breakaway. Launching a worker directly
+from a shell or an unrelated job can therefore fail. Use the desktop or
+headless controller. The worker inherits only its protocol and diagnostic pipes
+and has no console. It receives a reduced environment with Windows and
+temporary paths, image and result limits, a private language directory name
+when available and supported diagnostics settings. A watchdog limits CPU
+time per request and ends the worker with exit code 124, which the app
+reports as the CPU time limit.
+
+**Use trusted binaries, projects and debugger traces.** Workers retain
+access to the user's filesystem and network. SQLite parses projects and
+[debugger traces](tracing.md#format-and-limits) in the desktop process.
 
 ### Debug info on Windows
 

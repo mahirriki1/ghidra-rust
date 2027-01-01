@@ -485,7 +485,7 @@ setting. The Rust `Options` equivalents of the startup options are
   (`enabled`, `disabled`, or `disabled_after_open_failure`), and
   `debug_skipped_functions`. The status describes the setting, not whether
   a given function has a usable prototype.
-- If Open fails or times out with debug info on, the controller retries once
+- If the worker exits or times out during Open with debug info on, the controller retries once
   with it off and adds a warning to `info.warnings`. Checkpoints save the
   disabled setting and the warning, so later opens keep both. A successful
   Open with debug info explicitly enabled clears the warning. Nothing turns
@@ -572,6 +572,9 @@ are checked by the server.
   publication. An oversized reply is replaced by a small error.
 - A worker request has a 30-second deadline. A command can use multiple
   requests. File I/O and console output have separate lifetimes.
+- A lost response reader or a rejected Open returns `worker_failed` without
+  starting a fallback worker. If only the optional sibling loses its result,
+  the controller keeps the inferred render. Cancellation still ends the command.
 - On a failed discovery step, completed batches stay committed. Failed
   seeds or interrupted scans get one retry. A later `discover` may start
   a verified replacement worker and replay names, types and signatures. At most

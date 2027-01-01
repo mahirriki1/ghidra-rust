@@ -29,6 +29,8 @@ pub(super) struct Workspace {
     comparison: compare::Comparison,
     /// At most one partially copied inventory across all tabs.
     recovery_capture: Option<recovery::Preparation>,
+    /// The active file job can be saving a parked program.
+    recovery_job: Option<(u64, u64)>,
     /// Paths explicitly dropped by the user. No image data or open file jobs.
     dropped: Vec<PathBuf>,
     active: u64,
@@ -498,7 +500,6 @@ impl DesktopApp {
             self.debug_state.clear();
             self.debug_skip.clear();
             self.debug_open_override = None;
-            self.debug_open_restore = None;
             self.debug_fallback_pending = false;
             self.comment_rows = Default::default();
             self.menus = Default::default();

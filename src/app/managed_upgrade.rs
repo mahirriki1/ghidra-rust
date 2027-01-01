@@ -183,6 +183,18 @@ impl DesktopApp {
         };
         let (result, charge) = match preparing.received.try_recv() {
             Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) if preparing.pending.started.elapsed() >= DEADLINE => {
+                // Release maintenance even if this presentation job never
+                // returns. Dropping the receiver discards any late result.
+                self.code_preparation.cancel();
+                if let Some(error) = preparing.failure {
+                    self.stop_worker();
+                    self.status = error;
+                } else if self.baseline_current(&preparing.pending) {
+                    self.status = "Decompiled source preparation timed out".into();
+                }
+                return;
+            }
             Err(mpsc::TryRecvError::Empty) => {
                 self.preparing_baseline = Some(preparing);
                 return;
@@ -593,6 +605,13 @@ impl DesktopApp {
                 Ok((None, _)) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.retain_baseline(upgrade);
                     context.request_repaint();
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty)
+                    if Instant::now() >= upgrade.hard + managed::SETTLEMENT_RESERVE =>
+                {
+                    self.code_preparation.cancel();
+                    self.retain_baseline(upgrade);
                     return;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1026,6 +1045,39 @@ mod tests {
             bytes: None,
             result: None,
         }
+    }
+
+    #[test]
+    fn stuck_source_preparation_releases_maintenance_and_keeps_the_displayed_baseline() {
+        let context = egui::Context::default();
+        let mut app = semantic_app();
+        let (sender, received) = mpsc::sync_channel(1);
+        let mut request = pending(&app);
+        request.started -= DEADLINE;
+        app.preparing_baseline = Some(PreparingBaseline {
+            pending: request,
+            received,
+            generation: app.generation,
+            epoch: app.worker_epoch,
+            managed_revision: None,
+            failure: None,
+        });
+        assert!(app.managed_preempts_maintenance());
+        app.poll_baseline(&context);
+        assert!(!app.managed_preempts_maintenance());
+        assert!(app.status.contains("timed out"));
+        assert!(sender.send((Err("late".into()), None)).is_err());
+
+        app.receive(pending(&app), prepared(2), &context);
+        let (_sender, finishing) = mpsc::sync_channel(1);
+        let upgrade = app.upgrade.as_mut().unwrap();
+        upgrade.finishing = Some(finishing);
+        upgrade.hard = Instant::now() - managed::SETTLEMENT_RESERVE;
+        frame(&context, &mut app);
+        app.poll_upgrade(&context);
+        assert!(app.upgrade.is_none());
+        assert_eq!(app.decompiled(), BASELINE);
+        assert!(app.debug_skip.is_empty());
     }
 
     fn settled(nonce: u64, text: Option<&str>) -> WorkerResponse {

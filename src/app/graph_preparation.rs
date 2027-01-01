@@ -153,7 +153,7 @@ impl Inner {
 pub(super) struct GraphPreparation {
     inner: Option<Arc<Inner>>,
     serial: u64,
-    expected: Option<(u64, Continuation)>,
+    expected: Option<(u64, Continuation, std::time::Instant)>,
     /// Charge for the annotated geometry the canvas shows.
     adopted: Option<TransientReservation>,
     #[cfg(test)]
@@ -185,7 +185,12 @@ impl GraphPreparation {
         };
         inner.wake.notify_one();
         drop(replaced);
-        self.expected = Some((serial, continuation));
+        self.expected = Some((
+            serial,
+            continuation,
+            std::time::Instant::now() + super::DEADLINE,
+        ));
+        context.request_repaint_after(super::DEADLINE);
         #[cfg(test)]
         {
             self.submitted += 1;
@@ -228,12 +233,26 @@ impl GraphPreparation {
     }
 
     /// The finished latest submission, if any. Superseded results are dropped.
-    pub fn poll(&mut self) -> Option<(Continuation, Output, Option<TransientReservation>)> {
-        let finished = self.inner.as_ref()?.slots().finished.take()?;
+    pub fn poll(
+        &mut self,
+        context: &egui::Context,
+    ) -> Option<(Continuation, Output, Option<TransientReservation>)> {
+        let deadline = self.expected.as_ref()?.2;
+        let finished = self.inner.as_ref()?.slots().finished.take();
+        let Some(finished) = finished else {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                context.request_repaint_after(remaining);
+                return None;
+            }
+            let (_, continuation, _) = self.expected.take()?;
+            self.cancel();
+            return Some((continuation, Output::Failed, None));
+        };
         if self.expected.as_ref()?.0 != finished.serial {
             return None;
         }
-        let (_, continuation) = self.expected.take()?;
+        let (_, continuation, _) = self.expected.take()?;
         Some((continuation, finished.output, finished.charge))
     }
 
@@ -241,7 +260,7 @@ impl GraphPreparation {
     pub fn awaits(&self, test: impl FnOnce(&Continuation) -> bool) -> bool {
         self.expected
             .as_ref()
-            .is_some_and(|(_, continuation)| test(continuation))
+            .is_some_and(|(_, continuation, _)| test(continuation))
     }
 
     pub fn set_adopted_charge(&mut self, charge: Option<TransientReservation>) {
@@ -435,6 +454,24 @@ mod tests {
 
     fn reply(app: &mut DesktopApp, view: FunctionView, context: &egui::Context) {
         app.receive(pending(app), Response::Graph { view }, context);
+    }
+
+    #[test]
+    fn stalled_graph_releases_the_selection_and_discards_late_output() {
+        let mut app = keyboard_app();
+        let ctx = egui::Context::default();
+        app.graph_preparation.pause(true, &ctx);
+        reply(&mut app, view(3, "old"), &ctx);
+        app.graph_preparation.wait_running();
+        app.graph_preparation.expected.as_mut().unwrap().2 = Instant::now();
+        app.poll_graph_preparation(&ctx);
+        assert!(!app.graph_preparation.awaits(|_| true));
+        assert!(app.status.contains("presentation failed"));
+        reply(&mut app, view(2, "new"), &ctx);
+        app.graph_preparation.pause(false, &ctx);
+        app.graph_preparation.settle();
+        app.poll_graph_preparation(&ctx);
+        assert_eq!(mnemonic(&app), Some("new"));
     }
 
     fn mnemonic(app: &DesktopApp) -> Option<&str> {

@@ -134,6 +134,13 @@ Review the files and **Create fresh copy** if needed. Move older files out
 of the recovery folder before it reaches 64 entries. The desktop never
 cleans up recovery files automatically.
 
+If the file job ends unexpectedly, autosave stops for the affected program.
+Your edits remain unsaved. Review the most recent copy and use **Create
+fresh copy** or re-enable the interval after resolving the error. If the
+whole app exits during a write, reopen the last published `.grproj`.
+A leftover `.grproj-…` staging directory can contain incomplete data or
+sensitive binary bytes. The desktop does not promote staging files on restart.
+
 ## Importing from Ghidra
 
 Open the matching binary or ghidra-rust project first. Imports require the

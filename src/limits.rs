@@ -226,8 +226,8 @@ pub fn configure_worker() -> Result<(), String> {
     if contained == 0 {
         return Err("Windows analysis worker must be launched in a resource-limited job".into());
     }
-    // The parent establishes job memory and process-count limits before resuming
-    // this process. CPU time is sampled here so every request gets a fresh budget.
+    crate::windows::verify_worker_job()?;
+    // CPU time is sampled here so every request gets a fresh budget.
     static WATCHDOG: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     WATCHDOG
         .get_or_init(|| {
@@ -346,6 +346,58 @@ pub fn configure_worker() -> Result<(), String> {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub fn begin_request() -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::{IsTerminal, Read, Write};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn watchdog_stops_a_cpu_bound_child() {
+        let mut child = crate::windows::WorkerProcess::spawn(
+            &std::env::current_exe().unwrap(),
+            [
+                "--ignored",
+                "--exact",
+                "limits::windows_tests::cpu_child",
+                "--test-threads=1",
+            ]
+            .map(std::ffi::OsStr::new),
+        )
+        .unwrap();
+        child.stdin.take().unwrap().write_all(b"C").unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "CPU watchdog failed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(cpu_limit_stop(&status), "{status}");
+    }
+
+    #[test]
+    #[ignore = "Child of watchdog_stops_a_cpu_bound_child"]
+    fn cpu_child() {
+        let mut signal = [0];
+        if !std::io::stdin().is_terminal()
+            && std::io::stdin().read_exact(&mut signal).is_ok()
+            && signal == *b"C"
+        {
+            configure_worker().unwrap();
+            set_request_allowance(1).unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(12) {
+                std::hint::spin_loop();
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

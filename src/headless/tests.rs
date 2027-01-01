@@ -968,7 +968,6 @@ fn managed_scheduler_cancellation_during_recovery_is_terminal() {
 /// A reply the client already refused, or one for another request, is a
 /// rejection even when it is read after the deadline; only an otherwise
 /// acceptable late reply is the deadline.
-#[cfg(target_os = "linux")]
 #[test]
 fn managed_scheduler_late_rejection_is_not_a_deadline() {
     use crate::client::{WorkerClient, WorkerEvent};
@@ -984,7 +983,7 @@ fn managed_scheduler_late_rejection_is_not_a_deadline() {
         }))
     };
     let exchange = |event| {
-        let mut worker = WorkerClient::with_events(vec![event]);
+        let (mut worker, _input) = WorkerClient::with_queued_events(vec![event]);
         let error = exchange_until(
             &mut worker,
             Request::Graph { address: 0x1000 },
@@ -1008,6 +1007,29 @@ fn managed_scheduler_late_rejection_is_not_a_deadline() {
         exchange((Instant::now(), reply(1))).0,
         ErrorCode::CommandFailed
     );
+}
+
+#[test]
+fn reader_loss_and_cancellation_do_not_launch_a_debug_retry() {
+    for cancel in [false, true] {
+        let (mut worker, input) = WorkerClient::with_queued_events(Vec::new());
+        worker.disconnect_reader();
+        let options = Options::default();
+        if cancel {
+            options.cancellation.cancel();
+        }
+        let error = open_worker(&mut worker, &options, true, &[]).err().unwrap();
+        assert_eq!(
+            error.code,
+            if cancel {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::WorkerFailed
+            }
+        );
+        assert!(!worker_stopped(&worker, &error));
+        assert_eq!(input.try_recv().is_ok(), !cancel);
+    }
 }
 
 #[cfg(target_os = "linux")]

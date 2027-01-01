@@ -14,10 +14,13 @@ use std::process::Command;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The worker's largest encoded reply plus its newline.
 const MAX_RESPONSE: usize = crate::model::MAX_REPLY_BYTES + 1;
+const EXIT_GRACE: Duration = Duration::from_millis(250);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 pub enum WorkerEvent {
     Reply(Box<WorkerResponse>),
@@ -40,6 +43,8 @@ pub(crate) enum FailureKind {
     Exited,
     /// A reply was malformed, unsolicited or failed validation.
     Rejected,
+    /// The host lost a transport thread without receiving an explicit EOF.
+    Transport,
 }
 
 /// Why worker output ended inside a frame rather than at a boundary.
@@ -109,6 +114,7 @@ impl SentSearch {
 #[derive(Clone, Copy)]
 enum ReplyPurpose {
     Ordinary,
+    Open,
     Inspection,
     Discovery,
     Prepare {
@@ -122,6 +128,7 @@ enum ReplyPurpose {
 impl ReplyPurpose {
     fn for_request(request: &Request) -> Self {
         match request {
+            Request::Open { .. } => Self::Open,
             Request::InspectFormat { .. } => Self::Inspection,
             Request::Discover | Request::DiscoverBatch { .. } => Self::Discovery,
             Request::PrepareDecompile {
@@ -143,6 +150,9 @@ impl ReplyPurpose {
 
     fn admits(self, response: &crate::model::Response, started: bool) -> bool {
         use crate::model::Response;
+        if matches!(self, Self::Open) {
+            return matches!(response, Response::Opened { .. } | Response::Error { .. });
+        }
         if matches!(self, Self::Inspection) {
             return matches!(
                 response,
@@ -150,7 +160,7 @@ impl ReplyPurpose {
             );
         }
         match response {
-            Response::Inspected { .. } => false,
+            Response::Inspected { .. } | Response::Opened { .. } => false,
             Response::Progress { .. } => matches!(self, Self::Discovery),
             Response::PreparedDecompile { address, offer, .. } => {
                 matches!(self, Self::Prepare { logical_id, address: sent, inference_only: false }
@@ -244,13 +254,15 @@ pub struct WorkerClient {
     child: Option<Child>,
     diagnostics: Arc<Mutex<Diagnostics>>,
     eof: Option<std::time::Instant>,
-    eof_reported: bool,
     failure: Option<FailureKind>,
+    write_failed: Arc<OnceLock<Instant>>,
     /// Set by the reader when output ended inside a frame.
     interrupted: Arc<Mutex<Option<Interruption>>>,
     context: eframe::egui::Context,
     input: WorkerInput,
     events: Receiver<Option<TimedEvent>>,
+    #[cfg(test)]
+    simulated_reader: Option<EventSender>,
     next_id: u64,
     /// Highest request id written; replies may only answer sent requests.
     sent: Arc<AtomicU64>,
@@ -275,6 +287,11 @@ pub struct WorkerClient {
 }
 
 impl WorkerClient {
+    #[cfg(test)]
+    pub(crate) fn disconnect_reader(&mut self) {
+        drop(self.simulated_reader.take().expect("simulated reader"));
+    }
+
     pub fn start(ctx: eframe::egui::Context, binary_path: &Path) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         Self::start_using_executable(ctx, binary_path, &exe)
@@ -460,6 +477,9 @@ impl WorkerClient {
         // A blocked input pipe cannot stop navigation or delay a deadline.
         // The sent-order queue bounds both physical exchanges and queued writes.
         let (writer, requests) = mpsc::sync_channel::<Vec<u8>>(32);
+        let write_failed = Arc::new(OnceLock::new());
+        let failure = Arc::clone(&write_failed);
+        let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("analysis-requests".into())
             .spawn(move || {
@@ -469,6 +489,8 @@ impl WorkerClient {
                         .and_then(|()| input.flush())
                         .is_err()
                     {
+                        let _ = failure.set(Instant::now());
+                        repaint.request_repaint();
                         break;
                     }
                 }
@@ -741,12 +763,14 @@ impl WorkerClient {
             child: Some(child),
             diagnostics,
             eof: None,
-            eof_reported: false,
             failure: None,
+            write_failed,
             interrupted,
             context,
             input,
             events,
+            #[cfg(test)]
+            simulated_reader: None,
             next_id: 0,
             sent,
             sent_replies,
@@ -777,8 +801,8 @@ impl WorkerClient {
     }
 
     pub fn send(&mut self, mut request: Request) -> Result<u64, String> {
-        if self.eof.is_some() {
-            return Err("Analysis worker output has closed".into());
+        if self.closed() {
+            return Err("Analysis worker transport has closed".into());
         }
         let _trace_context = crate::performance::context(self.next_id.saturating_add(1));
         let _sending = crate::performance::span("request_send");
@@ -884,7 +908,12 @@ impl WorkerClient {
         }
         // Publish before writing so the reader never sees an unsent reply id.
         self.sent.store(self.next_id, Ordering::Release);
-        self.input.write(bytes)?;
+        if let Err(error) = self.input.write(bytes) {
+            // This id is already visible to the reader. Retire the transport
+            // instead of leaving a gap in the expected reply order.
+            let _ = self.write_failed.set(Instant::now());
+            return Err(error);
+        }
         if changes_program {
             self.managed_program = None;
             self.managed_revision = self.next_id;
@@ -892,8 +921,12 @@ impl WorkerClient {
         Ok(self.next_id)
     }
 
+    fn closed(&self) -> bool {
+        self.eof.is_some() || self.failure.is_some() || self.write_failed.get().is_some()
+    }
+
     pub(crate) fn can_queue_verified_result(&self) -> bool {
-        self.eof.is_none()
+        !self.closed()
             && self.cached_reply.is_none()
             && self
                 .sent_replies
@@ -907,8 +940,8 @@ impl WorkerClient {
         &mut self,
         response: crate::model::Response,
     ) -> Result<u64, String> {
-        if self.cached_reply.is_some() {
-            return Err("A worker event is already pending".into());
+        if !self.can_queue_verified_result() {
+            return Err("Worker unavailable or an event is already pending".into());
         }
         self.next_id = self
             .next_id
@@ -928,6 +961,14 @@ impl WorkerClient {
     /// How the last reported failure arose, once one has been polled.
     pub(crate) fn failure(&self) -> Option<FailureKind> {
         self.failure
+    }
+
+    /// Only an explicit end of worker output can justify process recovery.
+    pub(crate) fn process_lost(&self) -> bool {
+        matches!(
+            self.failure(),
+            Some(FailureKind::CpuLimit | FailureKind::Crashed | FailureKind::Exited)
+        )
     }
 
     pub fn poll(&mut self) -> Option<WorkerEvent> {
@@ -955,17 +996,43 @@ impl WorkerClient {
         if let Some(reply) = self.cached_reply.take() {
             return Some(reply);
         }
-        if self.eof_reported {
+        if self.failure.is_some() {
             return None;
         }
         if self.eof.is_none() {
-            match self.events.try_recv().ok()? {
-                None => self.eof = Some(std::time::Instant::now()),
-                Some(event) => {
+            match self.events.try_recv() {
+                Ok(None) => self.eof = Some(Instant::now()),
+                Ok(Some(event)) => {
                     if matches!(event.1, WorkerEvent::Failed(_)) {
                         self.failure = Some(FailureKind::Rejected);
                     }
                     return Some(event);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failure = Some(FailureKind::Transport);
+                    return Some((
+                        Instant::now(),
+                        WorkerEvent::Failed(
+                            "Analysis worker response reader stopped unexpectedly".into(),
+                        ),
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // A broken input pipe often races the final reply or EOF.
+                    // Give the reader priority without waiting on a live worker
+                    // which closed stdin but left its output open.
+                    let failed = *self.write_failed.get()?;
+                    if failed.elapsed() < EXIT_GRACE {
+                        self.context.request_repaint_after(EXIT_POLL);
+                        return None;
+                    }
+                    self.failure = Some(FailureKind::Transport);
+                    return Some((
+                        failed,
+                        WorkerEvent::Failed(
+                            "Analysis worker request pipe closed unexpectedly".into(),
+                        ),
+                    ));
                 }
             }
         }
@@ -977,15 +1044,11 @@ impl WorkerClient {
             .and_then(|child| child.try_wait().ok().flatten());
         let diagnostics = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         if (status.is_none() || !diagnostics.done)
-            && self
-                .eof
-                .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(250))
+            && self.eof.is_some_and(|start| start.elapsed() < EXIT_GRACE)
         {
-            self.context
-                .request_repaint_after(std::time::Duration::from_millis(20));
+            self.context.request_repaint_after(EXIT_POLL);
             return None;
         }
-        self.eof_reported = true;
         let interrupted = self
             .interrupted
             .lock()
@@ -1438,20 +1501,22 @@ impl WorkerClient {
         for event in events {
             sender.send(Some(event)).unwrap();
         }
-        // Queued events stay readable; later polls find none.
-        drop(sender);
+        // Model an idle reader after the last queued event. Tests for an
+        // actual disconnect drop this sender explicitly.
         let path = std::env::current_exe().unwrap();
+        let protection = BinaryProtection::open(&path).unwrap();
         let (input, requests) = mpsc::sync_channel(1);
         let client = Self {
             child: None,
             diagnostics: Arc::new(Mutex::new(Diagnostics::default())),
             eof: None,
-            eof_reported: false,
             failure: None,
+            write_failed: Default::default(),
             interrupted: Arc::new(Mutex::new(None)),
             context: eframe::egui::Context::default(),
             input: WorkerInput::Queued(input),
             events: receiver,
+            simulated_reader: Some(EventSender(sender)),
             next_id: 0,
             sent: Arc::new(AtomicU64::new(0)),
             sent_replies: SentReplies::default(),
@@ -1459,12 +1524,12 @@ impl WorkerClient {
             managed_program: None,
             managed_revision: 0,
             cached_reply: None,
-            binary_path: path.clone(),
+            binary_path: protection.path().to_owned(),
             companion_path: None,
             accepted_companion: Arc::new(Mutex::new(None)),
             exe: path.clone(),
             worker_args: Vec::new(),
-            protection: BinaryProtection::open(&path).unwrap(),
+            protection,
             source_lease: None,
             signature_context: Arc::new(Mutex::new(String::new())),
             sent_search: Arc::new(Mutex::new(None)),
@@ -1476,6 +1541,70 @@ impl WorkerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_reader_disconnect_is_terminal_after_queued_replies() {
+        let (mut idle, _input) = WorkerClient::with_queued_events(Vec::new());
+        assert!(idle.poll().is_none());
+        assert!(idle.failure().is_none());
+        idle.disconnect_reader();
+        assert!(idle.poll_reply_if(|_, _| true).is_none());
+        assert!(
+            matches!(idle.poll(), Some(WorkerEvent::Failed(message)) if message.contains("reader"))
+        );
+        assert_eq!(idle.failure(), Some(FailureKind::Transport));
+        assert!(!idle.process_lost());
+        assert!(idle.poll().is_none());
+        assert!(idle.send(Request::Discover).is_err());
+        assert!(!idle.can_queue_verified_result());
+
+        let arrived = Instant::now();
+        let (mut client, _input) = WorkerClient::with_queued_events(vec![
+            (
+                arrived,
+                WorkerEvent::Reply(Box::new(WorkerResponse {
+                    id: 1,
+                    response: crate::model::Response::FunctionsSynced,
+                })),
+            ),
+            (arrived, WorkerEvent::Failed("invalid response".into())),
+        ]);
+        client.disconnect_reader();
+        assert!(
+            matches!(client.poll_timed(), Some((time, WorkerEvent::Reply(_))) if time == arrived)
+        );
+        assert!(
+            matches!(client.poll(), Some(WorkerEvent::Failed(message)) if message == "invalid response")
+        );
+        assert_eq!(client.failure(), Some(FailureKind::Rejected));
+        assert!(!client.process_lost());
+        assert!(client.poll().is_none());
+    }
+
+    #[test]
+    fn broken_input_yields_to_explicit_eof_but_cannot_wait_forever() {
+        for eof in [false, true] {
+            let (mut client, _input) = WorkerClient::with_queued_events(Vec::new());
+            client
+                .write_failed
+                .set(Instant::now() - EXIT_GRACE)
+                .unwrap();
+            if eof {
+                client
+                    .simulated_reader
+                    .take()
+                    .unwrap()
+                    .0
+                    .send(None)
+                    .unwrap();
+                assert!(client.poll().is_none());
+                client.eof = Some(Instant::now() - EXIT_GRACE);
+            }
+            assert!(matches!(client.poll(), Some(WorkerEvent::Failed(_))));
+            assert_eq!(client.process_lost(), eof);
+            assert!(client.poll().is_none());
+        }
+    }
 
     #[cfg(all(windows, worker_sla))]
     #[test]
@@ -1700,12 +1829,13 @@ mod tests {
             child: Some(child),
             diagnostics: Arc::new(Mutex::new(Diagnostics::default())),
             eof: None,
-            eof_reported: false,
             failure: None,
+            write_failed: Default::default(),
             interrupted: Arc::new(Mutex::new(None)),
             context,
             input: WorkerInput::Direct(input),
             events,
+            simulated_reader: None,
             next_id: 0,
             sent: Arc::new(AtomicU64::new(0)),
             sent_replies: SentReplies::default(),
