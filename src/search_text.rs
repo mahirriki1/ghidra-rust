@@ -731,6 +731,7 @@ mod tests {
         .unwrap();
         // Executable file-backed x86-64 code covering every test address.
         let info = BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -739,6 +740,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0,
                 size: 0x10000,

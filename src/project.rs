@@ -38,7 +38,7 @@ const APPLICATION_ID: i64 = 0x4752504a; // GRPJ
 const UNTYPED_VERSION: i64 = 6;
 const DEFINITIONS_VERSION: i64 = 7;
 const ASSIGNMENTS_VERSION: i64 = 8;
-const VERSION: i64 = records::EXTENSIONS_VERSION;
+const VERSION: i64 = records::MAPPED_VERSION;
 const SUPPORTED_EXTENSIONS: &[&str] =
     &[records::LISTING, records::PROTOTYPES, records::TYPE_SOURCES];
 pub const MAX_SAVED_FUNCTIONS: usize = 128;
@@ -296,7 +296,12 @@ impl LoadedProject {
             return Ok(());
         }
         let legacy = legacy
-            .filter(|_| fresh.format == "Mach-O" && self.data.info.format == "Mach-O")
+            .filter(|_| {
+                fresh.format == "Mach-O"
+                    && self.data.info.format == "Mach-O"
+                    && !crate::architecture::expanded(fresh)
+                    && !crate::architecture::expanded(&self.data.info)
+            })
             .ok_or("Project metadata does not match the freshly analyzed binary")?;
         validate_macho_legacy(fresh, legacy)?;
         let mut old = fresh.clone();
@@ -355,8 +360,8 @@ pub(crate) fn validate_macho_legacy(
 
 pub(crate) fn type_abi(info: &BinaryInfo) -> Result<Abi, String> {
     let format = match info.format.as_str() {
-        "ELF" => object::BinaryFormat::Elf,
-        "PE" => object::BinaryFormat::Pe,
+        "ELF" | "Raw" | "ELF object" => object::BinaryFormat::Elf,
+        "PE" | "COFF object" => object::BinaryFormat::Pe,
         "Mach-O" => object::BinaryFormat::MachO,
         _ => return Err("Unsupported project type layout".into()),
     };
@@ -579,10 +584,14 @@ impl ProjectData {
             annotations,
             prototypes,
         } = prototypes::split(&self.session)?;
-        let version = records::save_version(
-            &self.types,
-            listing.is_some() || prototypes.is_some() || sources.is_some(),
-        );
+        let version = if crate::architecture::expanded(&self.info) {
+            records::MAPPED_VERSION
+        } else {
+            records::save_version(
+                &self.types,
+                listing.is_some() || prototypes.is_some() || sources.is_some(),
+            )
+        };
         let body = Body {
             listing_context: listing.as_ref().map(|bytes| Sha256::digest(bytes).into()),
             type_context: types
@@ -592,7 +601,7 @@ impl ProjectData {
             debug_state: self.debug_state.clone(),
             use_debug_info: self.use_debug_info,
             debug_skip: self.debug_skip.clone(),
-            engine: ENGINE_FINGERPRINT.into(),
+            engine: image_engine(&self.info)?,
             signature_fingerprint: crate::signatures::STORAGE_FINGERPRINT.into(),
             signature_context: crate::signatures::state_digest(&self.session.signatures),
             mappings: self.mappings.clone(),
@@ -818,6 +827,9 @@ impl ProjectData {
         check_json_budget(&body_bytes)?;
         let body: Body = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("Invalid project metadata: {e}"))?;
+        if crate::architecture::expanded(&body.info) != (version == records::MAPPED_VERSION) {
+            return Err("Project version does not match the image interpretation".into());
+        }
         // The decoded records own their fields. Only the encoded length
         // is needed to preserve the shared metadata/discovery budget.
         let discovery_budget = MAX_BODY - body_bytes.len();
@@ -894,14 +906,19 @@ impl ProjectData {
         let before_arm64_args = previous_engine || body.engine == RAX_ENGINE_FINGERPRINT;
         let before_indirect_flow =
             before_arm64_args || body.engine == ARM64_ARGS_ENGINE_FINGERPRINT;
-        let older_flow = before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT;
-        let graph_compatible = body.engine == ENGINE_FINGERPRINT || older_flow;
+        let older_flow = version < records::MAPPED_VERSION
+            && (before_indirect_flow || body.engine == INDIRECT_ENGINE_FINGERPRINT);
+        let previous_riscv = crate::architecture::is_riscv(&body.info.architecture)
+            && version < records::MAPPED_VERSION
+            && (body.engine == ENGINE_FINGERPRINT || older_flow);
+        let graph_compatible =
+            body.engine == image_engine(&body.info)? || previous_riscv || older_flow;
         // Changed normal and exceptional reachability also affects discovery,
         // even in functions with no previously recognized terminal calls.
         let stale_elf_flow =
             older_flow && body.info.format == "ELF" && body.info.architecture == "x86-64";
         let scans_compatible = graph_compatible
-            || body.engine == FLOW_V1_ENGINE_FINGERPRINT
+            || version < records::MAPPED_VERSION && body.engine == FLOW_V1_ENGINE_FINGERPRINT
             || version < ASSIGNMENTS_VERSION
                 && body.info.format != "Mach-O"
                 && body.engine == LEGACY_ENGINE_FINGERPRINT;
@@ -995,6 +1012,7 @@ impl ProjectData {
         if let Some(discovery) = discovery
             && compatible
             && !stale_x64
+            && !previous_riscv
             && discovery.fingerprint == DISCOVERY_FINGERPRINT
         {
             discovery.validate(&data.info)?;
@@ -1174,6 +1192,34 @@ impl ProjectData {
     }
 }
 
+/// Earlier readers cannot safely restore a map from the binary digest alone.
+/// Keep their fingerprints unchanged on the inputs they already understand.
+fn image_engine(info: &BinaryInfo) -> Result<String, String> {
+    if !crate::architecture::expanded(info) {
+        // Existing RISC-V function caches are unchanged. Discovery must
+        // re-examine register materializations absent from earlier versions.
+        if crate::architecture::is_riscv(&info.architecture) {
+            return Ok(format!("{ENGINE_FINGERPRINT}:riscv-addresses-v1"));
+        }
+        return Ok(ENGINE_FINGERPRINT.into());
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"ghidra-rust/mapped-image/v1\0");
+    let layout = (
+        &info.loader,
+        &info.architecture,
+        &info.format,
+        info.entry,
+        info.file_len,
+        &info.sections,
+    );
+    digest.update(serde_json::to_vec(&layout).map_err(|e| e.to_string())?);
+    Ok(format!(
+        "{ENGINE_FINGERPRINT}:map-v1:{:x}",
+        digest.finalize()
+    ))
+}
+
 /// Whether two parses describe the same image hash, format and address mapping.
 pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
     a.sha256 == b.sha256
@@ -1181,15 +1227,8 @@ pub fn same_image(a: &BinaryInfo, b: &BinaryInfo) -> bool {
         && a.architecture == b.architecture
         && a.format == b.format
         && a.entry == b.entry
-        && a.sections.len() == b.sections.len()
-        && a.sections.iter().zip(&b.sections).all(|(a, b)| {
-            a.name == b.name
-                && a.address == b.address
-                && a.size == b.size
-                && a.file_offset == b.file_offset
-                && a.file_size == b.file_size
-                && a.executable == b.executable
-        })
+        && a.loader == b.loader
+        && a.sections == b.sections
 }
 
 fn validate_function(
@@ -1411,11 +1450,45 @@ pub(crate) fn validate_info(
     }
     bounded(info.path.len(), 32 * 1024, "Source hint")?;
     bounded(info.architecture.len(), 128, "Architecture")?;
-    if crate::architecture::is_riscv(&info.architecture) && info.format != "ELF" {
+    info.loader.validate(info)?;
+    if crate::architecture::is_object(info)
+        && !crate::architecture::object_supported(&info.architecture, &info.format)
+    {
+        return Err("Invalid relocatable object architecture".into());
+    }
+    if crate::architecture::is_riscv(&info.architecture)
+        && !matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object")
+    {
         return Err("RISC-V metadata requires an ELF image".into());
     }
     if info.architecture == crate::architecture::RV32 && info.entry > u64::from(u32::MAX) {
         return Err("RV32 entry exceeds the 32-bit address space".into());
+    }
+    if crate::architecture::apple_variant(&info.architecture) && info.format != "Mach-O" {
+        return Err("Apple Silicon subtype requires a Mach-O image".into());
+    }
+    if crate::architecture::is_powerpc(&info.architecture)
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || !info.entry.is_multiple_of(4)
+            || (info.architecture == crate::architecture::PPC32_BE
+                && info.entry > u64::from(u32::MAX)))
+    {
+        return Err("Invalid PowerPC format or entry address".into());
+    }
+    if crate::architecture::is_mips(&info.architecture)
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || info.entry > u64::from(u32::MAX)
+            || !info.entry.is_multiple_of(4))
+    {
+        return Err("Invalid MIPS O32 format or entry address".into());
+    }
+    let arm = crate::architecture::is_arm(&info.architecture);
+    if arm
+        && (!matches!(info.format.as_str(), "ELF" | "Raw")
+            || info.entry > u64::from(u32::MAX)
+            || info.entry & 1 != 0)
+    {
+        return Err("Invalid ARM image format or entry address".into());
     }
     bounded(info.format.len(), 128, "Binary format")?;
     bounded(info.sha256.len(), 64, "Binary fingerprint")?;
@@ -1425,6 +1498,13 @@ pub(crate) fn validate_info(
     let mut previous_end = None;
     for section in &info.sections {
         bounded(section.name.len(), 4096, "Section name")?;
+        if section.arm_mode.is_some() != (arm && section.executable)
+            || section
+                .arm_mode
+                .is_some_and(|mode| !section.address.is_multiple_of(mode.alignment()))
+        {
+            return Err("Invalid ARM instruction mode or region alignment".into());
+        }
         let end =
             crate::architecture::section_end(&info.architecture, section.address, section.size)?;
         let file_end = section
@@ -1553,10 +1633,11 @@ pub(crate) fn validate_view(
             bounded(instruction.operands.len(), 4096, "Instruction operands")?;
             mapped_range(ranges, instruction.address, instruction.bytes.len())?;
             require_code_address(info, instruction.address)?;
-            if crate::architecture::is_riscv(&info.architecture)
-                && !crate::architecture::rv_instruction(&instruction.bytes)
-            {
-                return Err("Invalid RISC-V instruction encoding length".into());
+            if !crate::architecture::valid_encoding(info, instruction.address, &instruction.bytes) {
+                return Err(format!(
+                    "Invalid {} instruction encoding length",
+                    info.architecture
+                ));
             }
             if !executable.contains_span(instruction.address, instruction.bytes.len() as u64) {
                 return Err("Code instruction span is not executable file-backed bytes".into());
@@ -1919,6 +2000,7 @@ mod tests {
         fs::write(&path, b"example binary").unwrap();
         let protection = BinaryProtection::open(&path).unwrap();
         let info = BinaryInfo {
+            loader: Default::default(),
             // Match WorkerClient's canonical display path. Windows runner temp
             // paths may use an 8.3 alias that canonicalize expands to its name.
             path: protection.path().to_string_lossy().into_owned(),
@@ -1929,6 +2011,7 @@ mod tests {
             sha256: session::fingerprint(&path).unwrap(),
             source_identity: FileIdentity::from_file(&File::open(&path).unwrap()),
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 14,
@@ -2278,6 +2361,7 @@ mod tests {
     fn sample_with_data(directory: &Path) -> (ProjectData, BinaryProtection) {
         let (mut data, protection) = sample(directory);
         data.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x2000,
             size: 16,
@@ -2511,6 +2595,59 @@ mod tests {
     }
 
     #[test]
+    fn mapped_projects_require_their_version_and_bind_caches_to_the_exact_map() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut data, protection) = sample(directory.path());
+        data.info.format = "Raw".into();
+        data.info.loader =
+            crate::loader::Loader::raw("x86-64", "0x1000", "code .text 0 0x1000 14").unwrap();
+        data.use_debug_info = false;
+        data.function_results.push(additional_function());
+        let path = directory.path().join("flash.grproj");
+        data.save(&path, &protection, true).unwrap();
+        let saved = ProjectData::load(&path).unwrap();
+        assert!(saved.cache_compatible);
+        assert_eq!(saved.data.function_results.len(), 1);
+        drop(saved);
+
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            10
+        );
+        db.pragma_update(None, "user_version", 6).unwrap();
+        drop(db);
+        assert!(ProjectData::load(&path).is_err());
+
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        rewrite_json(&db, "body", |v| {
+            v["info"]["loader"]["regions"][0]["name"] = "other".into()
+        });
+        drop(db);
+        assert!(ProjectData::load(&path).is_err());
+
+        // A coherent but different layout is still no authority to replay
+        // the original cache, even with identical input bytes and entry PC.
+        let db = Connection::open(&path).unwrap();
+        rewrite_json(&db, "body", |v| {
+            v["info"]["sections"][0]["name"] = "other".into()
+        });
+        drop(db);
+        let mut restored = ProjectData::load(&path).unwrap();
+        assert!(!restored.cache_compatible);
+        assert!(restored.data.function_results.is_empty());
+        assert!(restored.data.view.is_none());
+        assert!(restored.data.mappings.is_empty());
+        assert_eq!(
+            restored.data.session.annotations[&0x1000].comment,
+            "saved note"
+        );
+        assert!(restored.accept_opened(&data.info, None).is_err());
+    }
+
+    #[test]
     fn incompatible_engine_discards_all_function_results_but_keeps_notes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut data, protection) = sample(directory.path());
@@ -2734,6 +2871,7 @@ mod tests {
     #[test]
     fn known_string_lengths_validate_preview_and_file_backing() {
         let section = |address, size, file_size| SectionInfo {
+            arm_mode: None,
             name: String::new(),
             address,
             size,
@@ -3079,6 +3217,30 @@ mod tests {
         assert!(reopened.data.semantics.tokens.is_empty());
         assert!(reopened.data.session.local_renames.is_empty());
         assert!(reopened.binary.is_some());
+    }
+
+    #[test]
+    fn earlier_riscv_projects_refresh_address_evidence_without_losing_manual_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for arch in [crate::architecture::RV32, crate::architecture::RV64] {
+            let (mut data, protection) = sample(dir.path());
+            data.info.architecture = arch.into();
+            data.discovery = Some(Arc::new(discovered(&data)));
+            let path = dir.path().join("legacy-riscv.grproj");
+            data.save(&path, &protection, false).unwrap();
+            let current = ProjectData::load(&path).unwrap();
+            assert!(current.data.discovery.is_some() && current.cache_compatible);
+            let db = Connection::open(&path).unwrap();
+            rewrite_json(&db, "body", |v| v["engine"] = ENGINE_FINGERPRINT.into());
+            drop(db);
+            let older = ProjectData::load(&path).unwrap();
+            assert!(older.data.discovery.is_none() && older.cache_compatible);
+            assert_eq!(older.data.decompiled, data.decompiled);
+            assert_eq!(
+                older.data.session.annotations[&0x1000].comment,
+                "saved note"
+            );
+        }
     }
 
     #[test]
@@ -3605,6 +3767,7 @@ mod tests {
             data.info.file_len = 18;
             data.info.sections[0].size = 0x20;
             data.info.sections.push(SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 8,
@@ -3650,6 +3813,7 @@ mod tests {
             ordinary.info.file_len = 18;
             ordinary.info.sections[0].size = 0x20;
             ordinary.info.sections.push(SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 8,
@@ -3755,6 +3919,7 @@ mod tests {
         let mut unordered = data.clone();
         unordered.info.sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".b".into(),
                 address: 0x1008,
                 size: 8,
@@ -4071,6 +4236,7 @@ mod tests {
         let (mut data, protection) = sample(directory.path());
         data.info.sections[0].size = 32;
         data.info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 14,

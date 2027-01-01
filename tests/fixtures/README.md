@@ -4,6 +4,10 @@ These original fixtures exercise the loader and worker. Build generated files
 under ignored `target/` or a temporary directory. Open them for analysis
 without running them.
 
+For ARM and Thumb, RISC-V prototypes, ELF and COFF relocations, MIPS,
+PowerPC, universal Mach-O, Apple Silicon and managed inputs, see the
+[architecture fixture guide](architectures/README.md).
+
 ## Generated performance inputs
 
 [desktop.c](desktop.c) is a freestanding x86-64 workload with a branch,

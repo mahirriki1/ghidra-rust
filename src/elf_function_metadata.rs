@@ -509,6 +509,7 @@ mod tests {
 
     fn info() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "synthetic".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -517,6 +518,7 @@ mod tests {
             sha256: "a".repeat(64),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x1000,

@@ -336,6 +336,7 @@ fn profile_contained_analysis_client() {
                 mode,
                 &mut worker,
                 Request::Open {
+                    loader: Default::default(),
                     debug: Default::default(),
                     path: fixture.path.to_string_lossy().into_owned(),
                 },

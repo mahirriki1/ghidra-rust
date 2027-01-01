@@ -5,6 +5,7 @@ use crate::type_store::{BuiltinId, Ty, history::ProjectTypes};
 
 pub(super) fn info() -> BinaryInfo {
     BinaryInfo {
+        loader: Default::default(),
         architecture: "x86-64".into(),
         format: "ELF".into(),
         path: "listing fixture".into(),
@@ -14,6 +15,7 @@ pub(super) fn info() -> BinaryInfo {
         source_identity: None,
         sections: vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x180,
@@ -22,6 +24,7 @@ pub(super) fn info() -> BinaryInfo {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 0x100,

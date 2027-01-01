@@ -710,9 +710,11 @@ mod tests {
 
     fn info() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             format: "ELF".into(),
             architecture: "x86-64".into(),
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: TARGET,
                 size: 0x1000,

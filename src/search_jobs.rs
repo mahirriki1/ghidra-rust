@@ -47,6 +47,7 @@ pub(crate) enum MemoryMode {
     Hex,
     Ascii,
     Utf16Le,
+    Utf16Be,
 }
 
 impl MemoryMode {
@@ -55,6 +56,7 @@ impl MemoryMode {
             Self::Hex => "Hex",
             Self::Ascii => "ASCII",
             Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
         }
     }
 }
@@ -534,6 +536,7 @@ mod tests {
 
     fn info() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -543,6 +546,7 @@ mod tests {
             source_identity: None,
             sections: vec![
                 SectionInfo {
+                    arm_mode: None,
                     name: ".text".into(),
                     address: 0x1000,
                     size: 0x1000,
@@ -551,6 +555,7 @@ mod tests {
                     executable: true,
                 },
                 SectionInfo {
+                    arm_mode: None,
                     name: ".bss".into(),
                     address: 0x4000,
                     size: 0x100,

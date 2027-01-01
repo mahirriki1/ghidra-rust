@@ -19,6 +19,9 @@ startup syntax.
 | Startup option | Purpose |
 | --- | --- |
 | `--binary PATH` | Analyze a binary, or provide the matching image for an external project |
+| `--inspect` | With `--binary PATH` alone, write one format report and exit |
+| `--slice INDEX` | Select a zero-based slice from a universal Mach-O file |
+| `--raw CPU --entry ADDRESS --region "..."` | Supply an explicit firmware map, repeating `--region` for additional regions |
 | `--project PATH` | Reopen a project. Embedded projects supply their own image and reject `--binary`. |
 | `--output-project PATH` | Allow commands to save a checkpoint at this path |
 | `--listing-edits` | Also accept [version 2 listing commands](headless-listing.md) |
@@ -29,6 +32,53 @@ startup syntax.
 
 A session belongs to one verified image. Start a new process to change it.
 Project source hints never select a file automatically.
+
+## Format inspection and loader options
+
+`--inspect` is a one-shot worker operation. Its success output is one
+JSON document with `sha256`, `file_len` and `details`. The digest and
+length refer to the entire input. The desktop and Rust host separately
+verify the worker's identity, file length and SHA-256 before returning
+the report.
+
+```sh
+ghidra-rust-headless --binary universal.macho --inspect
+ghidra-rust-headless --binary universal.macho --slice 1
+ghidra-rust-headless --binary Readings.class --inspect
+ghidra-rust-headless --binary Readings.dll --inspect
+ghidra-rust-headless --binary flash.bin --raw arm --entry 0x08000000 \
+  --region "thumb flash 0x100 0x08000000 0x1000" \
+  --region "data ram 0x1100 0x20000000 0x20 0x2000"
+```
+
+| `details.kind` | Fields and interpretation |
+| --- | --- |
+| `ordinary` | No special inventory. Native analysis may still reject the image. |
+| `universal` | `wide` identifies a 64-bit table. Each `slices` element has a CPU, subtype, file offset, size and alignment exponent. |
+| `managed` | `inventory` contains runtime, module, version and methods. Each backed method has an absolute code file offset, length, stack limit, instructions and handlers. |
+
+Managed method offsets and branch targets are byte offsets relative to
+the method's first opcode. A JVM switch lists its default target first.
+JVM `keys` correspond to `targets` after that default. CIL uses the next
+instruction as its default and pairs each zero-based key with one target.
+Each handler protects a half-open interval `[start, end)`. Its `kind` is
+`catch`, `catch_all`, `filter`, `finally` or `fault`. JVM entries supply a
+handler start only. CIL also supplies an exclusive `handler_end`. A typed
+catch retains its class index or token, and filters retain a code offset.
+A reference string names a field or method declaration. Its numeric
+operand preserves the pool index or token.
+Method IDs are one-based JVM ordinals or .NET MethodDef tokens. A method
+without a body has a null `file_offset`. Inspection cannot start a managed
+analysis session or write a project.
+
+With `--slice` or `--raw`, send the ordinary JSON session commands below.
+The firmware row format is
+`KIND NAME FILE_OFFSET ADDRESS FILE_SIZE [MEMORY_SIZE]`. Consult
+[processor keys and mapping rules](architectures.md#raw-firmware).
+Reopening a project uses its saved loader. Pass the original full input
+to `--binary` for external projects and omit all loader options on reopen.
+A Rust caller can set `Options::loader` with `Loader::raw` or the
+selection returned by `headless::inspect(path, worker)?.slice(index)`.
 
 ## Framing and commands
 
@@ -59,7 +109,7 @@ Startup and transport failures return a failing process exit status.
 | `annotations` | — | Session annotations, local renames and signatures |
 | `function` | `address`, optional `refresh` (false) | Listing/CFG, pseudocode, mappings, semantic data, origins, cache status |
 | `discover` | — | One bounded discovery step, committed snapshot, and `complete` |
-| `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16LE results, with truncation status |
+| `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16 results in the image’s byte order, with truncation status |
 | `crypto` | — | Constant matches and truncation status |
 | `bytes` | `address`, `length` | Up to 64 KiB of mapped bytes, including zero fill |
 | `linkage` | `cursor`, optional `digest` | Validated imports/exports page and summary |
@@ -172,8 +222,8 @@ the value shown only illustrates the form.
   republish evidence. A `discover` refused as `cancelled` publishes nothing
   and leaves them valid.
 - **Memory search** takes a `hex` pattern (`bytes` with a `mask` of 0 or 255
-  per byte; at least one byte must be fixed), an `ascii` text, or a
-  `utf16_le` text, up to 256 encoded bytes. `match_case` folds ASCII letters
+  per byte and at least one fixed byte), or text with `ascii`, `utf16_le`
+  or `utf16_be` encoding, up to 256 encoded bytes. `match_case` folds ASCII letters
   only and is ignored for hex. A first page runs the whole bounded scan of
   mapped, file-backed bytes, at most 10,000 hits. Its continuations page
   that run only and need the same pattern; a later first page starts a new
@@ -492,7 +542,7 @@ top-level fields and global symbol ranges in function replies. The server
 also checks the combined token count, text boundaries and mapped addresses.
 Other server checks include equal lengths for `hex` `bytes` and `mask`
 and the session, query and result that own each continuation.
-`utf16_le` text is at most 256 UTF-8 bytes and 256 encoded bytes (the schema
+`utf16_le` or `utf16_be` text is at most 256 UTF-8 bytes and 256 encoded bytes (the schema
 bounds it at 128 characters). A `search_text` query is at most 256 UTF-8 bytes
 (the schema counts characters). JSON Schema compares numbers by value, so it accepts
 `1.0` or `1e0` wherever it accepts `1`; the server requires the

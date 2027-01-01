@@ -165,9 +165,9 @@ impl SignatureEditor {
                 }
             });
             let registers=ArgumentRegister::choices(self.abi,self.convention);
-            if !registers.is_empty() || self.variadic || self.parameters.iter().any(|p|p.register.is_some()) {
+            if matches!(self.abi, Abi::Riscv32D | Abi::Riscv64D) || !registers.is_empty() || self.variadic || self.parameters.iter().any(|p|p.register.is_some()) {
                 ui.horizontal_wrapped(|ui|{
-                    ui.checkbox(&mut self.variadic,"Variadic (…)").on_hover_text("Describe fixed integer or pointer arguments only");
+                    ui.checkbox(&mut self.variadic,"Variadic (…)").on_hover_text("Describe fixed parameters only. x86-64 prefixes accept integers or pointers.");
                     if ui.small_button("Reset argument storage").clicked() {
                         for p in &mut self.parameters {p.register=None;}
                     }
@@ -386,6 +386,8 @@ fn abi_label(abi: Abi) -> &'static str {
         Abi::X86Windows => "Windows x86",
         Abi::Aarch64Windows => "Windows ARM64",
         Abi::Aarch64Apple => "Apple arm64",
+        Abi::Riscv32D => "RISC-V ILP32D",
+        Abi::Riscv64D => "RISC-V LP64D",
         Abi::Aarch64Default => "AArch64",
     }
 }

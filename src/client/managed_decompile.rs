@@ -1114,6 +1114,7 @@ fn run_peer(
     let Response::Opened { info, debug, .. } = exchange(
         worker,
         Request::Open {
+            loader: context.info.loader.clone(),
             debug: crate::debug_info::DebugOptions {
                 companion_path: None,
                 enabled: context.enabled,

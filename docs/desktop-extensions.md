@@ -88,6 +88,7 @@ labels contributions with **Extension**.
 | `hex` | `pattern` | ASCII whitespace separates two-digit hex bytes or `??`. Include at least one concrete byte. The input including spaces is limited to 768 bytes. |
 | `ascii` | `text`, `match_case` | ASCII memory literal. |
 | `utf16_le` | `text`, `match_case` | Little-endian UTF-16 memory literal. |
+| `utf16_be` | `text`, `match_case` | Big-endian UTF-16 memory literal. |
 | `text` | `query`, `source`, `match_case` | Literal in loaded metadata. Use `all`, `names`, `imports`, `exports`, `strings`, `labels` or `comments`. |
 
 `match_case` is a JSON boolean. Case-insensitive matching folds ASCII only.

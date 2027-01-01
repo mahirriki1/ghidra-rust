@@ -762,6 +762,7 @@ fn inputs_agree(
                 | "sp"
                 | "SP"
                 | "x30"
+                | "ra"
         ) {
             continue;
         }
@@ -890,6 +891,13 @@ pub(crate) fn install_debug(
     extra_pop: Option<i32>,
     inputs: Option<&crate::debug_info::abi::Evidence>,
 ) -> Result<SavedPrototype, String> {
+    if registers.len() != pieces.intypes.len()
+        || abi.starts_with("RISCV:") && registers.iter().any(Option::is_none)
+    {
+        // For RISC-V a missing location, an expression with more than one
+        // operation, and a range that omits the entry are all unproven.
+        return Err("Incomplete DWARF parameter locations".into());
+    }
     let storage = preflight(architecture, &pieces)?;
     if let Some(evidence) = inputs {
         inputs_agree(
@@ -901,30 +909,60 @@ pub(crate) fn install_debug(
     if let Some(extra_pop) = extra_pop {
         stack_pop_agrees(architecture, &pieces, &storage, extra_pop)?;
     }
-    if architecture.translate.is_none() {
-        return Err("Missing translator".into());
+    let translate = architecture
+        .translate
+        .as_ref()
+        .ok_or("Missing translator")?;
+    let check = |index: usize, number: u16| -> Result<(), String> {
+        let name = crate::debug_info::abi::register(abi, number)
+            .ok_or("Unsupported DWARF entry register")?;
+        let actual = translate.get_register(&name).map_err(|e| e.to_string())?;
+        let expected = &storage[index].addr;
+        if expected.get_offset() != actual.offset
+            || expected.get_space().is_none_or(|s| {
+                actual
+                    .space
+                    .as_ref()
+                    .is_none_or(|a| !std::sync::Arc::ptr_eq(s, a))
+            })
+        {
+            return Err("DWARF entry register disagrees with ABI".into());
+        }
+        Ok(())
+    };
+    if abi.starts_with("RISCV:") {
+        // Debug locks use set_pieces, so its default compiler allocation
+        // must match the psABI independently of any producer-supplied
+        // locations. Manual overrides have a separate explicit storage path.
+        let types = architecture.types.as_ref().ok_or("Missing types")?;
+        let mut next_int = 10;
+        let mut next_fp = 42;
+        for (index, piece) in storage.iter().enumerate() {
+            let ty = types.get(piece.tp.ok_or("Missing RISC-V scalar")?);
+            let size = ty.get_size();
+            let (next, end) = match ty.get_metatype() {
+                TypeMetatype::Void if index == 0 => continue,
+                TypeMetatype::Float if matches!(size, 4 | 8) => (&mut next_fp, 50),
+                TypeMetatype::Int | TypeMetatype::Uint | TypeMetatype::Bool | TypeMetatype::Ptr
+                    if size > 0 && size <= types.get_size_of_pointer() =>
+                {
+                    (&mut next_int, 18)
+                }
+                _ => return Err("Unsupported RISC-V debug prototype storage".into()),
+            };
+            if *next == end {
+                return Err("RISC-V debug prototype requires stack or alternate storage".into());
+            }
+            check(index, *next)?;
+            // The result uses an independent, initially empty bank.
+            if index != 0 {
+                *next += 1;
+            }
+        }
     }
     for (i, reg) in registers.iter().enumerate() {
         if let Some(reg) = reg {
-            let name = crate::debug_info::abi::register(abi, *reg)
-                .ok_or("Unsupported DWARF entry register")?;
-            let actual = architecture
-                .translate
-                .as_ref()
-                .ok_or("Missing translator")?
-                .get_register(&name)
-                .map_err(|e| e.to_string())?;
-            let expected = &storage[i + 1].addr;
-            if expected.get_offset() != actual.offset
-                || expected.get_space().is_none_or(|s| {
-                    actual
-                        .space
-                        .as_ref()
-                        .is_none_or(|a| !std::sync::Arc::ptr_eq(s, a))
-                })
-            {
-                return Err("DWARF entry register disagrees with ABI".into());
-            }
+            check(i + 1, *reg)?;
         }
     }
     let symbol = function_symbol(architecture, entry)?;

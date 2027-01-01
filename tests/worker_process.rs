@@ -97,6 +97,7 @@ fn real_worker_publishes_declarations_from_its_immutable_snapshot() {
     );
     let mut worker = Process::start();
     let Response::Opened { info, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: binary.to_string_lossy().into_owned(),
     }) else {
@@ -169,6 +170,7 @@ fn real_worker_reads_section_pages_and_clipped_zero_filled_tails() {
     let original = std::fs::read(&binary).unwrap();
     let mut worker = Process::start();
     let Response::Opened { info, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: binary.to_string_lossy().into_owned(),
     }) else {
@@ -273,6 +275,7 @@ fn real_worker_sections_map_file_offsets_like_the_program_headers() {
     };
     let mut worker = Process::start();
     let Response::Opened { info, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: binary.to_string_lossy().into_owned(),
     }) else {
@@ -385,6 +388,7 @@ fn real_worker_browses_decompiles_decodes_scans_and_recovers_from_bad_open() {
     let aes = address("aes_sbox_prefix");
     let mut worker = Process::start();
     let Response::Opened { info, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: binary.to_string_lossy().into_owned(),
     }) else {
@@ -512,6 +516,7 @@ fn real_worker_browses_decompiles_decodes_scans_and_recovers_from_bad_open() {
         "project round-trip"
     );
     let Response::Opened { info: reopened, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: loaded
             .binary
@@ -537,6 +542,7 @@ fn real_worker_browses_decompiles_decodes_scans_and_recovers_from_bad_open() {
     std::fs::write(&invalid, b"not an executable").unwrap();
     assert!(matches!(
         worker.request(Request::Open {
+            loader: Default::default(),
             debug: Default::default(),
             path: invalid.to_string_lossy().into_owned()
         }),
@@ -664,6 +670,7 @@ fn real_worker_searches_only_the_opened_snapshot_and_resumes_pages() {
     let original = std::fs::read(&binary).unwrap();
     let mut worker = Process::start();
     let Response::Opened { info, .. } = worker.request(Request::Open {
+        loader: Default::default(),
         debug: Default::default(),
         path: binary.to_string_lossy().into_owned(),
     }) else {

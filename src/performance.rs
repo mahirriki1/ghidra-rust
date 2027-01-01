@@ -414,6 +414,7 @@ pub fn operation(request: &crate::model::Request) -> &'static str {
     use crate::model::Request::*;
     match request {
         Open { .. } => "open",
+        InspectFormat { .. } => "inspect_format",
         DebugTypes { .. } => "debug_types",
         Graph { .. } => "graph",
         Decompile { .. } | DecompileWithLocals { .. } | RefreshDecompile { .. } => "decompile",

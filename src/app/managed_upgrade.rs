@@ -401,6 +401,7 @@ impl DesktopApp {
             }
         };
         let image = BinaryInfo {
+            loader: info.loader.clone(),
             path: info.path.clone(),
             architecture: info.architecture.clone(),
             format: info.format.clone(),
@@ -1243,6 +1244,7 @@ mod tests {
             .unwrap()
             .sections
             .push(crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".bss".into(),
                 address: 0x2000,
                 file_offset: 256,
@@ -1692,6 +1694,7 @@ mod tests {
             .unwrap(),
         );
         app.opening = Some(Opening {
+            inspected: None,
             path: binary.clone(),
             preserve: false,
             follow: Some(Queued::from(Request::Bytes {
@@ -1702,6 +1705,7 @@ mod tests {
             follow_origin: app.request_origin(),
         });
         app.send_direct(Request::Open {
+            loader: Default::default(),
             path: binary.to_str().unwrap().into(),
             debug: crate::debug_info::DebugOptions {
                 enabled: true,
@@ -1890,6 +1894,7 @@ mod tests {
             .unwrap(),
         );
         app.opening = Some(Opening {
+            inspected: None,
             path: image.clone(),
             preserve: false,
             // Initialize the real desktop via Opened without automatically
@@ -1902,6 +1907,7 @@ mod tests {
             follow_origin: app.request_origin(),
         });
         app.send_direct(Request::Open {
+            loader: Default::default(),
             path: image.to_str().unwrap().into(),
             debug: crate::debug_info::DebugOptions {
                 enabled,

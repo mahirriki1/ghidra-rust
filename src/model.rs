@@ -703,8 +703,28 @@ pub struct SymbolNamePage {
     pub entries: Vec<SymbolName>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The loader splits ARM code at every proven change of instruction set.
+/// A data mapping has no instruction set, even inside an ELF text section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmMode {
+    Arm,
+    Thumb,
+}
+
+impl ArmMode {
+    pub(crate) fn alignment(self) -> u64 {
+        match self {
+            Self::Arm => 4,
+            Self::Thumb => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_mode: Option<ArmMode>,
     pub name: String,
     pub address: u64,
     pub size: u64,
@@ -766,6 +786,8 @@ impl FileIdentity {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BinaryInfo {
+    #[serde(default, skip_serializing_if = "crate::loader::Loader::automatic")]
+    pub loader: crate::loader::Loader,
     pub path: String,
     pub architecture: String,
     pub format: String,
@@ -1106,7 +1128,7 @@ impl StringEntry {
         let preview = self.text.strip_suffix('…').unwrap_or(&self.text);
         let (bytes, unit) = match self.encoding.as_str() {
             "ASCII" if preview.is_ascii() => (preview.len() as u64, 1),
-            "UTF-16LE" => (preview.chars().count() as u64 * 2, 2),
+            "UTF-16LE" | "UTF-16BE" => (preview.chars().count() as u64 * 2, 2),
             _ => return Err("String length has an unsupported preview encoding"),
         };
         let length = u64::from(length);
@@ -1136,10 +1158,15 @@ pub struct CryptoMatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    InspectFormat {
+        path: String,
+    },
     DebugTypes {
         binding: crate::debug_info::recovery::Binding,
     },
     Open {
+        #[serde(default, skip_serializing_if = "crate::loader::Loader::automatic")]
+        loader: crate::loader::Loader,
         #[serde(default)]
         debug: crate::debug_info::DebugOptions,
         path: String,
@@ -1316,6 +1343,10 @@ pub struct SignatureStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    Inspected {
+        report: Box<crate::inspection::Report>,
+        identity: FileIdentity,
+    },
     DebugTypes {
         recovered: crate::debug_info::recovery::Recovered,
     },

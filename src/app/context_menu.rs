@@ -1742,6 +1742,7 @@ mod tests {
             .unwrap()
             .sections
             .push(crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".bss".into(),
                 address: 0x2000,
                 file_offset: 256,
@@ -2254,6 +2255,7 @@ mod tests {
         let mut app = menu_app();
         let info = app.info.as_mut().unwrap();
         info.sections.push(crate::model::SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 0x40,

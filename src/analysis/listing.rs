@@ -16,8 +16,7 @@ impl LoadedProgram {
             .ok_or_else(|| format!("No instruction at {pc:#x}"))?;
         if decoded.address != pc
             || decoded.length != decoded.bytes.len()
-            || crate::architecture::is_riscv(&self.info.architecture)
-                && !crate::architecture::rv_instruction(&decoded.bytes)
+            || !crate::architecture::valid_encoding(&self.info, pc, &decoded.bytes)
         {
             return Err(format!("Invalid engine instruction at {pc:#x}"));
         }

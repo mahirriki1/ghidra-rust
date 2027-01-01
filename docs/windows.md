@@ -41,6 +41,19 @@ exercises the four-program limit, halfword-aligned selection, per-tab pins,
 undo and redo, closing and reopening RV64, and saving an imported typedef,
 prototype and listing definition. The worker analyzes both ELF fixtures as
 data. The test sends no OS-level input.
+The separate loader check uses the [architecture fixtures](../tests/fixtures/architectures/README.md)
+including both managed inputs. Set `GHIDRA_RUST_TEST_ARCHITECTURES` to
+their output directory, keep the same built worker and run this in its
+own test process.
+
+```powershell
+cargo test --locked --lib --features test-hooks native_windows_firmware_slices_and_managed_inspection -- --ignored --test-threads=1
+```
+
+The test opens a raw Thumb map and two slices of the same Mach-O file.
+It exercises instruction selection, the graph, embedded and external
+project saves, and managed method inspection in a private viewport.
+
 Never distribute a test-hooks build.
 
 ### Native project checks

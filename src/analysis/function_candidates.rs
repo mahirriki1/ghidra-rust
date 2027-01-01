@@ -117,6 +117,7 @@ mod tests {
             let program =
                 Program::from_raw_bytes(bytes.clone(), "x86:LE:64:default:gcc", 0x1000).unwrap();
             let sections = vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 17,

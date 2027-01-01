@@ -333,11 +333,29 @@ impl DesktopApp {
     }
 
     fn open_program_id(&self, path: &Path, project: bool) -> Option<u64> {
+        self.open_interpretation_id(path, project, &Default::default())
+    }
+
+    pub(super) fn open_interpretation_id(
+        &self,
+        path: &Path,
+        project: bool,
+        choice: &loader_dialog::Selection,
+    ) -> Option<u64> {
         let already_open = |app: &Self| {
             if project {
                 app.project_path.as_deref() == Some(path)
             } else {
-                app.project_path.is_none() && app.binary_path.as_deref() == Some(path)
+                app.project_path.is_none()
+                    && app.binary_path.as_deref() == Some(path)
+                    && app.info.as_ref().is_some_and(|info| {
+                        info.loader == choice.loader
+                            && choice.source.as_ref().is_none_or(|source| {
+                                app.binary_protection
+                                    .as_ref()
+                                    .is_some_and(|p| source.matches(p, info))
+                            })
+                    })
             }
         };
         if already_open(self) {
@@ -353,12 +371,26 @@ impl DesktopApp {
     /// All user-selected files open alongside an existing program. The
     /// single-program replacement intent remains guarded for internal callers.
     pub(super) fn open_program(&mut self, path: PathBuf, project: bool, ctx: &egui::Context) {
+        self.open_interpretation(path, project, Default::default(), ctx);
+    }
+
+    pub(super) fn open_interpretation(
+        &mut self,
+        path: PathBuf,
+        project: bool,
+        choice: loader_dialog::Selection,
+        ctx: &egui::Context,
+    ) {
         if let Err(error) = self.program_switchable() {
             self.status = error;
             return;
         }
-        let project = project || is_project_path(&path);
-        if let Some(id) = self.open_program_id(&path, project) {
+        if !choice.loader.automatic() && choice.source.is_none() {
+            self.status = "Choose the input again to verify its contents.".into();
+            return;
+        }
+        let project = project || (choice.loader.automatic() && is_project_path(&path));
+        if let Some(id) = self.open_interpretation_id(&path, project, &choice) {
             self.workspace.dropped.retain(|p| p != &path);
             self.activate_program(id, ctx);
             return;
@@ -376,6 +408,10 @@ impl DesktopApp {
                 false,
                 ctx,
             );
+        }
+        if !choice.loader.automatic() {
+            self.start_loaded_at(path, false, None, self.request_origin(), ctx, choice);
+            return;
         }
         self.request_intent(
             if project {

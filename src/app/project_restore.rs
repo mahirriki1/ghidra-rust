@@ -177,6 +177,7 @@ mod tests {
         let mut app = fixture::keyboard_app();
         let info = app.info.as_mut().unwrap();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 0x40,
@@ -185,6 +186,7 @@ mod tests {
             executable: false,
         });
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x3000,
             size: 0x40,

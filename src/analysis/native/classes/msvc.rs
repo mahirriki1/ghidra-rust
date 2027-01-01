@@ -238,6 +238,7 @@ mod tests {
         p.info.format = "PE".into();
         p.info.sections = vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".rdata".into(),
                 address: 0x1000,
                 size: 0x200,
@@ -246,6 +247,7 @@ mod tests {
                 executable: false,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x2000,
                 size: 2,

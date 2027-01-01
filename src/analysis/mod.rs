@@ -14,15 +14,18 @@ use sha2::{Digest, Sha256};
 
 use crate::model::*;
 
+mod arm;
 mod cfg;
 mod function_candidates;
 pub(crate) mod linkage;
 mod listing;
 #[doc(hidden)]
 pub mod managed;
+mod mapped;
 mod native;
 mod patterns;
 mod pointers;
+mod relocatable;
 mod search;
 mod strings;
 
@@ -671,18 +674,15 @@ fn warning(warnings: &mut Vec<String>, message: impl Into<String>) {
     }
 }
 
-/// Whether `address` is in the section's virtual extent, including any
-/// zero-filled tail beyond its file-backed bytes.
-fn mapped(section: &SectionInfo, address: u64) -> bool {
-    address >= section.address && address - section.address < section.size
-}
-
 /// Whether `length` bytes (at least one) at `address` are file-backed code.
 fn executable(sections: &[SectionInfo], address: u64, length: usize) -> bool {
     let length = (length as u64).max(1);
-    sections
-        .iter()
-        .any(|section| section.executable && section.backs(address, length))
+    crate::architecture::section_at(sections, address).is_some_and(|section| {
+        let alignment = section.arm_mode.map_or(1, ArmMode::alignment);
+        section.executable
+            && address.is_multiple_of(alignment)
+            && section.backs(address, length.max(alignment))
+    })
 }
 
 #[cfg(test)]
@@ -695,7 +695,7 @@ fn metadata_with_target(
     path: &Path,
     bytes: &[u8],
 ) -> Result<(BinaryInfo, crate::architecture::Target), String> {
-    metadata_with_migration(path, bytes).map(|(info, target, _)| (info, target))
+    metadata_with_migration(path, bytes, &mut None).map(|(info, target, _)| (info, target))
 }
 
 /// Built once per Mach-O parse. Prefix maxima answer containment without
@@ -754,6 +754,7 @@ impl MachoExecutableSegments {
 fn metadata_with_migration(
     path: &Path,
     bytes: &[u8],
+    plan: &mut Option<relocatable::Plan>,
 ) -> Result<
     (
         BinaryInfo,
@@ -763,6 +764,15 @@ fn metadata_with_migration(
     String,
 > {
     let object = object::File::parse(bytes).map_err(|e| format!("Cannot parse executable: {e}"))?;
+    if crate::inspection::managed::is_cli(&object) {
+        return Err(
+            "Managed PE requires inspection. Choose File > Open with loader or use --inspect."
+                .into(),
+        );
+    }
+    if object.kind() == object::ObjectKind::Relocatable {
+        return relocatable::prepare(path, bytes, &object, plan);
+    }
     let format = match object.format() {
         object::BinaryFormat::Elf => "ELF",
         object::BinaryFormat::Pe => "PE",
@@ -777,7 +787,7 @@ fn metadata_with_migration(
         object.kind(),
         object::ObjectKind::Executable | object::ObjectKind::Dynamic
     ) {
-        return Err("Only linked executables and shared libraries are supported; relocatable object files are not supported yet.".into());
+        return Err("Choose a linked image or a supported relocatable ELF or COFF object.".into());
     }
     let target = crate::architecture::Target::for_image(&object)?;
     let macho = object.format() == object::BinaryFormat::MachO;
@@ -859,6 +869,7 @@ fn metadata_with_migration(
             ));
         }
         let published = SectionInfo {
+            arm_mode: None,
             name: section
                 .name()
                 .unwrap_or("<unnamed>")
@@ -898,6 +909,7 @@ fn metadata_with_migration(
         object.entry()
     };
     let mut info = BinaryInfo {
+        loader: Default::default(),
         path: path.to_string_lossy().into_owned(),
         architecture: target.name.into(),
         format: format.into(),
@@ -910,10 +922,13 @@ fn metadata_with_migration(
         functions_truncated: false,
         warnings: Vec::new(),
     };
+    if crate::architecture::is_arm(target.name) {
+        arm::ranges(&object, &mut info)?;
+    }
     if crate::packing::detect_upx_pe(&info.format, info.entry, &info.sections, bytes) {
         warning(&mut info.warnings, crate::packing::UPX_PACKED_WARNING);
     }
-    let macho_legacy = if macho && legacy_possible {
+    let macho_legacy = if macho && legacy_possible && !crate::architecture::expanded(&info) {
         Some(MachoLegacySections {
             entry: macho_entry(object.entry(), &legacy_sections)?,
             indices: legacy_sections
@@ -1018,6 +1033,47 @@ pub(crate) fn debug_return_pop(
 #[cfg(test)]
 std::thread_local! {static DEBUG_HINT_FAILURE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
 
+/// A single bounded read for native loading and worker-only inspection.
+pub(crate) fn read_input(path: &Path) -> Result<(std::fs::File, Vec<u8>), String> {
+    #[cfg(windows)]
+    crate::windows::validate_local_path(path)
+        .map_err(|e| format!("Unsupported input binary path: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    crate::windows::configure_read(&mut options);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    crate::windows::verify_regular_file(&file)
+        .map_err(|e| format!("Cannot inspect input binary: {e}"))?;
+    let file_metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !file_metadata.is_file() {
+        return Err("Choose a regular executable file.".into());
+    }
+    if file_metadata.len() > MAX_IMAGE_BYTES {
+        return Err("This prototype limits executable files to 128 MiB.".into());
+    }
+    // Reserve once. One extra byte detects growth without letting a
+    // changing file double the allocation at the end of a large read.
+    let reading = crate::performance::span("open_read");
+    let length = file_metadata.len();
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length as usize + 1)
+        .map_err(|_| "Insufficient memory to read input")?;
+    (&mut file)
+        .take(length + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read executable: {e}"))?;
+    if bytes.len() as u64 != length {
+        return Err("Executable length changed while reading. Reopen the file.".into());
+    }
+    reading.finish(bytes.len() as u64);
+    Ok((file, bytes))
+}
+
 impl LoadedProgram {
     pub fn open(path: &str) -> Result<Self, String> {
         Self::open_debug(path, &Default::default())
@@ -1027,59 +1083,106 @@ impl LoadedProgram {
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
     ) -> Result<Self, String> {
-        Self::open_with_companion_policy(path, debug_options, true, true)
+        Self::open_with_companion_policy(path, debug_options, &Default::default(), true, true)
     }
 
     pub(crate) fn open_with_companion_policy(
         path: &str,
         debug_options: &crate::debug_info::DebugOptions,
+        loader: &crate::loader::Loader,
         automatic_companion: bool,
         allow_pdb: bool,
     ) -> Result<Self, String> {
         let path = Path::new(path);
-        #[cfg(windows)]
-        crate::windows::validate_local_path(path)
-            .map_err(|e| format!("Unsupported input binary path: {e}"))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        crate::windows::configure_read(&mut options);
-        let mut file = options
-            .open(path)
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        #[cfg(windows)]
-        crate::windows::verify_regular_file(&file)
-            .map_err(|e| format!("Cannot inspect input binary: {e}"))?;
-        let file_metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !file_metadata.is_file() {
-            return Err("Choose a regular executable file.".into());
-        }
-        if file_metadata.len() > MAX_IMAGE_BYTES {
-            return Err("This prototype limits executable files to 128 MiB.".into());
-        }
-        // Reserve once. One extra byte detects growth without letting a
-        // changing file double the allocation at the end of a large read.
-        let reading = crate::performance::span("open_read");
-        let length = file_metadata.len();
-        let mut bytes = Vec::with_capacity(length as usize + 1);
-        (&mut file)
-            .take(length + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Cannot read executable: {e}"))?;
-        if bytes.len() as u64 != length {
-            return Err("Executable length changed while reading. Reopen the file.".into());
-        }
-        reading.finish(bytes.len() as u64);
+        let (file, mut bytes) = read_input(path)?;
         let metadata_time = crate::performance::span("open_metadata_hash");
-        let (mut info, target, macho_legacy) = metadata_with_migration(path, &bytes)?;
+        let mut object_plan = None;
+        let mut selected = None;
+        let (mut info, target, macho_legacy) = match loader {
+            crate::loader::Loader::Automatic => {
+                if crate::inspection::managed::is_class(&bytes) {
+                    return Err("JVM classes require inspection. Choose File > Open with loader or use --inspect.".into());
+                }
+                if let Some(slices) = crate::inspection::universal(&bytes)? {
+                    return Err(format!(
+                        "Universal Mach-O contains {} slices. Choose File > Open with loader or use --inspect and --slice.",
+                        slices.len()
+                    ));
+                }
+                metadata_with_migration(path, &bytes, &mut object_plan)?
+            }
+            crate::loader::Loader::MachSlice { index, sha256 } => {
+                let slices =
+                    crate::inspection::universal(&bytes)?.ok_or("Expected universal Mach-O")?;
+                let slice = *slices
+                    .get(*index as usize)
+                    .ok_or("Invalid universal slice index")?;
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                if hash != *sha256 {
+                    return Err(
+                        "Universal Mach-O changed after selection. Inspect it again.".into(),
+                    );
+                }
+                let (mut info, target, _) =
+                    metadata_with_migration(path, &bytes[slice.range()], &mut None)?;
+                if info.format != "Mach-O" {
+                    return Err("Expected a linked Mach-O slice".into());
+                }
+                for section in &mut info.sections {
+                    section.file_offset = section
+                        .file_offset
+                        .checked_add(slice.offset)
+                        .ok_or("Mach-O container offset overflow")?;
+                }
+                info.loader = loader.clone();
+                info.sha256 = hash;
+                info.file_len = bytes.len() as u64;
+                warning(
+                    &mut info.warnings,
+                    format!(
+                        "Universal Mach-O slice {} of {} ({}). Offsets and file identity refer to the full container.",
+                        index + 1,
+                        slices.len(),
+                        slice.label()
+                    ),
+                );
+                selected = Some(slice);
+                (info, target, None)
+            }
+            crate::loader::Loader::Raw { .. } => mapped::raw(path, &bytes, loader)?,
+        };
         metadata_time.finish(0);
         // This flag comes only from the freshly parsed immutable image, never a
         // saved project's warnings or cached analysis.
         let upx_packed = crate::packing::has_upx_warning(&info);
-        if target.name == "AArch64" {
+        if target.name == "AArch64" || crate::architecture::apple_variant(target.name) {
             warning(
                 &mut info.warnings,
                 "AArch64 analysis is experimental: indirect branches, jump tables, exception flow, and newer ISA extensions may be incomplete.",
+            );
+        }
+        if target.name == crate::architecture::ARM64E {
+            warning(
+                &mut info.warnings,
+                "arm64e uses the Apple Silicon model. PAC operations are symbolic. Signed pointers, authenticated indirect targets and chained fixups are not resolved.",
+            );
+        }
+        if crate::architecture::is_powerpc(target.name) {
+            if !info.entry.is_multiple_of(4) {
+                return Err("Unaligned PowerPC entry. VLE mode is unsupported.".into());
+            }
+            warning(
+                &mut info.warnings,
+                "Experimental PowerPC. TOC and indirect targets, alternate local entry points, prefixed instructions and type editing are unsupported.",
+            );
+        }
+        if crate::architecture::is_mips(target.name) {
+            if !info.entry.is_multiple_of(4) {
+                return Err("Unaligned MIPS32 entry. Compressed modes are unsupported.".into());
+            }
+            warning(
+                &mut info.warnings,
+                "Experimental MIPS32 O32. Ordinary delay slots are shown separately. Annulled or nested slots, PIC target recovery and type editing are unsupported.",
             );
         }
         if crate::architecture::is_riscv(target.name) {
@@ -1091,22 +1194,46 @@ impl LoadedProgram {
             warning(
                 &mut info.warnings,
                 format!(
-                    "Experimental {abi} ELF with RVC. Type and signature editing, DWARF recovery, extended instructions and import-thunk recovery are unsupported."
+                    "Experimental {abi} with RVC. DWARF prototypes require scalar register storage. Extended instructions and import-thunk recovery are unsupported."
                 ),
             );
         }
+        if crate::architecture::is_arm(target.name) {
+            warning(
+                &mut info.warnings,
+                "Experimental ARM EABI5. Code modes use entry, function and mapping symbols. Stripped interworking, indirect targets, IT blocks and floating-point inference can be incomplete.",
+            );
+        }
         info.source_identity = FileIdentity::from_file(&file);
+        // Hash and bind the original file above. Only the worker's private
+        // analysis bytes receive checked, deterministic object relocations.
+        if let Some(plan) = &object_plan {
+            plan.apply(&mut bytes)?;
+        }
         let snapshot_time = crate::performance::span("open_snapshot_copy");
         let snapshot = Arc::from(bytes.as_slice());
         snapshot_time.finish(bytes.len() as u64);
         let pe_time = crate::performance::span("open_pe_parse");
-        let pe = crate::pe::parse(&bytes, &info.sections)?;
+        let pe = if info.format == "PE" {
+            crate::pe::parse(&bytes, &info.sections)?
+        } else {
+            None
+        };
         pe_time.finish(0);
         let native = native::Image::new(&snapshot, &info, pe.as_ref());
         let engine_load = crate::performance::span("open_engine_image");
-        let mut program =
+        if let Some(slice) = selected {
+            // SLEIGH's container loader uses LC_MAIN and section offsets
+            // relative to the thin image. The scan snapshot stays whole.
+            bytes.copy_within(slice.range(), 0);
+            bytes.truncate(slice.size as usize);
+        }
+        let mut program = if info.format == "Raw" || object_plan.is_some() {
+            mapped::program(bytes, &info, target)?
+        } else {
             Program::from_image(&path.to_string_lossy(), bytes, Some(target.language))
-                .map_err(engine_error)?;
+                .map_err(engine_error)?
+        };
         engine_load.finish(0);
         if program.language_id() != target.language {
             return Err(
@@ -1135,9 +1262,28 @@ impl LoadedProgram {
                 info.file_len * u64::from(arch.builder.is_some()),
             );
         }
+        if crate::architecture::is_arm(target.name) {
+            arm::install(&mut program, &info)?;
+        }
+        if target.name == crate::architecture::ARM64E {
+            arm::show_pac(&mut program, &info)?;
+        }
+        if crate::architecture::expanded(&info) {
+            boundaries::install_map(&mut program, &info, target.instruction_alignment)?;
+        }
         let mut pe_ranges = Vec::new();
         let mut pe_imports = BTreeMap::new();
         let mut pe_names = BTreeMap::new();
+        let mut object_linkage = None;
+        if let Some(plan) = object_plan {
+            for (&address, name) in &plan.names {
+                program
+                    .set_function_name(address, name)
+                    .map_err(engine_error)?;
+            }
+            pe_names = plan.names;
+            object_linkage = Some(plan.linkage);
+        }
         if let Some(pe) = pe {
             let _registration = crate::performance::span("open_pe_register");
             crate::pe_symbols::register(&mut program, &pe, target.pointer_bytes)?;
@@ -1223,8 +1369,7 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let mut pdb_rejection = None;
-        let read_debug =
-            debug_options.enabled && crate::architecture::supports_debug_info(target.name);
+        let read_debug = debug_options.enabled && crate::architecture::debug_supported(&info);
         let debug = if read_debug {
             if info.format == "PE"
                 && allow_pdb
@@ -1307,7 +1452,7 @@ impl LoadedProgram {
             pointers: None,
             no_return: Arc::new(no_return),
             symbol_names,
-            linkage: None,
+            linkage: object_linkage,
             search: None,
             signatures: Vec::new(),
             applied_signatures: BTreeSet::new(),
@@ -3353,7 +3498,22 @@ impl LoadedProgram {
             }),
             Request::Linkage { cursor, digest } => {
                 if self.linkage.is_none() {
-                    let pe = crate::pe::linkage(&self.snapshot, &self.info.sections)?;
+                    let pe = if self.info.format == "PE" {
+                        crate::pe::linkage(&self.snapshot, &self.info.sections)?
+                    } else {
+                        None
+                    };
+                    let linked =
+                        if let crate::loader::Loader::MachSlice { index, .. } = &self.info.loader {
+                            let slices = crate::inspection::universal(&self.snapshot)?
+                                .ok_or("Missing universal table")?;
+                            let slice = slices
+                                .get(*index as usize)
+                                .ok_or("Missing selected slice")?;
+                            &self.snapshot[slice.range()]
+                        } else {
+                            &self.snapshot[..]
+                        };
                     let entries = self.program.functions().map_err(engine_error)?;
                     let stubs: Vec<_> = entries
                         .iter()
@@ -3370,7 +3530,7 @@ impl LoadedProgram {
                             raw: entry.symbol.as_deref().unwrap_or(&entry.name),
                         })
                         .collect();
-                    self.linkage = Some(linkage::table(&self.snapshot, &self.info, pe, &stubs));
+                    self.linkage = Some(linkage::table(linked, &self.info, pe, &stubs));
                 }
                 let table = self.linkage.as_ref().expect("table prepared");
                 if (cursor != 0 && digest.is_none())
@@ -3385,7 +3545,9 @@ impl LoadedProgram {
                     page: table.page(cursor)?,
                 })
             }
-            Request::Open { .. } => Err("Open is handled by the worker.".into()),
+            Request::InspectFormat { .. } | Request::Open { .. } => {
+                Err("Open and inspection are handled by the worker.".into())
+            }
         }
     }
 
@@ -3531,6 +3693,7 @@ impl LoadedProgram {
             &space_name,
             self.target.pointer_bytes as u32,
         )
+        .with_endianness(crate::architecture::big_endian(self.target.name))
         .with_addresses(sinks)
         .with_propagation();
         // The published inventory plus functions this pass names. Borrowed, so a
@@ -3957,7 +4120,12 @@ impl LoadedProgram {
     }
 
     fn strings(&mut self, minimum_length: usize) -> Result<Response, String> {
-        scan_strings(&self.snapshot, &self.info.sections, minimum_length)
+        scan_strings(
+            &self.snapshot,
+            &self.info.sections,
+            minimum_length,
+            crate::architecture::big_endian(self.target.name),
+        )
     }
 
     fn crypto(&mut self) -> Result<Response, String> {
@@ -4217,9 +4385,9 @@ fn select_with_definitions(
 /// bounded MSVC backend for `?`-decorated names.
 fn symbol_format(container: &str) -> crate::symbol_names::SymbolFormat {
     match container {
-        "ELF" => crate::symbol_names::SymbolFormat::Elf,
+        "ELF" | "ELF object" => crate::symbol_names::SymbolFormat::Elf,
         "Mach-O" => crate::symbol_names::SymbolFormat::MachO,
-        "PE" => crate::symbol_names::SymbolFormat::Pe,
+        "PE" | "COFF object" => crate::symbol_names::SymbolFormat::Pe,
         _ => crate::symbol_names::SymbolFormat::Other,
     }
 }
@@ -4279,9 +4447,7 @@ fn read_virtual(
     let mut written = 0;
     while written < length {
         let current = address + written as u64;
-        let section = sections
-            .iter()
-            .find(|s| mapped(s, current))
+        let section = crate::architecture::section_at(sections, current)
             .ok_or_else(|| format!("Unmapped address {current:#x}; selection crosses a gap."))?;
         let offset = current - section.address;
         let count = (section.size - offset).min((length - written) as u64) as usize;
@@ -4392,6 +4558,7 @@ pub(crate) mod tests {
         let (mut info, target) = metadata_with_target(Path::new("synthetic"), &image).unwrap();
         info.entry = 0x1000;
         info.sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -4947,9 +5114,14 @@ pub(crate) mod tests {
             .offset = 0x1005;
         let mut calls = Vec::new();
         let mut warnings = Vec::new();
-        let (edges, terminal, _) = flow(&code, 0x1005, &mut calls, &mut warnings, &mut |_, _| {
-            Some(NoReturnEvidence::NamedTarget)
-        });
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1005,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| Some(NoReturnEvidence::NamedTarget),
+        );
         assert!(!terminal);
         assert_eq!(edges, [(Some(0x1005), EdgeKind::Branch)]);
         assert_eq!(calls[0].no_return, None);
@@ -4973,9 +5145,14 @@ pub(crate) mod tests {
                 space: None,
             });
         calls.clear();
-        let (edges, terminal, _) = flow(&code, 0x1005, &mut calls, &mut warnings, &mut |_, _| {
-            Some(NoReturnEvidence::NamedTarget)
-        });
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1005,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| Some(NoReturnEvidence::NamedTarget),
+        );
         assert!(terminal && calls.is_empty());
         assert_eq!(edges, [(None, EdgeKind::Unknown)]);
     }
@@ -5459,6 +5636,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5498,6 +5676,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.clone(), "x86:LE:64:default:windows", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5535,6 +5714,7 @@ pub(crate) mod tests {
         symbols.imports.insert(0x1080, "ExitProcess".into());
         crate::pe_symbols::register(&mut program, &symbols, 8).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 0x100,
@@ -5543,6 +5723,7 @@ pub(crate) mod tests {
             executable: true,
         }];
         let mut info = BinaryInfo {
+            loader: Default::default(),
             path: "synthetic".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),
@@ -5675,6 +5856,7 @@ pub(crate) mod tests {
             let program =
                 Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
             let sections = vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: bytes.len() as u64,
@@ -5737,6 +5919,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5826,6 +6009,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = [SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5895,6 +6079,7 @@ pub(crate) mod tests {
         let program =
             Program::from_raw_bytes(bytes.to_vec(), "x86:LE:64:default:gcc", 0x1000).unwrap();
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: bytes.len() as u64,
@@ -5953,7 +6138,14 @@ pub(crate) mod tests {
         };
         let mut calls = Vec::new();
         let mut warnings = Vec::new();
-        let (edges, terminal, _) = flow(&code, 0x1002, &mut calls, &mut warnings, &mut |_, _| None);
+        let (edges, terminal, _) = flow(
+            &code,
+            0x1002,
+            false,
+            &mut calls,
+            &mut warnings,
+            &mut |_, _| None,
+        );
         assert!(terminal);
         assert_eq!(edges, vec![(None, EdgeKind::Unknown)]);
         assert!(warnings[0].contains("internal p-code branches"));
@@ -5963,6 +6155,7 @@ pub(crate) mod tests {
     fn mapped_reads_zero_fill_tails_and_refuse_gaps() {
         let snapshot = [1, 2, 3, 4];
         let sections = [SectionInfo {
+            arm_mode: None,
             name: "data".into(),
             address: 0x4000,
             size: 6,
@@ -6238,6 +6431,7 @@ pub(crate) mod tests {
         scan_strings(
             bytes,
             &[SectionInfo {
+                arm_mode: None,
                 name: "test strings".into(),
                 address: 0x1000,
                 size: bytes.len() as u64,
@@ -6246,6 +6440,7 @@ pub(crate) mod tests {
                 executable: false,
             }],
             minimum_length,
+            false,
         )
     }
 

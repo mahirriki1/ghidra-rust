@@ -13,6 +13,9 @@ use crate::model::*;
 
 pub(super) struct Decoded {
     pub(super) instruction: Instruction,
+    // A delay slot belongs to the same transfer. It is displayed at its
+    // physical address and has no independent fallthrough in this path.
+    delay: Option<Instruction>,
     pub(super) next: Vec<(Option<u64>, EdgeKind)>,
     pub(super) terminal: bool,
 }
@@ -396,9 +399,15 @@ impl Walk {
             if instruction.address != address
                 || instruction.length == 0
                 || (alignment == 4 && instruction.length != 4)
+                || instruction.length != instruction.bytes.len()
                 || (alignment == 2
-                    && (instruction.length != instruction.bytes.len()
-                        || !crate::architecture::rv_instruction(&instruction.bytes)))
+                    && if program.language_id().starts_with("ARM:") {
+                        let mode = crate::architecture::section_at(sections, address)
+                            .and_then(|s| s.arm_mode);
+                        !crate::architecture::arm_instruction(mode, address, &instruction.bytes)
+                    } else {
+                        !crate::architecture::rv_instruction(&instruction.bytes)
+                    })
                 || !executable(sections, address, instruction.length)
             {
                 warning(
@@ -439,14 +448,64 @@ impl Walk {
                     continue;
                 }
             };
-            if pcode.address != address || pcode.length != instruction.length {
+            let delayed = program.language_id().starts_with("MIPS:") && pcode.length == 8;
+            if pcode.address != address || (pcode.length != instruction.length && !delayed) {
                 warning(
                     warnings,
                     format!("Instruction/p-code length mismatch at {address:#x}."),
                 );
                 continue;
             }
-            if let Some(data) = data.as_mut() {
+            let mut delay = None;
+            let mut next_address = next_address;
+            if delayed {
+                let slot = next_address;
+                let Some(after) = slot.checked_add(4) else {
+                    warning(warnings, "Delay slot address overflow.");
+                    continue;
+                };
+                if *remaining == 0
+                    || !executable(sections, slot, 4)
+                    || !definitions.allows_pc(entry, slot)
+                    || !definitions.allows_instruction(entry, slot, after)
+                    || is_function(slot)
+                    || !self.visited.insert(slot)
+                {
+                    warning(
+                        warnings,
+                        format!("Unavailable or ambiguous delay slot at {slot:#x}."),
+                    );
+                    continue;
+                }
+                *remaining -= 1;
+                let Some(decoded) = program
+                    .disassemble(slot, 1)
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .filter(|i| i.address == slot && i.bytes.len() == 4 && i.length == 4)
+                else {
+                    warning(warnings, format!("Cannot decode delay slot at {slot:#x}."));
+                    continue;
+                };
+                // The combined p-code has only the transfer PC. Re-read
+                // the slot alone for address evidence so its memory accesses
+                // are never attributed to the branch or call.
+                if let Some(data) = data.as_mut()
+                    && let Ok(code) = program.pcode(slot, 1)
+                    && let [code] = code.as_slice()
+                    && code.address == slot
+                    && code.length == 4
+                {
+                    data.inspect_mips_slot(entry, &instruction.bytes, code, &decoded.mnemonic);
+                }
+                next_address = after;
+                delay = Some(Instruction {
+                    address: slot,
+                    bytes: decoded.bytes,
+                    mnemonic: decoded.mnemonic,
+                    operands: decoded.operands,
+                });
+            } else if let Some(data) = data.as_mut() {
                 data.inspect(entry, &pcode, &instruction.mnemonic);
             }
             let call_start = self.calls.len();
@@ -465,6 +524,7 @@ impl Walk {
                     flow(
                         &pcode,
                         next_address,
+                        program.language_id().starts_with("ARM:"),
                         &mut self.calls,
                         warnings,
                         &mut |code, operation| {
@@ -523,6 +583,7 @@ impl Walk {
                         mnemonic: instruction.mnemonic,
                         operands: instruction.operands,
                     },
+                    delay,
                     next,
                     terminal,
                 },
@@ -536,7 +597,13 @@ impl Walk {
     pub(super) fn intervals(&self) -> Vec<(u64, u64)> {
         self.nodes
             .iter()
-            .map(|(&address, node)| (address, address + node.instruction.bytes.len() as u64))
+            .flat_map(|(&address, node)| {
+                std::iter::once((address, address + node.instruction.bytes.len() as u64)).chain(
+                    node.delay
+                        .iter()
+                        .map(|slot| (slot.address, slot.address + slot.bytes.len() as u64)),
+                )
+            })
             .collect()
     }
 
@@ -649,10 +716,13 @@ impl Walk {
         let Some(node) = self.nodes.get_mut(&table.branch) else {
             return false;
         };
-        node.next = targets
-            .iter()
-            .map(|&target| (Some(target), EdgeKind::Branch))
-            .collect();
+        // A table replaces only the unresolved path of a predicated jump.
+        node.next.retain(|(target, _)| target.is_some());
+        node.next.extend(
+            targets
+                .iter()
+                .map(|&target| (Some(target), EdgeKind::Branch)),
+        );
         if table.partial || rejected {
             node.next.push((None, EdgeKind::Unknown));
             warning(
@@ -731,6 +801,15 @@ impl Walk {
                     break;
                 }
                 block.instructions.push(node.instruction.clone());
+                if let Some(slot) = &node.delay {
+                    block.instructions.push(slot.clone());
+                    if leaders.contains(&slot.address) {
+                        warning(
+                            warnings,
+                            "A delay slot is also a branch target. Its standalone path was not followed.",
+                        );
+                    }
+                }
                 if !node.terminal
                     && node.next.len() == 1
                     && let Some(next) = node.next[0].0
@@ -825,6 +904,7 @@ impl Walk {
 pub(super) fn flow(
     code: &InstructionPcode,
     fallthrough: u64,
+    arm: bool,
     calls: &mut Vec<CallSite>,
     warnings: &mut Vec<String>,
     no_return: &mut dyn FnMut(&InstructionPcode, usize) -> Option<NoReturnEvidence>,
@@ -832,6 +912,7 @@ pub(super) fn flow(
     let mut transfer = None;
     let mut indirect = false;
     let mut internal = false;
+    let mut guarded = false;
     let call_start = calls.len();
     let mut call_operation = None;
     for (index, operation) in code.operations.iter().enumerate() {
@@ -840,6 +921,20 @@ pub(super) fn flow(
             .first()
             .filter(|v| v.space == "ram")
             .map(|v| v.offset);
+        // A32 predicates and Thumb IT conditions lower to a skip over
+        // this instruction's remaining p-code. A guarded return is still
+        // reachable on the taken arm, with an ordinary successor on skip.
+        // A constant-space branch is internal p-code, never such a guard.
+        if arm
+            && operation.opcode == OpCode::Cbranch
+            && direct == Some(fallthrough)
+            && transfer.is_none()
+            && call_operation.is_none()
+            && !guarded
+        {
+            guarded = true;
+            continue;
+        }
         match operation.opcode {
             OpCode::Call | OpCode::Callind => {
                 if calls.len() >= MAX_INSTRUCTIONS {
@@ -905,9 +1000,17 @@ pub(super) fn flow(
             ),
         );
         (vec![(None, EdgeKind::Unknown)], true, false)
-    } else if let Some(edges) = transfer {
+    } else if let Some(mut edges) = transfer {
+        if guarded && !edges.iter().any(|(target, _)| *target == Some(fallthrough)) {
+            for (_, kind) in &mut edges {
+                if *kind == EdgeKind::Branch {
+                    *kind = EdgeKind::True;
+                }
+            }
+            edges.push((Some(fallthrough), EdgeKind::False));
+        }
         (edges, true, indirect)
-    } else if let Some(call) = calls.get_mut(call_start)
+    } else if !guarded && let Some(call) = calls.get_mut(call_start)
         && let Some(operation) = call_operation
         // A call to its own fallthrough reads the program counter.
         && call.target != Some(fallthrough)

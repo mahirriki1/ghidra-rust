@@ -429,6 +429,7 @@ mod tests {
         let mut app = fixture::keyboard_app();
         let info = app.info.as_mut().unwrap();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x10000,
             size: 0x40000,
@@ -1077,6 +1078,7 @@ mod tests {
         let mut app = dest_app();
         // Overlaps `.text`, so it has no Program rows of its own.
         app.info.as_mut().unwrap().sections.push(SectionInfo {
+            arm_mode: None,
             name: ".over".into(),
             address: 0x10f8,
             size: 0x20,

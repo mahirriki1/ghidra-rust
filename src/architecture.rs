@@ -1,7 +1,229 @@
 //! The desktop's supported instruction sets and container-specific ABIs.
 //! Keep this narrower than the engine's embedded processor catalog.
+use crate::model::{ArmMode, BinaryInfo, SectionInfo};
 use object::read::macho::MachHeader;
-use object::{Architecture, BinaryFormat, Object};
+use object::{Architecture, BinaryFormat, Object, ObjectSection};
+
+pub(crate) const ARM64_V8: &str = "Apple arm64v8";
+pub(crate) const ARM64E: &str = "Apple arm64e";
+
+pub(crate) fn apple_variant(name: &str) -> bool {
+    matches!(name, ARM64_V8 | ARM64E)
+}
+
+pub(crate) const PPC32_BE: &str = "PowerPC32 BE (SysV)";
+const PPC32_BE_LANGUAGE: &str = "PowerPC:BE:32:default:default";
+pub(crate) const PPC64_LE: &str = "PowerPC64 LE (ELFv2)";
+const PPC64_LE_LANGUAGE: &str = "PowerPC:LE:64:default:default";
+
+pub(crate) fn is_powerpc(name: &str) -> bool {
+    matches!(name, PPC64_LE | PPC32_BE)
+}
+
+fn powerpc_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("PowerPC requires ELF".into());
+    };
+    match (
+        image.architecture(),
+        image.is_little_endian(),
+        image.is_64(),
+        e_flags,
+    ) {
+        // ELFv1 symbols can point at descriptors. Do not interpret them
+        // as ELFv2 global entry points even if the bytes happen to decode.
+        (Architecture::PowerPc, false, false, 0) => Ok((PPC32_BE, PPC32_BE_LANGUAGE)),
+        (Architecture::PowerPc64, true, true, 2) => Ok((PPC64_LE, PPC64_LE_LANGUAGE)),
+        _ => Err(format!(
+            "Expected PowerPC64 LE ELFv2 or PowerPC32 BE SysV, found flags {e_flags:#x}"
+        )),
+    }
+}
+
+pub(crate) const MIPS_BE: &str = "MIPS32 BE (O32)";
+const MIPS_BE_LANGUAGE: &str = "MIPS:BE:32:default:default";
+pub(crate) const MIPS_LE: &str = "MIPS32 LE (O32)";
+const MIPS_LE_LANGUAGE: &str = "MIPS:LE:32:default:default";
+
+pub(crate) fn is_mips(name: &str) -> bool {
+    matches!(name, MIPS_LE | MIPS_BE)
+}
+
+pub(crate) fn big_endian(name: &str) -> bool {
+    matches!(name, MIPS_BE | PPC32_BE)
+}
+
+fn mips_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    use object::elf::*;
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("MIPS requires ELF32 O32".into());
+    };
+    let recognized = EF_MIPS_ARCH | EF_MIPS_ABI | EF_MIPS_NOREORDER | EF_MIPS_PIC | EF_MIPS_CPIC;
+    if image.is_64()
+        || !matches!(e_flags & EF_MIPS_ARCH, EF_MIPS_ARCH_32 | EF_MIPS_ARCH_32R2)
+        || e_flags & EF_MIPS_ABI != EF_MIPS_ABI_O32
+        || e_flags & !recognized != 0
+    {
+        return Err(format!(
+            "Expected MIPS32 or MIPS32r2 O32, found flags {e_flags:#x}"
+        ));
+    }
+    // Inspect both headers. An ABI supplement can survive removal or
+    // renaming of the conventional section, and neither header can veto
+    // a conflicting ABI in the other.
+    use object::read::elf::{ProgramHeader, SectionHeader};
+    const SHT_MIPS_ABIFLAGS: u32 = 0x7000_002a;
+    let object::File::Elf32(elf) = image else {
+        return Err("MIPS requires ELF32 O32".into());
+    };
+    if elf.elf_section_table().len() > crate::model::MAX_SECTIONS
+        || elf.elf_program_headers().len() > crate::model::MAX_SECTIONS
+    {
+        return Err("MIPS32 header limit exceeded".into());
+    }
+    let mut supplement = None;
+    for section in elf.sections() {
+        let header = section.elf_section_header();
+        if header.sh_type(elf.endian()) == SHT_MIPS_ABIFLAGS
+            || section.name_bytes().ok() == Some(b".MIPS.abiflags".as_slice())
+        {
+            if supplement.is_some() {
+                return Err("Duplicate MIPS32 ABI supplement".into());
+            }
+            supplement = Some(section.data().map_err(|e| e.to_string())?);
+        }
+    }
+    let mut seen_segment = false;
+    for segment in elf.elf_program_headers() {
+        if segment.p_type(elf.endian()) != PT_MIPS_ABIFLAGS {
+            continue;
+        }
+        let data = segment
+            .data(elf.endian(), elf.data())
+            .map_err(|_| "Invalid MIPS32 ABI segment")?;
+        if seen_segment || data.len() != 24 || supplement.is_some_and(|old| old != data) {
+            return Err("Conflicting MIPS32 ABI supplement".into());
+        }
+        seen_segment = true;
+        supplement = Some(data);
+    }
+    if let Some(flags) = supplement {
+        // AFL_FLAGS1_ODDSPREG is the sole defined flags1 bit.
+        let odd = if image.is_little_endian() {
+            1u32.to_le_bytes()
+        } else {
+            1u32.to_be_bytes()
+        };
+        if flags.len() != 24
+            || flags[..2] != [0, 0]
+            || flags[2] != 32
+            || !matches!(flags[3], 1 | 2)
+            || flags[4] != 1
+            || flags[5] != 1
+            || flags[6] != 0
+            || !matches!(flags[7], 1 | 5)
+            || flags[8..16] != [0; 8]
+            || flags[16..20] != [0; 4] && flags[16..20] != odd
+            || flags[20..] != [0; 4]
+        {
+            return Err("Unsupported MIPS32 ISA extension or floating-point ABI".into());
+        }
+    }
+    Ok(if image.is_little_endian() {
+        (MIPS_LE, MIPS_LE_LANGUAGE)
+    } else {
+        (MIPS_BE, MIPS_BE_LANGUAGE)
+    })
+}
+
+pub(crate) const ARM: &str = "ARM32";
+pub(crate) const ARM_HF: &str = "ARM32 hard-float";
+const ARM_LANGUAGE: &str = "ARM:LE:32:v8:default";
+
+pub(crate) fn is_arm(name: &str) -> bool {
+    matches!(name, ARM | ARM_HF)
+}
+
+fn arm_target(image: &object::File<'_>) -> Result<(&'static str, &'static str), String> {
+    use object::elf::{EF_ARM_ABI_FLOAT_HARD, EF_ARM_ABI_FLOAT_SOFT, EF_ARM_EABI_VER5};
+    let object::FileFlags::Elf { e_flags, .. } = image.flags() else {
+        return Err("ARM/Thumb requires a 32-bit EABI5 ELF image".into());
+    };
+    if image.is_64()
+        || e_flags & !(EF_ARM_ABI_FLOAT_HARD | EF_ARM_ABI_FLOAT_SOFT) != EF_ARM_EABI_VER5
+    {
+        return Err(format!(
+            "ARM/Thumb requires EABI5 without unsupported flags (found {e_flags:#x})"
+        ));
+    }
+    match e_flags & (EF_ARM_ABI_FLOAT_HARD | EF_ARM_ABI_FLOAT_SOFT) {
+        EF_ARM_ABI_FLOAT_HARD => Ok((ARM_HF, ARM_LANGUAGE)),
+        EF_ARM_ABI_FLOAT_SOFT | 0 => Ok((ARM, ARM_LANGUAGE)),
+        _ => Err("ARM/Thumb ELF declares conflicting float ABIs".into()),
+    }
+}
+
+pub(crate) fn section_at(sections: &[SectionInfo], pc: u64) -> Option<&SectionInfo> {
+    let index = sections
+        .partition_point(|section| section.address <= pc)
+        .checked_sub(1)?;
+    let section = &sections[index];
+    (pc - section.address < section.size).then_some(section)
+}
+
+/// ARM and Thumb may share an ELF text section. Use the loader's proven
+/// state for the exact address, including for cached and manual instructions.
+pub(crate) fn alignment_at(info: &BinaryInfo, pc: u64) -> Option<u64> {
+    if is_arm(&info.architecture) {
+        return Some(section_at(&info.sections, pc)?.arm_mode?.alignment());
+    }
+    properties(&info.architecture).map(|(_, alignment)| alignment)
+}
+
+pub(crate) fn valid_encoding(info: &BinaryInfo, pc: u64, bytes: &[u8]) -> bool {
+    if is_arm(&info.architecture) {
+        return section_at(&info.sections, pc).is_some_and(|section| {
+            section.backs(pc, bytes.len() as u64) && arm_instruction(section.arm_mode, pc, bytes)
+        });
+    }
+    if properties(&info.architecture).is_some_and(|(_, n)| n == 4) {
+        return pc.is_multiple_of(4) && bytes.len() == 4;
+    }
+    !is_riscv(&info.architecture) || rv_instruction(bytes)
+}
+
+pub(crate) fn arm_instruction(mode: Option<ArmMode>, pc: u64, bytes: &[u8]) -> bool {
+    match mode {
+        Some(ArmMode::Arm) => pc.is_multiple_of(4) && bytes.len() == 4,
+        Some(ArmMode::Thumb) if pc.is_multiple_of(2) && bytes.len() >= 2 => {
+            // Thumb-2 encodes a wide instruction with 11101, 11110 or 11111.
+            let wide = bytes[1] >> 3 >= 0b11101;
+            bytes.len() == if wide { 4 } else { 2 }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_object(info: &BinaryInfo) -> bool {
+    matches!(info.format.as_str(), "ELF object" | "COFF object")
+}
+
+pub(crate) fn object_supported(architecture: &str, format: &str) -> bool {
+    match format {
+        "ELF object" => matches!(architecture, "x86" | "x86-64" | "AArch64" | RV32 | RV64),
+        "COFF object" => matches!(architecture, "x86" | "x86-64" | "AArch64"),
+        _ => false,
+    }
+}
+
+pub(crate) fn expanded(info: &BinaryInfo) -> bool {
+    is_arm(&info.architecture)
+        || is_mips(&info.architecture)
+        || is_powerpc(&info.architecture)
+        || apple_variant(&info.architecture)
+        || !info.loader.automatic()
+        || is_object(info)
+}
 
 /// Only ELF with RVC and the ILP32D or LP64D ABI is admitted. These
 /// names are also used by validated worker and project metadata.
@@ -40,6 +262,15 @@ pub(crate) fn section_end(name: &str, address: u64, size: u64) -> Result<u64, &'
     if name == RV32 && end > 1 << 32 {
         return Err("RV32 section exceeds the 32-bit address space");
     }
+    if name == PPC32_BE && end > 1 << 32 {
+        return Err("PowerPC32 section exceeds the 32-bit address space");
+    }
+    if is_mips(name) && end > 1 << 32 {
+        return Err("MIPS section exceeds the 32-bit address space");
+    }
+    if is_arm(name) && end > 1 << 32 {
+        return Err("ARM section exceeds the 32-bit address space");
+    }
     Ok(end)
 }
 
@@ -63,48 +294,104 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub fn for_image(image: &object::File<'_>) -> Result<Self, String> {
-        if !image.is_little_endian() {
-            return Err("Only little-endian executables are supported.".into());
-        }
-        if let Some(sub) = image.sub_architecture() {
-            return Err(format!(
-                "Unsupported architecture variant {sub:?}; ARM64EC and arm64e are not supported yet."
-            ));
-        }
-        if image.architecture() == Architecture::Aarch64
-            && let object::File::MachO64(macho) = image
-        {
-            // object 0.37 recognizes arm64e only when cpusubtype is exactly 2.
-            // Capability/version bits in the high byte must not bypass rejection.
-            let subtype = macho.macho_header().cpusubtype(macho.endian());
-            if subtype != object::macho::CPU_SUBTYPE_ARM64_ALL {
+    /// Raw targets explicitly select the ELF/SysV family of compiler models.
+    /// This is an ABI choice only. Never run an ELF parser for firmware.
+    pub(crate) fn raw(key: &str) -> Result<Self, String> {
+        let (name, language) = match key {
+            "x86" => ("x86", "x86:LE:32:default:gcc"),
+            "x86-64" => ("x86-64", "x86:LE:64:default:gcc"),
+            "aarch64" => ("AArch64", "AARCH64:LE:64:v8A:default"),
+            "arm" => (ARM, ARM_LANGUAGE),
+            "armhf" => (ARM_HF, ARM_LANGUAGE),
+            "rv32d" => (RV32, RV32_LANGUAGE),
+            "rv64d" => (RV64, RV64_LANGUAGE),
+            "mips" => (MIPS_BE, MIPS_BE_LANGUAGE),
+            "ppc" => (PPC32_BE, PPC32_BE_LANGUAGE),
+            "mipsel" => (MIPS_LE, MIPS_LE_LANGUAGE),
+            "ppc64le" => (PPC64_LE, PPC64_LE_LANGUAGE),
+            _ => {
                 return Err(format!(
-                    "Unsupported Mach-O ARM64 subtype {subtype:#x}; only baseline arm64 is supported, not arm64e."
+                    "Unknown firmware architecture. Choose {}",
+                    crate::loader::RAW_TARGETS.join(", ")
                 ));
             }
+        };
+        let (width, instruction_alignment) = properties(name).ok_or("Unknown firmware CPU")?;
+        Ok(Self {
+            name,
+            language,
+            pointer_bytes: width as i32,
+            instruction_alignment,
+            format: BinaryFormat::Elf,
+        })
+    }
+
+    pub fn for_image(image: &object::File<'_>) -> Result<Self, String> {
+        if !image.is_little_endian()
+            && !matches!(
+                image.architecture(),
+                Architecture::Mips | Architecture::PowerPc
+            )
+        {
+            return Err("Only little-endian images are supported for this architecture.".into());
         }
-        let pe = image.format() == BinaryFormat::Pe;
+        // object 0.37 reports arm64e only for the unadorned value.
+        // Read the full subtype to reject unsupported capability bits,
+        // kernel ABIs and future versions of pointer authentication.
+        let aarch64 = if image.architecture() == Architecture::Aarch64
+            && let object::File::MachO64(macho) = image
+        {
+            match macho.macho_header().cpusubtype(macho.endian()) {
+                object::macho::CPU_SUBTYPE_ARM64_ALL => "AArch64",
+                object::macho::CPU_SUBTYPE_ARM64_V8 => ARM64_V8,
+                object::macho::CPU_SUBTYPE_ARM64E | 0x8000_0002 => ARM64E,
+                other => {
+                    return Err(format!(
+                        "Unsupported Mach-O ARM64 subtype or pointer authentication ABI {other:#x}"
+                    ));
+                }
+            }
+        } else {
+            if let Some(sub) = image.sub_architecture() {
+                return Err(format!("Unsupported architecture variant {sub:?}"));
+            }
+            "AArch64"
+        };
+        let pe = matches!(image.format(), BinaryFormat::Pe | BinaryFormat::Coff);
         let (name, language) = match image.architecture() {
             Architecture::I386 => {
-                let language = if pe { "x86:LE:32:default:windows" } else { "x86:LE:32:default:gcc" };
+                let language = if pe {
+                    "x86:LE:32:default:windows"
+                } else {
+                    "x86:LE:32:default:gcc"
+                };
                 ("x86", language)
             }
             Architecture::X86_64 => {
-                let language = if pe { "x86:LE:64:default:windows" } else { "x86:LE:64:default:gcc" };
+                let language = if pe {
+                    "x86:LE:64:default:windows"
+                } else {
+                    "x86:LE:64:default:gcc"
+                };
                 ("x86-64", language)
             }
-            Architecture::Aarch64 if image.is_64() => {
+            Architecture::Aarch64 if image.is_64() || image.format() == BinaryFormat::Coff => {
                 let language = match image.format() {
-                    BinaryFormat::Pe => "AARCH64:LE:64:v8A:windows",
+                    BinaryFormat::Pe | BinaryFormat::Coff => "AARCH64:LE:64:v8A:windows",
                     BinaryFormat::MachO => "AARCH64:LE:64:AppleSilicon:default",
                     _ => "AARCH64:LE:64:v8A:default",
                 };
-                ("AArch64", language)
+                (aarch64, language)
             }
             Architecture::Riscv32 | Architecture::Riscv64 => riscv_target(image)?,
-            Architecture::Arm => return Err("ARM/Thumb is not supported yet: instruction-mode context and interworking require additional loader support.".into()),
-            other => return Err(format!("Unsupported architecture {other:?}; supported architectures are x86, x86-64, little-endian AArch64 (64-bit ABI), and RV32 ILP32D or RV64 LP64D ELF with RVC.")),
+            Architecture::Arm => arm_target(image)?,
+            Architecture::Mips => mips_target(image)?,
+            Architecture::PowerPc | Architecture::PowerPc64 => powerpc_target(image)?,
+            other => {
+                return Err(format!(
+                    "Unsupported architecture {other:?} for this image class and ABI."
+                ));
+            }
         };
         let (pointer_bytes, instruction_alignment) = properties(name).expect("supported name");
         Ok(Self {
@@ -112,7 +399,7 @@ impl Target {
             language,
             pointer_bytes: pointer_bytes as i32,
             instruction_alignment,
-            format: image.format(),
+            format: if pe { BinaryFormat::Pe } else { image.format() },
         })
     }
 
@@ -131,7 +418,10 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
     match name {
         "x86" => Some((4, 1)),
         "x86-64" => Some((8, 1)),
-        "AArch64" => Some((8, 4)),
+        "AArch64" | ARM64_V8 | ARM64E => Some((8, 4)),
+        ARM | ARM_HF => Some((4, 2)),
+        MIPS_LE | MIPS_BE | PPC32_BE => Some((4, 4)),
+        PPC64_LE => Some((8, 4)),
         RV32 => Some((4, 2)),
         RV64 => Some((8, 2)),
         _ => None,
@@ -139,14 +429,21 @@ pub(crate) fn properties(name: &str) -> Option<(u64, u64)> {
 }
 
 /// The worker and desktop must agree which targets can use DWARF recovery.
+pub(crate) fn debug_supported(info: &BinaryInfo) -> bool {
+    info.loader.automatic() && !is_object(info) && supports_debug_info(&info.architecture)
+}
+
 pub(crate) fn supports_debug_info(name: &str) -> bool {
-    matches!(name, "x86" | "x86-64" | "AArch64")
+    matches!(name, "x86" | "x86-64" | "AArch64" | RV32 | RV64)
 }
 
 pub(crate) fn instruction_alignment(language: &str) -> u64 {
-    if language.starts_with("AARCH64:") {
+    if language.starts_with("AARCH64:")
+        || language.starts_with("MIPS:")
+        || language.starts_with("PowerPC:")
+    {
         4
-    } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE) {
+    } else if matches!(language, RV32_LANGUAGE | RV64_LANGUAGE | ARM_LANGUAGE) {
         2
     } else {
         1
@@ -241,7 +538,7 @@ mod tests {
         assert_eq!(selected.language, "RISCV:LE:32:default:gcc");
         assert_eq!(selected.pointer_bytes, 4);
         assert_eq!(selected.instruction_alignment, 2);
-        assert!(selected.type_abi().is_err());
+        assert_eq!(selected.type_abi().unwrap().language(), selected.language);
         for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
             bytes[36..40].copy_from_slice(&flags.to_le_bytes());
             assert!(target(&bytes).unwrap_err().contains("ILP32D"));
@@ -259,7 +556,7 @@ mod tests {
         assert_eq!(selected.language, "RISCV:LE:64:default:gcc");
         assert_eq!(selected.instruction_alignment, 2);
         assert_eq!(selected.pointer_bytes, 8);
-        assert!(selected.type_abi().is_err());
+        assert_eq!(selected.type_abi().unwrap().language(), selected.language);
         for flags in [0u32, 1, 3, 4, 7, 13, 21, 37, 0x8000_0005] {
             bytes[48..52].copy_from_slice(&flags.to_le_bytes());
             assert!(target(&bytes).unwrap_err().contains("LP64D"));
@@ -279,19 +576,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_arm64ec_and_arm64e_including_capability_bits() {
+    fn apple_subtypes_preserve_abi_and_reject_kernel_unknown_and_arm64ec() {
         let (mut pe, _) = fixtures::pe();
         pe[0x84..0x86].copy_from_slice(&0xa641u16.to_le_bytes());
         assert!(target(&pe).unwrap_err().contains("Arm64EC"));
         let (mut macho, _) = fixtures::macho();
-        for subtype in [2u32, 0x80000002, 0x82000002, 1] {
+        for (subtype, name) in [(2u32, ARM64E), (0x80000002, ARM64E), (1, ARM64_V8)] {
             macho[8..12].copy_from_slice(&subtype.to_le_bytes());
-            assert!(target(&macho).unwrap_err().contains("arm64e"));
+            let selected = target(&macho).unwrap();
+            assert_eq!(selected.name, name);
+            assert_eq!(
+                selected.type_abi(),
+                Ok(crate::type_store::Abi::Aarch64Apple)
+            );
+        }
+        for subtype in [0x82000002u32, 0xc0000002, 0x80000001, 3] {
+            macho[8..12].copy_from_slice(&subtype.to_le_bytes());
+            assert!(target(&macho).unwrap_err().contains("subtype"));
         }
     }
 
     #[test]
-    fn rejects_big_endian_ilp32_arm_thumb_and_other_processors() {
+    fn rejects_aarch64_endian_and_width_mismatches_and_missing_elf_abi_flags() {
         // Minimal ELF headers need no cross compiler or executable sections to
         // exercise architecture/ABI selection before the engine is initialized.
         for (class, little, machine, message) in [
@@ -317,6 +623,82 @@ mod tests {
             };
             bytes[18..20].copy_from_slice(&machine);
             assert!(target(&bytes).unwrap_err().contains(message));
+        }
+    }
+}
+
+#[cfg(test)]
+mod compiler_models {
+    use super::*;
+    use ghidra_decompiler::{
+        fspec::{PrototypePieces, assign_storage_glb},
+        program::Program,
+        types::TypeMetatype,
+    };
+
+    #[test]
+    fn compiler_registers_match_freestanding_integer_and_floating_point_fixtures() {
+        // Inspect the public model allocator, independently of display
+        // names and of inferred or optimized-away decompiler parameters.
+        for (key, name, result, left, right) in [
+            ("arm", "__stdcall_softfp", "r0", "r0", "r1"),
+            ("armhf", "__stdcall", "r0", "r0", "r1"),
+            ("mips", "__stdcall", "v0", "a0", "a1"),
+            ("ppc", "__stdcall", "r3", "r3", "r4"),
+            ("mipsel", "__stdcall", "v0", "a0", "a1"),
+            ("ppc64le", "__stdcall", "r3", "r3", "r4"),
+            ("rv32d", "__stdcall", "a0", "a0", "a1"),
+            ("rv64d", "__stdcall", "a0", "a0", "a1"),
+        ] {
+            let target = Target::raw(key).unwrap();
+            let mut program =
+                Program::from_raw_bytes(vec![0; 16], target.language, 0x10000).unwrap();
+            let arch = program.architecture();
+            let model = arch
+                .get_model(name)
+                .unwrap_or_else(|| panic!("Missing {key} model {name}"));
+            if key != "arm" {
+                assert_eq!(Some(model), arch.defaultfp, "{key}");
+            }
+            // The separately compiled second_measurement returns its second
+            // argument. ARM uses float to exercise both register banks.
+            let (size, fp) = match key {
+                "arm" => (4, ["r0", "r0", "r1"]),
+                "armhf" => (4, ["s0", "s0", "s1"]),
+                "mips" | "mipsel" => (8, ["f0_1", "f12_13", "f14_15"]),
+                "ppc" | "ppc64le" => (8, ["f1", "f1", "f2"]),
+                "rv32d" | "rv64d" => (8, ["fa0", "fa0", "fa1"]),
+                _ => unreachable!(),
+            };
+            for (kind, size, expected_regs) in [
+                (
+                    TypeMetatype::Int,
+                    target.pointer_bytes,
+                    [result, left, right],
+                ),
+                (TypeMetatype::Float, size, fp),
+            ] {
+                let ty = arch
+                    .types_mut()
+                    .unwrap()
+                    .get_base_no_char(size, kind)
+                    .unwrap();
+                let proto = PrototypePieces {
+                    model: Some(model),
+                    outtype: Some(ty),
+                    intypes: vec![ty; 2],
+                    first_var_arg_slot: -1,
+                    ..Default::default()
+                };
+                let mut locations = Vec::new();
+                assign_storage_glb(model, &proto, &mut locations, false, arch).unwrap();
+                let translate = arch.translator().unwrap();
+                assert_eq!(locations.len(), 3);
+                for (piece, expected) in locations.into_iter().zip(expected_regs) {
+                    let reg = translate.get_register(expected).unwrap();
+                    assert_eq!(piece.addr, reg.get_addr(), "{key} {expected}");
+                }
+            }
         }
     }
 }

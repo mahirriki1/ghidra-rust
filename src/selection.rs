@@ -280,6 +280,7 @@ mod tests {
     #[test]
     fn backed_spans_merge_adjacent_sections_but_reject_tails_gaps_and_overflow() {
         let section = |address, size, file_size| SectionInfo {
+            arm_mode: None,
             name: String::new(),
             address,
             size,
@@ -310,6 +311,7 @@ mod tests {
     #[test]
     fn mapped_ranges_cross_contiguous_sections_but_not_gaps() {
         let section = |address, size| SectionInfo {
+            arm_mode: None,
             name: String::new(),
             address,
             size,
@@ -334,6 +336,7 @@ mod tests {
     fn maximum_mapping_references_use_a_logarithmic_section_lookup_budget() {
         let sections: Vec<_> = (0..4096_u64)
             .map(|index| SectionInfo {
+                arm_mode: None,
                 name: format!("section{index}"),
                 address: 0x1000 + index * 0x100,
                 size: 16,
@@ -365,6 +368,7 @@ mod tests {
     }
     fn sections() -> Vec<SectionInfo> {
         vec![SectionInfo {
+            arm_mode: None,
             name: "code".into(),
             address: 0x1000,
             size: 32,

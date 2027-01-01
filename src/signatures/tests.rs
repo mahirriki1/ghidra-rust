@@ -59,6 +59,8 @@ impl Fixture {
             Abi::Aarch64Default => "aarch64-linux-gnu",
             Abi::Aarch64Windows => "aarch64-pc-windows-msvc",
             Abi::Aarch64Apple => "arm64-apple-macos11",
+            Abi::Riscv32D => "riscv32-linux-gnu",
+            Abi::Riscv64D => "riscv64-linux-gnu",
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("prototype.o");
@@ -66,6 +68,7 @@ impl Fixture {
             std::env::var_os("GHIDRA_RUST_TEST_PROTOTYPE_CLANG").unwrap_or_else(|| "clang".into()),
         )
         .args([
+            "--no-default-config",
             "-target",
             triple,
             "-O1",
@@ -88,7 +91,11 @@ impl Fixture {
             String::from_utf8_lossy(&compilation.stderr)
         );
         let bytes = std::fs::read(&path).unwrap();
-        let file = object::File::parse(bytes.as_slice()).unwrap();
+        Self::from_bytes(abi, &bytes)
+    }
+
+    fn from_bytes(abi: Abi, bytes: &[u8]) -> Self {
+        let file = object::File::parse(bytes).unwrap();
         let text = file.section_by_name(".text").unwrap();
         let code = text.data().unwrap().to_owned();
         let mut program = Program::from_raw_bytes(code.clone(), abi.language(), 0x1000).unwrap();
@@ -292,6 +299,15 @@ fn check_piece(arch: &Architecture, actual: &ProtoParameter, expected: &str) {
         .split('+')
         .map(|s| {
             let (name, size) = s.split_once(':').unwrap();
+            if let Some(offset) = name.strip_prefix("sp@") {
+                return (
+                    ghidra_decompiler::address::Address::new(
+                        arch.manager.get_stack_space().unwrap(),
+                        offset.parse().unwrap(),
+                    ),
+                    size.parse().unwrap(),
+                );
+            }
             (
                 arch.translate
                     .as_ref()
@@ -529,6 +545,7 @@ fn arm64_uses_homogeneous_fp_registers_x8_and_container_specific_stack_slots() {
             &mut f.program,
             f.functions["shift_sample"],
             &[crate::model::SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: f.code.len() as u64,
@@ -976,5 +993,189 @@ fn explicit_registers_and_variadic_prefixes_reach_engine_storage() {
         assert!(StoragePlan::for_signature(&sig, &types, abi).is_err());
         sig.parameters.clear();
         assert!(sig.validate().is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires GHIDRA_RUST_TEST_ARCHITECTURES RISC-V fixtures"]
+fn riscv_compiler_prototypes_have_exact_physical_storage() {
+    let dir = std::path::PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").unwrap());
+    for (abi, name) in [
+        (Abi::Riscv32D, "proto32.elf"),
+        (Abi::Riscv64D, "proto64.elf"),
+    ] {
+        let mut f = Fixture::from_bytes(abi, &std::fs::read(dir.join(name)).unwrap());
+        let pair = Project(
+            f.types
+                .commit(abi, |edit| {
+                    edit.insert(TypeRecord::new(
+                        "Pair",
+                        structure(&[("low", BuiltinId::ULong), ("high", BuiltinId::ULong)]),
+                    ))
+                })
+                .unwrap()
+                .0,
+        );
+        let mut prefix = f.signature("named_prefix", Default, F64, &[F32, I32]);
+        prefix.arguments = ArgumentMode::Variadic;
+        let split = f.signature(
+            "split_last",
+            Riscv,
+            pair,
+            &[
+                I32,
+                I32,
+                I32,
+                I32,
+                I32,
+                I32,
+                I32,
+                pair,
+                Builtin(BuiltinId::ULong),
+            ],
+        );
+        f.install(&[
+            prefix,
+            split,
+            f.signature("weighted", Default, F64, &[F32, I32, F64]),
+            f.signature("rotate_packet", Riscv, f.packet, &[f.packet, U64]),
+            f.signature("flip", Default, f.number, &[f.number]),
+            f.signature("shift_sample", Riscv, f.sample, &[f.sample, F32]),
+            f.signature("add_bias", Riscv, f.meter, &[f.meter, I32]),
+            f.signature(
+                "small_stack",
+                Riscv,
+                I32,
+                &[I32, I32, I32, I32, I32, I32, I32, I32, U8, U8],
+            ),
+            f.signature(
+                "bank_limit",
+                Default,
+                F64,
+                &[U64, U64, U64, U64, U64, U64, f.packet, F64],
+            ),
+        ]);
+        // LLVM's weighted converts a0, multiplies fa0 and adds fa1.
+        f.check(
+            "weighted",
+            "__stdcall",
+            0,
+            "fa0:8",
+            &["fa0:4", "a0:4", "fa1:8"],
+        );
+        f.check("named_prefix", "__stdcall", 0, "fa0:8", &["fa0:4", "a0:4"]);
+        // Clang emits two word loads for the byte arguments. Installed
+        // parameter types retain their byte sizes at the ABI slot offsets.
+        let second_byte = if abi == Abi::Riscv32D {
+            "stack+4:1"
+        } else {
+            "stack+8:1"
+        };
+        f.check(
+            "small_stack",
+            "__stdcall",
+            0,
+            "a0:4",
+            &[
+                "a0:4",
+                "a1:4",
+                "a2:4",
+                "a3:4",
+                "a4:4",
+                "a5:4",
+                "a6:4",
+                "a7:4",
+                "stack+0:1",
+                second_byte,
+            ],
+        );
+        let (out, split, tail) = if abi == Abi::Riscv32D {
+            f.check(
+                "shift_sample",
+                "__stdcall",
+                0,
+                "void",
+                &["hidden a0:4", "indirect a1:4", "fa0:4"],
+            );
+            f.check(
+                "add_bias",
+                "__stdcall",
+                0,
+                "a0:4+a1:4",
+                &["a0:4+a1:4", "a2:4"],
+            );
+            f.check(
+                "bank_limit",
+                "__stdcall",
+                0,
+                "fa0:8",
+                &[
+                    "a0:4+a1:4",
+                    "a2:4+a3:4",
+                    "a4:4+a5:4",
+                    "a6:4+a7:4",
+                    "stack+0:8",
+                    "stack+8:8",
+                    "indirect stack+16:4",
+                    "fa0:8",
+                ],
+            );
+            f.check(
+                "rotate_packet",
+                "__stdcall",
+                0,
+                "void",
+                &["hidden a0:4", "indirect a1:4", "a2:4+a3:4"],
+            );
+            ("a0:4+a1:4", "a7:4+sp@0:4", "stack+4:4")
+        } else {
+            f.check(
+                "shift_sample",
+                "__stdcall",
+                0,
+                "a0:8+a1:4",
+                &["a0:8+a1:4", "fa0:4"],
+            );
+            f.check("add_bias", "__stdcall", 0, "a0:8", &["a0:8", "a1:4"]);
+            f.check(
+                "bank_limit",
+                "__stdcall",
+                0,
+                "fa0:8",
+                &[
+                    "a0:8",
+                    "a1:8",
+                    "a2:8",
+                    "a3:8",
+                    "a4:8",
+                    "a5:8",
+                    "fa0:8+a6:8",
+                    "fa1:8",
+                ],
+            );
+            f.check(
+                "rotate_packet",
+                "__stdcall",
+                0,
+                "fa0:8+a0:8",
+                &["fa0:8+a0:8", "a1:8"],
+            );
+            ("a0:8+a1:8", "a7:8+sp@0:8", "stack+8:8")
+        };
+        let bits = if abi == Abi::Riscv32D {
+            "a0:4+a1:4"
+        } else {
+            "a0:8"
+        };
+        f.check("flip", "__stdcall", 0, bits, &[bits]);
+        f.check(
+            "split_last",
+            "__stdcall",
+            0,
+            out,
+            &[
+                "a0:4", "a1:4", "a2:4", "a3:4", "a4:4", "a5:4", "a6:4", split, tail,
+            ],
+        );
     }
 }

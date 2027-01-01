@@ -517,6 +517,7 @@ fn disconnected_worker_start_returns_to_the_edited_tab() {
     app.workspace.fallback = Some(0);
     app.exchange(Parked::new(1, DesktopApp::empty(None)), false, &ctx);
     app.opening = Some(Opening {
+        inspected: None,
         path: "second.exe".into(),
         preserve: false,
         follow: None,

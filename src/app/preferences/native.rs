@@ -7,6 +7,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 
 mod architectures;
 mod docking;
+mod loaders;
 use architectures::Mixed;
 use docking::Arrange;
 
@@ -51,6 +52,7 @@ enum Step {
     ReopenRight,
     CheckExternal,
     Mixed(Mixed),
+    Loader(loaders::Stage),
     Done,
 }
 
@@ -156,6 +158,7 @@ impl Run {
         use FileDialogKind::*;
         let (kind, name) = match self.step {
             Step::Mixed(stage) => stage.chooser()?,
+            Step::Loader(stage) => stage.chooser()?,
             Step::LoadExtension => (OpenExtension, "fixture.grext"),
             Step::SaveLeft => (SaveProject, "embedded.grproj"),
             Step::SubmitAlias => (SaveProject, "left-alias.grproj"),
@@ -204,6 +207,7 @@ impl Run {
         if ctx.memory(|m| m.top_modal_layer().is_some())
             && !self.app.commands.open()
             && self.app.intent.is_none()
+            && self.app.loader_dialog.is_none()
             && !matches!(self.step, Arrange(_) | LoadExtension | Compare)
         {
             return Ok(());
@@ -513,6 +517,7 @@ impl Run {
                 Mixed(architectures::Mixed::OpenRv)
             }
             Mixed(stage) => self.mixed(stage, ctx)?,
+            Loader(stage) => self.loader_stage(stage, ctx)?,
             Done => Done,
         };
         Ok(())
@@ -558,6 +563,43 @@ impl eframe::App for Run {
     }
 }
 
+fn run_window(root: &std::path::Path, first: Step) -> PathBuf {
+    let settings = root.join("desktop.json");
+    let preferences = Snapshot::load(settings.clone()).unwrap();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let location = root.to_owned();
+    let options = eframe::NativeOptions {
+        viewport: crate::window_chrome::configure_viewport(
+            egui::ViewportBuilder::default()
+                .with_inner_size([1160., 760.])
+                .with_active(false),
+        ),
+        renderer: eframe::Renderer::Glow,
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_any_thread(true);
+        })),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Ghidra Rust · Desktop fixture check",
+        options,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            let mut app = DesktopApp::empty(None);
+            app.finish_preferences(Ok(preferences), Change::Loaded);
+            let mut run = Run::new(app, location, sender);
+            run.step = first;
+            Ok(Box::new(run))
+        }),
+    )
+    .unwrap();
+    receiver
+        .try_recv()
+        .expect("Native viewport closed before completion")
+        .unwrap();
+    settings
+}
+
 #[test]
 #[ignore = "requires a Windows x64 desktop, native test worker and original sample.c PE"]
 fn native_windows_palette_selection_projects_and_layouts() {
@@ -583,37 +625,7 @@ fn native_windows_palette_selection_projects_and_layouts() {
         include_bytes!("../../../examples/extensions/fixture-inspection.grext"),
     )
     .unwrap();
-    let settings = root.join("desktop.json");
-    let preferences = Snapshot::load(settings.clone()).unwrap();
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let location = root.clone();
-    let options = eframe::NativeOptions {
-        viewport: crate::window_chrome::configure_viewport(
-            egui::ViewportBuilder::default()
-                .with_inner_size([1160., 760.])
-                .with_active(false),
-        ),
-        renderer: eframe::Renderer::Glow,
-        event_loop_builder: Some(Box::new(|builder| {
-            builder.with_any_thread(true);
-        })),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Ghidra Rust · Desktop fixture check",
-        options,
-        Box::new(move |cc| {
-            theme::install(&cc.egui_ctx);
-            let mut app = DesktopApp::empty(None);
-            app.finish_preferences(Ok(preferences), Change::Loaded);
-            Ok(Box::new(Run::new(app, location, sender)))
-        }),
-    )
-    .unwrap();
-    receiver
-        .try_recv()
-        .expect("Native viewport closed before completion")
-        .unwrap();
+    let settings = run_window(&root, Step::Arrange(Arrange::First));
     let restored = Snapshot::load(settings).unwrap();
     docking::check_saved(&restored.layouts);
     assert_eq!(restored.bindings.label(commands::Action::Palette), "Ctrl+K");

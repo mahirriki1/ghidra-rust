@@ -246,6 +246,7 @@ mod tests {
         (
             p,
             [SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: ENTRY,
                 size,

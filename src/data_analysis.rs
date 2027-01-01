@@ -22,6 +22,7 @@ pub(crate) struct DataCollector<'a> {
     sections: &'a [SectionInfo],
     data_space: &'a str,
     pointer_bytes: u32,
+    big_endian: bool,
     references: BTreeSet<DataReference>,
     report: DataAnalysis,
     /// Compact p-code of the current function's admitted instructions, kept
@@ -87,7 +88,11 @@ struct Unresolved {
     access: DataAccess,
 }
 
+#[derive(Default)]
 struct Retained {
+    /// The call happens after the MIPS delay slot, even though its
+    /// instruction precedes the slot in address order.
+    clobber_after: bool,
     operations: Vec<Op>,
     unresolved: Vec<Unresolved>,
     /// Decoded as ADRP, used only to classify an incomplete page base.
@@ -112,14 +117,22 @@ pub(crate) fn mask(size: u32) -> u64 {
     }
 }
 
-/// Known little-endian values in register or unique storage, keyed by start.
+/// Known register or unique-space values, keyed by their lowest byte address.
 #[derive(Clone, Default)]
 struct Values {
+    big_endian: bool,
     entries: BTreeMap<(bool, u64), (u32, Known)>,
     exhausted: bool,
 }
 
 impl Values {
+    fn new(big_endian: bool) -> Self {
+        Self {
+            big_endian,
+            ..Self::default()
+        }
+    }
+
     fn key(var: Var) -> Option<(bool, u64)> {
         match var.space {
             Space::Register => Some((false, var.offset)),
@@ -147,8 +160,13 @@ impl Values {
         if space != unique {
             return None;
         }
-        let shift = offset - start;
-        (start.checked_add(u64::from(size))? >= end && shift < 8).then(|| Known {
+        let tail = start.checked_add(u64::from(size))?.checked_sub(end)?;
+        let shift = if self.big_endian {
+            tail
+        } else {
+            offset - start
+        };
+        (shift < 8).then(|| Known {
             value: (known.value >> (shift * 8)) & mask(var.size),
             carried: known.carried,
             fresh: known.fresh,
@@ -189,7 +207,7 @@ impl Values {
     /// exactly the same aliases. Never track loaded memory or cross a call.
     fn apply(&mut self, op: &Op) {
         match op.opcode {
-            OpCode::Call | OpCode::Callind => *self = Self::default(),
+            OpCode::Call | OpCode::Callind => *self = Self::new(self.big_endian),
             _ => {
                 if let Some(output) = op.output {
                     self.write(output, evaluate(op, self));
@@ -198,7 +216,11 @@ impl Values {
         }
     }
 
-    fn end_instruction(&mut self) {
+    fn end_instruction(&mut self, code: &Retained) {
+        if code.clobber_after {
+            self.entries.clear();
+            return;
+        }
         self.entries.retain(|&(unique, _), _| !unique);
         for (_, known) in self.entries.values_mut() {
             known.carried = true;
@@ -305,12 +327,18 @@ impl<'a> DataCollector<'a> {
             sections,
             data_space,
             pointer_bytes,
+            big_endian: false,
             references: BTreeSet::new(),
             report: DataAnalysis::default(),
             retained: None,
             retained_operations: 0,
             addresses: None,
         }
+    }
+
+    pub fn with_endianness(mut self, big_endian: bool) -> Self {
+        self.big_endian = big_endian;
+        self
     }
 
     /// Also records address formation into the pointer-width general
@@ -453,6 +481,7 @@ impl<'a> DataCollector<'a> {
             // Instruction-local address formation; nothing is carried.
             if self.addresses.is_some() {
                 let local = Retained {
+                    clobber_after: false,
                     operations: self.ops(code),
                     unresolved: Vec::new(),
                     page,
@@ -461,13 +490,52 @@ impl<'a> DataCollector<'a> {
                     function,
                     code.address,
                     &local,
-                    &mut Values::default(),
+                    &mut Values::new(self.big_endian),
                     None,
                 );
             }
             return;
         }
         self.retain(code, unresolved, page);
+    }
+
+    /// Only the separately decoded delay instruction has its own PC for
+    /// evidence. A plain jump or branch has no general-register writes, so
+    /// preserve incoming constants up to and through its slot. On a linking
+    /// or unrecognized transfer, the missing branch entry invalidates incoming
+    /// registers (including the link) and the call clobbers slot outputs.
+    pub fn inspect_mips_slot(
+        &mut self,
+        function: u64,
+        transfer: &[u8],
+        code: &InstructionPcode,
+        mnemonic: &str,
+    ) {
+        self.inspect(function, code, mnemonic);
+        let Some(retained) = self.retained.as_mut() else {
+            return;
+        };
+        let Some(slot) = retained.get_mut(&code.address) else {
+            return;
+        };
+        let ordinary = <[u8; 4]>::try_from(transfer).is_ok_and(|bytes| {
+            let word = if self.big_endian {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            };
+            match word >> 26 {
+                0 => word & 63 == 8,         // JR
+                1 => (word >> 16) & 31 <= 1, // BLTZ, BGEZ
+                2 | 4..=7 => true,           // J, BEQ, BNE, BLEZ, BGTZ
+                _ => false,
+            }
+        });
+        if ordinary && let Some(branch) = code.address.checked_sub(4) {
+            retained.entry(branch).or_default();
+        } else {
+            slot.clobber_after = true;
+        }
     }
 
     fn ops(&self, code: &InstructionPcode) -> Vec<Op> {
@@ -503,6 +571,7 @@ impl<'a> DataCollector<'a> {
         self.retained.as_mut().unwrap().insert(
             code.address,
             Retained {
+                clobber_after: false,
                 operations,
                 unresolved,
                 page,
@@ -516,19 +585,26 @@ impl<'a> DataCollector<'a> {
         let Some(mut retained) = self.retained.take() else {
             return;
         };
-        let mut inputs =
-            flow::incoming(function, blocks, edges, &retained, self.retained_operations)
-                .unwrap_or_else(|| {
-                    self.report.partial = true;
-                    self.address_partial();
-                    BTreeMap::new()
-                });
+        let mut inputs = flow::incoming(
+            function,
+            blocks,
+            edges,
+            &retained,
+            self.retained_operations,
+            self.big_endian,
+        )
+        .unwrap_or_else(|| {
+            self.report.partial = true;
+            self.address_partial();
+            BTreeMap::new()
+        });
         for block in blocks {
             let mut values = inputs.remove(&block.address).unwrap_or_default();
+            values.big_endian = self.big_endian;
             let mut formed = BTreeMap::new();
             for instruction in &block.instructions {
                 let Some(code) = retained.remove(&instruction.address) else {
-                    values = Values::default();
+                    values = Values::new(self.big_endian);
                     self.publish_formed(function, &mut formed);
                     continue;
                 };
@@ -661,7 +737,12 @@ impl<'a> DataCollector<'a> {
                 &mut formed,
             );
         }
-        values.end_instruction();
+        values.end_instruction(code);
+        if code.clobber_after
+            && let Some(formed) = formed
+        {
+            self.publish_formed(function, formed);
+        }
     }
 
     /// Final pointer-width general-register values of one instruction. Only
@@ -872,9 +953,25 @@ pub(crate) fn address_sinks(
             .into_iter()
             .map(str::to_owned)
             .collect(),
-        "AArch64" => (0..31).map(|n| format!("x{n}")).collect(),
-        // Do not infer address materialization into unverified register sinks.
-        name if crate::architecture::is_riscv(name) => return Ok(Vec::new()),
+        "AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8 => {
+            (0..31).map(|n| format!("x{n}")).collect()
+        }
+        name if crate::architecture::is_powerpc(name) => (3..32).map(|n| format!("r{n}")).collect(),
+        name if crate::architecture::is_mips(name) => [
+            "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+            "t8", "t9", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        // Exclude ARM's sp/lr/pc and RISC-V's zero/ra/sp/gp/tp. Values
+        // based on the loader's unknown GP or TP remain unresolved.
+        name if crate::architecture::is_arm(name) => (0..=12).map(|n| format!("r{n}")).collect(),
+        name if crate::architecture::is_riscv(name) => (0..8)
+            .map(|n| format!("a{n}"))
+            .chain((0..7).map(|n| format!("t{n}")))
+            .chain((0..12).map(|n| format!("s{n}")))
+            .collect(),
         _ => return Err("Unsupported address analysis architecture".into()),
     };
     let translator = program
@@ -1177,15 +1274,27 @@ fn layout(info: &BinaryInfo) -> Result<(u32, u32), String> {
     match info.architecture.as_str() {
         "x86" => Ok((1, 4)),
         "x86-64" => Ok((1, 8)),
-        "AArch64" => Ok((4, 8)),
-        crate::architecture::RV32 if info.format == "ELF" => Ok((2, 4)),
-        crate::architecture::RV64 if info.format == "ELF" => Ok((2, 8)),
+        "AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8 => Ok((4, 8)),
+        name if crate::architecture::is_arm(name) => Ok((2, 4)),
+        name if crate::architecture::is_mips(name) => Ok((4, 4)),
+        crate::architecture::PPC64_LE => Ok((4, 8)),
+        crate::architecture::PPC32_BE => Ok((4, 4)),
+        crate::architecture::RV32
+            if matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object") =>
+        {
+            Ok((2, 4))
+        }
+        crate::architecture::RV64
+            if matches!(info.format.as_str(), "ELF" | "Raw" | "ELF object") =>
+        {
+            Ok((2, 8))
+        }
         _ => Err("Unsupported data analysis architecture".into()),
     }
 }
 
 fn valid_pc(info: &BinaryInfo, alignment: u32, pointer_bytes: u32, address: u64) -> bool {
-    address.is_multiple_of(u64::from(alignment))
+    crate::call_analysis::code_address(info, address)
         && mapped_range(&info.sections, address, alignment, pointer_bytes, true)
 }
 
@@ -1197,6 +1306,7 @@ mod tests {
     fn sections() -> Vec<SectionInfo> {
         vec![
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x200,
@@ -1205,6 +1315,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 0x200,
@@ -1312,6 +1423,87 @@ mod tests {
             .iter()
             .map(|r| (r.address, r.target, r.size, r.access, r.provenance))
             .collect()
+    }
+
+    #[test]
+    fn mips_delay_slots_see_branch_inputs_but_do_not_carry_values_across_calls() {
+        let sections = sections();
+        const RETURN: u32 = 0x03e0_0008; // jr ra
+        const CALL: u32 = 0x0c00_0420; // jal 0x1080
+        const ADDRESS: u32 = 0x2402_2014; // addiu v0,zero,0x2014
+        const LOAD: u32 = 0x8c44_0000; // lw a0,0(v0)
+        for (key, big) in [("mips", true), ("mipsel", false)] {
+            let bytes = |word: u32| {
+                if big {
+                    word.to_be_bytes()
+                } else {
+                    word.to_le_bytes()
+                }
+            };
+            let language = crate::architecture::Target::raw(key).unwrap().language;
+            for branch in [RETURN, CALL] {
+                let words = [
+                    ADDRESS,
+                    branch,
+                    if branch == CALL { ADDRESS } else { LOAD },
+                    LOAD,
+                ];
+                let program = Program::from_raw_bytes(
+                    words.into_iter().flat_map(bytes).collect(),
+                    language,
+                    0x1000,
+                )
+                .unwrap();
+                let code = |pc| program.pcode(pc, 1).unwrap().pop().unwrap();
+                let mut data = DataCollector::new(&sections, "ram", 4)
+                    .with_endianness(big)
+                    .with_propagation();
+                data.inspect(0x1000, &code(0x1000), "");
+                data.inspect_mips_slot(0x1000, &bytes(branch), &code(0x1008), "");
+                let block = |address, words: &[u32]| BasicBlock {
+                    address,
+                    instructions: words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, word)| Instruction {
+                            address: address + i as u64 * 4,
+                            bytes: bytes(*word).to_vec(),
+                            mnemonic: String::new(),
+                            operands: String::new(),
+                        })
+                        .collect(),
+                };
+                let mut blocks = vec![block(0x1000, &words[..3])];
+                let mut edges = Vec::new();
+                if branch == CALL {
+                    data.inspect(0x1000, &code(0x100c), "");
+                    blocks.push(block(0x100c, &words[3..]));
+                    edges.push(Edge {
+                        source: 0x1000,
+                        target: Some(0x100c),
+                        kind: EdgeKind::Branch,
+                        evidence: None,
+                    });
+                }
+                data.propagate(0x1000, &blocks, &edges);
+                let report = data.finish();
+                if branch == CALL {
+                    assert_eq!(report.unresolved_accesses, 1);
+                    assert!(report.references.is_empty());
+                } else {
+                    assert_eq!(
+                        targets(&report),
+                        [(
+                            0x1008,
+                            0x2014,
+                            4,
+                            DataAccess::Read,
+                            DataProvenance::Propagated
+                        )]
+                    );
+                }
+            }
+        }
     }
 
     const ADRP_X1_NEXT_PAGE: u32 = 0xb000_0001; // adrp x1, 0x2000
@@ -1482,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn value_tracking_uses_little_endian_aliases_and_checked_widths() {
+    fn value_tracking_uses_native_order_for_register_aliases_and_checked_widths() {
         let register = |offset, size| Var {
             space: Space::Register,
             offset,
@@ -1496,6 +1688,14 @@ mod tests {
                 fresh: true,
             })
         };
+        let mut big = Values::new(true);
+        big.write(register(0x10, 8), known(0x1122_3344_5566_7788));
+        assert_eq!(big.read(register(0x10, 4)).unwrap().value, 0x1122_3344);
+        assert_eq!(big.read(register(0x14, 2)).unwrap().value, 0x5566);
+        assert_eq!(big.read(register(0x17, 1)).unwrap().value, 0x88);
+        assert!(big.read(register(0x11, 8)).is_none());
+        big.write(register(0x14, 4), None);
+        assert!(big.read(register(0x10, 8)).is_none());
         values.write(register(0x10, 8), known(0x1122_3344_5566_7788));
         assert_eq!(values.read(register(0x10, 4)).unwrap().value, 0x5566_7788);
         assert_eq!(values.read(register(0x14, 2)).unwrap().value, 0x3344);
@@ -1815,6 +2015,7 @@ mod tests {
             assert_eq!(report.omitted_accesses, 1);
         }
         let high = vec![SectionInfo {
+            arm_mode: None,
             name: "high".into(),
             address: 0xffff_fff0,
             size: 64,
@@ -1883,6 +2084,7 @@ mod tests {
 
     fn binary() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "fixture".into(),
             architecture: "AArch64".into(),
             format: "ELF".into(),
@@ -1975,6 +2177,7 @@ mod tests {
         let mut invalid = info.clone();
         invalid.architecture = "x86".into();
         invalid.sections.push(SectionInfo {
+            arm_mode: None,
             name: "high".into(),
             address: 0x1_0000_2000,
             size: 64,

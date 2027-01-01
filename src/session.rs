@@ -212,10 +212,18 @@ impl BinaryProtection {
         Ok(())
     }
 
+    /// Bind a fresh raw selection on the file job without following its
+    /// path again or retaining a second copy of the file contents.
+    pub(crate) fn selection_digest(&self) -> Result<(u64, String), String> {
+        let length = self.snapshot_len()?;
+        let digest = self.hash_snapshot_into(&mut std::io::sink(), length)?;
+        Ok((length, digest))
+    }
+
     /// Verify an explicitly selected external binary before starting analysis.
     pub fn verify_sha256(&self, expected: &str) -> Result<(), String> {
         validate_fingerprint(expected)?;
-        if self.hash_snapshot_into(&mut std::io::sink(), self.snapshot_len()?)? != expected {
+        if self.selection_digest()?.1 != expected {
             return Err("Project belongs to a different binary (SHA-256 mismatch)".into());
         }
         Ok(())
@@ -1071,6 +1079,7 @@ mod tests {
         session.version = 3;
         session.signatures.push(signature(0x1000));
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 16,
@@ -1156,6 +1165,7 @@ mod tests {
 
     fn reported_info(protection: &BinaryProtection, hash: &str) -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: protection.path().to_string_lossy().into_owned(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -1373,6 +1383,7 @@ mod tests {
     #[test]
     fn decoded_ranges_follow_mapped_virtual_bytes_including_zero_filled_tails() {
         let section = |address, size, file_size| SectionInfo {
+            arm_mode: None,
             name: "mapped".into(),
             address,
             size,

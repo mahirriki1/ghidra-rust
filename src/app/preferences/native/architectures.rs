@@ -1,5 +1,5 @@
 //! The third and fourth tabs deliberately share an ELF base address across
-//! two different ISAs. One has no type ABI and the other uses all v9 records.
+//! two different ISAs. One uses the LP64D type ABI and the other uses all v9 records.
 use super::*;
 use crate::type_store::CategoryId;
 
@@ -40,9 +40,14 @@ impl Run {
             OpenRv => SelectRv,
             SelectRv => {
                 let info = self.app.info.as_ref().ok_or("Missing RV64 input")?;
-                if info.architecture != crate::architecture::RV64 || self.app.debug_info_supported()
+                if info.architecture != crate::architecture::RV64
+                    || !self.app.debug_info_supported()
+                    || self.app.debug_path.is_some()
+                    || !self.app.debug_state.is_empty()
                 {
-                    return Err("RV64 inherited the previous debug-info support".into());
+                    return Err(
+                        "RV64 lost embedded DWARF support or inherited debug records".into(),
+                    );
                 }
                 self.entry = info.entry + 22;
                 if !info
@@ -61,10 +66,8 @@ impl Run {
                 if !self.entry_ready() {
                     return Ok(Step::Mixed(stage));
                 }
-                if self.app.type_action_available(false).is_ok() || self.entry % 4 != 2 {
-                    return Err(
-                        "RV64 used an unavailable type ABI or lost halfword alignment".into(),
-                    );
+                if self.app.type_action_available(false).is_err() || self.entry % 4 != 2 {
+                    return Err("RV64 lost its type ABI or lost halfword alignment".into());
                 }
                 self.check_mapping_and_pin()?;
                 self.edit("RV64 tab");

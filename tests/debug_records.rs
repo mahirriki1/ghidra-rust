@@ -73,6 +73,7 @@ fn open(path: &Path, source: Option<&Path>) -> (WorkerClient, BinaryInfo, Option
     let reply = request(
         &mut client,
         Request::Open {
+            loader: Default::default(),
             path: path.to_string_lossy().into_owned(),
             debug: Default::default(),
         },

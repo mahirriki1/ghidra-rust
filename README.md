@@ -47,19 +47,25 @@ Press `F1` for active shortcuts or `Ctrl+Shift+P` to search commands.
 ## What you can open
 
 The host running Ghidra Rust and the architecture of the file can differ.
-The loader accepts linked executables and shared libraries up to **128 MiB**
-with file-backed executable sections.
+The input limit is **128 MiB**. Native analysis requires file-backed code.
 
 | Input | Supported architectures |
 | --- | --- |
-| ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI |
+| Linked ELF | x86, x86-64, little-endian AArch64 with a 64-bit ABI, little-endian RV32 ILP32D and RV64 LP64D with compressed instructions (RVC) |
+| Experimental ELF | Little-endian ARM EABI5 (ARM and Thumb), MIPS32 O32 in either byte order, big-endian PowerPC32 SysV and little-endian PowerPC64 ELFv2 |
 | PE | x86, x86-64, Windows ARM64 PE32+ |
-| Thin Mach-O | x86, x86-64, baseline Apple Silicon arm64 |
-| Experimental ELF | Little-endian RV32 ILP32D and RV64 LP64D with compressed instructions (RVC) |
+| Mach-O | x86, x86-64, arm64, arm64v8 and selected arm64e images, including individual universal slices |
+| Single ELF or COFF object | Little-endian x86, x86-64 and AArch64 with supported relocations. ELF also supports the RISC-V variants above |
+| Raw firmware | Explicit code and data regions using a supported ELF processor model |
+| Managed inspection | JVM class files and IL-only .NET PE, read-only bytecode and metadata |
 
-RISC-V support covers static inspection and untyped projects. Type and
-signature editing are unavailable there. Raw firmware, relocatable objects,
-fat Mach-O and ARM32/Thumb are outside current coverage.
+Choose **File → Open with loader…** to configure a firmware map, pick a
+slice from a universal Mach-O file or inspect managed bytecode. Saving a
+project preserves the map or slice selection. Managed inspection has no
+pseudocode or project editor.
+
+The supported RISC-V models allow type and signature editing. These editors
+are unavailable for ARM32, MIPS and PowerPC.
 [Architecture details and exclusions](docs/architectures.md)
 
 ## Check the decompiler's reasoning

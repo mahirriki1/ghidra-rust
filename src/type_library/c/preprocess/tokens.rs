@@ -171,7 +171,7 @@ impl Macros {
                 set("__APPLE__", 1);
                 set("__MACH__", 1);
             }
-            X86Gcc | X64Gcc | Aarch64Default => {
+            X86Gcc | X64Gcc | Aarch64Default | Riscv32D | Riscv64D => {
                 set("__linux__", 1);
                 set("__ELF__", 1);
             }
@@ -190,6 +190,13 @@ impl Macros {
                 set("_M_AMD64", 100);
             }
             Aarch64Windows => set("_M_ARM64", 1),
+            Riscv32D | Riscv64D => {
+                set("__riscv", 1);
+                set("__riscv_xlen", model.pointer_size() * 8);
+                set("__riscv_flen", 64);
+                set("__riscv_float_abi_double", 1);
+                set("__riscv_compressed", 1);
+            }
         }
         Self(definitions)
     }

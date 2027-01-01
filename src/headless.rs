@@ -53,6 +53,8 @@ pub enum Input {
 }
 
 pub struct Options {
+    /// Explicit input interpretation for a binary. Projects restore their own.
+    pub loader: crate::loader::Loader,
     /// A host-selected destination. API commands carry no filesystem paths.
     pub output_project: Option<PathBuf>,
     pub use_debug_info: Option<bool>,
@@ -82,6 +84,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            loader: Default::default(),
             output_project: None,
             use_debug_info: None,
             debug_info: None,
@@ -466,6 +469,54 @@ enum Prepared {
     Failed(Error),
 }
 
+/// Inspect one retained input in a disposable worker. An ordinary Open
+/// does not need to run this operation.
+pub fn inspect(path: &Path, executable: &Path) -> Result<crate::inspection::Report, Error> {
+    inspect_retained(path, executable).map(|(report, _)| report)
+}
+
+/// A desktop chooser can stay open while the path or its contents change.
+/// Keep the verified handle live until the subsequent Open is bound.
+pub(crate) fn inspect_retained(
+    path: &Path,
+    executable: &Path,
+) -> Result<(crate::inspection::Report, BinaryProtection), Error> {
+    let mut worker = ReapingWorker::start(path, executable, None, false, &[])?;
+    let protection = worker.protection();
+    let path = protection
+        .path()
+        .to_str()
+        .ok_or_else(|| Error::new(ErrorCode::InvalidRequest, "The binary path must be UTF-8"))?
+        .to_owned();
+    let Response::Inspected { report, identity } = exchange(
+        &mut worker,
+        Request::InspectFormat { path },
+        &Options::default(),
+    )
+    .map_err(fatal)?
+    else {
+        return Err(Error::new(
+            ErrorCode::WorkerFailed,
+            "Unexpected inspection response",
+        ));
+    };
+    report
+        .validate()
+        .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+    if FileIdentity::from_file(protection.retained_file()) != Some(identity)
+        || protection.retained_file().metadata().map(|m| m.len()).ok() != Some(report.file_len)
+    {
+        return Err(Error::new(
+            ErrorCode::WorkerFailed,
+            "Inspection input was replaced",
+        ));
+    }
+    protection
+        .verify_sha256(&report.sha256)
+        .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+    Ok((*report, protection))
+}
+
 /// A verified worker `Open` reply and the protection bound to its snapshot.
 struct Opened {
     info: BinaryInfo,
@@ -495,6 +546,7 @@ fn open_worker(
     } = exchange(
         worker,
         Request::Open {
+            loader: options.loader.clone(),
             debug: crate::debug_info::DebugOptions {
                 companion_path: None,
                 enabled: use_debug_info,
@@ -511,6 +563,12 @@ fn open_worker(
             "Unexpected worker open reply",
         ));
     };
+    if options.loader != info.loader {
+        return Err(Error::new(
+            ErrorCode::WorkerFailed,
+            "Worker opened the wrong image interpretation",
+        ));
+    }
     crate::project::validate_info(&info, MAX_FUNCTION_NAME_BYTES, true)
         .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
     let protection = worker
@@ -684,7 +742,7 @@ impl Analyzer {
     /// must be trusted. Project source hints are never opened automatically.
     /// A startup error stops and reaps any worker before returning, so an
     /// extracted project image never outlives this call.
-    pub fn open(input: Input, executable: &Path, options: Options) -> Result<Self, Error> {
+    pub fn open(input: Input, executable: &Path, mut options: Options) -> Result<Self, Error> {
         if options.worker_timeout.is_zero() || options.worker_timeout > WORKER_REQUEST_TIMEOUT {
             return Err(Error::new(
                 ErrorCode::InvalidRequest,
@@ -723,6 +781,21 @@ impl Analyzer {
         };
         // Declared after `project` so every early return reaps the worker
         // (dropping its lease) before the project's own image lease drops.
+        if let Some(project) = &project {
+            if !options.loader.automatic() {
+                return Err(Error::new(
+                    ErrorCode::InvalidRequest,
+                    "A project restores its own loader settings",
+                ));
+            }
+            options.loader = project.data.info.loader.clone();
+        }
+        if !options.loader.automatic() && options.debug_info.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "Debug companions are unavailable with this loader",
+            ));
+        }
         let source = project.as_ref().and_then(|p| p.binary.clone());
         let enabled = options
             .use_debug_info

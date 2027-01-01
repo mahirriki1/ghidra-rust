@@ -1487,9 +1487,10 @@ fn apply(
     };
     let arch = program.architecture();
     if prototype.calling_convention == DW_CC_LLVM_X86_STDCALL
-        && arch
-            .defaultfp
-            .is_none_or(|id| arch.proto_models[id].get_name() != "__stdcall")
+        && (abi.starts_with("RISCV:")
+            || arch
+                .defaultfp
+                .is_none_or(|id| arch.proto_models[id].get_name() != "__stdcall"))
     {
         return Err("DWARF convention differs from the engine default".into());
     }

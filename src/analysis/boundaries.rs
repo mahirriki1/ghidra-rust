@@ -17,7 +17,9 @@ struct Restricted {
     original: Arc<dyn Translate>,
     base: TranslateBase,
     entry: u64,
+    delayed: bool,
     definitions: Definitions,
+    mapped: Option<(Vec<crate::model::SectionInfo>, u64)>,
 }
 
 impl Translate for Restricted {
@@ -56,6 +58,31 @@ impl Translate for Restricted {
 
     fn instruction_length(&self, address: &Address) -> Result<i32> {
         let pc = address.get_offset();
+        if let Some((sections, alignment)) = &self.mapped {
+            if !pc.is_multiple_of(*alignment)
+                || !super::executable(sections, pc, *alignment as usize)
+            {
+                return Err(Error::BadData(format!("Outside mapped code at {pc:#x}")));
+            }
+            if let Some(mode) =
+                crate::architecture::section_at(sections, pc).and_then(|s| s.arm_mode)
+            {
+                let context = self
+                    .original
+                    .as_sleigh()
+                    .ok_or_else(|| Error::Lowlevel("Missing ARM translator".into()))?
+                    .context_database()
+                    .lock()
+                    .map_err(|_| Error::Lowlevel("Unavailable ARM context".into()))?;
+                if context.get_variable_value("TMode", address)?
+                    != u32::from(mode == crate::model::ArmMode::Thumb)
+                {
+                    return Err(Error::BadData(format!(
+                        "Conflicting ARM flow state at {pc:#x}"
+                    )));
+                }
+            }
+        }
         if !self.definitions.allows_pc(self.entry, pc) {
             // FlowInfo stops this path and marks the result as truncated. No
             // p-code from the excluded instruction reaches the action group.
@@ -63,6 +90,10 @@ impl Translate for Restricted {
         }
         let length = self.original.instruction_length(address)?;
         if length <= 0
+            || self
+                .mapped
+                .as_ref()
+                .is_some_and(|(sections, _)| !super::executable(sections, pc, length as usize))
             || pc
                 .checked_add(length as u64)
                 .is_none_or(|end| !self.definitions.allows_instruction(self.entry, pc, end))
@@ -75,8 +106,59 @@ impl Translate for Restricted {
     }
 
     fn one_instruction(&self, emit: &mut dyn PcodeEmit, address: &Address) -> Result<i32> {
-        let length = self.instruction_length(address)?;
-        let actual = self.original.one_instruction(emit, address)?;
+        let mut length = self.instruction_length(address)?;
+        if self.delayed {
+            let sleigh = self
+                .original
+                .as_sleigh()
+                .ok_or_else(|| Error::Lowlevel("Missing delayed translator".into()))?;
+            let shape = sleigh.obtain_pcode_context(address)?;
+            if shape.length != 4 || length != shape.length {
+                return Err(Error::BadData("Invalid MIPS instruction length".into()));
+            }
+            if shape.delay_slot != 0 {
+                // The pinned engine emits both instructions in one p-code
+                // operation group. Validate the second span *before* emission,
+                // including when this is a manual listing restriction.
+                let slot = address.add(4);
+                if shape.delay_slot > 4
+                    || slot.get_offset() <= address.get_offset()
+                    || self.instruction_length(&slot)? != 4
+                    || sleigh.obtain_pcode_context(&slot)?.delay_slot != 0
+                {
+                    return Err(Error::BadData("Invalid or nested MIPS delay slot".into()));
+                }
+                let mut bytes = [0u8; 4];
+                sleigh.loader().load_fill(&mut bytes, address)?;
+                let word = if address.get_space().is_some_and(|s| s.is_big_endian()) {
+                    u32::from_be_bytes(bytes)
+                } else {
+                    u32::from_le_bytes(bytes)
+                };
+                // Likely branches annul the delay slot on the untaken edge.
+                // They need path-specific slot semantics. Never display the
+                // slot as unconditionally executed.
+                let op = word >> 26;
+                let rt = (word >> 16) & 31;
+                if matches!(op, 20..=23 | 29)
+                    || (op == 1 && matches!(rt, 2 | 3 | 18 | 19))
+                    || (matches!(op, 16..=19) && (word >> 21) & 31 == 8 && rt & 2 != 0)
+                {
+                    return Err(Error::BadData(
+                        "Unsupported MIPS branch-likely or mode transition".into(),
+                    ));
+                }
+                length += 4;
+            }
+        }
+        let actual = if let Some((sections, _)) = &self.mapped
+            && let Some(mode) = crate::architecture::section_at(sections, address.get_offset())
+                .and_then(|s| s.arm_mode)
+        {
+            super::arm::translate(self.original.as_ref(), emit, address, sections, mode)?
+        } else {
+            self.original.one_instruction(emit, address)?
+        };
         if actual != length {
             return Err(Error::Lowlevel(
                 "Instruction length changed during translation".into(),
@@ -89,6 +171,26 @@ impl Translate for Restricted {
         self.instruction_length(address)?;
         self.original.print_assembly(emit, address)
     }
+}
+
+/// The engine can follow flow beyond the visible graph, including padding
+/// read ahead by SLEIGH. Enforce mapped code there as well as in the walk.
+pub(super) fn install_map(
+    program: &mut Program,
+    info: &crate::model::BinaryInfo,
+    alignment: u64,
+) -> std::result::Result<(), String> {
+    let arch = program.architecture();
+    let original = arch.translate.clone().ok_or("Missing mapped translator")?;
+    arch.translate = Some(Arc::new(Restricted {
+        base: original.translate_base().clone(),
+        original,
+        entry: info.entry,
+        delayed: crate::architecture::is_mips(&info.architecture),
+        definitions: Definitions::default(),
+        mapped: Some((info.sections.clone(), alignment)),
+    }));
+    Ok(())
 }
 
 struct Restore<'a> {
@@ -115,12 +217,15 @@ pub(crate) fn scoped<T>(
         // The engine itself will report the missing translator.
         return run(program);
     };
+    let delayed = program.language_id().starts_with("MIPS:");
     let guard = Restore { program, original };
     guard.program.architecture().translate = Some(Arc::new(Restricted {
         original: Arc::clone(&guard.original),
         base: guard.original.translate_base().clone(),
         entry,
+        delayed,
         definitions: definitions.clone(),
+        mapped: None,
     }));
     run(guard.program)
 }

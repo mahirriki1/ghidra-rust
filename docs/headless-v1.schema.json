@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/mahirriki1/ghidra-rust/blob/main/docs/headless-v1.schema.json",
   "title": "ghidra-rust headless API v1",
-  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. Later releases may add fields within v1, so clients must ignore unknown reply fields. For results that predate the read-only queries, this schema covers top-level fields and global symbol ranges in function replies. Property descriptions identify runtime checks for equal hex bytes and mask lengths, UTF-8 and UTF-16LE byte limits, continuation ownership, combined token counts and mapped symbol ranges. Every integer in a request (api_version, id, addresses, lengths, limits, array elements) must use plain decimal digits within its bounds. The schema compares numbers by value and accepts 1.0 or 1e0 wherever it accepts 1. The server rejects them with invalid_request, and an ID spelled that way gives a reply with a null id.",
+  "description": "One JSON value per line. Validate a request line against #/$defs/request and a reply line against #/$defs/reply. Later releases may add fields within v1, so clients must ignore unknown reply fields. For results that predate the read-only queries, this schema covers top-level fields and global symbol ranges in function replies. Property descriptions identify runtime checks for equal hex bytes and mask lengths, UTF-8 and UTF-16 byte limits, continuation ownership, combined token counts and mapped symbol ranges. Every integer in a request (api_version, id, addresses, lengths, limits, array elements) must use plain decimal digits within its bounds. The schema compares numbers by value and accepts 1.0 or 1e0 wherever it accepts 1. The server rejects them with invalid_request, and an ID spelled that way gives a reply with a null id.",
   "anyOf": [{ "$ref": "#/$defs/request" }, { "$ref": "#/$defs/reply" }],
   "$defs": {
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
@@ -185,9 +185,9 @@
         {
           "type": "object", "required": ["kind", "text"], "additionalProperties": false,
           "properties": {
-            "kind": { "const": "utf16_le" },
+            "kind": { "enum": ["utf16_le", "utf16_be"] },
             "text": {
-              "description": "The server also requires at most 256 UTF-8 bytes and at most 256 UTF-16LE-encoded bytes.",
+              "description": "The server also requires at most 256 UTF-8 bytes and at most 256 UTF-16-encoded bytes.",
               "type": "string", "minLength": 1, "maxLength": 128
             }
           }

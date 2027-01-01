@@ -491,6 +491,7 @@ mod tests {
 
     fn sections() -> Vec<SectionInfo> {
         vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 0x100,

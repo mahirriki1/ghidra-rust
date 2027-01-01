@@ -439,6 +439,7 @@ mod tests {
 
     fn image() -> BinaryInfo {
         BinaryInfo {
+            loader: Default::default(),
             path: "sample.dll".into(),
             architecture: "x86-64".into(),
             format: "PE".into(),
@@ -447,6 +448,7 @@ mod tests {
             source_identity: None,
             sha256: "0".repeat(64),
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 0x400,

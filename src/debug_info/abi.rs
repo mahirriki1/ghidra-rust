@@ -1,5 +1,14 @@
 //! DWARF register numbering. Storage remains assigned by the engine's ABI model.
 pub(crate) fn register(language: &str, number: u16) -> Option<String> {
+    if language.starts_with("RISCV:") {
+        // Only the two argument banks can be locations at a function's entry.
+        // DWARF numbers f0..f31 after x0..x31, not after the last argument.
+        return match number {
+            10..=17 => Some(format!("a{}", number - 10)),
+            42..=49 => Some(format!("fa{}", number - 42)),
+            _ => None,
+        };
+    }
     if language.starts_with("AARCH64:") {
         return match number {
             0..=30 => Some(format!("x{number}")),
@@ -41,6 +50,10 @@ mod tests {
     #[test]
     fn dwarf_register_numbers_are_not_shared_across_abis() {
         for (abi, n, expected) in [
+            ("RISCV:LE:32:default:gcc", 10, "a0"),
+            ("RISCV:LE:64:default:gcc", 17, "a7"),
+            ("RISCV:LE:64:default:gcc", 42, "fa0"),
+            ("RISCV:LE:32:default:gcc", 49, "fa7"),
             ("x86:LE:32:default:gcc", 1, "ECX"),
             ("x86:LE:32:default:windows", 2, "EDX"),
             ("x86:LE:64:default:gcc", 5, "RDI"),
@@ -52,6 +65,9 @@ mod tests {
             assert_eq!(register(abi, n).as_deref(), Some(expected));
         }
         assert!(register("AARCH64:LE:64:v8A:default", 63).is_none());
+        for reg in [1, 9, 18, 41, 50, 96, u16::MAX] {
+            assert!(register("RISCV:LE:32:default:gcc", reg).is_none());
+        }
     }
 }
 

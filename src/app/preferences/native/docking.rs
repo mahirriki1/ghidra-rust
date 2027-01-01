@@ -26,7 +26,19 @@ pub(super) enum Arrange {
     Verify,
 }
 
-fn label(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
+pub(super) fn label(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
+    find_label(ctx, text, |s| s == text)
+}
+
+pub(super) fn starts_with(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
+    find_label(ctx, text, |s| s.starts_with(text))
+}
+
+fn find_label(
+    ctx: &egui::Context,
+    text: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Pos2, String> {
     let mut layers = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
     layers.reverse();
     layers.push(egui::LayerId::background());
@@ -37,7 +49,7 @@ fn label(ctx: &egui::Context, text: &str) -> Result<Pos2, String> {
                     return None;
                 };
                 let center = shape.pos + 0.5 * shape.galley.size();
-                (shape.galley.text() == text && clipped.clip_rect.contains(center))
+                (matches(shape.galley.text()) && clipped.clip_rect.contains(center))
                     .then_some(center)
             })
         })

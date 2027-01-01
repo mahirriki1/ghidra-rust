@@ -788,8 +788,10 @@ fn package_frames_escape_controls_and_validate_utf16_and_every_text_source() {
         assert_eq!(request["command"]["match_case"], false);
         request["command"].clone()
     };
-    let wide = check(json!({"kind":"utf16_le", "text":query, "match_case":false}));
-    assert_eq!(wide["pattern"], json!({"kind":"utf16_le", "text":query}));
+    for kind in ["utf16_le", "utf16_be"] {
+        let wide = check(json!({"kind":kind, "text":query, "match_case":false}));
+        assert_eq!(wide["pattern"], json!({"kind":kind, "text":query}));
+    }
     for source in [
         "all", "names", "imports", "exports", "strings", "labels", "comments",
     ] {
@@ -912,6 +914,98 @@ fn check_riscv_listing((image, base): (Vec<u8>, u64), architecture: &str) {
         check(&reopened.ok(listing.clone()));
         reopened.finish();
         assert_eq!(std::fs::read(&binary).unwrap(), image);
+    }
+}
+
+#[test]
+#[ignore = "requires the original Clang ARM and Thumb fixtures"]
+fn explicit_firmware_modes_bound_manual_edits_and_project_replay() {
+    use object::{Object, ObjectSection};
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    let generated = PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").unwrap());
+    let input = dir.path().join("mixed.bin");
+    let mut bytes = Vec::new();
+    for (name, length) in [("arm.elf", 12), ("thumb.elf", 8)] {
+        let raw = std::fs::read(generated.join(name)).unwrap();
+        let elf = object::File::parse(raw.as_slice()).unwrap();
+        let text = elf.section_by_name(".text").unwrap().data().unwrap();
+        bytes.extend_from_slice(&text[..length]);
+    }
+    std::fs::write(&input, &bytes).unwrap();
+    let select = |start: u64, end: u64| {
+        json!({"kind":"edit_listing","edit":{
+            "operation":"disassemble", "selection":{"mode":"ranges","ranges":[{"start":start,"end":end}]}
+        }})
+    };
+    let verify = |console: &mut Console| {
+        for (address, length, file, widths) in [
+            (0x1000u64, 12, 0usize, [4usize, 4, 4]),
+            (0x2002, 8, 12, [4, 2, 2]),
+        ] {
+            let page = console.ok(json!({"kind":"listing","address":address,"length":length}));
+            let rows: Vec<_> = page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["kind"] == "instruction")
+                .collect();
+            assert_eq!(rows.len(), widths.len(), "{page}");
+            let mut offset = 0;
+            for (row, width) in rows.into_iter().zip(widths) {
+                assert_eq!(row["address"], address + offset as u64);
+                assert_eq!(
+                    row["bytes"],
+                    json!(&bytes[file + offset..file + offset + width])
+                );
+                offset += width;
+            }
+        }
+    };
+    for embed in [false, true] {
+        let output = dir.path().join(format!("mixed-{embed}.grproj"));
+        let mut console = Console::path(
+            &input,
+            &[
+                "--listing-edits".as_ref(),
+                "--output-project".as_ref(),
+                output.as_os_str(),
+                "--raw".as_ref(),
+                "armhf".as_ref(),
+                "--entry".as_ref(),
+                "0x1000".as_ref(),
+                "--region".as_ref(),
+                "arm main 0 0x1000 12".as_ref(),
+                "--region".as_ref(),
+                "thumb short 12 0x2002 8".as_ref(),
+            ],
+        );
+        console.schema = Schema::v2();
+        assert_eq!(console.error(select(0x1002, 0x1006)), "invalid_request");
+        console.error(select(0x2002, 0x2004)); // wide Thumb ADD
+        // The raw entry already has a function. Arbitrary disassembly
+        // must not replace it. Set its exact body as an explicit edit.
+        let mut main = select(0x1000, 0x100c);
+        assert_eq!(console.error(main.clone()), "invalid_request");
+        main["edit"]["operation"] = json!("function");
+        main["edit"]["entry"] = json!(0x1000);
+        main["edit"]["create"] = json!(false);
+        console.ok(main);
+        console.ok(select(0x2002, 0x200a));
+        let step = |op| json!({"kind":"edit_listing","edit":{"operation":op}});
+        assert_eq!(console.ok(step("undo"))["can_redo"], true);
+        console.ok(step("redo"));
+        verify(&mut console);
+        console.ok(json!({"kind":"save_project","embed_binary":embed}));
+        console.finish();
+        let mut args = vec![OsStr::new("--project"), output.as_os_str()];
+        if !embed {
+            args.extend([OsStr::new("--binary"), input.as_os_str()]);
+        }
+        let mut reopened = Console::start(&args);
+        verify(&mut reopened);
+        reopened.finish();
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
     }
 }
 
@@ -1694,6 +1788,7 @@ fn agreement(console: &mut Console, f: &Fixture) {
         ascii("abc"),
         hex(&[85, 0], &[255, 0]),
         utf16("a".repeat(128)),
+        memory(json!({"kind":"utf16_be","text":"字".repeat(64)})),
         text("é".into()),
     ];
     for command in both_accept {
@@ -2433,4 +2528,77 @@ fn listing_pages_resolve_bodies_with_their_own_views() {
     // view, the narrow walk to the view its later page selects.
     assert_eq!((wide_owner, narrow_owner), (t.start, inner));
     console.finish();
+}
+
+#[test]
+#[ignore = "requires the original Clang and LLD universal Mach-O fixtures"]
+fn universal_tables_with_swapped_fields_round_trip_through_the_console() {
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    let generated = PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").unwrap());
+    for (name, wide) in [("fat.macho", false), ("fat64.macho", true)] {
+        let mut bytes = std::fs::read(generated.join(name)).unwrap();
+        // Reverse each field in the fat table. The actual linked thin images
+        // are still byte-for-byte identical, independent of the table order.
+        assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 2);
+        bytes[..4].reverse();
+        bytes[4..8].reverse();
+        let mut start = 8;
+        for _ in 0..2 {
+            let widths: &[usize] = if wide { &[4, 4, 8, 8, 4, 4] } else { &[4; 5] };
+            for &width in widths {
+                bytes[start..start + width].reverse();
+                start += width;
+            }
+        }
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let binary = dir.path().join(name);
+        std::fs::write(&binary, &bytes).unwrap();
+        let console = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_ghidra-rust-headless"))
+                .arg("--binary")
+                .arg(&binary)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout.iter().filter(|&&ch| ch == b'\n').count(), 1);
+            (
+                output.status.success(),
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            )
+        };
+        let (ok, report) = console(&["--inspect"]);
+        assert!(ok, "{report}");
+        assert_eq!(report["sha256"], hash);
+        assert_eq!(report["file_len"], bytes.len());
+        assert_eq!(report["details"]["kind"], "universal");
+        assert_eq!(report["details"]["wide"], wide);
+        for (index, cpu, arch, offset) in [
+            (0, 0x1000007, "x86-64", 4096),
+            (1, 0x100000c, "AArch64", 16384),
+        ] {
+            let slice = &report["details"]["slices"][index];
+            assert_eq!(slice["cpu"], cpu);
+            assert_eq!(slice["offset"], offset);
+            let arg = index.to_string();
+            let mut api = Console::path(&binary, &[OsStr::new("--slice"), OsStr::new(&arg)]);
+            let reply = api.ok(json!({"kind":"info"}));
+            api.finish();
+            let info = &reply["info"];
+            assert_eq!(info["architecture"], arch);
+            assert_eq!(info["file_len"], bytes.len());
+            assert_eq!(info["sha256"], hash);
+            assert_eq!(
+                info["loader"],
+                json!({"kind":"mach_slice","index":index,"sha256":hash})
+            );
+        }
+        for args in [&["--slice", "2"][..], &["--inspect", "--slice", "1"]] {
+            let (ok, error) = console(args);
+            assert!(!ok, "{error}");
+            assert_eq!(error["error"]["code"], "invalid_request");
+        }
+        assert_eq!(std::fs::read(&binary).unwrap(), bytes);
+    }
 }

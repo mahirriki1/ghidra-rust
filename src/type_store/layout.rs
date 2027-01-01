@@ -29,10 +29,13 @@ pub enum Abi {
     /// Thin x86-64 Mach-O. Keep the container in library and source identities
     /// even when the supported LP64 layouts agree with ELF.
     X64Darwin,
+    /// RVC-capable ELF, double-precision hardware floating point.
+    Riscv32D,
+    Riscv64D,
 }
 
 impl Abi {
-    pub const ALL: [Abi; 9] = [
+    pub const ALL: [Abi; 11] = [
         Abi::X86Gcc,
         Abi::X86Darwin,
         Abi::X86Windows,
@@ -42,6 +45,8 @@ impl Abi {
         Abi::Aarch64Windows,
         Abi::Aarch64Apple,
         Abi::X64Darwin,
+        Abi::Riscv32D,
+        Abi::Riscv64D,
     ];
 
     /// The layout ABI of an accepted binary: `architecture` is the display
@@ -59,7 +64,11 @@ impl Abi {
             ("x86-64", Pe) => Abi::X64Windows,
             ("AArch64", Elf) => Abi::Aarch64Default,
             ("AArch64", Pe) => Abi::Aarch64Windows,
-            ("AArch64", MachO) => Abi::Aarch64Apple,
+            ("AArch64" | crate::architecture::ARM64E | crate::architecture::ARM64_V8, MachO) => {
+                Abi::Aarch64Apple
+            }
+            (crate::architecture::RV32, Elf) => Abi::Riscv32D,
+            (crate::architecture::RV64, Elf) => Abi::Riscv64D,
             (architecture, format) => {
                 return Err(format!(
                     "Type layouts for {architecture} {format:?} binaries are not supported yet"
@@ -79,6 +88,8 @@ impl Abi {
             Abi::Aarch64Default => "AARCH64:LE:64:v8A:default",
             Abi::Aarch64Windows => "AARCH64:LE:64:v8A:windows",
             Abi::Aarch64Apple => "AARCH64:LE:64:AppleSilicon:default",
+            Abi::Riscv32D => "RISCV:LE:32:default:gcc",
+            Abi::Riscv64D => "RISCV:LE:64:default:gcc",
         }
     }
 
@@ -92,6 +103,8 @@ impl Abi {
             Abi::Aarch64Default => "AARCH64.cspec",
             Abi::Aarch64Windows => "AARCH64_win.cspec",
             Abi::Aarch64Apple => "AARCH64_apple.cspec",
+            Abi::Riscv32D => "riscv32-fp.cspec",
+            Abi::Riscv64D => "riscv64-fp.cspec",
         }
     }
 
@@ -354,6 +367,23 @@ static ORGANIZATIONS: [DataOrganization; Abi::ALL.len()] = [
     },
     DataOrganization {
         abi: Abi::X64Darwin,
+        ..X64_GCC
+    },
+    // Both RISC-V cspecs omit wchar and long double. Clang's Linux ABI
+    // uses a 4-byte wchar_t and 16-byte, 16-aligned IEEE binary128.
+    DataOrganization {
+        abi: Abi::Riscv32D,
+        machine_alignment: 4,
+        long_double: (16, 16),
+        cspec_long_double_size: 8,
+        size_alignment: MAP_8,
+        ..X86_GCC
+    },
+    DataOrganization {
+        abi: Abi::Riscv64D,
+        machine_alignment: 8,
+        cspec_long_double_size: 8,
+        size_alignment: MAP_8,
         ..X64_GCC
     },
 ];
@@ -1158,7 +1188,15 @@ mod tests {
                     org.default_pointer_alignment,
                 ),
                 (value("pointer_size", 4), org.pointer_size),
-                (value("wchar_size", 2), org.wchar_size),
+                (
+                    value("wchar_size", 2),
+                    if matches!(abi, Abi::Riscv32D | Abi::Riscv64D) {
+                        assert_eq!(org.wchar_size(), 4);
+                        2 // Absent cspec element, compiler correction above.
+                    } else {
+                        org.wchar_size
+                    },
+                ),
                 (value("short_size", 2), org.short_size),
                 (value("integer_size", 4), org.int_size),
                 (value("long_size", 4), org.long_size),

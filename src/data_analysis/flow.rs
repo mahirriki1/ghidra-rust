@@ -32,6 +32,7 @@ pub(super) fn incoming(
     edges: &[Edge],
     retained: &BTreeMap<u64, Retained>,
     operations: usize,
+    big_endian: bool,
 ) -> Option<BTreeMap<u64, Values>> {
     solve(
         entry,
@@ -40,9 +41,10 @@ pub(super) fn incoming(
         retained.len() + operations,
         Values::intersect,
         |block, values, remaining| {
+            values.big_endian = big_endian;
             for instruction in &block.instructions {
                 let Some(code) = retained.get(&instruction.address) else {
-                    *values = Values::default();
+                    *values = Values::new(big_endian);
                     continue;
                 };
                 *remaining = remaining.checked_sub(code.operations.len())?;
@@ -52,7 +54,7 @@ pub(super) fn incoming(
                         return None;
                     }
                 }
-                values.end_instruction();
+                values.end_instruction(code);
             }
             Some(())
         },

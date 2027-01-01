@@ -444,6 +444,7 @@ mod tests {
     fn stack_access_witnesses_cannot_claim_bytes_outside_a_verified_slot() {
         use AccessKind::*;
         let sections = [SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 8,
@@ -488,6 +489,7 @@ mod tests {
     fn global_names_are_distinct_mapped_utf8_spans_including_zero_fill() {
         let sections = [
             SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: 0x1000,
                 size: 16,
@@ -496,6 +498,7 @@ mod tests {
                 executable: true,
             },
             SectionInfo {
+                arm_mode: None,
                 name: ".data".into(),
                 address: 0x2000,
                 size: 8,
@@ -584,6 +587,7 @@ mod tests {
     #[test]
     fn tokens_reject_overlap_utf8_misbound_variables_and_unmapped_targets() {
         let sections = vec![SectionInfo {
+            arm_mode: None,
             name: ".text".into(),
             address: 0x1000,
             size: 16,

@@ -198,6 +198,7 @@ fn collect(
         exchange_until(worker, message, deadline, &options).map_err(|e| e.message)
     };
     let Response::Opened { mut info, .. } = request(Request::Open {
+        loader: Default::default(),
         path: opened
             .path()
             .to_str()
@@ -562,6 +563,7 @@ mod tests {
         let mut file = vec![0; trace.header.image_size as usize];
         file[OFFSET as usize..][..code.len()].copy_from_slice(&code);
         let info = BinaryInfo {
+            loader: Default::default(),
             path: String::new(),
             architecture: "x86-64".into(),
             format: "ELF".into(),
@@ -570,6 +572,7 @@ mod tests {
             sha256: trace.header.sha256.clone(),
             source_identity: None,
             sections: vec![SectionInfo {
+                arm_mode: None,
                 name: ".text".into(),
                 address: ENTRY,
                 size: 32,
@@ -880,6 +883,7 @@ mod tests {
     fn file_aliases_and_multiple_graph_owners_are_ambiguous() {
         let (t, mut info, file, view) = fixture();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".other".into(),
             address: ENTRY + 0x1000,
             size: 1,
@@ -931,6 +935,7 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(i, (start, len, executable))| SectionInfo {
+            arm_mode: None,
             name: i.to_string(),
             address: ENTRY + 32 * i as u64,
             size: 32,

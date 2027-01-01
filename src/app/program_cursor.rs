@@ -472,6 +472,7 @@ mod tests {
         let mut app = fixture::keyboard_app();
         let info = app.info.as_mut().unwrap();
         info.sections.push(SectionInfo {
+            arm_mode: None,
             name: ".data".into(),
             address: 0x2000,
             size: 0x40,
@@ -1478,6 +1479,7 @@ mod tests {
         let context = egui::Context::default();
         let mut app = program_app();
         app.info.as_mut().unwrap().sections.push(SectionInfo {
+            arm_mode: None,
             name: ".bss".into(),
             address: 0x3000,
             size: 0x1000,

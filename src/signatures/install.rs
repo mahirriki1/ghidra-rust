@@ -265,6 +265,34 @@ fn piece(arch: &Architecture, storage: &Storage, ty: TypeId) -> Result<Parameter
                 .construct_float_extension_address(&st.get_addr(), 10, size)
                 .map_err(|e| e.explain().to_owned())?;
         }
+        Location::Split(register, offset, rest) => {
+            let low = translate
+                .get_register(register.name)
+                .map_err(|e| e.explain().to_owned())?;
+            let stack = arch
+                .manager
+                .get_stack_space()
+                .ok_or("Missing stack space")?;
+            if low
+                .space
+                .as_ref()
+                .is_none_or(|s| s.get_name() != "register")
+                || low.size != register.bytes
+                || *rest == 0
+                || *rest > low.size
+                || size <= 0
+                || low.size.checked_add(*rest) != Some(size as u32)
+                || stack.get_word_size() != 1
+                || u64::from(*offset) + u64::from(*rest) - 1 > stack.get_highest()
+            {
+                return Err("Invalid split argument storage".into());
+            }
+            let high =
+                ghidra_decompiler::pcoderaw::VarnodeData::new(stack, u64::from(*offset), *rest);
+            piece
+                .assign_address_from_pieces(&mut vec![low, high], false, &arch.manager, translate)
+                .map_err(|e| e.explain().to_owned())?;
+        }
         Location::Registers(registers) => {
             let mut pieces = Vec::with_capacity(registers.len());
             for register in registers {

@@ -272,6 +272,7 @@ impl Globals {
 #[test]
 fn address_reference_requires_a_complete_name_its_exact_mark_and_available_token_budget() {
     let sections = [SectionInfo {
+        arm_mode: None,
         name: ".bss".into(),
         address: 0x2000,
         file_offset: 0,

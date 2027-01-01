@@ -2,6 +2,7 @@
 //! preview. It only consumes validated layouts, never a binary or engine IDs.
 //! The worker turns these exact locations into checked ParameterPieces.
 mod classify;
+mod riscv;
 
 use super::{FunctionSignature, ProjectTypes};
 use crate::type_store::{Abi, Layouts, MAX_FIELDS};
@@ -97,6 +98,7 @@ pub enum CallingConvention {
     SystemV,
     MicrosoftX64,
     Aapcs64,
+    Riscv,
 }
 
 impl CallingConvention {
@@ -115,6 +117,7 @@ impl CallingConvention {
             Abi::X64Windows => &[Default, MicrosoftX64, Thiscall],
             Abi::Aarch64Default => &[Default, Aapcs64],
             Abi::Aarch64Windows | Abi::Aarch64Apple => &[Default],
+            Abi::Riscv32D | Abi::Riscv64D => &[Default, Riscv],
         }
     }
 
@@ -132,6 +135,7 @@ impl CallingConvention {
             SystemV => "System V AMD64",
             MicrosoftX64 => "Microsoft x64",
             Aapcs64 => "AAPCS64",
+            Riscv => "RISC-V psABI",
         }
     }
 
@@ -146,12 +150,14 @@ impl CallingConvention {
         }
         Ok(match self {
             Default => match abi {
-                Abi::X86Windows | Abi::X64Gcc | Abi::X64Darwin => "__stdcall",
+                Abi::X86Windows | Abi::X64Gcc | Abi::X64Darwin | Abi::Riscv32D | Abi::Riscv64D => {
+                    "__stdcall"
+                }
                 Abi::X64Windows => "__fastcall",
                 _ => "__cdecl",
             },
             Cdecl | Aapcs64 => "__cdecl",
-            Stdcall | SystemV => "__stdcall",
+            Stdcall | SystemV | Riscv => "__stdcall",
             Fastcall => "__fastcall",
             Thiscall => "__thiscall",
             Regparm1 => "__regparm1",
@@ -186,6 +192,8 @@ pub(super) enum Location {
     Void,
     Registers(Vec<Register>),
     Stack(u32),
+    // Low XLEN bits in a7, remaining bytes at the entry stack pointer.
+    Split(Register, u32, u32),
     X87,
 }
 
@@ -220,6 +228,9 @@ impl fmt::Display for Storage {
             Location::Void => f.write_str("void"),
             Location::X87 => f.write_str("ST0"),
             Location::Stack(offset) => write!(f, "Stack +{offset:#x}"),
+            Location::Split(reg, offset, rest) => {
+                write!(f, "{}:{} + Stack +{offset:#x}:{rest}", reg.name, reg.bytes)
+            }
             Location::Registers(pieces) => {
                 for (index, piece) in pieces.iter().enumerate() {
                     if index != 0 {
@@ -327,11 +338,18 @@ impl<'a> Planner<'a> {
             Abi::X64Gcc if convention != CallingConvention::MicrosoftX64 => sysv(output, &inputs),
             Abi::X64Darwin => sysv(output, &inputs),
             Abi::X64Gcc | Abi::X64Windows => microsoft(output, &inputs),
+            Abi::Riscv32D | Abi::Riscv64D => {
+                riscv::plan(abi.organization().pointer_size(), output, &inputs)
+            }
             Abi::Aarch64Default | Abi::Aarch64Windows | Abi::Aarch64Apple => {
                 arm64(abi, output, &inputs)
             }
         }?;
-        if !signature.arguments.is_standard() {
+        // RISC-V named parameters of a variadic function retain the
+        // regular floating-point convention. Only the unnamed tail changes.
+        let riscv_prefix = matches!(abi, Abi::Riscv32D | Abi::Riscv64D)
+            && signature.arguments == ArgumentMode::Variadic;
+        if !signature.arguments.is_standard() && !riscv_prefix {
             let allowed = ArgumentRegister::choices(abi, convention);
             if allowed.is_empty()
                 || output.aggregate()

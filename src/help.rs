@@ -14,7 +14,7 @@ const LOCAL_SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Listing: follow target or toggle data expansion"),
 ];
 
-const ABOUT_SCOPE: &str = "Experimental · x86 / x86-64 / AArch64 / RV32 and RV64 ELF";
+const ABOUT_SCOPE: &str = "Experimental · x86, ARM, RISC-V, MIPS and PowerPC";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpDialog {

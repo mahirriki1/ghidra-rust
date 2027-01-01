@@ -316,6 +316,7 @@ impl super::DesktopApp {
 
     pub(super) fn command_dialog_active(&self) -> bool {
         self.commands.open()
+            || self.loader_dialog.is_some()
             || self.docks.dialog_open()
             || self.extensions.open
             || self.comparing()

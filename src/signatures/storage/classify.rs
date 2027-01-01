@@ -31,10 +31,28 @@ struct Members {
     float_width: Option<u32>,
     positions: u8,
     heterogeneous: bool,
+    // RISC-V flattens at most two scalar fields, never union alternatives.
+    fields: [Field; 2],
+    count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Field {
+    pub class: Class,
+    pub offset: u32,
+    pub bytes: u32,
 }
 
 impl Members {
     fn add(&mut self, class: Class, offset: u32, bytes: u32, align: u32) -> Result<(), String> {
+        if let Some(field) = self.fields.get_mut(self.count) {
+            *field = Field {
+                class,
+                offset,
+                bytes,
+            };
+        }
+        self.count += 1;
         if !offset.is_multiple_of(align) {
             self.memory = true;
         }
@@ -81,6 +99,9 @@ impl Value {
     }
     pub(super) fn is_pointer(&self) -> bool {
         matches!(self.shape, Shape::Pointer)
+    }
+    pub(super) fn flattened(&self) -> Option<&[Field]> {
+        self.members.fields.get(..self.members.count)
     }
     pub(super) fn sysv(&self) -> Option<[Class; 2]> {
         (self.size <= 16 && !self.members.memory).then_some(self.members.classes)
@@ -154,6 +175,14 @@ impl Planner<'_> {
                     .ok_or("Void is only supported as a return or pointee")?;
                 let (class, shape) = match id {
                     Float | Double => (Class::Float, Shape::Float),
+                    LongDouble
+                        if matches!(
+                            org.abi(),
+                            crate::type_store::Abi::Riscv32D | crate::type_store::Abi::Riscv64D
+                        ) =>
+                    {
+                        (Class::Float, Shape::Float)
+                    }
                     LongDouble => {
                         return Err("Extended floating-point storage is unsupported".into());
                     }
@@ -182,6 +211,9 @@ impl Planner<'_> {
                         Ok(Shape::Integer)
                     }
                     Kind::Struct(c) | Kind::Union(c) => {
+                        if matches!(record.kind, Kind::Union(_)) {
+                            members.count = 3;
+                        }
                         let layout = self.layouts.record(*reference)?;
                         if layout.flexible || c.fields.is_empty() {
                             return Err("Flexible and empty aggregates require a pointer".into());

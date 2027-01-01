@@ -134,7 +134,7 @@ const OBJECT_SLACK: usize = 64;
 fn reply_nodes(kind: &str) -> Option<usize> {
     // Objects cost 1 + 2 nodes per field; arrays 1 + their elements.
     const FUNCTION: usize = 5;
-    const SECTION: usize = 13;
+    const SECTION: usize = 15;
     const CALL: usize = 7;
     const DATA: usize = 13;
     const ADDRESS: usize = 9;
@@ -145,8 +145,12 @@ fn reply_nodes(kind: &str) -> Option<usize> {
         + 11 * MAX_GRAPH_CALLS
         + MAX_WARNINGS;
     let nodes = match kind {
+        "inspected" => {
+            (11 * crate::inspection::MAX_SLICES + 24).max(crate::inspection::managed::REPLY_NODES)
+        }
         "opened" => {
-            FUNCTION * (MAX_FUNCTIONS + crate::debug_info::MAX_DEBUG_NAMES)
+            13 * crate::loader::MAX_REGIONS
+                + FUNCTION * (MAX_FUNCTIONS + crate::debug_info::MAX_DEBUG_NAMES)
                 + (SECTION + 1) * MAX_SECTIONS
                 + MAX_WARNINGS
                 + 12
@@ -287,6 +291,8 @@ pub(crate) fn check_reply(line: &[u8]) -> Result<ReplyShape, String> {
                 nodes,
                 max_string: if kind == "memory_search" {
                     64
+                } else if kind == "inspected" {
+                    crate::inspection::managed::MAX_NAME
                 } else if kind == "data_preview" {
                     crate::listing_edits::data::MAX_PREVIEW
                 } else if kind == "debug_types" {
