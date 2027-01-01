@@ -9,6 +9,10 @@ The [Windows results from 30 December 2026](native-performance-results.md)
 include the initial Open regression, paired desktop timings, worker image
 ownership and the effect of a power change on the sampling conditions.
 
+The [Windows Open follow-up](windows-open-performance.md) separates
+reader validation from desktop adoption, compares sparse and dense images,
+and reports memory for the desktop and workers at the same checkpoints.
+
 ## Record and check
 
 Use a quiet x86-64 host with OpenGL, Python 3 and Rust 1.98.1 via rustup.

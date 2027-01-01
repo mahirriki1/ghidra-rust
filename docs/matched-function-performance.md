@@ -13,6 +13,9 @@ how quickly the Swing or Rust desktop becomes usable. See the
 and the [differential corpus](analysis-performance.md#differential-comparison-with-ghidra)
 for automatic discovery coverage. Whole-program analyzer defaults differ.
 
+See the [Windows eight-function results](windows-open-performance.md#matched-headless-functions)
+for matched sparse and dense PE inputs, including timing and process-tree memory.
+
 ## Reproduce
 
 Use a trusted official Ghidra 12.2 PUBLIC installation and a supported JDK,
