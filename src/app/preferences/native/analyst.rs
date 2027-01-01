@@ -11,7 +11,7 @@ pub(super) enum Workflow {
     Type(u64),
     Apply(u64),
     Note(u64),
-    HexPage(u64),
+    HexPage(u64, Option<(u64, egui::Pos2)>),
     HexClick(u64, Option<u64>),
     HexComment(u64),
     Mark(usize),
@@ -225,26 +225,40 @@ impl Run {
                 self.app.annotations_open = false;
                 ctx.memory_mut(|m| m.stop_text_input());
                 self.app.open_hex_section(section, ctx);
-                HexPage(pc)
+                HexPage(pc, None)
             }
-            HexPage(pc) => {
+            HexPage(pc, previous) => {
                 if self.app.hex.is_loading() {
                     return Ok(wait);
                 }
                 if self.app.current_comment_address() != Some(pc) {
                     return Err("The Hex page read stole the pseudocode target".into());
                 }
-                let (base, bytes) = self.app.hex.loaded_page().ok_or("Missing Hex page")?;
-                let first = format!("{:02x}", bytes.first().ok_or("Empty Hex page")?);
-                self.click_control(ctx, &first)?;
-                HexClick(base, self.app.selected)
+                self.app.hex.loaded_page().ok_or("Missing Hex page")?;
+                let cell = self
+                    .app
+                    .hex
+                    .first_visible_cell
+                    .ok_or("No visible Hex cell")?;
+                // Allow the scrollbar and the section table to settle before
+                // delivering the pointer events to the next frame.
+                if previous != Some(cell) {
+                    return Ok(Step::Workflow(HexPage(pc, Some(cell))));
+                }
+                self.events.extend(pointer_events(cell.1));
+                HexClick(cell.0, self.app.selected)
             }
             HexClick(base, selection) => {
                 if self.app.hex.focused_span() != Some((base, 1))
                     || self.app.current_comment_address() != Some(base)
                     || self.app.selected != selection
                 {
-                    return Err("Hex click did not change only the annotation target".into());
+                    return Err(format!(
+                        "Expected Hex {base:#x}, got {:?}, target {:?}, listing {:?}",
+                        self.app.hex.focused_span(),
+                        self.app.current_comment_address(),
+                        self.app.selected,
+                    ));
                 }
                 self.tap(Key::Semicolon, Modifiers::NONE);
                 HexComment(base)

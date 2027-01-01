@@ -541,12 +541,24 @@ mod tests {
 
     #[test]
     fn an_explicit_hex_click_reclaims_the_same_byte_from_a_pseudocode_line() {
+        use crate::app::Tab;
         use crate::app::commands::Action;
         use crate::app::tests::{pointer_events, test_ui};
+        use crate::hex_ui::HexAction;
+        use crate::theme;
         let mut app = semantic_app();
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let frame = |app: &mut DesktopApp, events, modifiers| {
+        let frame = |app: &mut DesktopApp, mut events: Vec<egui::Event>, modifiers| {
+            for event in &mut events {
+                if let egui::Event::PointerButton {
+                    modifiers: keys, ..
+                } = event
+                {
+                    *keys = modifiers;
+                }
+            }
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
             test_ui(
                 &ctx,
                 egui::RawInput {
@@ -555,7 +567,6 @@ mod tests {
                         egui::vec2(1260., 760.),
                     )),
                     events,
-                    modifiers,
                     ..Default::default()
                 },
                 |ui| app.main_panel(ui),
