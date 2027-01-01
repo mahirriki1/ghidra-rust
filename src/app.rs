@@ -1963,7 +1963,7 @@ impl DesktopApp {
     fn debug_info_supported(&self) -> bool {
         self.info
             .as_ref()
-            .is_some_and(|i| crate::architecture::debug_supported(i))
+            .is_some_and(crate::architecture::debug_supported)
     }
 
     fn debug_actions_enabled(&self) -> bool {

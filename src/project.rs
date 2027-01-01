@@ -1478,7 +1478,7 @@ pub(crate) fn validate_info(
     if crate::architecture::is_mips(&info.architecture)
         && (!matches!(info.format.as_str(), "ELF" | "Raw")
             || info.entry > u64::from(u32::MAX)
-            || info.entry % 4 != 0)
+            || !info.entry.is_multiple_of(4))
     {
         return Err("Invalid MIPS O32 format or entry address".into());
     }
