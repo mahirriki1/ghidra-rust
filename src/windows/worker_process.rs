@@ -14,6 +14,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::{JobObjects::*, Threading::*};
 
+#[cfg(test)]
+mod isolation;
+
 pub(crate) struct WorkerProcess {
     process: Handle,
     job: Handle,
@@ -61,7 +64,7 @@ impl WorkerProcess {
             worker_error.as_raw_handle(),
         ];
         let jobs = [job.as_raw_handle()];
-        let mut attributes = Attributes::new(&handles, &jobs)?;
+        let mut attributes = Attributes::new(&handles, &jobs, 2)?;
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: size_of::<STARTUPINFOEXW>() as u32,
@@ -296,10 +299,10 @@ struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    fn new(handles: &'a [HANDLE], jobs: &'a [HANDLE]) -> io::Result<Self> {
+    fn new(handles: &'a [HANDLE], jobs: &'a [HANDLE], count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: the null first argument requests the allocation size only.
-        let result = unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes) };
+        let result = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
         let error = io::Error::last_os_error();
         if result != 0 || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(error);
@@ -307,7 +310,7 @@ impl<'a> Attributes<'a> {
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         // SAFETY: storage is aligned and at least the queried size.
         if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut bytes)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
         } == 0
         {
             return Err(io::Error::last_os_error());

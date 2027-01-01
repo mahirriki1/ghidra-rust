@@ -1,0 +1,463 @@
+//! Native launch gate for a worker without network or file capabilities.
+use super::*;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::{
+    Authorization::*,
+    Isolation::{
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName,
+    },
+    *,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+};
+
+struct Sid(PSID);
+
+#[derive(Clone, Copy, Debug)]
+enum Policy {
+    Restricted,
+    #[cfg(test)]
+    StandardControl,
+}
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: both userenv functions transfer ownership of an allocated SID.
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+impl Sid {
+    fn derive(name: &OsStr) -> io::Result<Self> {
+        let name: Vec<_> = name.encode_wide().chain([0]).collect();
+        let mut sid = null_mut();
+        // SAFETY: terminated name and writable SID pointer. No profile is created.
+        let result = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+        if result < 0 || sid.is_null() {
+            return Err(io::Error::other(format!(
+                "AppContainer SID failed: {result:#x}"
+            )));
+        }
+        Ok(Self(sid))
+    }
+
+    /// Only on a newly created private copy, never the installed EXE or source.
+    fn grant(&self, file: &File, rights: u32) -> io::Result<()> {
+        let mut descriptor = null_mut();
+        let mut acl = null_mut();
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: rights,
+            grfAccessMode: GRANT_ACCESS,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: self.0.cast(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: file and SID remain live throughout. The old ACL points
+        // into descriptor, released only after constructing the new ACL.
+        unsafe {
+            let result = GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            );
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result as i32));
+            }
+            let mut updated = null_mut();
+            let result = SetEntriesInAclW(1, &entry, acl, &mut updated);
+            LocalFree(descriptor);
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result as i32));
+            }
+            let result = SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                updated,
+                null(),
+            );
+            LocalFree(updated.cast());
+            if result != 0 {
+                return Err(io::Error::from_raw_os_error(result as i32));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self, process: HANDLE, policy: Policy) -> io::Result<()> {
+        let mut token = null_mut();
+        // SAFETY: process is a live process handle or the current pseudo handle.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
+            return Err(io::Error::other(format!(
+                "OpenProcessToken: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let token = Handle::new(token)?;
+        // Fixed, aligned space for an empty capability list or one package SID.
+        // A larger response also fails closed.
+        let mut buffer = [0usize; 128];
+        for (kind, expected) in [
+            (TokenIsAppContainer, 1),
+            (TokenCapabilities, 0),
+            (TokenAppContainerSid, 0),
+        ] {
+            let mut written = 0;
+            // SAFETY: token is live and the supplied size covers the writable buffer.
+            if unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    kind,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(&buffer) as u32,
+                    &mut written,
+                )
+            } == 0
+            {
+                return Err(io::Error::other(format!(
+                    "Token query {kind} failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let valid = if kind == TokenAppContainerSid {
+                let sid = buffer[0] as PSID;
+                // SAFETY: TOKEN_APPCONTAINER_INFORMATION starts with the SID
+                // pointer and its backing buffer is still live.
+                written as usize >= size_of::<TOKEN_APPCONTAINER_INFORMATION>()
+                    && !sid.is_null()
+                    && unsafe { EqualSid(sid, self.0) } != 0
+            } else {
+                // DWORD flag or TOKEN_GROUPS.GroupCount, both at offset zero.
+                written >= 4 && buffer[0] as u32 == expected
+            };
+            if !valid {
+                return Err(io::Error::other(format!(
+                    "Unexpected AppContainer token field {kind}"
+                )));
+            }
+        }
+        verify_package_policy(&token, policy)
+    }
+}
+
+// TokenIsLessPrivilegedAppContainer can return ERROR_INVALID_PARAMETER.
+// Require the effective access decision instead: a token must match the
+// restricted package group and must not receive rights via all packages.
+fn verify_package_policy(token: &Handle, policy: Policy) -> io::Result<()> {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let mut duplicate = null_mut();
+    // SAFETY: token has TOKEN_DUPLICATE, and only identification is requested.
+    if unsafe {
+        DuplicateToken(
+            token.as_raw_handle(),
+            SecurityIdentification,
+            &mut duplicate,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let duplicate = Handle::new(duplicate)?;
+    // A synthetic descriptor, never attached to any file. Everyone has
+    // both rights in the ordinary check. The package check must grant only
+    // bit 2 (ALL RESTRICTED APPLICATION PACKAGES), not bit 1 (all apps).
+    let sddl: Vec<_> = "O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;AC)(A;;0x2;;;S-1-15-2-2)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = null_mut();
+    // SAFETY: terminated constant SDDL and writable output pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut privileges = [0usize; 128];
+    let mut length = size_of_val(&privileges) as u32;
+    let mut granted = 0;
+    let mut status = 0;
+    // SAFETY: the descriptor remains live for AccessCheck, no generic bits
+    // are requested, and all output buffers are aligned and writable.
+    let result = unsafe {
+        AccessCheck(
+            descriptor,
+            duplicate.as_raw_handle(),
+            MAXIMUM_ALLOWED,
+            &GENERIC_MAPPING::default(),
+            privileges.as_mut_ptr().cast(),
+            &mut length,
+            &mut granted,
+            &mut status,
+        )
+    };
+    let error = io::Error::last_os_error();
+    // SAFETY: ownership came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(descriptor) };
+    if result == 0 {
+        return Err(error);
+    }
+    let matches = match policy {
+        Policy::Restricted => granted == 2,
+        #[cfg(test)]
+        Policy::StandardControl => granted & 1 == 1,
+    };
+    if status == 0 || !matches {
+        return Err(io::Error::other(format!(
+            "Unexpected app package access: {status} {granted:#x}"
+        )));
+    }
+    Ok(())
+}
+
+struct Profile(Vec<u16>);
+
+impl Profile {
+    fn new(name: &OsStr) -> io::Result<(Self, Sid)> {
+        let name: Vec<_> = name.encode_wide().chain([0]).collect();
+        let mut sid = null_mut();
+        // SAFETY: all three strings are terminated. No capabilities requested.
+        // Only a new registration confers ownership, never an existing profile.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr != 0 {
+            return Err(io::Error::other(format!(
+                "Cannot create isolated profile: {hr:#x}"
+            )));
+        }
+        Ok((Self(name), Sid(sid)))
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: terminated name of the fresh registration we own.
+        let hr = unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+        if hr != 0 {
+            return Err(io::Error::other(format!(
+                "Cannot remove isolated profile: {hr:#x}"
+            )));
+        }
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+struct Container {
+    sid: Sid,
+    profile: Profile,
+    directory: tempfile::TempDir,
+}
+
+impl Container {
+    fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("grisolated")
+            .rand_bytes(24)
+            .tempdir()?;
+        let (profile, sid) = Profile::new(directory.path().file_name().unwrap())?;
+        Ok(Self {
+            sid,
+            profile,
+            directory,
+        })
+    }
+
+    fn copy(&self, source: &mut File, name: &str, rights: u32) -> io::Result<()> {
+        let mut copy = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .access_mode(FILE_GENERIC_WRITE | WRITE_DAC | FILE_GENERIC_READ)
+            .open(self.directory.path().join(name))?;
+        io::copy(source, &mut copy)?;
+        self.sid.grant(&copy, rights)
+    }
+
+    fn launch(&self, arguments: &[&OsStr], restriction: Policy) -> io::Result<WorkerProcess> {
+        let path = self.directory.path().join("child.exe");
+        let exe: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let directory: Vec<_> = self
+            .directory
+            .path()
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let mut command: Vec<_> = [u16::from(b'"')]
+            .into_iter()
+            .chain(path.as_os_str().encode_wide())
+            .chain([u16::from(b'"')])
+            .collect();
+        for arg in arguments {
+            append_argument(&mut command, arg)?;
+        }
+        command.push(0);
+        let job = worker_job()?;
+        let (input, stdin) = io::pipe()?;
+        let (stdout, output) = io::pipe()?;
+        let (stderr, error) = io::pipe()?;
+        let pipes = [inherit(&input)?, inherit(&output)?, inherit(&error)?];
+        let handles = pipes.each_ref().map(Handle::as_raw_handle);
+        let jobs = [job.as_raw_handle()];
+        let caps = SECURITY_CAPABILITIES {
+            AppContainerSid: self.sid.0,
+            ..Default::default()
+        };
+        // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
+        let policy: u32 = match restriction {
+            Policy::Restricted => 1,
+            #[cfg(test)]
+            Policy::StandardControl => 0,
+        };
+        let mut attributes = Attributes::new(&handles, &jobs, 4)?;
+        for (key, ptr, bytes) in [
+            (
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                std::ptr::from_ref(&caps).cast(),
+                size_of_val(&caps),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                std::ptr::from_ref(&policy).cast(),
+                size_of_val(&policy),
+            ),
+        ] {
+            // SAFETY: caps, policy and their backing SID outlive the list.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attributes.as_mut_ptr(),
+                    0,
+                    key as usize,
+                    ptr,
+                    bytes,
+                    null_mut(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::other(format!(
+                    "Set attribute {key}: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        }
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: handles[0],
+                hStdOutput: handles[1],
+                hStdError: handles[2],
+                ..Default::default()
+            },
+            lpAttributeList: attributes.as_mut_ptr(),
+        };
+        // Windows remaps the profile and temporary directories at launch.
+        let mut env = Vec::new();
+        for key in [
+            "APPDATA",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+        ] {
+            let value =
+                std::env::var_os(key).ok_or_else(|| io::Error::other(format!("Missing {key}")))?;
+            env.extend(key.encode_utf16());
+            env.push(b'=' as u16);
+            env.extend(value.encode_wide());
+            env.push(0);
+        }
+        env.push(0);
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: the command is writable, strings are terminated, environment
+        // is double terminated. All four attributes stay live during launch.
+        if unsafe {
+            CreateProcessW(
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW
+                    | CREATE_SUSPENDED,
+                env.as_ptr().cast(),
+                directory.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(io::Error::other(format!(
+                "CreateProcessW for isolated probe: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let process = Handle::new(info.hProcess)?;
+        let thread = Handle::new(info.hThread)?;
+        // Dropping the sole job handle terminates even a suspended child.
+        self.sid.verify(process.as_raw_handle(), restriction)?;
+        let mut member = 0;
+        // SAFETY: process and private job are live. member is writable.
+        if unsafe { IsProcessInJob(process.as_raw_handle(), jobs[0], &mut member) } == 0
+            || member == 0
+        {
+            return Err(io::Error::other("Child outside the assigned job"));
+        }
+        // SAFETY: primary thread of our verified suspended child.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+            return Err(io::Error::other("Cannot start isolated child"));
+        }
+        Ok(WorkerProcess {
+            process,
+            job,
+            id: info.dwProcessId,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            #[cfg(worker_sla)]
+            language: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
