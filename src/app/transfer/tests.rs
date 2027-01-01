@@ -19,6 +19,62 @@ fn values(items: Candidates) -> Vec<Proposal> {
 }
 
 #[test]
+fn note_color_conflicts_are_reviewed_with_their_text_and_function_notes_require_entries() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let mut note = Annotation {
+        plate_comment: "shared".into(),
+        ..Default::default()
+    };
+    note.note_colors[CommentKind::Plate as usize] = Some([1, 2, 3]);
+    app.edit_annotation(0x1000, note.clone()).unwrap();
+    let mut proposals = Candidates::default();
+    let mut origin = note.clone();
+    origin.note_colors[CommentKind::Plate as usize] = Some([6, 7, 8]);
+    origin.function_note = "entry only".into();
+    origin.note_colors[CommentKind::Function as usize] = Some([45, 46, 47]);
+    for (pc, kind) in [
+        (0x1000, CommentKind::Plate),
+        (0x1000, CommentKind::Function),
+        (0x1007, CommentKind::Function),
+    ] {
+        add(
+            &mut proposals,
+            pc,
+            Slot::Comment(kind).read(&origin).unwrap(),
+        );
+    }
+    let binding = Binding::capture(&app, None).unwrap();
+    let mut review = Review::new(
+        &app,
+        binding.clone(),
+        Incoming {
+            origin: "notes".into(),
+            proposals,
+        },
+    )
+    .unwrap();
+    review.select_additions();
+    let choices = review.proposals();
+    assert_eq!(choices.len(), 1);
+    let batch = prepared(&app, choices);
+    app.finish_transfer(
+        Reply {
+            binding,
+            result: Ok(Some(Stage::Apply(batch))),
+        },
+        &ctx,
+    );
+    assert_eq!(
+        app.note_at(0x1000).unwrap().note_colors[3..],
+        [Some([1, 2, 3]), Some([45, 46, 47])]
+    );
+    assert!(app.note_at(0x1007).is_none());
+    app.undo(&ctx);
+    assert_eq!(app.note_at(0x1000), Some(&note));
+}
+
+#[test]
 fn additions_preserve_manual_values_and_one_undo_restores_all_affected_addresses() {
     let mut app = keyboard_app();
     let ctx = egui::Context::default();

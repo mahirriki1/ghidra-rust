@@ -1520,7 +1520,8 @@ impl Analyzer {
                         TextSourceKey::Comment(_)
                         | TextSourceKey::PreComment(_)
                         | TextSourceKey::PostComment(_)
-                        | TextSourceKey::PlateComment(_) => (TextSource::Comments, None),
+                        | TextSourceKey::PlateComment(_)
+                        | TextSourceKey::FunctionNote(_) => (TextSource::Comments, None),
                         TextSourceKey::String(index) => (TextSource::Strings, Some(index as u64)),
                     };
                     let comment_kind = match hit.key {
@@ -1528,6 +1529,7 @@ impl Analyzer {
                         TextSourceKey::PreComment(_) => Some("pre"),
                         TextSourceKey::PostComment(_) => Some("post"),
                         TextSourceKey::PlateComment(_) => Some("plate"),
+                        TextSourceKey::FunctionNote(_) => Some("function"),
                         _ => None,
                     };
                     TextHitRow {

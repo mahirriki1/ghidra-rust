@@ -369,6 +369,7 @@ impl DesktopApp {
                 mnemonic: &mnemonic,
                 operands: &operands,
                 callee: note.label,
+                comment_color: self.note_color(start, crate::session::CommentKind::EndOfLine),
                 comment: note.comment,
             },
         );

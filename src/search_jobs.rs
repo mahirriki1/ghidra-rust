@@ -309,6 +309,7 @@ enum Cursor {
     PreComments(Option<u64>),
     PostComments(Option<u64>),
     PlateComments(Option<u64>),
+    FunctionNotes(Option<u64>),
     Strings(usize),
     Done,
 }
@@ -350,7 +351,8 @@ impl Capture {
                 Cursor::Comments(_)
                 | Cursor::PreComments(_)
                 | Cursor::PostComments(_)
-                | Cursor::PlateComments(_) => TextSources::COMMENTS,
+                | Cursor::PlateComments(_)
+                | Cursor::FunctionNotes(_) => TextSources::COMMENTS,
                 Cursor::Strings(_) => TextSources::STRINGS,
                 Cursor::Done => return,
             };
@@ -368,7 +370,8 @@ impl Capture {
             Cursor::Comments(_) => Cursor::PreComments(None),
             Cursor::PreComments(_) => Cursor::PostComments(None),
             Cursor::PostComments(_) => Cursor::PlateComments(None),
-            Cursor::PlateComments(_) => Cursor::Strings(0),
+            Cursor::PlateComments(_) => Cursor::FunctionNotes(None),
+            Cursor::FunctionNotes(_) => Cursor::Strings(0),
             Cursor::Strings(_) | Cursor::Done => Cursor::Done,
         };
         self.skip_disabled();
@@ -491,6 +494,16 @@ impl Capture {
                     )
                 })
             }
+            Cursor::FunctionNotes(after) => {
+                annotation(after, Some(CommentKind::Function)).map(|(address, text)| {
+                    (
+                        TextSourceKey::FunctionNote(address),
+                        address,
+                        text,
+                        TextProvenance::Live,
+                    )
+                })
+            }
             Cursor::PlateComments(after) => {
                 annotation(after, Some(CommentKind::Plate)).map(|(address, text)| {
                     (
@@ -525,6 +538,9 @@ impl Capture {
             }
             (Cursor::PostComments(_), TextSourceKey::PostComment(address)) => {
                 Cursor::PostComments(Some(address))
+            }
+            (Cursor::FunctionNotes(_), TextSourceKey::FunctionNote(address)) => {
+                Cursor::FunctionNotes(Some(address))
             }
             (Cursor::PlateComments(_), TextSourceKey::PlateComment(address)) => {
                 Cursor::PlateComments(Some(address))

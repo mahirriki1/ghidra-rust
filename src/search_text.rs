@@ -76,6 +76,7 @@ pub enum TextSourceKey {
     PreComment(u64),
     PostComment(u64),
     PlateComment(u64),
+    FunctionNote(u64),
     String(usize),
 }
 impl TextSourceKey {
@@ -88,7 +89,8 @@ impl TextSourceKey {
             Self::Comment(_)
             | Self::PreComment(_)
             | Self::PostComment(_)
-            | Self::PlateComment(_) => TextSources::COMMENTS,
+            | Self::PlateComment(_)
+            | Self::FunctionNote(_) => TextSources::COMMENTS,
             Self::String(_) => TextSources::STRINGS,
         }
     }
@@ -221,7 +223,7 @@ impl TextCorpusBuilder {
         }
         if matches!(key, TextSourceKey::Import(_) | TextSourceKey::Export(_))
             || self.last.is_some_and(|last| last >= key)
-            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) | TextSourceKey::PreComment(a) | TextSourceKey::PostComment(a) | TextSourceKey::PlateComment(a) if a != address)
+            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) | TextSourceKey::PreComment(a) | TextSourceKey::PostComment(a) | TextSourceKey::PlateComment(a) | TextSourceKey::FunctionNote(a) if a != address)
         {
             return Err("Invalid mutable text record identity/order".into());
         }
@@ -232,8 +234,9 @@ impl TextCorpusBuilder {
             TextSourceKey::Comment(_)
             | TextSourceKey::PreComment(_)
             | TextSourceKey::PostComment(_)
-            | TextSourceKey::PlateComment(_) => {
-                crate::session::CommentKind::ALL.len() * crate::session::MAX_ANNOTATIONS
+            | TextSourceKey::PlateComment(_)
+            | TextSourceKey::FunctionNote(_) => {
+                crate::session::CommentKind::EDITABLE.len() * crate::session::MAX_ANNOTATIONS
             }
             TextSourceKey::String(index) if index < MAX_PROJECT_STRINGS => MAX_PROJECT_STRINGS,
             _ => return Err("Invalid captured text source".into()),
@@ -499,6 +502,7 @@ impl Matching<'_> {
                 | TextSourceKey::PreComment(_)
                 | TextSourceKey::PostComment(_)
                 | TextSourceKey::PlateComment(_)
+                | TextSourceKey::FunctionNote(_)
         );
         let snippet = if comment {
             snippet_with_mode(text, range.clone(), true)
@@ -1101,7 +1105,8 @@ mod tests {
                 TextSourceKey::Comment(_)
                 | TextSourceKey::PreComment(_)
                 | TextSourceKey::PostComment(_)
-                | TextSourceKey::PlateComment(_) => "é needle \\t🦀",
+                | TextSourceKey::PlateComment(_)
+                | TextSourceKey::FunctionNote(_) => "é needle \\t🦀",
                 // Other sources keep their established snippet.
                 _ => "é\u{200b}needle\u{202e}\\t🦀",
             };

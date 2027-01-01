@@ -10,10 +10,15 @@ pub(super) enum Workflow {
     Pre(u64),
     Type(u64),
     Apply(u64),
+    Preview(u64),
+    ReturnToEdit(u64),
+    SaveInline(u64),
     Note(u64),
     HexPage(u64, Option<(u64, egui::Pos2)>),
     HexClick(u64, Option<u64>),
     HexComment(u64),
+    CancelHex,
+    BackToMarks,
     Mark(usize),
     Detached,
     History,
@@ -201,7 +206,16 @@ impl Run {
                 if self.app.comment_edit != "check this expression" {
                     return Err("Pre comment did not receive text input".into());
                 }
-                self.click_control(ctx, "Apply comment")?;
+                self.click_control(ctx, "Preview")?;
+                Preview(pc)
+            }
+            Preview(pc) => {
+                self.click_control(ctx, "Write")?;
+                ReturnToEdit(pc)
+            }
+            ReturnToEdit(pc) => SaveInline(pc),
+            SaveInline(pc) => {
+                self.tap(Key::Enter, Modifiers::CTRL);
                 Note(pc)
             }
             Note(pc) => {
@@ -271,6 +285,20 @@ impl Run {
                     || self.app.analyst.kind != CommentKind::EndOfLine
                 {
                     return Err("The comment shortcut did not follow the clicked byte".into());
+                }
+                self.events.push(Event::Text("unsaved byte draft".into()));
+                CancelHex
+            }
+            CancelHex => {
+                if !self.app.comment_edit.contains("unsaved byte draft") {
+                    return Err("Hex draft did not receive input".into());
+                }
+                self.tap(Key::Escape, Modifiers::NONE);
+                BackToMarks
+            }
+            BackToMarks => {
+                if self.app.notes.has_drafts() || self.app.notes.editing() {
+                    return Err("Escape did not cancel the Hex draft".into());
                 }
                 self.app.tab = Tab::Listing;
                 self.app.open_comment(self.entry);

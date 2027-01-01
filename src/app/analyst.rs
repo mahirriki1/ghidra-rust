@@ -23,7 +23,7 @@ pub(super) fn clear_input(ctx: &egui::Context, id: egui::Id) {
 /// Reuse a fixed set of widgets per program. Field-local Undo can revisit a
 /// draft of this kind, but must never reinsert text from a different address.
 pub(super) fn clear_address_inputs(ctx: &egui::Context) {
-    for id in CommentKind::ALL
+    for id in CommentKind::EDITABLE
         .into_iter()
         .map(comment_id)
         .chain([CATEGORY, DESCRIPTION, TAGS].map(egui::Id::unique))
@@ -34,7 +34,7 @@ pub(super) fn clear_address_inputs(ctx: &egui::Context) {
 
 pub(super) struct Editor {
     pub kind: CommentKind,
-    drafts: [String; 4],
+    drafts: [String; 5],
     marks: Markings,
     tags: String,
     focus_marks: Option<u64>,
@@ -55,7 +55,7 @@ impl Default for Editor {
 impl Editor {
     pub fn load(&mut self, note: Option<&Annotation>, active: &mut String) {
         self.drafts =
-            CommentKind::ALL.map(|k| note.map_or_else(String::new, |a| k.field(a).to_owned()));
+            CommentKind::EDITABLE.map(|k| note.map_or_else(String::new, |a| k.field(a).to_owned()));
         *active = std::mem::take(&mut self.drafts[self.kind as usize]);
         self.marks = note.map_or_else(Markings::default, |a| a.marks.clone());
         self.tags = self.marks.tags.join(", ");
@@ -73,7 +73,7 @@ impl Editor {
         let empty = Annotation::default();
         let old = before.unwrap_or(&empty);
         let new = after.unwrap_or(&empty);
-        for kind in CommentKind::ALL {
+        for kind in CommentKind::EDITABLE {
             if kind.field(old) == kind.field(new) {
                 continue;
             }
@@ -109,6 +109,13 @@ impl Editor {
         }
     }
 
+    pub(super) fn restore_text(&mut self, kind: CommentKind, active: &mut String, text: &str) {
+        text.clone_into(if self.kind == kind {
+            active
+        } else {
+            &mut self.drafts[kind as usize]
+        });
+    }
     fn change(&mut self, kind: CommentKind, active: &mut String) {
         if kind != self.kind {
             self.drafts[self.kind as usize] = std::mem::take(active);
@@ -145,6 +152,7 @@ impl DesktopApp {
     }
 
     pub(super) fn begin_markings_edit(&mut self) {
+        self.park_inline();
         if let Some(pc) = self.current_comment_address() {
             self.annotations_open = true;
             self.focus_comment = false;
@@ -306,7 +314,7 @@ impl DesktopApp {
     ) {
         let function = owner.and_then(|pc| self.note_at(pc)?.marks.function_color);
         let marker = crate::annotation_display::Marker::at(self.note_at(address), function);
-        if marker.color.is_some() || marker.bookmark {
+        if marker.color.is_some() || marker.bookmark || marker.note {
             let visible = rect.intersect(ui.clip_rect());
             if visible.is_positive() {
                 marker.paint(&ui.painter_at(visible), visible);
@@ -324,6 +332,13 @@ impl DesktopApp {
             colors
         };
         let bookmark = marks.is_some_and(|m| m.bookmark);
+        if marks.is_some_and(|m| m.note) {
+            ui.painter_at(rect).circle_filled(
+                rect.left_top() + egui::vec2(3., 3.),
+                2.5,
+                egui::Color32::from_rgb(240, 136, 62),
+            );
+        }
         if colors.is_empty() && !bookmark {
             return;
         }
@@ -377,7 +392,7 @@ impl DesktopApp {
             CommentKind::Plate => format!("══ {preview} ══"),
             CommentKind::Pre => format!("↑ {preview}"),
             CommentKind::Post => format!("↓ {preview}"),
-            CommentKind::EndOfLine => preview,
+            CommentKind::EndOfLine | CommentKind::Function => preview,
         };
         let response = crate::theme::row_response(
             ui,
@@ -398,9 +413,7 @@ impl DesktopApp {
             ui,
             rect.with_min_x(rect.left() + 6.),
             egui::RichText::new(label).monospace(),
-            self.preferences
-                .appearance()
-                .color(crate::theme::SYNTAX_COMMENT),
+            self.note_color(address, kind),
         );
         response.on_hover_ui(|ui| {
             ui.set_max_width(450.);
@@ -428,16 +441,16 @@ impl DesktopApp {
             CommentKind::EndOfLine => format!("// {address:08x}: {preview}"),
             CommentKind::Pre => format!("// ↑ {address:08x}: {preview}"),
             CommentKind::Post => format!("// ↓ {address:08x}: {preview}"),
-            CommentKind::Plate => format!("══ {address:08x} · {preview} ══"),
+            CommentKind::Plate | CommentKind::Function => {
+                format!("══ {address:08x} · {preview} ══")
+            }
         };
         let response = ui
             .add(
                 egui::Label::new(
-                    egui::RichText::new(text).monospace().color(
-                        self.preferences
-                            .appearance()
-                            .color(crate::theme::SYNTAX_COMMENT),
-                    ),
+                    egui::RichText::new(text)
+                        .monospace()
+                        .color(self.note_color(address, kind)),
                 )
                 .sense(egui::Sense::click())
                 .wrap_mode(egui::TextWrapMode::Extend),
@@ -696,7 +709,7 @@ mod tests {
             );
         };
         let undo = || vec![key_event(Key::Z, Modifiers::COMMAND)];
-        app.begin_comment_edit();
+        app.open_comment(0x1000);
         frame(&mut app, vec![]);
         frame(&mut app, vec![Event::Text("first draft".into())]);
         frame(&mut app, vec![]);
@@ -706,7 +719,7 @@ mod tests {
         frame(&mut app, vec![]);
         frame(&mut app, undo());
         assert_eq!(app.comment_edit, "");
-        app.begin_comment_edit();
+        app.open_comment(0x1000);
         frame(&mut app, vec![]);
         assert_eq!(app.comment_edit, "first draft");
         frame(&mut app, undo());

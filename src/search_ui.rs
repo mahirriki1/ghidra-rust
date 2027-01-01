@@ -314,6 +314,7 @@ fn kind_label(key: TextSourceKey) -> &'static str {
         TextSourceKey::PreComment(_) => "Pre comment",
         TextSourceKey::PostComment(_) => "Post comment",
         TextSourceKey::PlateComment(_) => "Plate comment",
+        TextSourceKey::FunctionNote(_) => "Function note",
         TextSourceKey::String(_) => "String",
     }
 }

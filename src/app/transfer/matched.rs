@@ -74,7 +74,7 @@ impl DesktopApp {
                 Slot::FunctionColor,
             ]
             .into_iter()
-            .chain(CommentKind::ALL.map(Slot::Comment))
+            .chain(CommentKind::EDITABLE.map(Slot::Comment))
             {
                 let Some(value) = slot.read(note) else {
                     continue;

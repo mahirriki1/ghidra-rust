@@ -350,7 +350,7 @@ impl DesktopApp {
                 }
             }
             Types => self.begin_type_manager(),
-            Annotations => self.annotations_open = !self.annotations_open,
+            Annotations => self.notes.sidebar = !self.notes.sidebar,
             Sidebar => self.docks.toggle_sidebar(),
             Layouts => self.edit_layouts(),
             ClassicLayout => self.restore_classic_layout(context),
@@ -429,7 +429,7 @@ impl DesktopApp {
                 continue;
             }
             let selected = match action {
-                Annotations => self.annotations_open,
+                Annotations => self.notes.sidebar,
                 Evidence => self.decompiler_evidence_open(),
                 AutoDecompile => self.auto_decompile,
                 UseDebugInfo => self.use_debug_info && self.debug_info_supported(),

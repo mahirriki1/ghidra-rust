@@ -37,6 +37,32 @@ fn frame(app: &mut DesktopApp, ctx: &egui::Context, events: Vec<Event>) {
 }
 
 #[test]
+fn two_programs_with_the_same_addresses_keep_inline_notes_and_text_input_separate() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut app = program("left.exe", "left");
+    app.workspace
+        .parked
+        .push(Parked::new(1, program("right.exe", "right")));
+    for (id, text) in [(0, " first"), (1, " second")] {
+        if id != 0 {
+            app.activate_program(id, &ctx);
+        }
+        app.begin_comment_edit();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text(text.into())]);
+        assert!(app.notes.has_drafts());
+    }
+    for (id, saved, draft) in [(0, "left", "left first"), (1, "right", "right second")] {
+        app.activate_program(id, &ctx);
+        app.begin_comment_edit();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.comment_edit, draft);
+        assert_eq!(app.note_at(0x1000).unwrap().comment, saved);
+    }
+}
+
+#[test]
 fn leaving_a_program_retires_its_cached_redraw_even_on_a_same_pass_return() {
     let ctx = egui::Context::default();
     let cached = || {

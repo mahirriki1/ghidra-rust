@@ -41,14 +41,21 @@ impl Slot {
     }
 
     fn function_only(self) -> bool {
-        matches!(self, Self::Tags | Self::FunctionColor)
+        matches!(
+            self,
+            Self::Tags | Self::FunctionColor | Self::Comment(CommentKind::Function)
+        )
     }
 
     fn read(self, note: &Annotation) -> Option<Field> {
         match self {
             Self::Label => (!note.label.is_empty()).then(|| Field::Label(note.label.clone())),
-            Self::Comment(kind) => (!kind.field(note).is_empty())
-                .then(|| Field::Comment(kind, kind.field(note).into())),
+            Self::Comment(kind) => {
+                (!kind.field(note).is_empty()).then(|| match note.note_colors[kind as usize] {
+                    Some(color) => Field::Styled(kind, kind.field(note).into(), color),
+                    None => Field::Comment(kind, kind.field(note).into()),
+                })
+            }
             Self::Bookmark => note.marks.bookmark.clone().map(Field::Bookmark),
             Self::Tags => {
                 (!note.marks.tags.is_empty()).then(|| Field::Tags(note.marks.tags.clone()))
@@ -63,6 +70,7 @@ impl Slot {
 enum Field {
     Label(String),
     Comment(CommentKind, String),
+    Styled(CommentKind, String, [u8; 3]),
     Bookmark(Bookmark),
     Tags(Vec<String>),
     AddressColor([u8; 3]),
@@ -73,7 +81,7 @@ impl Field {
     fn slot(&self) -> Slot {
         match self {
             Self::Label(_) => Slot::Label,
-            Self::Comment(kind, _) => Slot::Comment(*kind),
+            Self::Comment(kind, _) | Self::Styled(kind, _, _) => Slot::Comment(*kind),
             Self::Bookmark(_) => Slot::Bookmark,
             Self::Tags(_) => Slot::Tags,
             Self::AddressColor(_) => Slot::AddressColor,
@@ -89,7 +97,9 @@ impl Field {
                     && s.len() <= MAX_FUNCTION_NAME_BYTES
                     && !s.chars().any(theme::label_control)
             }
-            Self::Comment(_, s) => !s.is_empty() && s.len() <= crate::session::MAX_COMMENT_BYTES,
+            Self::Comment(_, s) | Self::Styled(_, s, _) => {
+                !s.is_empty() && s.len() <= crate::session::MAX_COMMENT_BYTES
+            }
             Self::Bookmark(mark) => Markings {
                 bookmark: Some(mark.clone()),
                 ..Default::default()
@@ -111,7 +121,7 @@ impl Field {
 
     fn text(&self) -> String {
         match self {
-            Self::Label(s) | Self::Comment(_, s) => s.clone(),
+            Self::Label(s) | Self::Comment(_, s) | Self::Styled(_, s, _) => s.clone(),
             Self::Bookmark(mark) => format!("{} · {}", mark.category, mark.text),
             Self::Tags(tags) => tags.join(", "),
             Self::AddressColor([r, g, b]) | Self::FunctionColor([r, g, b]) => {
@@ -123,7 +133,14 @@ impl Field {
     fn write(self, note: &mut Annotation) {
         match self {
             Self::Label(s) => note.label = s,
-            Self::Comment(kind, s) => *kind.field_mut(note) = s,
+            Self::Comment(kind, s) => {
+                *kind.field_mut(note) = s;
+                note.note_colors[kind as usize] = None;
+            }
+            Self::Styled(kind, s, color) => {
+                *kind.field_mut(note) = s;
+                note.note_colors[kind as usize] = Some(color);
+            }
             Self::Bookmark(mark) => note.marks.bookmark = Some(mark),
             Self::Tags(tags) => note.marks.tags = tags,
             Self::AddressColor(color) => note.marks.address_color = Some(color),

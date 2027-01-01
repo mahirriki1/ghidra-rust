@@ -294,10 +294,18 @@ pub enum CommentKind {
     Pre,
     Post,
     Plate,
+    Function,
 }
 
 impl CommentKind {
     pub const ALL: [Self; 4] = [Self::EndOfLine, Self::Pre, Self::Post, Self::Plate];
+    pub const EDITABLE: [Self; 5] = [
+        Self::EndOfLine,
+        Self::Pre,
+        Self::Post,
+        Self::Plate,
+        Self::Function,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -305,6 +313,7 @@ impl CommentKind {
             Self::Pre => "Pre",
             Self::Post => "Post",
             Self::Plate => "Plate",
+            Self::Function => "Function note",
         }
     }
 
@@ -314,6 +323,7 @@ impl CommentKind {
             Self::Pre => &annotation.pre_comment,
             Self::Post => &annotation.post_comment,
             Self::Plate => &annotation.plate_comment,
+            Self::Function => &annotation.function_note,
         }
     }
 
@@ -323,6 +333,7 @@ impl CommentKind {
             Self::Pre => &mut annotation.pre_comment,
             Self::Post => &mut annotation.post_comment,
             Self::Plate => &mut annotation.plate_comment,
+            Self::Function => &mut annotation.function_note,
         }
     }
 }
@@ -342,13 +353,35 @@ pub struct Annotation {
     pub post_comment: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plate_comment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function_note: String,
+    /// EOL, pre, post, plate, function. Independent of address and function colors.
+    #[serde(default, skip_serializing_if = "no_note_colors")]
+    pub note_colors: [Option<[u8; 3]>; 5],
     #[serde(default, skip_serializing_if = "Markings::is_empty")]
     pub marks: Markings,
     #[serde(deserialize_with = "deserialize_decoded")]
     pub decoded: Vec<DecodedAnnotation>,
 }
 
+fn no_note_colors(colors: &[Option<[u8; 3]>; 5]) -> bool {
+    colors.iter().all(Option::is_none)
+}
+
 impl Annotation {
+    fn needs_styles(&self) -> bool {
+        !self.function_note.is_empty() || !no_note_colors(&self.note_colors)
+    }
+    pub(crate) fn check_styles(&self) -> Result<(), String> {
+        check_field("Function note", self.function_note.len(), MAX_COMMENT_BYTES)?;
+        if CommentKind::EDITABLE
+            .into_iter()
+            .any(|k| k.field(self).is_empty() && self.note_colors[k as usize].is_some())
+        {
+            return Err("Note color requires text of the same kind".into());
+        }
+        Ok(())
+    }
     pub(crate) fn bytes(&self) -> usize {
         self.payload_bytes()
             + self.decoded.len() * std::mem::size_of::<DecodedAnnotation>()
@@ -361,6 +394,7 @@ impl Annotation {
             + self.pre_comment.len()
             + self.post_comment.len()
             + self.plate_comment.len()
+            + self.function_note.len()
             + self.marks.payload_bytes()
             + self
                 .decoded
@@ -370,13 +404,13 @@ impl Annotation {
     }
 
     pub fn has_comment(&self) -> bool {
-        CommentKind::ALL
+        CommentKind::EDITABLE
             .iter()
             .any(|kind| !kind.field(self).is_empty())
     }
 
     fn has_markup(&self) -> bool {
-        !self.pre_comment.is_empty() || self.has_v5_fields()
+        !self.pre_comment.is_empty() || self.has_v5_fields() || self.needs_styles()
     }
 
     fn has_v5_fields(&self) -> bool {
@@ -525,7 +559,9 @@ impl Session {
 
     /// Minimum format that can preserve every annotation in this session.
     pub fn needed_version(&self) -> u32 {
-        if self.annotations.values().any(Annotation::has_markup) {
+        if self.annotations.values().any(Annotation::needs_styles) {
+            6
+        } else if self.annotations.values().any(Annotation::has_markup) {
             5
         } else if self.has_extended_signatures() {
             4
@@ -654,7 +690,7 @@ impl Session {
         self.validate_ranges_with(&crate::selection::MappedRanges::new(sections)?)?;
 
         if self.annotations.iter().any(|(&pc, a)| {
-            a.marks.has_function_marks()
+            (a.marks.has_function_marks() || !a.function_note.is_empty())
                 && !crate::call_analysis::code_address_in_sections(sections, architecture, pc)
         }) {
             return Err("Function tags and colors require executable file-backed code".into());
@@ -802,9 +838,9 @@ impl Session {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=5) {
+        if !matches!(self.version, 1..=6) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 5)",
+                "Unsupported session version {} (expected 1 to 6)",
                 self.version
             ));
         }
@@ -814,6 +850,7 @@ impl Session {
         let needed = self.needed_version();
         if self.version < needed {
             return Err(match needed {
+                6 => "Function notes and note colors require version 6".into(),
                 5 => "Analyst annotations require version 5".into(),
                 4 => "Extended prototypes require session version 4".into(),
                 _ => {
@@ -850,6 +887,7 @@ impl Session {
                 MAX_COMMENT_BYTES,
             )?;
             annotation.marks.validate()?;
+            annotation.check_styles()?;
             if annotation.decoded.len() > MAX_DECODED_PER_ANNOTATION {
                 return Err("Annotation exceeds the 32 decoded results limit".into());
             }
@@ -1859,7 +1897,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 6, u32::MAX] {
+        for version in [0, 7, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1919,7 +1957,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 6;
+        replacement.version = 7;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);

@@ -31,6 +31,7 @@ impl DesktopApp {
             ui.weak(crop(&note.marks.tags.join(" · "), MAX_COLUMNS));
         }
         if let Some(text) = [
+            CommentKind::Function,
             CommentKind::Plate,
             CommentKind::Pre,
             CommentKind::EndOfLine,

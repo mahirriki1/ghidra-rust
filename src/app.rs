@@ -109,6 +109,7 @@ mod docks;
 mod extensions;
 #[cfg(feature = "capture")]
 mod fixture_capture;
+mod inline;
 mod launch_graph;
 mod navigation_trail;
 mod preferences;
@@ -1118,6 +1119,7 @@ pub struct DesktopApp {
     name_edit: String,
     comment_edit: String,
     analyst: analyst::Editor,
+    notes: inline::Notes,
     annotation_browser: AnnotationBrowser,
     comment_rows: CommentRows,
     comment_rows_key: Option<(u64, u64, u64, u64)>,
@@ -1388,6 +1390,7 @@ impl DesktopApp {
             name_edit: String::new(),
             comment_edit: String::new(),
             analyst: analyst::Editor::default(),
+            notes: Default::default(),
             annotation_browser: AnnotationBrowser::default(),
             comment_rows: CommentRows::default(),
             comment_rows_key: None,
@@ -1640,6 +1643,7 @@ impl DesktopApp {
         self.name_edit.clear();
         self.comment_edit.clear();
         self.analyst = analyst::Editor::default();
+        self.notes = Default::default();
         self.history.clear();
         self.recent_only = false;
         self.recent_functions.clear();
@@ -3001,10 +3005,8 @@ impl DesktopApp {
     }
 
     fn begin_comment_kind(&mut self, kind: CommentKind) {
-        self.switch_comment_kind(kind);
-        if self.current_comment_address().is_some() {
-            self.annotations_open = true;
-            self.focus_comment = true;
+        if let Some(address) = self.current_comment_address() {
+            self.start_inline(address, kind);
         } else {
             self.focus_comment = false;
             if self.comment_origin == CommentOrigin::CodeLine(None) {
@@ -5276,7 +5278,8 @@ impl DesktopApp {
             && function_name.is_some())
         .then(|| annotation.label.clone());
         annotation.marks.validate()?;
-        if annotation.marks.has_function_marks()
+        annotation.check_styles()?;
+        if (annotation.marks.has_function_marks() || !annotation.function_note.is_empty())
             && !self
                 .info
                 .as_ref()
@@ -7477,10 +7480,10 @@ impl DesktopApp {
             }
             ui.separator();
             if Icon::Annotate
-                .button(ui, "Annotate", loaded, false)
+                .button(ui, "Annotate", loaded, self.notes.sidebar)
                 .clicked()
             {
-                self.annotations_open = true;
+                self.notes.sidebar = !self.notes.sidebar;
             }
             if self.dirty() {
                 ui.colored_label(theme::WARNING, "Unsaved");
@@ -8246,6 +8249,7 @@ impl DesktopApp {
     }
 
     fn open_comment(&mut self, address: u64) {
+        self.park_inline();
         self.switch_comment_kind(CommentKind::EndOfLine);
         self.select_instruction(address);
         self.annotations_open = true;
@@ -8618,6 +8622,7 @@ impl DesktopApp {
                 });
             }
         }
+        self.function_notes(ui);
         let mut navigate = None;
         let mut select_code = None;
         let mut select_heading = false;
@@ -8636,7 +8641,11 @@ impl DesktopApp {
             .pending_comment_scroll
             .take()
             .and_then(|address| self.comment_rows.comment_rows.get(&address).copied());
-        let mut reveal = comment_target.or(code_target);
+        let editor = self.code_editor();
+        let mut reveal = editor
+            .filter(|_| self.focus_comment)
+            .or(comment_target)
+            .or(code_target);
         let mut toggle = None;
         let mut gutter = 0.0;
         if let Some(code) = self.code.as_deref() {
@@ -8648,15 +8657,20 @@ impl DesktopApp {
             }
         }
         let glyph = theme::glyph_width(ui);
-        theme::rows::<()>(
+        let mut gap = inline::rows::Gap::new(
+            ui,
+            editor.and_then(|i| self.pseudocode_folds.visible_row(i)),
+            CODE_ROW_HEIGHT,
+        );
+        let (_, output) = theme::rows::<()>(
             ui,
             ("decompiler-text", self.view().map(|view| view.address)),
-            self.pseudocode_folds.count(&self.comment_rows),
+            gap.count(self.pseudocode_folds.count(&self.comment_rows)),
             CODE_ROW_HEIGHT,
             self.code_chars as f32 * glyph + gutter + 12.0,
-            reveal,
+            gap.reveal(reveal, self.focus_comment),
             |ui, display_row, rect| {
-                let display_row = self.pseudocode_folds.row(display_row);
+                let display_row = self.pseudocode_folds.row(gap.row(ui, display_row, rect)?);
                 let builder = egui::UiBuilder::new()
                     .id_salt(("code-row", display_row, self.code_text_revision))
                     .max_rect(rect.with_min_x(rect.left() + gutter + 6.0))
@@ -8819,6 +8833,7 @@ impl DesktopApp {
                 None
             },
         );
+        self.finish_gap(ui, gap, output.inner_rect);
         self.finish_menu(menu_opened, menu_chosen, &context);
         if let Some(index) = toggle
             && let Some(code) = &self.code
@@ -8831,8 +8846,14 @@ impl DesktopApp {
         } else if let Some(target) = navigate {
             self.navigate(target, true, &context);
         } else if let Some((address, kind)) = edit_comment {
-            self.open_comment(address);
-            self.switch_comment_kind(kind);
+            self.select_instruction(address);
+            if self.comment_rows.first_line(address).is_some() {
+                self.take_line_comment_ownership(Some(address));
+                self.start_inline(address, kind);
+            } else {
+                self.open_comment(address);
+                self.switch_comment_kind(kind);
+            }
         } else if let Some(address) = select_comment {
             self.select_instruction(address);
             self.pending_listing_scroll = self.listing().position(address);
@@ -8874,6 +8895,9 @@ impl DesktopApp {
             self.comment_draft_address = target;
             let note = target.and_then(|address| self.session.as_ref()?.annotations.get(&address));
             self.analyst.load(note, &mut self.comment_edit);
+            if let Some(pc) = target {
+                self.restore_note_drafts(pc);
+            }
         }
         if let Some(address) = selected {
             ui.label(format!("Selected address {address:#x}"));
@@ -8917,6 +8941,9 @@ impl DesktopApp {
                     )
                 })
                 .inner;
+            if comment.changed() {
+                self.remember_note_draft(address);
+            }
             if self.focus_comment {
                 comment.request_focus();
                 comment.scroll_to_me(Some(egui::Align::Center));
@@ -8995,6 +9022,9 @@ impl DesktopApp {
 
     /// Writes the comment field to `address`, within the annotation limits.
     fn apply_comment(&mut self, address: u64) {
+        if self.managed_draft_blocked(address) {
+            return;
+        }
         let mut annotation = self
             .session
             .as_ref()
@@ -9002,10 +9032,15 @@ impl DesktopApp {
             .cloned()
             .unwrap_or_default();
         *self.analyst.kind.field_mut(&mut annotation) = self.comment_edit.clone();
+        if self.comment_edit.is_empty() {
+            annotation.note_colors[self.analyst.kind as usize] = None;
+        }
         if self.comment_edit.len() > crate::session::MAX_COMMENT_BYTES {
             self.status = "Comment exceeds the 64 KiB limit".into();
         } else if let Err(error) = self.apply_note(address, annotation) {
             self.status = error;
+        } else {
+            self.forget_managed_draft(address);
         }
     }
 
@@ -10596,15 +10631,22 @@ impl DesktopApp {
                     .pending_listing_scroll
                     .take()
                     .map(|index| notes.instruction_row(index));
+                let mut gap = inline::rows::Gap::new(
+                    ui,
+                    self.listing_editor()
+                        .and_then(|pc| listing.position(pc))
+                        .map(|i| notes.instruction_row(i)),
+                    theme::ROW_HEIGHT,
+                );
                 let (_, output) = theme::rows::<()>(
                     ui,
                     ("instruction-list", entry),
-                    listing.len() + notes.len(),
+                    gap.count(listing.len() + notes.len()),
                     theme::ROW_HEIGHT,
                     0.0,
-                    reveal,
+                    gap.reveal(reveal, self.focus_comment),
                     |ui, row, rect| {
-                        let (index, kind) = notes.at(row);
+                        let (index, kind) = notes.at(gap.row(ui, row, rect)?);
                         let instruction = listing.get(index)?;
                         if let Some(kind) = kind {
                             let pc = instruction.address;
@@ -10659,6 +10701,8 @@ impl DesktopApp {
                                 callee: suggestion
                                     .as_deref()
                                     .or_else(|| callee.map(|(name, _)| name)),
+                                comment_color: self
+                                    .note_color(instruction.address, CommentKind::EndOfLine),
                                 comment: self
                                     .annotation_browser
                                     .comments
@@ -10705,6 +10749,7 @@ impl DesktopApp {
                     ui.pixels_per_point(),
                 );
                 theme::paint_listing_header(ui, header, &columns);
+                self.finish_gap(ui, gap, output.inner_rect);
                 if let Some(address) = selected {
                     self.select_instruction(address);
                     if let Some(canvas) = &mut self.canvas {
@@ -10713,8 +10758,8 @@ impl DesktopApp {
                 }
                 self.listing_cursor_drawn(ui, output.inner_rect);
                 if let Some((address, kind)) = edit_comment {
-                    self.open_comment(address);
-                    self.switch_comment_kind(kind);
+                    self.select_instruction(address);
+                    self.start_inline(address, kind);
                 } else if let Some(target) = follow {
                     self.follow_listing_target(target, &context);
                 }
@@ -11302,11 +11347,13 @@ impl DesktopApp {
         // A drop or a viewport close can change placement at the end of
         // desktop_panes. Never draw the same editor twice on that frame.
         let annotations_docked = self.docks.annotations_docked();
+        self.prepare_inline(ui);
         self.desktop_panes(ui);
+        self.inline_fallback(&context);
         if !self.annotations_open && self.comment_draft_address != self.current_comment_address() {
             self.comment_draft_address = None;
         }
-        if !annotations_docked {
+        if !annotations_docked && !self.notes.editing() {
             let mut annotations_open = self.annotations_open;
             egui::Window::new("Annotations")
                 .open(&mut annotations_open)
@@ -12199,7 +12246,8 @@ impl DesktopApp {
                     | TextSourceKey::Comment(_)
                     | TextSourceKey::PreComment(_)
                     | TextSourceKey::PostComment(_)
-                    | TextSourceKey::PlateComment(_) => {
+                    | TextSourceKey::PlateComment(_)
+                    | TextSourceKey::FunctionNote(_) => {
                         return crate::search_jobs::resolve(info, hit.address?, 1, observed)
                             .map(SearchTarget::Address);
                     }
@@ -17254,7 +17302,12 @@ mod tests {
         pub(super) fn type_and_apply(&mut self, app: &mut DesktopApp, text: &str) {
             self.type_draft(app, text);
             let output = self.run(app, vec![]);
-            self.click(app, exact_text(&output, "Apply comment")[0]);
+            let apply = exact_text(&output, "Apply comment")
+                .into_iter()
+                .chain(exact_text(&output, "Update"))
+                .next()
+                .expect("visible Apply or Update");
+            self.click(app, apply);
         }
     }
 
@@ -17409,7 +17462,7 @@ mod tests {
         frames.key(&mut app, egui::Key::Semicolon);
         assert!(app.annotations_open);
         frames.run(&mut app, vec![]);
-        assert_eq!(app.comment_edit, "entry note");
+        assert_eq!(app.comment_edit, "entry note draft");
         frames.type_and_apply(&mut app, " kept");
         assert!(
             comment_at(&app, 0x1000)
@@ -17594,15 +17647,14 @@ mod tests {
         assert_eq!(comment_at(&app, 0x1008).as_deref(), Some("unapplied draft"));
         assert_eq!(comment_at(&app, 0x1000).as_deref(), Some("entry note"));
 
-        // Another target loads its own saved text.
+        // Another target loads its own saved text on the next explicit edit.
         let output = frames.run(&mut app, vec![]);
         frames.click(&mut app, text_position(&output, "  if (café)", 1));
         assert_eq!(app.comment_origin, CommentOrigin::CodeLine(Some(0x1004)));
-        frames.run(&mut app, vec![]);
+        frames.key(&mut app, egui::Key::Semicolon);
         assert_eq!(app.comment_edit, "earlier note");
 
-        // A target change while the editor is hidden still ends the draft.
-        frames.key(&mut app, egui::Key::Semicolon);
+        // Navigation must park the draft without applying or losing it.
         frames.type_draft(&mut app, " hidden");
         assert_eq!(app.comment_edit, "earlier note hidden");
         app.annotations_open = false;
@@ -17612,7 +17664,8 @@ mod tests {
         frames.click(&mut app, text_position(&output, "  if (café)", 1));
         frames.key(&mut app, egui::Key::Semicolon);
         frames.run(&mut app, vec![]);
-        assert_eq!(app.comment_edit, "earlier note");
+        assert_eq!(app.comment_edit, "earlier note hidden");
+        assert_eq!(comment_at(&app, 0x1004).as_deref(), Some("earlier note"));
     }
 
     #[test]

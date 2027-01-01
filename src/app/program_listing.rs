@@ -759,7 +759,16 @@ impl DesktopApp {
         );
         let bar = egui::Rect::from_min_max(egui::pos2(bar_left, body.top()), full.max);
         ui.allocate_rect(header, egui::Sense::hover());
-        let page = ((body.height() / theme::ROW_HEIGHT).floor() as usize).max(1);
+        let editor = self.listing_editor();
+        let reserved = if editor.is_some() {
+            body.height()
+                .min(if body.width() < 310. { 222. } else { 168. })
+                .min((body.height() - theme::ROW_HEIGHT * 2.).max(0.))
+        } else {
+            0.
+        };
+        let listing_body = body.with_max_y(body.bottom() - reserved);
+        let page = ((listing_body.height() / theme::ROW_HEIGHT).floor() as usize).max(1);
         self.program.page = page;
         let Some(info) = self.info.as_ref() else {
             return;
@@ -934,14 +943,10 @@ impl DesktopApp {
         let mut pointer = None;
         let bytes = &self.program.bytes;
         let evidence = &self.program.evidence.index;
-        let anchored = theme::anchored_rows(
-            ui,
-            body,
-            &window.rows,
-            window.top,
-            self.program.offset,
-            window.at_end,
-            self.with_row_marks(|ui, _, row, rect| match *row {
+        let mut editor_rect = None;
+        let clip = ui.clip_rect().intersect(body);
+        let anchored = {
+            let mut paint = self.with_row_marks(|ui, _, row, rect| match *row {
                 Row::Section { section, start } => {
                     let Some(section) = info.sections.get(section) else {
                         return;
@@ -1048,6 +1053,8 @@ impl DesktopApp {
                             callee: suggestion
                                 .as_deref()
                                 .or_else(|| callee.map(|(name, _)| name)),
+                            comment_color: self
+                                .note_color(start, crate::session::CommentKind::EndOfLine),
                             comment: self
                                 .annotation_browser
                                 .listing
@@ -1107,6 +1114,8 @@ impl DesktopApp {
                             mnemonic: &instruction.mnemonic,
                             operands: &instruction.operands,
                             callee: None,
+                            comment_color: self
+                                .note_color(start, crate::session::CommentKind::EndOfLine),
                             comment: self
                                 .annotation_browser
                                 .listing
@@ -1357,8 +1366,33 @@ impl DesktopApp {
                     )
                     .on_hover_text(format!("{start:#x}–{end:#x}"));
                 }
-            }),
-        );
+            });
+            theme::anchored_rows(
+                ui,
+                listing_body,
+                &window.rows,
+                window.top,
+                self.program.offset,
+                window.at_end,
+                |ui, i, row, mut rect| {
+                    if reserved > 0. {
+                        ui.set_clip_rect(clip);
+                        if editor_rect.is_some() {
+                            rect = rect.translate(egui::vec2(0., reserved));
+                        } else if Some(row.position()) == cursor
+                            && Some(row.position().address) == editor
+                        {
+                            editor_rect = Some(egui::Rect::from_min_size(
+                                rect.left_bottom(),
+                                egui::vec2(rect.width(), reserved),
+                            ));
+                            super::inline::rows::accent(ui, rect);
+                        }
+                    }
+                    paint(ui, i, row, rect);
+                },
+            )
+        };
         // Re-anchor at the row the wheel reached, and record what is shown.
         // Scrolling ends a pinned reveal; the view then anchors by address.
         if anchored.scrolled {
@@ -1475,6 +1509,9 @@ impl DesktopApp {
             context.request_repaint();
         }
         self.listing_cursor_drawn(ui, body);
+        if let Some(rect) = editor_rect {
+            self.insert_editor(ui, rect, clip);
+        }
         if let Some((owner, position)) = clicked {
             self.navigate_location(position.address, Some(owner), false, context);
             self.program.cursor = Some(position);
@@ -2093,6 +2130,7 @@ pub(super) fn instruction_hover(
                 (&note.comment, "; "),
                 (&note.pre_comment, "↑ "),
                 (&note.post_comment, "↓ "),
+                (&note.function_note, "Function note "),
                 (&note.plate_comment, "Plate "),
             ] {
                 if !text.is_empty() {

@@ -114,7 +114,8 @@ impl DesktopApp {
             .map(|tab| (DockPane::Tab(tab), tab.title()));
         for (pane, title) in PANES.into_iter().chain(panels) {
             if layout.dock(pane) != Some(Dock::Floating)
-                || (pane == DockPane::Annotations && !self.annotations_open)
+                || (pane == DockPane::Annotations
+                    && (!self.annotations_open || self.notes.editing()))
                 || (matches!(pane, DockPane::Tab(_) | DockPane::Analysis)
                     && self.panel_selection(Some(pane)).is_none())
             {

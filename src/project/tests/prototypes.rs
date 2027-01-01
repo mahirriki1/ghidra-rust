@@ -4,6 +4,68 @@ use crate::signatures::{
 };
 use crate::type_store::{BuiltinId, Composite, Field, Kind, Ty, TypeRecord};
 
+#[test]
+fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
+    use crate::session::CommentKind;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, guard) = sample_with_data(dir.path());
+    add(&mut data);
+    assert_eq!(data.session.version, 4);
+    let pc = 0x1000;
+    let note = data.session.annotations.get_mut(&pc).unwrap();
+    note.plate_comment = "Public header".into();
+    note.function_note = "**Local** investigation".into();
+    note.note_colors[CommentKind::Plate as usize] = Some([11, 22, 33]);
+    note.note_colors[CommentKind::Function as usize] = Some([44, 55, 66]);
+    data.session.upgrade_version();
+    assert_eq!(data.session.version, 6);
+    let sidecar = dir.path().join("notes.json");
+    data.session.save(&sidecar, &guard).unwrap();
+    let restored = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(restored.annotations, data.session.annotations);
+    assert_eq!(restored.signatures, data.session.signatures);
+    for embedded in [false, true] {
+        let path = dir.path().join(format!("styled-{embedded}.grproj"));
+        for bad in [None, Some(5), Some(7), Some(6)] {
+            data.save(&path, &guard, embedded).unwrap();
+            assert_eq!(version(&path), 9);
+            if let Some(v) = bad {
+                let db = Connection::open(&path).unwrap();
+                rewrite_json(&db, "annotations", |value| {
+                    value["version"] = v.into();
+                    if v == 6 {
+                        value["signatures"] = serde_json::json!(data.session.signatures);
+                    }
+                });
+                drop(db);
+                assert!(
+                    ProjectData::load(&path).is_err(),
+                    "invalid or duplicate v{v}"
+                );
+            } else {
+                let session = ProjectData::load(&path).unwrap().data.session;
+                assert_eq!(session.version, 6);
+                assert_eq!(session.annotations, restored.annotations);
+                assert_eq!(session.signatures, restored.signatures);
+            }
+        }
+    }
+    let mut orphan = data.session.clone();
+    orphan
+        .annotations
+        .get_mut(&pc)
+        .unwrap()
+        .plate_comment
+        .clear();
+    assert!(orphan.validate().is_err());
+    let original = orphan.annotations[&pc].bytes();
+    orphan.annotations.get_mut(&pc).unwrap().function_note =
+        "a".repeat(crate::session::MAX_COMMENT_BYTES + 1);
+    assert!(orphan.annotations[&pc].bytes() > original);
+    orphan.annotations.get_mut(&pc).unwrap().note_colors = [None; 5];
+    assert!(orphan.validate().is_err());
+}
+
 fn version(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()

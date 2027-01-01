@@ -42,9 +42,9 @@ pub(super) fn load(db: &Connection, annotations: &[u8]) -> Result<Session, Strin
     let mut session: Session = serde_json::from_slice(annotations)
         .map_err(|e| format!("Invalid project annotations: {e}"))?;
     if let Some(bytes) = read_blob(db, records::PROTOTYPES, MAX_SIGNATURE_BYTES)? {
-        if !matches!(session.version, 4 | 5) || !session.signatures.is_empty() {
+        if !matches!(session.version, 4..=6) || !session.signatures.is_empty() {
             return Err(
-                "Separate prototypes require version 4 or 5 annotations without inline signatures"
+                "Separate prototypes require version 4 through 6 annotations without inline signatures"
                     .into(),
             );
         }

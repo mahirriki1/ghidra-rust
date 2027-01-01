@@ -1396,6 +1396,7 @@ pub struct ListingRow<'a> {
     pub mnemonic: &'a str,
     pub operands: &'a str,
     pub callee: Option<&'a str>,
+    pub comment_color: Color32,
     pub comment: Option<&'a str>,
 }
 
@@ -1503,7 +1504,11 @@ pub fn listing_cells(
         );
     }
     if let Some(comment) = row.comment {
-        code.append(&format!("  ; {comment}"), 0.0, mono_format(SYNTAX_COMMENT));
+        code.append(
+            &format!("  ; {comment}"),
+            0.0,
+            mono_format(row.comment_color),
+        );
     }
     elided.code |= paint(columns.operands, code);
     elided

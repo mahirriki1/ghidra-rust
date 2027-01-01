@@ -224,6 +224,11 @@ fn detail(ui: &mut egui::Ui, title: &str, value: Option<&Field>, page: usize) {
         ui.monospace(format!("Description  {}", quoted(&mark.text)));
         return;
     }
+    if let Field::Styled(_, _, [r, g, b]) = value {
+        ui.monospace(format!("Note color #{r:02X}{g:02X}{b:02X}"));
+    } else if matches!(value, Field::Comment(..)) {
+        ui.weak("Default note color");
+    }
     let text = value.text();
     let part = page_at(&text, page);
     if part.is_empty() {
@@ -238,7 +243,9 @@ fn detail(ui: &mut egui::Ui, title: &str, value: Option<&Field>, page: usize) {
 
 fn pages(field: &Field) -> usize {
     match field {
-        Field::Comment(_, text) | Field::Label(text) => text.len().div_ceil(PAGE_BYTES),
+        Field::Comment(_, text) | Field::Styled(_, text, _) | Field::Label(text) => {
+            text.len().div_ceil(PAGE_BYTES)
+        }
         _ => 1,
     }
 }

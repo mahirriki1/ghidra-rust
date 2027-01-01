@@ -614,7 +614,7 @@ impl DesktopApp {
         if !full_height {
             self.decompiler_dock(ui, code_range(ui.available_width()), ui.available_width());
         }
-        if self.annotations_open {
+        if self.annotations_open && !self.notes.editing() {
             self.separate_dock(ui, DockPane::Annotations, GROUPS, "notes-only");
         }
         self.separate_dock(ui, DockPane::Tree, 0, "tree-only");

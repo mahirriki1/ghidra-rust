@@ -17,6 +17,7 @@ pub(crate) enum CodeRow {
 pub(crate) struct Marker {
     pub color: Option<[u8; 3]>,
     pub bookmark: bool,
+    pub note: bool,
 }
 
 impl Marker {
@@ -24,6 +25,7 @@ impl Marker {
         Self {
             color: note.and_then(|n| n.marks.address_color).or(function_color),
             bookmark: note.is_some_and(|n| n.marks.bookmark.is_some()),
+            note: note.is_some_and(Annotation::has_comment),
         }
     }
 
@@ -34,6 +36,13 @@ impl Marker {
                 rect.with_min_x(rect.right() - 5.).shrink2(vec2(0., 1.)),
                 1.,
                 Color32::from_rgb(r, g, b),
+            );
+        }
+        if self.note {
+            painter.circle_filled(
+                rect.right_center() - vec2(20., 0.),
+                3.,
+                Color32::from_rgb(240, 136, 62),
             );
         }
         if self.bookmark {
@@ -48,6 +57,7 @@ impl Marker {
 pub(crate) struct LineMarks {
     pub colors: Vec<[u8; 3]>,
     pub bookmark: bool,
+    pub note: bool,
 }
 
 /// Keep only the extra rows. The program's instruction indices stay stable
@@ -179,12 +189,15 @@ impl CommentRows {
                 continue;
             };
             if line >= lines.len()
-                || (note.marks.address_color.is_none() && note.marks.bookmark.is_none())
+                || (!note.has_comment()
+                    && note.marks.address_color.is_none()
+                    && note.marks.bookmark.is_none())
             {
                 continue;
             }
             let marks = result.marks.entry(line).or_default();
             marks.bookmark |= note.marks.bookmark.is_some();
+            marks.note |= note.has_comment();
             if let Some(color) = note.marks.address_color
                 && marks.colors.len() < 3
                 && !marks.colors.contains(&color)
@@ -260,6 +273,10 @@ impl CommentRows {
     }
 
     /// Whether `pc` appears in a genuine mapping of the current pseudocode.
+    pub fn first_line(&self, pc: u64) -> Option<usize> {
+        self.first_lines.get(&pc).copied()
+    }
+
     pub fn contains_mapped_pc(&self, pc: u64) -> bool {
         self.first_lines.contains_key(&pc)
     }
@@ -393,6 +410,9 @@ pub(crate) fn annotation_hover(note: &Annotation) -> Option<String> {
     if !note.post_comment.is_empty() {
         parts.push(format!("↓ {}", hover_text(&note.post_comment)));
     }
+    if !note.function_note.is_empty() {
+        parts.push(format!("Function · {}", hover_text(&note.function_note)));
+    }
     if !note.plate_comment.is_empty() {
         parts.push(format!("Plate · {}", hover_text(&note.plate_comment)));
     }
@@ -433,6 +453,7 @@ pub(crate) struct BrowserEntry {
     pub pre: String,
     post: String,
     plate: String,
+    function: String,
     summary: String,
     flags: [bool; 4],
     // The original notes can be several MiB. Keep the text index lazy:
@@ -441,6 +462,28 @@ pub(crate) struct BrowserEntry {
 }
 
 impl BrowserEntry {
+    pub fn matches(&self, note: &Annotation, query: &str) -> bool {
+        query.is_empty()
+            || self
+                .search
+                .get_or_init(|| {
+                    let address = self.address;
+                    format!(
+                        "{address:08x} {address:#x} {} {} {} {} {} {} {} {}",
+                        note.function_note,
+                        note.label,
+                        note.comment,
+                        note.pre_comment,
+                        note.post_comment,
+                        note.plate_comment,
+                        self.summary,
+                        note.marks.bookmark.as_ref().map_or("", |b| &b.text)
+                    )
+                    .to_lowercase()
+                })
+                .contains(query)
+    }
+
     /// One row: label, comment, then `↑ pre`, omitting empty parts.
     pub fn text(&self) -> String {
         let mut parts = Vec::with_capacity(3);
@@ -458,6 +501,9 @@ impl BrowserEntry {
         }
         if !self.plate.is_empty() {
             parts.push(format!("Plate · {}", self.plate));
+        }
+        if !self.function.is_empty() {
+            parts.push(format!("Function · {}", self.function));
         }
         if !self.summary.is_empty() {
             parts.push(self.summary.clone());
@@ -528,6 +574,7 @@ impl AnnotationBrowser {
                     pre: preview(&note.pre_comment, 160),
                     post: preview(&note.post_comment, 160),
                     plate: preview(&note.plate_comment, 160),
+                    function: preview(&note.function_note, 160),
                     flags: [
                         note.has_comment(),
                         marks.bookmark.is_some(),
@@ -581,24 +628,7 @@ impl AnnotationBrowser {
                     {
                         return false;
                     }
-                    query.is_empty()
-                        || entry
-                            .search
-                            .get_or_init(|| {
-                                let address = entry.address;
-                                format!(
-                                    "{address:08x} {address:#x} {} {} {} {} {} {} {}",
-                                    note.label,
-                                    note.comment,
-                                    note.pre_comment,
-                                    note.post_comment,
-                                    note.plate_comment,
-                                    entry.summary,
-                                    note.marks.bookmark.as_ref().map_or("", |b| &b.text)
-                                )
-                                .to_lowercase()
-                            })
-                            .contains(&query)
+                    entry.matches(note, &query)
                 })
                 .map(|(index, _)| index)
                 .collect();
