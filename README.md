@@ -7,15 +7,15 @@ uses a Ghidra-derived decompiler and runs without Java or Python.
 
 [Download a release](https://github.com/mahirriki1/ghidra-rust/releases) ·
 [Quick start](#quick-start) · [Supported binaries](#what-you-can-open) ·
-[Headless analysis](#headless-analysis) · [Build from source](#build-from-source)
+[Analysis API](#analysis-api) · [Build from source](#build-from-source)
 
 ![A selected instruction in the function graph highlights the corresponding expression in the decompiler](docs/images/desktop-selection-sync.png)
 
 ## Quick start
 
 Download and extract the portable archive for your system. It includes the
-desktop, the headless tool, and a selection of guides. If you're reading
-this on GitHub, some features on `main` may be newer than the latest release.
+desktop, a console tool for the [analysis API](#analysis-api), and setup guides.
+Some features on GitHub's `main` branch may be newer than the latest release.
 
 | Host | Run from the extracted folder | Requirements |
 | --- | --- | --- |
@@ -121,9 +121,12 @@ While paused on frame 0, choose **Record paused stops…**. The read-only
 Exported `.grtrace` files are unencrypted and can contain sensitive data.
 [Recording and comparing stops](docs/tracing.md)
 
-## Headless analysis
+## Analysis API
 
-The console tool reads one JSON request per line without opening a window.
+Use the analysis API to inspect binaries and projects from scripts. The
+`ghidra-rust-headless` tool runs without a window. It reads one JSON request
+per line from standard input and writes each reply to standard output.
+
 To inspect a trusted binary, run `./ghidra-rust-headless --binary ./program`
 on Linux or `.\ghidra-rust-headless.exe --binary .\program.exe` in PowerShell.
 Replace the example path with your own, then enter this line and press Enter.
@@ -134,7 +137,7 @@ Replace the example path with your own, then enter this line and press Enter.
 
 The reply includes image metadata and known functions. Increase the request
 ID with each command. Close standard input to end the session. See the
-[headless API](docs/headless.md) for project checkpoints and
+[API reference](docs/headless.md) for project checkpoints and
 [listing edits][listing] for the opt-in v2 commands.
 
 ## Default keyboard shortcuts
