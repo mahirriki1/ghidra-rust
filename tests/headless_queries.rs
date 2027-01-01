@@ -2529,3 +2529,76 @@ fn listing_pages_resolve_bodies_with_their_own_views() {
     assert_eq!((wide_owner, narrow_owner), (t.start, inner));
     console.finish();
 }
+
+#[test]
+#[ignore = "requires the original Clang and LLD universal Mach-O fixtures"]
+fn universal_tables_with_swapped_fields_round_trip_through_the_console() {
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    let generated = PathBuf::from(std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES").unwrap());
+    for (name, wide) in [("fat.macho", false), ("fat64.macho", true)] {
+        let mut bytes = std::fs::read(generated.join(name)).unwrap();
+        // Reverse each field in the fat table. The actual linked thin images
+        // are still byte-for-byte identical, independent of the table order.
+        assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 2);
+        bytes[..4].reverse();
+        bytes[4..8].reverse();
+        let mut start = 8;
+        for _ in 0..2 {
+            let widths: &[usize] = if wide { &[4, 4, 8, 8, 4, 4] } else { &[4; 5] };
+            for &width in widths {
+                bytes[start..start + width].reverse();
+                start += width;
+            }
+        }
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let binary = dir.path().join(name);
+        std::fs::write(&binary, &bytes).unwrap();
+        let console = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_ghidra-rust-headless"))
+                .arg("--binary")
+                .arg(&binary)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout.iter().filter(|&&ch| ch == b'\n').count(), 1);
+            (
+                output.status.success(),
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            )
+        };
+        let (ok, report) = console(&["--inspect"]);
+        assert!(ok, "{report}");
+        assert_eq!(report["sha256"], hash);
+        assert_eq!(report["file_len"], bytes.len());
+        assert_eq!(report["details"]["kind"], "universal");
+        assert_eq!(report["details"]["wide"], wide);
+        for (index, cpu, arch, offset) in [
+            (0, 0x1000007, "x86-64", 4096),
+            (1, 0x100000c, "AArch64", 16384),
+        ] {
+            let slice = &report["details"]["slices"][index];
+            assert_eq!(slice["cpu"], cpu);
+            assert_eq!(slice["offset"], offset);
+            let arg = index.to_string();
+            let mut api = Console::path(&binary, &[OsStr::new("--slice"), OsStr::new(&arg)]);
+            let reply = api.ok(json!({"kind":"info"}));
+            api.finish();
+            let info = &reply["info"];
+            assert_eq!(info["architecture"], arch);
+            assert_eq!(info["file_len"], bytes.len());
+            assert_eq!(info["sha256"], hash);
+            assert_eq!(
+                info["loader"],
+                json!({"kind":"mach_slice","index":index,"sha256":hash})
+            );
+        }
+        for args in [&["--slice", "2"][..], &["--inspect", "--slice", "1"]] {
+            let (ok, error) = console(args);
+            assert!(!ok, "{error}");
+            assert_eq!(error["error"]["code"], "invalid_request");
+        }
+        assert_eq!(std::fs::read(&binary).unwrap(), bytes);
+    }
+}
