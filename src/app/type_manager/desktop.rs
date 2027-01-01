@@ -112,12 +112,23 @@ impl DesktopApp {
     }
 
     pub(in crate::app) fn begin_local_type(&mut self, index: usize) {
+        self.prefill_local_type(index, None);
+    }
+    pub(in crate::app) fn prefill_local_type(
+        &mut self,
+        index: usize,
+        ty: Option<crate::type_store::Ty>,
+    ) {
         if let (Some(code), Some(local)) = (&self.code, self.semantics().locals.get(index))
             && self
                 .view()
                 .is_some_and(|v| v.address == local.identity.function)
         {
-            self.open_type_editor(Some(Editor::variable(local, code, self.types.store())));
+            let mut editor = Editor::variable(local, code, self.types.store());
+            if let Some(ty) = ty {
+                editor.ty = ty;
+            }
+            self.open_type_editor(Some(editor));
         } else {
             self.status = "Select a variable with a verified storage identity".into();
         }

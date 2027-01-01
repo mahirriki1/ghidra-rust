@@ -56,7 +56,7 @@ impl FileDialogKind {
             Self::LocateProjectBinary => "Locate project binary",
             Self::SaveProject => "Save project (.grproj)",
             Self::OpenAnnotations => "Open annotations",
-            Self::OpenGhidraXml => "Import Ghidra PROGRAM XML",
+            Self::OpenGhidraXml => "Import Ghidra XML, GZF or GPR",
             Self::SaveAnnotations => "Save annotations",
             Self::OpenTrace => "Open stop history (.grtrace)",
             Self::CompareTrace => "Compare with a trace of the same binary (.grtrace)",

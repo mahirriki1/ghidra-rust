@@ -321,6 +321,7 @@ impl super::DesktopApp {
             || self.history_dialog.is_some()
             || self.recovery.editing()
             || self.transfer.is_some()
+            || self.migration.as_ref().is_some_and(|m| m.visible)
             || self.extensions.open
             || self.comparing()
             || self.listing_edit.active()

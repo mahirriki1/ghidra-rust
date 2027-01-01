@@ -1085,6 +1085,8 @@ pub struct DesktopApp {
     history: Vec<crate::linkage_ui::Place>,
     history_dialog: Option<navigation_trail::Journal>,
     transfer: Option<transfer::Review>,
+    migration: Option<Box<transfer::Migration>>,
+    migration_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     data_location: Option<(u64, u64)>,
     code_selection: Option<u64>,
     history_index: usize,
@@ -1360,6 +1362,8 @@ impl DesktopApp {
             history: Vec::new(),
             history_dialog: None,
             transfer: None,
+            migration: None,
+            migration_cancel: None,
             data_location: None,
             code_selection: None,
             history_index: 0,
@@ -1644,6 +1648,7 @@ impl DesktopApp {
         self.comment_edit.clear();
         self.analyst = analyst::Editor::default();
         self.notes = Default::default();
+        self.migration = None;
         self.history.clear();
         self.recent_only = false;
         self.recent_functions.clear();
@@ -11374,6 +11379,7 @@ impl DesktopApp {
         self.history_window(&context);
         self.recovery_dialog(&context);
         self.transfer_dialog(&context);
+        self.migration_dialog(&context);
         self.extension_dialog(&context);
         self.comparison_dialog(&context);
         self.unsaved_window(&context);
@@ -16233,7 +16239,7 @@ mod tests {
     }
 
     /// Replaces the displayed decompilation's semantics, as a new reply would.
-    fn edit_semantics(app: &mut DesktopApp, edit: impl FnOnce(&mut SemanticInfo)) {
+    pub(super) fn edit_semantics(app: &mut DesktopApp, edit: impl FnOnce(&mut SemanticInfo)) {
         let mut semantics = app.semantics().clone();
         edit(&mut semantics);
         let text = app.decompiled().to_owned();

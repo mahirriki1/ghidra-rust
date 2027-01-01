@@ -35,6 +35,34 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub(crate) fn ghidra(store: TypeStore, abi: Abi, digest: String) -> Result<Self, String> {
+        use crate::type_store::sources::{self, Source, SourceKind};
+        let source = Source {
+            kind: SourceKind::Library,
+            name: "Ghidra migration".into(),
+            version: Some("1.0.0".into()),
+            sha256: digest.clone(),
+            line: None,
+        };
+        let mut sources = Sources::new();
+        for record in store.records() {
+            sources.insert(
+                record.id,
+                Provenance::copied(None, 0, source.clone(), record.revision)?,
+            );
+        }
+        sources::encode(&store, &sources, abi)?;
+        Ok(Self {
+            abi,
+            label: format!("Ghidra XML · SHA-256 {digest}"),
+            store,
+            sources,
+            diagnostics: vec![],
+            binding: None,
+            pinned: Default::default(),
+        })
+    }
+
     pub fn abi(&self) -> Abi {
         self.abi
     }

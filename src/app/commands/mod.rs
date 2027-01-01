@@ -49,7 +49,7 @@ actions! {
     Recovery, "File", "Autosave and recovery…";
     ExportAnnotations, "File", "Export annotations (JSON)…";
     LoadAnnotations, "File", "Open annotations…";
-    ImportGhidra, "File", "Import Ghidra XML…";
+    ImportGhidra, "File", "Import Ghidra XML or project…";
     Close, "File", "Close binary", Chord::ctrl(Key::W);
     NextProgram, "Navigation", "Next program", Chord::ctrl(Key::PageDown);
     PreviousProgram, "Navigation", "Previous program", Chord::ctrl(Key::PageUp);

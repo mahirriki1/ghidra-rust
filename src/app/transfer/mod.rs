@@ -2,11 +2,13 @@
 //! Every proposal changes one field. Nothing is written until the chosen
 //! values pass session, inventory and undo budgets on the file thread.
 use super::*;
-use crate::session::{Bookmark, Markings};
+use crate::session::{AnalystReference, Bookmark, Markings, ReviewedRegion};
 
 mod batch;
 mod ghidra;
 mod matched;
+mod migration;
+pub(super) use migration::Migration;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,8 @@ enum Slot {
     Tags,
     AddressColor,
     FunctionColor,
+    Region,
+    References,
 }
 
 impl Slot {
@@ -37,6 +41,8 @@ impl Slot {
             Self::Tags => "Function tags",
             Self::AddressColor => "Address color",
             Self::FunctionColor => "Function color",
+            Self::Region => "Reviewed region",
+            Self::References => "Analyst references",
         }
     }
 
@@ -62,6 +68,9 @@ impl Slot {
             }
             Self::AddressColor => note.marks.address_color.map(Field::AddressColor),
             Self::FunctionColor => note.marks.function_color.map(Field::FunctionColor),
+            Self::Region => note.region.clone().map(Field::Region),
+            Self::References => (!note.analyst_refs.is_empty())
+                .then(|| Field::References(note.analyst_refs.clone())),
         }
     }
 }
@@ -75,6 +84,8 @@ enum Field {
     Tags(Vec<String>),
     AddressColor([u8; 3]),
     FunctionColor([u8; 3]),
+    Region(ReviewedRegion),
+    References(Vec<AnalystReference>),
 }
 
 impl Field {
@@ -86,6 +97,8 @@ impl Field {
             Self::Tags(_) => Slot::Tags,
             Self::AddressColor(_) => Slot::AddressColor,
             Self::FunctionColor(_) => Slot::FunctionColor,
+            Self::Region(_) => Slot::Region,
+            Self::References(_) => Slot::References,
         }
     }
 
@@ -116,6 +129,12 @@ impl Field {
                     .is_ok()
             }
             Self::AddressColor(_) | Self::FunctionColor(_) => true,
+            Self::Region(r) => r.valid(),
+            Self::References(rs) => {
+                !rs.is_empty()
+                    && rs.len() <= crate::session::MAX_ANALYST_REFS
+                    && rs.iter().all(AnalystReference::valid)
+            }
         }
     }
 
@@ -124,6 +143,23 @@ impl Field {
             Self::Label(s) | Self::Comment(_, s) | Self::Styled(_, s, _) => s.clone(),
             Self::Bookmark(mark) => format!("{} · {}", mark.category, mark.text),
             Self::Tags(tags) => tags.join(", "),
+            Self::Region(r) => format!(
+                "{} · {:#x} bytes · {} (metadata only)",
+                r.name, r.length, r.permissions
+            ),
+            Self::References(rs) => rs
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} → {:#x} operand {}{}",
+                        r.kind,
+                        r.to,
+                        r.operand,
+                        if r.primary { " primary" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
             Self::AddressColor([r, g, b]) | Self::FunctionColor([r, g, b]) => {
                 format!("#{r:02X}{g:02X}{b:02X}")
             }
@@ -145,6 +181,8 @@ impl Field {
             Self::Tags(tags) => note.marks.tags = tags,
             Self::AddressColor(color) => note.marks.address_color = Some(color),
             Self::FunctionColor(color) => note.marks.function_color = Some(color),
+            Self::Region(r) => note.region = Some(r),
+            Self::References(rs) => note.analyst_refs = rs,
         }
     }
 }
@@ -157,6 +195,7 @@ struct Evidence {
     changed: bool,
 }
 
+#[derive(Clone)]
 struct Proposal {
     source: Option<Arc<Evidence>>,
     address: u64,
@@ -283,6 +322,7 @@ pub(super) struct Reply {
 }
 
 enum Stage {
+    Migrate(Box<Migration>),
     Review(Incoming),
     Apply(Batch),
 }
@@ -298,32 +338,14 @@ impl DesktopApp {
         self.apply_transfer(review.binding.clone(), review.proposals(), ctx)
     }
 
-    pub(super) fn import_ghidra(&mut self, ctx: &egui::Context) {
-        let Some(binding) = Binding::capture(self, None) else {
-            return;
-        };
-        let Some(info) = self.info.as_ref() else {
-            return;
-        };
-        let architecture = info.architecture.clone();
-        let sender = self.file_dialogs.sender();
-        let initial_dir = self.dialog_directory();
-        self.file_task(ctx, move || {
-            let result = request_file(&sender, FileDialogKind::OpenGhidraXml, initial_dir)
-                .map(|file| {
-                    ghidra::load(&file, &architecture, &binding.target.hash).map(Stage::Review)
-                })
-                .transpose();
-            FileEvent::Transfer(Box::new(Reply { binding, result }))
-        });
-    }
-
     pub(super) fn finish_transfer(&mut self, reply: Reply, ctx: &egui::Context) {
+        self.migration_cancel = None;
         if !reply.binding.current(self) || self.navigation_commands_blocked() {
             self.status = STALE.into();
             return;
         }
         match reply.result {
+            Ok(Some(Stage::Migrate(m))) => self.migration = Some(m),
             Ok(Some(Stage::Review(input))) => self.review_annotations(reply.binding, input),
             Ok(Some(Stage::Apply(batch))) => {
                 let fields = batch.fields;

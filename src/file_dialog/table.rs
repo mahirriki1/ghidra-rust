@@ -131,7 +131,7 @@ impl TypeFilter {
             Self::Headers => "C headers (*.h, *.inc, *.i)",
             Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
-            Self::GhidraXml => "Ghidra XML (*.xml)",
+            Self::GhidraXml => "Ghidra (*.xml, *.gzf, *.gpr)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
             Self::Pdb => "Program databases (*.pdb)",
         }
@@ -146,7 +146,7 @@ impl TypeFilter {
             Self::Headers => &["h", "inc", "i"],
             Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
-            Self::GhidraXml => &["xml"],
+            Self::GhidraXml => &["xml", "gzf", "gpr"],
             Self::Pe => &["exe", "dll", "sys"],
             Self::Pdb => &["pdb"],
         }

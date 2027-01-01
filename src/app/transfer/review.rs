@@ -246,6 +246,7 @@ fn pages(field: &Field) -> usize {
         Field::Comment(_, text) | Field::Styled(_, text, _) | Field::Label(text) => {
             text.len().div_ceil(PAGE_BYTES)
         }
+        Field::References(_) => field.text().len().div_ceil(PAGE_BYTES),
         _ => 1,
     }
 }

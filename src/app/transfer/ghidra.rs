@@ -16,7 +16,7 @@ const MAX_EVENTS: usize = 500_000;
 const MAX_EVENT_BYTES: u64 = 512 * 1024;
 const MAX_DTD: usize = 64 * 1024;
 
-pub(super) fn load(path: &Path, architecture: &str, hash: &str) -> Result<Incoming, String> {
+pub(super) fn read_xml(path: &Path) -> Result<String, String> {
     let file = crate::session::open_regular_file(path, MAX_XML)?;
     let mut data = String::new();
     file.take(MAX_XML + 1)
@@ -25,7 +25,12 @@ pub(super) fn load(path: &Path, architecture: &str, hash: &str) -> Result<Incomi
     if data.len() as u64 > MAX_XML {
         return Err("Ghidra XML exceeds 16 MiB".into());
     }
-    parse_for_image(data, architecture, hash)
+    Ok(data)
+}
+
+#[cfg(test)]
+fn load(path: &Path, architecture: &str, hash: &str) -> Result<Incoming, String> {
+    parse_for_image(read_xml(path)?, architecture, hash)
 }
 
 fn remove_declarations(data: &mut String) -> Result<(), String> {
@@ -87,7 +92,7 @@ fn attribute<'a>(attrs: &'a [OwnedAttribute], name: &str) -> Option<&'a str> {
         .map(|a| a.value.as_str())
 }
 
-fn address(text: &str) -> Option<u64> {
+pub(super) fn address(text: &str) -> Option<u64> {
     let text = text.strip_prefix("ram:").unwrap_or(text);
     let text = text
         .strip_prefix("0x")
@@ -152,7 +157,24 @@ struct Text {
     value: String,
 }
 
-fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<Incoming, String> {
+#[cfg(test)]
+fn parse_for_image(data: String, architecture: &str, hash: &str) -> Result<Incoming, String> {
+    collect(
+        data,
+        architecture,
+        hash,
+        &mut migration::Document::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(super) fn collect(
+    mut data: String,
+    architecture: &str,
+    hash: &str,
+    doc: &mut migration::Document,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Incoming, String> {
     remove_declarations(&mut data)?;
     let mut reader = ParserConfig::new()
         .max_entity_expansion_depth(0)
@@ -171,6 +193,9 @@ fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<I
         // Namespace declarations are collected separately from attributes.
         // Bound the bytes consumed before an event can even reach validation.
         // The extra byte distinguishes a full event from an artificial EOF.
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Migration canceled".into());
+        }
         reader.source_mut().set_limit(MAX_EVENT_BYTES + 1);
         let event = reader.next();
         if reader.source().limit() == 0 {
@@ -193,6 +218,7 @@ fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<I
                 {
                     return Err("Invalid nesting or namespace in Ghidra XML".into());
                 }
+                doc.start(&name.local_name, &attributes)?;
                 let get = |key| attribute(&attributes, key);
                 let pc = || get("ADDRESS").and_then(address);
                 let node = match (path.last().copied(), name.local_name.as_str()) {
@@ -290,6 +316,7 @@ fn parse_for_image(mut data: String, architecture: &str, hash: &str) -> Result<I
                 }
             }
             XmlEvent::EndElement { .. } => {
+                doc.end();
                 if path.pop() == Some(Node::Text) {
                     let note = text.take().ok_or("Missing XML comment")?;
                     if let Some(kind) = note.kind {
