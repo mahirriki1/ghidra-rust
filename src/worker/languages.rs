@@ -52,10 +52,22 @@ fn prepare(
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
         .ok()?;
-    let mut staged = Vec::with_capacity(EMBEDDED_FILES.len());
+    let mut staged = std::collections::BTreeMap::new();
+    let mut last_definition = None;
+    let mut group = dir.path().to_owned();
     for (path, data) in files() {
-        let name = stage(dir.path(), path, data)?;
-        staged.push((name, data));
+        // The engine reads the root first, then sorted child directories.
+        // Within each it sorts by filename. Keep embedded processor order
+        // when a later index sorts earlier (e.g. ARM after AppleSilicon).
+        let leaf = path.rsplit('/').next()?;
+        if leaf.ends_with(".ldefs") && last_definition.replace(leaf).is_some_and(|old| old > leaf) {
+            group = dir.path().join(format!("{:08}", staged.len()));
+            fs::create_dir(&group).ok()?;
+        }
+        let name = stage(&group, path, data)?;
+        if staged.insert(name, data).is_some() {
+            return None;
+        }
     }
     let registry = LanguageRegistry::from_directory(dir.path()).ok()?;
     // The directory API can silently omit unreadable entries. Only publish
@@ -154,6 +166,11 @@ mod tests {
             "x86-64.sla",
             "AARCH64.sla",
             "AARCH64_AppleSilicon.sla",
+            "ARM7_le.sla",
+            "mips32le.sla",
+            "mips32be.sla",
+            "ppc_32_be.sla",
+            "ppc_64_le.sla",
             "riscv.ilp32d.sla",
             "riscv.lp64d.sla",
         ] {
