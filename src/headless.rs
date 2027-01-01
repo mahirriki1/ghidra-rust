@@ -377,7 +377,7 @@ pub enum Output {
 /// committed discovery and annotations stay owned by this controller, so
 /// `info`, `annotations` and `save_project` keep working without a worker.
 /// `discover` starts a replacement worker for the same verified image, at most
-/// [`MAX_DISCOVERY_RESUMES`] times per session. A debug-enabled Open failure
+/// [`MAX_DISCOVERY_RESUMES`] times per session. A stop during debug-enabled Open
 /// retries once with debug info disabled and retains that setting; a worker
 /// stop before a debug-enabled function's baseline retries that function once
 /// with ordinary inference only and records no skip.
@@ -476,6 +476,11 @@ fn fatal(mut error: Error) -> Error {
 enum Prepared {
     Stopped(Error),
     Failed(Error),
+}
+
+fn worker_stopped(worker: &WorkerClient, error: &Error) -> bool {
+    error.code == ErrorCode::Timeout
+        || (error.code == ErrorCode::WorkerFailed && worker.process_lost())
 }
 
 /// Inspect one retained input in a disposable worker. An ordinary Open
@@ -602,6 +607,9 @@ fn start_open_worker(
     enabled: bool,
     skip: &[u64],
 ) -> Result<(ReapingWorker, Opened, bool), Error> {
+    if options.cancellation.is_cancelled() {
+        return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+    }
     let mut worker = ReapingWorker::start(
         path,
         executable,
@@ -614,9 +622,7 @@ fn start_open_worker(
     }
     match open_worker(&mut worker, options, enabled, skip) {
         Ok(opened) => Ok((worker, opened, enabled)),
-        Err(error)
-            if enabled && matches!(error.code, ErrorCode::WorkerFailed | ErrorCode::Timeout) =>
-        {
+        Err(error) if enabled && worker_stopped(&worker, &error) => {
             drop(worker);
             // A failed retry returns its error; the caller's setting and
             // warnings are unchanged.
@@ -1151,15 +1157,7 @@ impl Analyzer {
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
-        let stopped = match error.code {
-            ErrorCode::Timeout => true,
-            ErrorCode::WorkerFailed => self
-                .worker
-                .as_ref()
-                .and_then(|w| w.failure())
-                .is_some_and(|kind| kind != crate::client::FailureKind::Rejected),
-            _ => false,
-        };
+        let stopped = worker_stopped(worker, &error);
         self.stop();
         let error = fatal(error);
         Err(if stopped {
@@ -1743,8 +1741,10 @@ impl Analyzer {
                         Some(Err(error)) => {
                             primary_failed = error.code != ErrorCode::CommandFailed
                                 && error.message != "Request is too large";
-                            let expired = error.code == ErrorCode::Timeout
-                                || error.message.starts_with("Analysis worker exited:");
+                            let expired = self
+                                .worker
+                                .as_ref()
+                                .is_some_and(|worker| worker_stopped(worker, &error));
                             transaction.stage_fallback(direct && expired, false)
                         }
                         None => managed::Staged::unverified(),
@@ -2073,10 +2073,6 @@ impl Analyzer {
             self.data.use_debug_info,
             &self.data.debug_skip,
         )?;
-        self.data.use_debug_info = enabled;
-        if crate::debug_info::has_open_fallback(&opened.info) {
-            crate::debug_info::record_open_fallback(&mut self.data.info);
-        }
         if !opened.protection.same_source(&self.protection)
             || !crate::project::same_image(&self.data.info, &opened.info)
         {
@@ -2088,6 +2084,11 @@ impl Analyzer {
         self.protection
             .inherit_debug_sources(&opened.protection)
             .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
+        let replay_status = replay(&mut worker, &self.data, &self.options)?;
+        self.data.use_debug_info = enabled;
+        if crate::debug_info::has_open_fallback(&opened.info) {
+            crate::debug_info::record_open_fallback(&mut self.data.info);
+        }
         self.debug_review = None;
         self.debug_summary = opened.debug;
         self.data.debug_source = self.debug_summary.as_ref().and_then(|d| d.source.clone());
@@ -2102,7 +2103,7 @@ impl Analyzer {
             self.data.semantics = Default::default();
             self.results.set_debug_state(&self.data.debug_state);
         }
-        self.replay_status = replay(&mut worker, &self.data, &self.options)?;
+        self.replay_status = replay_status;
         self.queries.worker_opened(opened.symbols);
         self.inventory = None;
         self.worker = Some(worker);
@@ -2207,6 +2208,9 @@ fn exchange_observing(
     options: &Options,
     mut debug_started: impl FnMut(bool),
 ) -> Result<Response, Error> {
+    if options.cancellation.is_cancelled() {
+        return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
+    }
     let id = worker
         .send(request)
         .map_err(|e| Error::new(ErrorCode::WorkerFailed, e))?;
@@ -2229,9 +2233,7 @@ fn exchange_observing(
         // otherwise acceptable late event, or process loss, is the deadline.
         match worker.poll_timed() {
             Some((ready, WorkerEvent::Failed(message))) => {
-                if ready > deadline
-                    && worker.failure() != Some(crate::client::FailureKind::Rejected)
-                {
+                if ready > deadline && worker.process_lost() {
                     return Err(expired());
                 }
                 return Err(Error::new(ErrorCode::WorkerFailed, message));

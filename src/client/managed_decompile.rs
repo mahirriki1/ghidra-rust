@@ -934,15 +934,37 @@ pub(crate) struct PeerRun {
 }
 
 impl PeerRun {
-    /// The attempt's end, once.
+    // The attempt closes its timing before it publishes a result. A lost
+    // sender in between leaves a finished phase which cannot expire again.
+    // Never infer that the target caused this host-side failure.
+    fn disconnected(&self) -> PeerEnd {
+        PeerEnd::of(self.timing.finish(), self.timing.direct()).unwrap_or_else(|| {
+            if self.cancel.load(Ordering::Acquire) {
+                PeerEnd::Cancelled
+            } else {
+                PeerEnd::Invalid
+            }
+        })
+    }
+
+    /// The host retires this attempt on the first terminal result.
     pub(crate) fn poll(&self) -> Option<PeerEnd> {
-        self.receiver.try_recv().ok()
+        match self.receiver.try_recv() {
+            Ok(end) => Some(end),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(self.disconnected()),
+        }
     }
     /// Blocks for the attempt's end until `until`.
     pub(crate) fn wait(&self, until: Instant) -> Option<PeerEnd> {
-        self.receiver
+        match self
+            .receiver
             .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .ok()
+        {
+            Ok(end) => Some(end),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(self.disconnected()),
+        }
     }
     /// The current phase's deadline.
     pub(crate) fn deadline(&self) -> Instant {
@@ -953,7 +975,13 @@ impl PeerRun {
     /// `None` while the phase is still open, including when the peer
     /// became ready just before.
     pub(crate) fn expire(&self, now: Instant) -> Option<PeerEnd> {
-        let end = PeerEnd::of(self.timing.expire(now)?, self.timing.direct())?;
+        let end = match PeerEnd::of(self.timing.expire(now)?, self.timing.direct()) {
+            Some(end) => end,
+            // The attempt finished but has not published. Allow delivery
+            // through the hard cap, even if the sending thread stalls.
+            None if now >= self.timing.hard => self.poll().unwrap_or(PeerEnd::Invalid),
+            None => return None,
+        };
         self.cancel();
         Some(end)
     }
@@ -1008,8 +1036,8 @@ pub(crate) fn start_peer(
                 (_, Some(end)) => end,
                 (Ok(end), None) => end,
                 (Err(_), None) if stop.load(Ordering::Acquire) => PeerEnd::Cancelled,
-                (Err(error), None) if direct => {
-                    if error.starts_with("Analysis worker exited:") {
+                (Err(_), None) if direct => {
+                    if peer.0.as_ref().is_some_and(WorkerClient::process_lost) {
                         PeerEnd::Expired
                     } else {
                         PeerEnd::Invalid
@@ -1407,6 +1435,57 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn lost_peer_result_settles_even_after_timing_finished() {
+        for finished in [false, true] {
+            for blocking in [false, true] {
+                let start = Instant::now();
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let run = PeerRun {
+                    receiver,
+                    cancel: Default::default(),
+                    timing: Arc::new(PeerTiming::new(start, SECOND, SECOND, start + 3 * SECOND)),
+                };
+                assert!(run.poll().is_none());
+                assert!(run.wait(start).is_none());
+                if finished {
+                    run.timing.finish();
+                    assert!(run.expire(start + SECOND).is_none());
+                }
+                drop(sender);
+                let end = if blocking {
+                    run.wait(start)
+                } else {
+                    run.poll()
+                };
+                assert!(matches!(end, Some(PeerEnd::Invalid)));
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_peer_publication_is_bounded_and_queued_result_wins() {
+        for publish in [false, true] {
+            let start = Instant::now();
+            let hard = start + 3 * SECOND;
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let run = PeerRun {
+                receiver,
+                cancel: Default::default(),
+                timing: Arc::new(PeerTiming::new(start, SECOND, SECOND, hard)),
+            };
+            run.timing.finish();
+            assert!(run.expire(hard - MS).is_none());
+            if publish {
+                sender.send(PeerEnd::Cancelled).unwrap();
+            }
+            let end = run.expire(hard).unwrap();
+            assert_eq!(matches!(end, PeerEnd::Cancelled), publish);
+            assert_eq!(matches!(end, PeerEnd::Invalid), !publish);
+            assert!(run.cancel.load(Ordering::Acquire));
+        }
+    }
 
     fn sample(ms: u64, censored: bool) -> Option<SetupSample> {
         Some(SetupSample {

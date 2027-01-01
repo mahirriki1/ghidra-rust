@@ -20,13 +20,24 @@ pub(in crate::app) struct Start {
 
 impl Start {
     pub(in crate::app) fn wait(self) -> Result<(), String> {
-        wait(self.closing.as_ref())?;
-        // A cancel while the previous program was still closing should not
-        // even launch a worker. A later race is handled by WorkerStarted.
-        self.request
-            .upgrade()
-            .map(|_| ())
-            .ok_or_else(|| "Analysis cancelled".to_owned())
+        // Only the file job waits. Releasing this request must not lose
+        // the workspace's barrier or admit a second worker prematurely.
+        let started = Instant::now();
+        loop {
+            if self.request.strong_count() == 0 {
+                return Err("Analysis cancelled".into());
+            }
+            let Some(closing) = &self.closing else {
+                return Ok(());
+            };
+            if let Some(stopped) = closing.get() {
+                return stopped.clone();
+            }
+            if started.elapsed() >= DEADLINE {
+                return Err("Previous analysis worker is still closing. Try again later.".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -167,15 +178,22 @@ mod tests {
         app.workspace.workers.closing = Some(closing.clone());
         app.open_program("canceled.exe".into(), false, &ctx);
         assert!(app.opening.is_some() && app.workspace.workers.ready().is_err());
+        assert!(app.analysis_cancellable());
         app.cancel_analysis();
         assert!(app.opening.is_none() && app.file_job.is_some());
-        closing.set(Ok(())).unwrap();
-        let event = app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap();
+        let event = app
+            .file_job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
         assert!(matches!(
             &event,
             FileEvent::WorkerStarted { result: Err(reason), .. } if reason == "Analysis cancelled"
         ));
         app.apply_file_event(event, &ctx);
+        assert!(app.workspace.workers.ready().is_err());
+        closing.set(Ok(())).unwrap();
         assert!(app.client.is_none() && app.workspace.workers.ready().is_ok());
         assert_eq!(app.status, "Analysis cancelled");
     }

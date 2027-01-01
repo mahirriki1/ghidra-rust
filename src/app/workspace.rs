@@ -498,7 +498,6 @@ impl DesktopApp {
             self.debug_state.clear();
             self.debug_skip.clear();
             self.debug_open_override = None;
-            self.debug_open_restore = None;
             self.debug_fallback_pending = false;
             self.comment_rows = Default::default();
             self.menus = Default::default();
