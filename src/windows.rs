@@ -6,7 +6,7 @@
 mod update_directory;
 mod worker_process;
 pub(crate) use update_directory::{CleanupDirectory, PinnedUpdateDirectory};
-pub(crate) use worker_process::WorkerProcess;
+pub(crate) use worker_process::{WorkerProcess, verify_worker_job};
 
 use crate::model::FileIdentity;
 use std::fs::{File, OpenOptions};

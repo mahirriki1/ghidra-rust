@@ -1,7 +1,7 @@
 //! Creates workers already in their own resource and lifetime job.
 
 use super::Handle;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter};
 use std::marker::PhantomData;
 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle, process::ExitStatusExt};
@@ -76,16 +76,10 @@ impl WorkerProcess {
         let mut process = PROCESS_INFORMATION::default();
         #[cfg(worker_sla)]
         let language = crate::worker::LanguageLease::reserve();
-        #[cfg(worker_sla)]
-        let environment = crate::worker::LanguageLease::environment(language.as_ref());
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
-        #[cfg(worker_sla)]
-        let (block, flags) = (
-            environment.as_ptr().cast(),
-            flags | CREATE_UNICODE_ENVIRONMENT,
+        let environment = worker_environment(
+            #[cfg(worker_sla)]
+            language.as_ref(),
         );
-        #[cfg(not(worker_sla))]
-        let block = null();
         // SAFETY: application is NUL-terminated, command is writable and
         // NUL-terminated. The optional double-NUL-terminated UTF-16 block,
         // both attribute arrays and their handles live through the call.
@@ -98,8 +92,8 @@ impl WorkerProcess {
                 null(),
                 null(),
                 1,
-                flags,
-                block,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
                 null(),
                 &startup.StartupInfo,
                 &mut process,
@@ -176,14 +170,86 @@ fn wait_for_exit(process: &Handle, timeout: u32) -> io::Result<Option<ExitStatus
     }
 }
 
+// Fresh, case-insensitively sorted Unicode block. Do not copy the desktop's
+// entire environment (including credentials and unrelated test controls).
+fn worker_environment(
+    #[cfg(worker_sla)] language: Option<&crate::worker::LanguageLease>,
+) -> Vec<u16> {
+    let mut vars: Vec<(&str, OsString)> = [
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "GHIDRA_RUST_DEBUG_TRACE",
+        #[cfg(feature = "performance")]
+        "GHIDRA_RUST_PERF_DIR",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+    .collect();
+    let budgets = crate::resources::budgets();
+    for (key, bytes) in [
+        (crate::resources::IMAGE_SETTING, budgets.image),
+        (crate::resources::RESULTS_SETTING, budgets.results as u64),
+    ] {
+        vars.push((key, (bytes / (1024 * 1024)).to_string().into()));
+    }
+    #[cfg(worker_sla)]
+    vars.push(crate::worker::LanguageLease::setting(language));
+    vars.sort_by_cached_key(|(key, _)| key.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+const REQUIRED_LIMITS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+
+/// Membership alone could be an unrelated job inherited from a launcher.
+pub(crate) fn verify_worker_job() -> Result<(), String> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: null selects the caller's immediate job. The writable output
+    // is exactly the structure selected by JobObjectExtendedLimitInformation.
+    if unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Cannot inspect worker job limits: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let basic = &limits.BasicLimitInformation;
+    if basic.LimitFlags & REQUIRED_LIMITS != REQUIRED_LIMITS
+        || basic.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+            != 0
+        || basic.ActiveProcessLimit != 1
+        || !(1..=crate::resources::WORKER_BYTES as usize).contains(&limits.ProcessMemoryLimit)
+    {
+        return Err("Windows analysis worker job lacks required containment limits".into());
+    }
+    Ok(())
+}
+
 fn worker_job() -> io::Result<Handle> {
     // SAFETY: null attributes and name create a private, non-inheritable job.
     let job = Handle::new(unsafe { CreateJobObjectW(null(), null()) })?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    limits.BasicLimitInformation.LimitFlags = REQUIRED_LIMITS;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
     limits.ProcessMemoryLimit = crate::resources::WORKER_BYTES as usize;
     // SAFETY: initialized limits structure and a live, owned job handle.
@@ -315,7 +381,7 @@ mod tests {
     use super::*;
     use std::io::{IsTerminal, Read, Write};
 
-    #[cfg(worker_sla)]
+    #[cfg(any(worker_sla, feature = "test-hooks"))]
     fn open_image(child: &mut WorkerProcess, id: u64, binary: &Path, architecture: &str) {
         use crate::model::{MAX_REPLY_BYTES, Request, Response, WorkerRequest, WorkerResponse};
         use std::io::{BufRead, BufReader};
@@ -343,6 +409,190 @@ mod tests {
             reply.response
         );
         assert!(child.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn contained_prepare_exit_has_no_baseline_and_reports_cpu_limit() {
+        use crate::model::{Request, WorkerRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.elf");
+        std::fs::write(&path, crate::analysis::tests::elf_fixture()).unwrap();
+        let mut child = WorkerProcess::spawn(
+            &crate::app::test_worker().unwrap(),
+            [
+                "--analysis-worker",
+                "--test-debug-fault=prepare-exit@0x401000",
+            ]
+            .map(OsStr::new),
+        )
+        .unwrap();
+        open_image(&mut child, 1, &path, "x86-64");
+        let request = WorkerRequest {
+            id: 2,
+            request: Request::PrepareDecompile {
+                logical_id: 1,
+                address: 0x401000,
+                renames: Vec::new(),
+                refresh: false,
+                inference_only: false,
+            },
+        };
+        let input = child.stdin.as_mut().unwrap();
+        serde_json::to_writer(&mut *input, &request).unwrap();
+        input.write_all(b"\n").unwrap();
+        let status = child
+            .wait_for_exit(30_000)
+            .unwrap()
+            .expect("faulted worker exit");
+        assert_eq!(status.code(), Some(124));
+        assert_eq!(child.stdout.as_mut().unwrap().read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn worker_checks_its_own_job_and_enforces_memory_limit() {
+        for active_limit in [1, 2] {
+            let mut child = WorkerProcess::spawn(
+                &std::env::current_exe().unwrap(),
+                [
+                    "--ignored",
+                    "--exact",
+                    "windows::worker_process::tests::check_job_child",
+                    "--test-threads=1",
+                ]
+                .map(OsStr::new),
+            )
+            .unwrap();
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = REQUIRED_LIMITS;
+            limits.BasicLimitInformation.ActiveProcessLimit = active_limit;
+            limits.ProcessMemoryLimit = 128 * 1024 * 1024;
+            // SAFETY: only this fixture's private job is modified, before
+            // signalling the test child. The limit buffer lives through the call.
+            assert_ne!(
+                unsafe {
+                    SetInformationJobObject(
+                        child.job.as_raw_handle(),
+                        JobObjectExtendedLimitInformation,
+                        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        size_of_val(&limits) as u32,
+                    )
+                },
+                0
+            );
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&[active_limit as u8])
+                .unwrap();
+            let status = child
+                .wait_for_exit(10_000)
+                .unwrap()
+                .expect("job probe timed out");
+            assert_eq!(
+                status.code(),
+                Some(73),
+                "active limit {active_limit}: {status}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Child of worker_checks_its_own_job_and_enforces_memory_limit"]
+    fn check_job_child() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let mut signal = [0];
+        if io::stdin().is_terminal() || io::stdin().read_exact(&mut signal).is_err() {
+            return;
+        }
+        assert!(std::env::var_os("PATH").is_none());
+        assert!(std::env::var_os(crate::resources::IMAGE_SETTING).is_some());
+        if signal == [1] {
+            crate::limits::configure_worker().unwrap();
+            // SAFETY: request a fresh anonymous region just over the reduced
+            // test job limit. No bytes are touched. The child exits immediately.
+            let allocation = unsafe {
+                VirtualAlloc(
+                    null(),
+                    129 * 1024 * 1024,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(allocation.is_null());
+        } else {
+            assert_eq!(signal, [2]);
+            assert!(
+                crate::limits::configure_worker()
+                    .unwrap_err()
+                    .contains("containment limits")
+            );
+        }
+        std::process::exit(73);
+    }
+
+    #[cfg(worker_sla)]
+    #[test]
+    fn repeated_worker_shutdown_releases_jobs_and_language_leases() {
+        fn handles() -> u32 {
+            let mut count = 0;
+            // SAFETY: the current process pseudo-handle is valid and the
+            // output is one writable DWORD.
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+                0
+            );
+            count
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("original.elf");
+        let image = crate::analysis::tests::elf_fixture();
+        std::fs::write(&binary, &image).unwrap();
+        let mut samples = Vec::new();
+        for run in 0..8 {
+            let mut child = WorkerProcess::spawn(
+                &crate::app::test_worker().unwrap(),
+                ["--analysis-worker", crate::worker::BOUND_ARGUMENT].map(OsStr::new),
+            )
+            .unwrap();
+            let lease = child.language_path();
+            open_image(&mut child, 1, &binary, "x86-64");
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // SAFETY: query the live fixture's job into its exact limits structure.
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        child.job.as_raw_handle(),
+                        JobObjectExtendedLimitInformation,
+                        (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        size_of_val(&limits) as u32,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            assert!(limits.PeakProcessMemoryUsed <= limits.ProcessMemoryLimit);
+            if run % 2 == 0 {
+                child.kill().unwrap();
+            } else {
+                drop(child.stdin.take());
+            }
+            let status = child
+                .wait_for_exit(10_000)
+                .unwrap()
+                .expect("worker did not exit");
+            assert_eq!(status.success(), run % 2 != 0);
+            drop(child);
+            assert!(!lease.exists());
+            // The harness may run other tests concurrently. Compare these
+            // process-wide samples only on an isolated single-threaded run.
+            samples.push((limits.PeakProcessMemoryUsed, handles()));
+        }
+        eprintln!("(peak worker commit bytes, host handles after close): {samples:?}");
+        assert_eq!(std::fs::read(binary).unwrap(), image);
     }
 
     #[cfg(worker_sla)]

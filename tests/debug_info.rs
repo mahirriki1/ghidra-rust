@@ -3653,18 +3653,24 @@ fn managed_debug_sample_prototypes_in_both_executors() {
 /// costs the request nothing but the window: the held baseline is the
 /// answer, identical to debug-off apart from the warning, no skip is
 /// recorded, and the next request on the same session works.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 #[cfg_attr(not(feature = "test-hooks"), ignore = "needs the test-hooks worker")]
 fn managed_debug_faults_return_the_held_baseline() {
     use ghidra_rust::semantic::PrototypeSource;
-    let (_directory, path) = fixture(true);
+    use std::time::{Duration, Instant};
+    let Some((_directory, path)) = sibling_fixture() else {
+        return;
+    };
     let mut off = managed_session(&path, false, Executor::Fork, &[]);
     let main = managed_address(&mut off, "main");
     let branch = managed_address(&mut off, "branch_loop");
     let (off_text, off_mappings, off_semantics) = managed_function(&mut off, main, false);
-    let json = |value: &dyn erased::Json| value.json();
-    for executor in [Executor::Fork, Executor::Sibling] {
+    for executor in [
+        #[cfg(target_os = "linux")]
+        Executor::Fork,
+        Executor::Sibling,
+    ] {
         for fault in ["stall", "spin", "abort"] {
             let argument = format!("{}{fault}@{main:#x}", ghidra_rust::worker::FAULT_ARGUMENT);
             let mut api = managed_session(&path, true, executor, &[argument]);
@@ -3674,12 +3680,8 @@ fn managed_debug_faults_return_the_held_baseline() {
             let order = format!("{executor:?} {fault}");
             assert!(elapsed < Duration::from_secs(20), "{order}: {elapsed:?}");
             assert_eq!(text, off_text, "{order}");
-            assert_eq!(json(&mappings), json(&off_mappings), "{order}");
-            assert_eq!(
-                json(&semantics.tokens),
-                json(&off_semantics.tokens),
-                "{order}"
-            );
+            assert_eq!(mappings, off_mappings, "{order}");
+            assert_eq!(semantics.tokens, off_semantics.tokens, "{order}");
             assert_eq!(semantics.prototype_source, PrototypeSource::Inferred);
             assert_eq!(
                 semantics.warnings.first().map(String::as_str),
@@ -4302,8 +4304,9 @@ fn managed_debug_fork_refusal_does_not_launch_and_old_open_nonce_cannot_be_reuse
 
 /// Native Windows status transport and recovery for the injected watchdog
 /// exit: the test-only `prepare-exit` hook ends a real Prepare with the
-/// Windows CPU-limit code before any baseline frame. A raw worker reports
-/// exit code 124; the production client calls it the CPU limit; the
+/// Windows CPU-limit code before any baseline frame. The contained raw
+/// worker exit is checked in windows::worker_process. The production
+/// client calls it the CPU limit and the
 /// Analyzer recovers once with inference only and no skip; a stop of the
 /// recovery too is the ordinary CPU-limit error with no third worker; a
 /// clean session still upgrades.
@@ -4311,10 +4314,8 @@ fn managed_debug_fork_refusal_does_not_launch_and_old_open_nonce_cannot_be_reuse
 #[test]
 #[cfg_attr(not(feature = "test-hooks"), ignore = "needs the test-hooks worker")]
 fn managed_scheduler_windows_prepare_exit_is_the_cpu_limit_and_recovers() {
-    use ghidra_rust::model::{Request, Response, WorkerRequest, WorkerResponse};
+    use ghidra_rust::model::{Request, Response};
     use ghidra_rust::semantic::PrototypeSource;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let Some((_directory, path)) = sibling_fixture() else {
         return;
@@ -4341,54 +4342,6 @@ fn managed_scheduler_windows_prepare_exit_is_the_cpu_limit_and_recovers() {
         refresh: false,
         inference_only: false,
     };
-
-    // A raw worker with owned redirected pipes: the Open is answered, the
-    // Prepare ends the process with 124 and no baseline frame.
-    let mut child = Command::new(exe)
-        .arg("--analysis-worker")
-        .arg(fault("prepare-exit"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut exchange = |id, request| {
-        serde_json::to_writer(&mut input, &WorkerRequest { id, request }).unwrap();
-        input.write_all(b"\n").unwrap();
-        input.flush().unwrap();
-    };
-    exchange(1, open(&path));
-    let mut line = String::new();
-    output.read_line(&mut line).unwrap();
-    let opened: WorkerResponse = serde_json::from_str(&line).unwrap();
-    assert!(matches!(opened.response, Response::Opened { .. }), "{line}");
-    exchange(2, prepare());
-    let mut frames = Vec::new();
-    loop {
-        line.clear();
-        if output.read_line(&mut line).unwrap() == 0 {
-            break;
-        }
-        frames.push(serde_json::from_str::<WorkerResponse>(&line).unwrap());
-    }
-    assert!(
-        !frames.iter().any(|frame| matches!(
-            frame.response,
-            Response::PreparedDecompile { .. } | Response::Decompiled { .. }
-        )),
-        "{frames:?}"
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "the faulted worker did not exit");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(124));
 
     // The production client classifies that exit as the CPU limit.
     let mut client = ghidra_rust::client::WorkerClient::start_with_worker_arguments(

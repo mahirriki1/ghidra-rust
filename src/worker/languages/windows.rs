@@ -1,10 +1,9 @@
 //! Only bundled language data is written here. The engine reopens files
 //! by name, so retain each directory component without delete sharing and
 //! every newly created file without write or delete sharing.
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -28,24 +27,9 @@ impl Lease {
     }
 
     /// Supply only a random leaf name, never paths from a binary or project.
-    /// Build a private Unicode block so concurrent launches cannot observe
-    /// each other's setting. Clear any inherited value even on fallback.
-    pub(crate) fn environment(lease: Option<&Self>) -> Vec<u16> {
+    pub(crate) fn setting(lease: Option<&Self>) -> (&'static str, OsString) {
         let name = lease.and_then(|s| s.0.path.file_name()).unwrap_or_default();
-        let mut vars: Vec<_> = std::env::vars_os()
-            .filter(|(key, _)| !key.eq_ignore_ascii_case(OsStr::new(VARIABLE)))
-            .collect();
-        vars.push((VARIABLE.into(), name.into()));
-        vars.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
-        let mut block = Vec::new();
-        for (key, value) in vars {
-            block.extend(key.encode_wide());
-            block.push(u16::from(b'='));
-            block.extend(value.encode_wide());
-            block.push(0);
-        }
-        block.push(0);
-        block
+        (VARIABLE, name.into())
     }
 
     #[cfg(test)]
