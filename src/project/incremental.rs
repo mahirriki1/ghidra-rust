@@ -136,7 +136,7 @@ pub(super) struct Staged<'a> {
 
 #[cfg(test)]
 std::thread_local! {
-    pub(super) static EXIT_AT_PUBLICATION: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static EXIT_AT_PUBLICATION: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 impl Staged<'_> {

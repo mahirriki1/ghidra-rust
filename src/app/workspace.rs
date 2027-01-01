@@ -29,6 +29,8 @@ pub(super) struct Workspace {
     comparison: compare::Comparison,
     /// At most one partially copied inventory across all tabs.
     recovery_capture: Option<recovery::Preparation>,
+    /// The active file job can be saving a parked program.
+    recovery_job: Option<(u64, u64)>,
     /// Paths explicitly dropped by the user. No image data or open file jobs.
     dropped: Vec<PathBuf>,
     active: u64,

@@ -2005,10 +2005,6 @@ impl DesktopApp {
                 });
             FileEvent::WorkerStarted { epoch, result }
         });
-        if self.file_job.is_none() {
-            // The file thread could not start. No event will clear Opening.
-            self.abort_worker_start();
-        }
     }
 
     fn abort_worker_start(&mut self) {
@@ -6035,8 +6031,23 @@ impl DesktopApp {
                 context.request_repaint();
             }) {
             Ok(_) => self.file_job = Some(receiver),
-            Err(error) => self.status = format!("Cannot start file operation: {error}"),
+            Err(error) => {
+                self.file_operation_failed(format!("Cannot start file operation: {error}"))
+            }
         }
+    }
+
+    fn file_operation_failed(&mut self, error: String) {
+        if self.interrupt_recovery(&error) {
+            return;
+        }
+        if self.opening.is_some() && self.pending.is_none() {
+            self.abort_worker_start();
+        }
+        if let Some(intent) = self.after_save.take() {
+            self.intent = Some(intent);
+        }
+        self.status = error;
     }
 
     fn save_annotations(&mut self, context: &egui::Context) {
@@ -6129,11 +6140,7 @@ impl DesktopApp {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.file_job = None;
-                if self.opening.is_some() && self.pending.is_none() {
-                    self.abort_worker_start();
-                }
-                self.intent = self.after_save.take();
-                self.status = "File operation stopped unexpectedly".into();
+                self.file_operation_failed("File operation stopped unexpectedly".into());
                 return;
             }
         };

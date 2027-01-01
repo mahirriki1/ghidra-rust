@@ -426,6 +426,11 @@ impl DesktopApp {
         let generation = program.generation;
         let revision = program.revision;
         let Some(protection) = program.binary_protection.clone() else {
+            self.finish_recovery(Reply {
+                program: id,
+                generation,
+                result: Err("Cannot verify the original binary".into()),
+            });
             return;
         };
         let data = match program.recovery_data(info) {
@@ -450,6 +455,11 @@ impl DesktopApp {
         capture.binary(self.binary_protection.as_ref(), self.info.as_ref());
         capture.path(self.session_path.as_ref());
         capture.path(self.project_path.as_ref());
+        if self.file_job.is_some() {
+            self.status = FILE_BUSY.into();
+            return;
+        }
+        self.workspace.recovery_job = Some((id, generation));
         self.file_task(ctx, move || {
             let result = directory.and_then(|dir| {
                 save(
@@ -468,6 +478,20 @@ impl DesktopApp {
                 result,
             })
         });
+    }
+
+    /// A lost file thread has no Reply. Treat it like any other save
+    /// failure so the still-due timer cannot relaunch it on every frame.
+    pub(in crate::app) fn interrupt_recovery(&mut self, error: &str) -> bool {
+        let Some((program, generation)) = self.workspace.recovery_job.take() else {
+            return false;
+        };
+        self.finish_recovery(Reply {
+            program,
+            generation,
+            result: Err(error.into()),
+        });
+        true
     }
 
     fn recovery_data(&self, info: BinaryInfo) -> Result<ProjectData, String> {
@@ -499,6 +523,9 @@ impl DesktopApp {
     }
 
     pub(in crate::app) fn finish_recovery(&mut self, reply: Reply) {
+        if self.workspace.recovery_job == Some((reply.program, reply.generation)) {
+            self.workspace.recovery_job = None;
+        }
         let app = if reply.program == self.workspace.active {
             &mut *self
         } else if let Some(p) = self
@@ -571,6 +598,152 @@ mod tests {
         )
         .unwrap();
         app
+    }
+
+    #[test]
+    fn disconnected_autosave_stops_only_the_affected_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::keyboard_app();
+        let mut parked = fixture(dir.path());
+        parked.recovery.options.minutes = 1;
+        parked.recovery.next = Some(Instant::now());
+        assert!(parked.recovery_due().is_some());
+        app.workspace.recovery_job = Some((5, parked.generation));
+        app.workspace.parked.push(Parked::new(5, parked));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        app.file_job = Some(receiver);
+        drop(sender);
+        let ctx = egui::Context::default();
+        app.poll_files(&ctx);
+        for _ in 0..3 {
+            app.pump_recovery(&ctx);
+            assert!(app.file_job.is_none());
+        }
+        let program = app.program_by_id(5).unwrap();
+        assert!(program.dirty());
+        assert!(program.recovery_due().is_none());
+        assert!(
+            program
+                .recovery
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("stopped unexpectedly")
+        );
+        assert!(app.recovery.error.is_none());
+        assert!(app.workspace.recovery_job.is_none());
+    }
+
+    #[test]
+    fn interrupted_autosave_leaves_the_last_copy_and_primary_recoverable() {
+        const CHILD: &str = "GHIDRA_RUST_TEST_INTERRUPTED_AUTOSAVE";
+        const STOP: i32 = 75;
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = tempfile::tempdir_in(root).unwrap();
+            let mut app = fixture(dir.path());
+            let root = dir.path().join("recovery");
+            let primary = dir.path().join("primary.grproj");
+            let protection = app.binary_protection.clone().unwrap();
+            snapshot(&app).save(&primary, &protection, true).unwrap();
+            let mut capture = Capture::default();
+            capture.path(Some(&primary));
+            let guards = capture.resolve().unwrap();
+            app.edit_annotation(
+                0x1000,
+                Annotation {
+                    comment: "published".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let copy = save(
+                &root,
+                None,
+                Guards::default(),
+                snapshot(&app),
+                protection.clone(),
+                app.revision,
+                true,
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("copy-before"),
+                fs::read(&copy.path).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("primary-before"),
+                fs::read(&primary).unwrap(),
+            )
+            .unwrap();
+            app.edit_annotation(
+                0x1000,
+                Annotation {
+                    comment: "unpublished".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::project::EXIT_AT_PUBLICATION.set(Some(STOP));
+            save(
+                &root,
+                Some(copy),
+                guards,
+                snapshot(&app),
+                protection,
+                app.revision,
+                true,
+            )
+            .unwrap();
+            panic!("save did not reach publication");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::workspace::recovery::tests::interrupted_autosave_leaves_the_last_copy_and_primary_recoverable", "--test-threads=1"])
+            .env(CHILD, root.path()).status().unwrap();
+        assert_eq!(status.code(), Some(STOP));
+        let dir = fs::read_dir(root.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let primary = dir.join("primary.grproj");
+        let copy = fs::read_dir(dir.join("recovery"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "grproj"))
+            .unwrap();
+        let source = Source::open(copy.clone()).unwrap();
+        source.check(&copy).unwrap();
+        assert_eq!(
+            fs::read(&copy).unwrap(),
+            fs::read(dir.join("copy-before")).unwrap()
+        );
+        assert_eq!(
+            fs::read(&primary).unwrap(),
+            fs::read(dir.join("primary-before")).unwrap()
+        );
+        assert_eq!(fs::read(dir.join("source.bin")).unwrap(), [0; 256]);
+        assert_eq!(
+            ProjectData::load(&primary)
+                .unwrap()
+                .data
+                .session
+                .annotations[&0x1000]
+                .plate_comment,
+            "before edit"
+        );
+        let recovered = ProjectData::load(&copy).unwrap();
+        assert_eq!(
+            recovered.data.session.annotations[&0x1000].comment,
+            "published"
+        );
+        assert_eq!(
+            fs::read(recovered.binary.unwrap().path()).unwrap(),
+            [0; 256]
+        );
     }
 
     #[test]
