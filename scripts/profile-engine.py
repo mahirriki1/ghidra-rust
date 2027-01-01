@@ -102,6 +102,23 @@ def client_times(records, pid):
     return worker, result
 
 
+def open_details(worker, client):
+    """Attribute the one published Windows Open without mixing process clocks."""
+    def one(rows, phase):
+        found = [r for r in rows if r["phase"] == phase and r["request"] == 1]
+        require(len(found) == 1, f"missing or ambiguous Open phase {phase}")
+        return found[0]
+
+    stages = ("open_read", "open_metadata_hash", "open_pe_parse", "inventory_rebuild", "open_symbol_names",
+              "reply_encode", "reply_write_flush")
+    marks = {key: one(worker, key) for key in stages}
+    marks["reply_parse"] = one(client, "reply_parse")
+    # The worker marks the JSON payload. The client reads the delimiter too.
+    require(0 < marks["reply_encode"]["value"] == marks["reply_parse"]["value"] - 1,
+            "Open frame lengths disagree")
+    return {key: row["elapsed_us"] / 1000 for key, row in marks.items()}
+
+
 def measure_client(client, exe, binary, address):
     # The native driver owns the normal WorkerClient and holds the input
     # descriptor until after termination. Never launch a bare Windows worker.
@@ -130,12 +147,18 @@ def measure_client(client, exe, binary, address):
             worker, _ = desktop.process_trace(root, pid)
             opened = desktop.worker_open(worker, pid, binary.stat().st_size)
             payload = {key: value for key, value in opened.items() if key.endswith("_bytes")}
+            times.update(open_details(worker, records))
             times.update(open=opened["open_ms"], open_engine_image=opened["engine_ms"],
+                         open_language_registry=opened["registry_ms"],
+                         open_engine_and_registry=opened["engine_ms"] + opened["registry_ms"],
                          open_snapshot_copy=opened["copy_ms"])
         return out.strip().decode(), times, payload, load
 
 
-def compare(executables, repeats, root, case, client=None):
+def compare(executables, repeats, root, case, client=None, compat_client=None, *, pair_clients=False):
+    if pair_clients:
+        require(client and compat_client and executables[0] == executables[1],
+                "client comparison needs both drivers and one fixed worker")
     binary, identity = desktop.fixture(root, case)
     expected = None
     runs = [[], []]
@@ -144,7 +167,8 @@ def compare(executables, repeats, root, case, client=None):
     for i in range(repeats + 1):
         for index in (range(2) if i % 2 else (1, 0)):
             if client:
-                digest, times, payload, load = measure_client(client, executables[index], binary, identity["branch"])
+                driver = compat_client if pair_clients and index == 0 else client
+                digest, times, payload, load = measure_client(driver, executables[index], binary, identity["branch"])
                 if i:
                     loads[index].append(load)
             else:
@@ -155,8 +179,17 @@ def compare(executables, repeats, root, case, client=None):
             require(payloads.setdefault(index, payload) == payload, f"{case}: unstable image ownership")
             if i:
                 runs[index].append(times)
+    compatibility = []
+    if compat_client and not pair_clients:
+        # Opened includes the file identity and path. Recreating an identical
+        # executable in another directory would invalidate this comparison.
+        for exe in executables:
+            digest, _, payload, _ = measure_client(compat_client, exe, binary, identity["branch"])
+            require(digest == expected, f"{case}: compatibility client replies differ")
+            compatibility.append(dict(replies_sha256=digest, worker_image_payloads=payload))
     require(desktop.digest(binary) == identity["input_sha256"], "fixture changed")
     return {"input": identity, "replies_sha256": expected, "runs_ms": runs,
+            "compatibility": compatibility,
             "host_busy_percent": loads if client else None,
             "worker_image_payloads": [payloads[0], payloads[1]],
             "mad_ms": [{k: desktop.gate.median_mad([r[k] for r in group])[1] for k in group[0]}
@@ -171,22 +204,37 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeats", type=int, choices=range(1, 31), default=10)
     parser.add_argument("--large", action="store_true", help="also measure a 32 MiB mapped payload")
+    parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--client", type=Path, help="trusted worker-profile example, required on Windows")
+    parser.add_argument("--compat-client", type=Path,
+                        help="also check both workers with a second trusted client on the same file")
+    parser.add_argument("--pair-clients", action="store_true",
+                        help="time --compat-client against --client with the same worker in both positions")
     args = parser.parse_args()
     desktop.require_native_platform()
     if not args.client and sys.platform != "linux":
         parser.error("use --client with a trusted worker-profile build on Windows")
+    if args.compat_client and not args.client:
+        parser.error("--compat-client requires --client")
     client = args.client.resolve(strict=True) if args.client else None
+    compat = args.compat_client.resolve(strict=True) if args.compat_client else None
     driver_hash = desktop.digest(client) if client else None
+    compat_hash = desktop.digest(compat) if compat else None
     exes = [args.reference.resolve(strict=True), args.candidate.resolve(strict=True)]
     hashes = list(map(desktop.digest, exes))
+    if args.pair_clients and (not compat or compat_hash == driver_hash or exes[0] != exes[1]):
+        parser.error("--pair-clients needs two different trusted clients and one fixed worker")
     with tempfile.TemporaryDirectory() as tmp:
-        names = desktop.LARGE_CASES if args.large else desktop.CASES
-        cases = {case: compare(exes, args.repeats, Path(tmp), case, client) for case in names}
+        names = desktop.SCALE_CASES if args.scale else desktop.LARGE_CASES if args.large else desktop.CASES
+        cases = {case: compare(exes, args.repeats, Path(tmp), case, client, compat,
+                               pair_clients=args.pair_clients) for case in names}
     require(hashes == list(map(desktop.digest, exes)), "executables changed")
     require(not client or desktop.digest(client) == driver_hash, "client changed")
-    print(json.dumps({"order": ["reference", "candidate"], "executable_sha256": hashes,
-                      "client_sha256": driver_hash, "host": desktop.host(), "cases": cases}, indent=2))
+    require(not compat or desktop.digest(compat) == compat_hash, "compatibility client changed")
+    order = ["compatibility_client", "client"] if args.pair_clients else ["reference", "candidate"]
+    print(json.dumps({"order": order, "executable_sha256": hashes,
+                      "client_sha256": driver_hash, "compatibility_client_sha256": compat_hash,
+                      "host": desktop.host(), "cases": cases}, indent=2))
 
 
 if __name__ == "__main__":

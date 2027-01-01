@@ -13,6 +13,9 @@ how quickly the Swing or Rust desktop becomes usable. See the
 and the [differential corpus](analysis-performance.md#differential-comparison-with-ghidra)
 for automatic discovery coverage. Whole-program analyzer defaults differ.
 
+See the [Windows eight-function results](windows-open-performance.md#matched-headless-functions)
+for matched sparse and dense PE inputs, including timing and process-tree memory.
+
 ## Reproduce
 
 Use a trusted official Ghidra 12.2 PUBLIC installation and a supported JDK,
@@ -44,15 +47,17 @@ python3 -I -B scripts/benchmark-functions.py --rust target/release/ghidra-rust-h
   --ghidra /opt/ghidra_12.2_PUBLIC --java /opt/jdk-25/bin/java --case sample --repeats 3
 ```
 
-Use `--case expanded` or `--case large` to measure a bigger import with the
-same two requested functions. [desktop.c](../tests/fixtures/desktop.c) has
-no CRT dependencies. The [generator](../scripts/native-fixtures.py) adds
-1,024 unrelated functions and either 2 or 32 MiB of file-backed data.
+Use `--case expanded`, `--case medium`, `--case dense` or `--case large`
+to measure a bigger import with the same two requested functions.
+[desktop.c](../tests/fixtures/desktop.c) has no CRT dependencies. The
+[generator](../scripts/native-fixtures.py) adds 1,024 functions and
+2, 8, 8 or 32 MiB of file-backed data respectively. The two 8 MiB cases
+exercise a mostly zero-filled region and a deterministic dense region.
 Linker maps or `nm` supply the exact addresses of `main` and `branch_loop`.
 Generated binaries are never run.
 
-To compare eight functions, use `--case large --eight-functions` or
-`--case expanded --eight-functions` in both the timed and sampled runs.
+To compare eight functions, add `--eight-functions` to any of these four
+cases in both the timed and sampled runs.
 The runner resolves `main`, `branch_loop` and the generated functions
 `extra_0000`, `extra_0001`, `extra_0255`, `extra_0512`, `extra_0768` and
 `extra_1023` from compiler output, in that order. Those six functions
@@ -120,6 +125,11 @@ load, worker counts, individual values, medians, median absolute deviations
 and ranges. A failed run records the reason and omits the comparison.
 The workflow keeps hashes and sizes for the exported code. Treat local
 reports as private.
+
+The summary gives the verified function and instruction counts and the
+functions per second for the entire launch, including import and exit.
+This rate depends on the number and complexity of the requested functions.
+It does not estimate steady-state decompilation throughput.
 
 Wall time begins before process creation and ends after exit. It includes
 Rust IPC and JSON serialization, JVM initialization, Ghidra script loading

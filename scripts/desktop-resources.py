@@ -149,6 +149,20 @@ def peaks(samples, resident, other):
     return result
 
 
+def windows_breakdown(samples, loaded):
+    # Split each tree peak at the observation that actually produced it.
+    # Adding independent per-process maxima invents a peak that need never exist.
+    result = {}
+    for name, sample in (("loaded", loaded),
+                         ("peak_private", max(samples, key=lambda s: s.private)),
+                         ("peak_working_set", max(samples, key=lambda s: s.working_set))):
+        for metric in ("working_set", "private"):
+            root = getattr(sample, "root_" + metric)
+            result[f"desktop_{metric}_at_{name}_kib"] = root
+            result[f"children_{metric}_at_{name}_kib"] = getattr(sample, metric) - root
+    return result
+
+
 def memory_names(windows):
     return ("working_set", "private") if windows else ("rss", "pss")
 
@@ -206,6 +220,7 @@ def summarize(samples, events, pid, *, windows=False):
     resident, other = memory_names(windows)
     return {
         **peaks(samples, resident, other),
+        **(windows_breakdown(samples, start) if windows else {}),
         "frame_cpu": frame_cpu(samples, events, origin, pid),
         f"loaded_{other}_kib": getattr(start, other),
         f"closed_{other}_kib": getattr(released[0], other),

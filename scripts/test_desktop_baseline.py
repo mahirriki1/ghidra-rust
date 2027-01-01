@@ -101,6 +101,9 @@ def records():
     emit("desktop_verified")
     for launch in [r for r in rows if r["phase"] == "worker_start"]:
         rows.insert(rows.index(launch), dict(launch, phase="worker_spawn"))
+    for request in [r for r in rows if r["phase"] == "open"]:
+        rows.insert(rows.index(request) + 1, dict(request, phase="reply_reader_validation", peer=1,
+                                                 start_us=request["start_us"] + 550, elapsed_us=50))
     emit("trace_health", len(rows))
     return rows
 
@@ -120,6 +123,9 @@ class DesktopTraceTests(unittest.TestCase):
         self.assertEqual(row["analysis_ms"], 32)
         self.assertEqual(row["reopen_ms"], 4)
         self.assertEqual(row["initial_open_ms"], 1.5)
+        self.assertEqual(row["initial_to_reader_ms"], 0.6)
+        self.assertEqual(row["initial_adoption_wait_ms"], 0.4)
+        self.assertEqual(row["initial_adoption_ms"], 0.5)
         self.assertEqual(row["reopen_open_ms"], 1.3)
         self.assertEqual(row["reopen_before_open_ms"], 2)
         self.assertEqual(row["reopen_after_open_ms"], 0.7)
@@ -137,6 +143,8 @@ class DesktopTraceTests(unittest.TestCase):
             ("desktop_memory_end", "value", 1), ("desktop_text_end", "value", 0),
             ("worker_start", "phase", "other"), ("worker_spawn", "value", 8),
             ("worker_spawn", "elapsed_us", 100), ("open", "request", 2),
+            ("reply_reader_validation", "peer", 999), ("reply_reader_validation", "elapsed_us", 550),
+            ("reply_reader_validation", "phase", "other"),
             ("gui_reply_adoption", "elapsed_us", 3000),
             ("gui_frame_cpu", "pid", 18), ("desktop_save_end", "panicking", True),
             ("trace_health", "value", 0), ("trace_health", "dropped", 1),
@@ -165,12 +173,26 @@ class DesktopTraceTests(unittest.TestCase):
         spawns = [r for r in rows if r["phase"] == "worker_spawn"]
         spawns[0].update(elapsed_us=180, value=12)
         spawns[1].update(elapsed_us=540, value=15)
+        for event, launch in zip((r for r in rows if r["phase"] == "reply_reader_validation"), launches):
+            event.update(peer=launch["value"])
         result = self.measure(rows)
         self.assertEqual((result["initial_spawn_ms"], result["reopen_spawn_ms"]), (0.18, 0.54))
         self.assertEqual((result["initial_worker_ms"], result["initial_worker_pid"]), (0.25, 12))
         self.assertEqual((result["reopen_worker_ms"], result["reopen_worker_pid"]), (0.85, 15))
         launches[1].update(elapsed_us=1001)
         with self.assertRaisesRegex(ValueError, "Open timing"):
+            self.measure(rows)
+
+    def test_pre_window_marker_must_enclose_adoption_of_the_first_reply(self):
+        rows = records()
+        i = next(i for i, r in enumerate(rows) if r["phase"] == "gui_reply_adoption")
+        self.assertFalse(self.measure(rows)["initial_pre_window"])
+        marker = dict(rows[i], phase="launch_open_adoption")
+        rows.insert(i + 1, marker)
+        rows[-1]["value"] += 1
+        self.assertTrue(self.measure(rows)["initial_pre_window"])
+        marker["start_us"] += 1
+        with self.assertRaisesRegex(ValueError, "pre-window"):
             self.measure(rows)
 
     def test_killed_worker_must_have_published_a_clean_open_for_its_own_image(self):
@@ -184,6 +206,19 @@ class DesktopTraceTests(unittest.TestCase):
                 event("request_published", 1), event("graph")]
         rows[-1].update(request=2, dropped=3)
         self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 80)
+        self.assertEqual(desktop.worker_open(rows, 123, 80)["staged_bytes"], 80)
+        def staged(*events):
+            return desktop.worker_open(rows[:3] + list(events) + rows[3:], 123, 80)
+        compact = event("open_snapshot_staged_bytes", 5)
+        retained = event("open_snapshot_retained_bytes", 5)
+        expanded = event("snapshot_expand", 80)
+        self.assertEqual(staged(compact, retained)["duplicate_bytes"], 5)
+        self.assertEqual(staged(compact, expanded, retained)["copy_ms"], 0.04)
+        for bad in [(expanded,), (compact,), (compact, expanded, expanded, retained),
+                    (dict(compact, value=81), retained), (compact, dict(expanded, value=79), retained),
+                    (compact, dict(retained, value=80))]:
+            with self.assertRaises(ValueError):
+                staged(*bad)
         rows[4].update(value=80)
         self.assertEqual(desktop.worker_open(rows, 123, 80)["duplicate_bytes"], 160)
         for i, bad in [(1, {"pid": 456}), (2, {"dropped": 1}), (3, {"value": 12}),
@@ -236,6 +271,8 @@ class DesktopResourceTests(unittest.TestCase):
                 if sys.platform == "win32":
                     self.assertGreater(data.working_set, 0)
                     self.assertGreater(data.private, 0)
+                    self.assertTrue(0 < data.root_private < data.private)
+                    self.assertTrue(0 < data.root_working_set < data.working_set)
                 else:
                     self.assertGreater(data.pss, 0)
                     self.assertGreaterEqual(data.rss, data.pss)
@@ -258,6 +295,18 @@ class DesktopResourceTests(unittest.TestCase):
             desktop.resource_metrics(samples, dict(sampler, tree="proc"))
         with self.assertRaises(ValueError):
             desktop.resource_metrics(dict(samples, working_set_at_peak_private_kib=101), sampler)
+
+        from types import SimpleNamespace
+        loaded = SimpleNamespace(working_set=100, private=135, root_working_set=60, root_private=75)
+        saving = SimpleNamespace(working_set=90, private=150, root_working_set=55, root_private=99)
+        samples.update(resources.windows_breakdown([loaded, saving], loaded))
+        samples.update(private_at_peak_working_set_kib=135)
+        sampler.update(process_split=True)
+        desktop.resource_metrics(samples, sampler)
+        self.assertEqual(samples["children_private_at_peak_private_kib"], 51)
+        self.assertEqual(samples["children_private_at_peak_working_set_kib"], 60)
+        with self.assertRaisesRegex(ValueError, "process split"):
+            desktop.resource_metrics(dict(samples, desktop_private_at_peak_private_kib=75), sampler)
 
     def test_active_cpu_skips_short_windows_and_reused_pids(self):
         events = [{"phase": "worker_start", "start_us": 10, "value": 21},
@@ -328,7 +377,7 @@ class NativeFixtureTests(unittest.TestCase):
     def test_rebuilt_images_and_symbols_match_across_temporary_directories(self):
         def build_all():
             inputs = {}
-            for case in desktop.LARGE_CASES:
+            for case in desktop.SCALE_CASES:
                 for standalone in ([True] if desktop.WINDOWS else [False, True]):
                     with tempfile.TemporaryDirectory() as folder:
                         binary, symbols = desktop.fixtures.build(Path(folder), case, freestanding=standalone)
@@ -358,6 +407,38 @@ class StagedBuildTests(unittest.TestCase):
                 with patch.object(desktop, "command", return_value=output):
                     with self.assertRaisesRegex(ValueError, "reused"):
                         desktop.build(Path("archive"))
+
+    def test_archived_release_probes_cannot_reuse_stale_builds_or_test_hook_features(self):
+        for client, target in [(True, "worker-profile"), (False, "ghidra_rust")]:
+            executable = dict(executable=target, target=dict(name=target), fresh=False,
+                              profile=dict(test=not client, debug_assertions=False), features=["capture", "performance"])
+            with patch.object(desktop, "command", return_value=json.dumps(executable)):
+                self.assertEqual(desktop.build_probe(Path("archive"), client=client), Path(target))
+            for change in [dict(fresh=True), dict(features=["capture", "performance", "test-hooks"]),
+                           dict(profile=dict(test=client, debug_assertions=False))]:
+                with self.subTest(client=client, change=change), patch.object(
+                        desktop, "command", return_value=json.dumps({**executable, **change})):
+                    with self.assertRaisesRegex(ValueError, "fresh release"):
+                        desktop.build_probe(Path("archive"), client=client)
+
+    def test_archive_overlay_is_explicit_and_never_targets_the_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            path = archive / desktop.PROBES
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"older test")
+            original = desktop.digest(path)
+            working = desktop.digest(desktop.ROOT / desktop.PROBES)
+            with self.assertRaisesRegex(ValueError, "different hot path"):
+                desktop.archive_probes(archive, False)
+            self.assertEqual(desktop.digest(path), original)
+            with self.assertRaisesRegex(ValueError, "private archived"):
+                desktop.archive_probes(desktop.ROOT, True)
+            with self.assertRaisesRegex(ValueError, "requires --revision"):
+                desktop.stage(archive / "result", hot_paths=True, overlay=True)
+            self.assertEqual(desktop.archive_probes(archive, True), (original, working))
+            self.assertEqual(desktop.digest(path), working)
+            self.assertEqual(desktop.digest(desktop.ROOT / desktop.PROBES), working)
 
     def test_staging_copies_a_verified_build_and_detects_substitutions(self):
         with tempfile.TemporaryDirectory() as tmp:

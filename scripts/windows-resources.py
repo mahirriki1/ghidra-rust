@@ -30,6 +30,8 @@ class Sample(NamedTuple):
     ticks: dict
     working_set: int
     private: int
+    root_working_set: int
+    root_private: int
 
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -127,7 +129,7 @@ def sample(root, phase):
     tree = children()
     pending = [(root, 0)]
     cpu = {}
-    resident = private = 0
+    resident = private = root_ws = root_commit = 0
     while pending:
         pid, parent_birth = pending.pop()
         data = stat(pid)
@@ -137,10 +139,12 @@ def sample(root, phase):
         if (pid, birth) in cpu or len(cpu) >= 64:
             raise ValueError("unexpected measured process tree")
         cpu[pid, birth] = used
+        if pid == root:
+            root_ws, root_commit = ws, commit
         resident += ws
         private += commit
         pending.extend((p, birth) for p in tree.get(pid, ()))
-    return Sample(phase, start, time.perf_counter_ns(), cpu, resident, private)
+    return Sample(phase, start, time.perf_counter_ns(), cpu, resident, private, root_ws, root_commit)
 
 
 @contextmanager

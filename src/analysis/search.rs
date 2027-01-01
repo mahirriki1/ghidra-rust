@@ -31,10 +31,14 @@ impl LoadedProgram {
             });
         }
         let cached = self.search.as_ref().expect("search prepared");
-        let context = cached.domain.request_context(&request)?;
+        let context = cached
+            .domain
+            .context_for_pattern(&request, &cached.pattern)?;
         let page = cached
             .domain
-            .scan(&self.snapshot, &cached.pattern, &context)?;
+            .scan_ranges(&cached.pattern, &context, |range| {
+                self.snapshot.chunk(range)
+            })?;
         Ok(Response::MemorySearch(page))
     }
 }

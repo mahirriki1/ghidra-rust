@@ -51,7 +51,7 @@ enum Interruption {
     ReadFailed(String),
 }
 
-/// One read of worker output by [`bounded_line`].
+/// One read of worker output by [`read_frame`].
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
     /// A complete, newline-terminated frame.
@@ -522,14 +522,16 @@ impl WorkerClient {
                 let mut architecture = String::new();
                 let mut binary_sha256 = String::new();
                 let mut image_len = 0;
+                let mut scratch = Vec::new();
                 loop {
-                    let event = match bounded_line(&mut reader, MAX_RESPONSE).and_then(|line| {
+                    let frame = read_frame(&mut reader, MAX_RESPONSE, std::mem::take(&mut scratch));
+                    let event = match frame.and_then(|line| {
                         match line {
                             Frame::Line(line) => {
                                 let _preflight = crate::performance::span("reply_preflight");
-                                let request_id =
+                                let shape =
                                     check_reply_order(&line, &reader_sent, &mut answered)?;
-                                Ok(Some((line, request_id)))
+                                Ok(Some((line, shape)))
                             }
                             Frame::End => Ok(None),
                             Frame::Interrupted(interruption) => {
@@ -539,11 +541,16 @@ impl WorkerClient {
                             }
                         }
                     }) {
-                        Ok(Some((line, request_id))) => {
-                            let _trace_context = crate::performance::context(request_id);
+                        Ok(Some((line, shape))) => {
+                            let _trace_context = crate::performance::context(shape.id);
                             let parsing = crate::performance::span("reply_parse");
-                            let decoded = serde_json::from_slice::<WorkerResponse>(&line);
+                            let decoded = crate::model::wire::decode(&line, &shape.kind);
                             parsing.finish(line.len() as u64);
+                            if line.capacity() <= crate::model::wire::REUSE_LIMIT {
+                                scratch = line;
+                            } else {
+                                drop(line);
+                            }
                             match decoded {
                                 Ok(mut reply) => {
                                     let (signature_context, purpose) =
@@ -1343,7 +1350,11 @@ fn exit_diagnostic(
 /// terminal reply per sent request, in order. Progress replies are small and
 /// must belong to an unanswered request. This bounds how many large replies a
 /// misbehaving worker can queue.
-fn check_reply_order(line: &[u8], sent: &AtomicU64, answered: &mut u64) -> Result<u64, String> {
+fn check_reply_order(
+    line: &[u8],
+    sent: &AtomicU64,
+    answered: &mut u64,
+) -> Result<crate::bounded::ReplyShape, String> {
     let preflight = crate::performance::span("reply_preflight_scan");
     let shape = crate::bounded::check_reply(line)?;
     if shape.id <= *answered || shape.id > sent.load(Ordering::Acquire) {
@@ -1354,13 +1365,18 @@ fn check_reply_order(line: &[u8], sent: &AtomicU64, answered: &mut u64) -> Resul
     if shape.kind != "progress" && shape.kind != "debug_started" {
         *answered = shape.id;
     }
-    Ok(shape.id)
+    Ok(shape)
+}
+
+#[cfg(test)]
+fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String> {
+    read_frame(reader, limit, Vec::new())
 }
 
 /// Reads one frame of at most `limit` bytes. An oversized frame is an
 /// error (a rejected reply); output that ends early is [`Frame::Interrupted`].
-fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String> {
-    let mut line = Vec::new();
+fn read_frame(reader: &mut impl BufRead, limit: usize, mut line: Vec<u8>) -> Result<Frame, String> {
+    line.clear();
     loop {
         let buffer = match reader.fill_buf() {
             Ok(buffer) => buffer,
@@ -1378,11 +1394,13 @@ fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String
                 Frame::Interrupted(Interruption::Truncated)
             });
         }
-        let end = buffer.iter().position(|&byte| byte == b'\n');
+        let end = memchr::memchr(b'\n', buffer);
         let count = end.map_or(buffer.len(), |end| end + 1);
         if count > limit.saturating_sub(line.len()) {
             return Err("Worker response exceeded the 32 MiB limit".into());
         }
+        crate::model::wire::reserve_frame(&mut line, count, limit)
+            .map_err(|_| "Cannot allocate the worker response buffer")?;
         line.extend_from_slice(&buffer[..count]);
         reader.consume(count);
         if end.is_some() {
@@ -1391,10 +1409,10 @@ fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Frame, String
     }
 }
 
-/// A client for host tests over an idle `sh` child that accepts every
-/// request: `events` are the only output events, in order.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 impl WorkerClient {
+    /// Give tests that send arbitrary requests an idle child to drain them.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_events(events: Vec<TimedEvent>) -> Self {
         use std::os::unix::process::CommandExt;
         // Its own group, as `kill_worker` signals the worker's group.
@@ -1407,6 +1425,15 @@ impl WorkerClient {
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
+        let (mut client, _) = Self::with_queued_events(events);
+        client.child = Some(child);
+        client.input = WorkerInput::Direct(input);
+        client
+    }
+
+    /// Receive a fixed sequence without a subprocess. Keep the bounded
+    /// request queue observable so a poll cannot silently send extra work.
+    pub(crate) fn with_queued_events(events: Vec<TimedEvent>) -> (Self, Receiver<Vec<u8>>) {
         let (sender, receiver) = mpsc::sync_channel(events.len() + 1);
         for event in events {
             sender.send(Some(event)).unwrap();
@@ -1414,15 +1441,16 @@ impl WorkerClient {
         // Queued events stay readable; later polls find none.
         drop(sender);
         let path = std::env::current_exe().unwrap();
-        Self {
-            child: Some(child),
+        let (input, requests) = mpsc::sync_channel(1);
+        let client = Self {
+            child: None,
             diagnostics: Arc::new(Mutex::new(Diagnostics::default())),
             eof: None,
             eof_reported: false,
             failure: None,
             interrupted: Arc::new(Mutex::new(None)),
             context: eframe::egui::Context::default(),
-            input: WorkerInput::Direct(input),
+            input: WorkerInput::Queued(input),
             events: receiver,
             next_id: 0,
             sent: Arc::new(AtomicU64::new(0)),
@@ -1440,7 +1468,8 @@ impl WorkerClient {
             source_lease: None,
             signature_context: Arc::new(Mutex::new(String::new())),
             sent_search: Arc::new(Mutex::new(None)),
-        }
+        };
+        (client, requests)
     }
 }
 
@@ -1448,14 +1477,49 @@ impl WorkerClient {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(windows, worker_sla))]
+    #[test]
+    fn asynchronous_reaping_releases_the_workers_language_directories() {
+        use std::time::{Duration, Instant};
+        let exe = crate::app::test_worker().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("original.elf");
+        std::fs::write(&binary, crate::analysis::tests::elf_fixture()).unwrap();
+        for opening in [false, true] {
+            let mut client =
+                WorkerClient::start_using_executable(Default::default(), &binary, &exe).unwrap();
+            let path = client.child.as_ref().unwrap().language_path();
+            if opening {
+                client
+                    .send(Request::Open {
+                        loader: Default::default(),
+                        path: binary.to_str().unwrap().into(),
+                        debug: Default::default(),
+                    })
+                    .unwrap();
+                // Simulate closing a tab as soon as the worker has staged files.
+                let start = Instant::now();
+                while !path.join("x86-64.sla").is_file() {
+                    assert!(start.elapsed() < Duration::from_secs(15));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            drop(client);
+            let start = Instant::now();
+            while path.try_exists().unwrap_or(true) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{path:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     #[test]
     fn conditional_poll_preserves_the_front_event_and_its_deadline() {
         let response = || crate::model::Response::Error {
             message: "test".into(),
         };
         let arrived = std::time::Instant::now();
-        let mut client = WorkerClient::with_events(vec![
+        let (mut client, requests) = WorkerClient::with_queued_events(vec![
             (
                 arrived,
                 WorkerEvent::Reply(Box::new(WorkerResponse {
@@ -1478,6 +1542,7 @@ mod tests {
             if time == arrived && error == "stopped")
         );
         assert!(client.poll().is_none());
+        assert!(requests.try_recv().is_err());
         client.stop_and_wait().unwrap();
     }
 
@@ -1807,6 +1872,35 @@ mod tests {
             response: decompiled(PrototypeSource::DebugInfo),
         };
         assert!(admit_reply(&queue, &forged).is_err());
+    }
+
+    #[test]
+    fn full_octet_pages_fit_reusable_storage_and_a_final_newline_stays_bounded() {
+        let mut page = serde_json::to_vec(&WorkerResponse {
+            id: u64::MAX,
+            response: crate::model::Response::Bytes {
+                address: u64::MAX - crate::model::MAX_BYTE_READ as u64,
+                bytes: vec![255; crate::model::MAX_BYTE_READ],
+            },
+        })
+        .unwrap();
+        page.push(b'\n');
+        let mut reader = BufReader::with_capacity(8192, page.as_slice());
+        let Frame::Line(frame) = bounded_line(&mut reader, MAX_RESPONSE).unwrap() else {
+            panic!("missing full byte page")
+        };
+        assert_eq!(frame, page);
+        assert!(frame.capacity() <= crate::model::wire::REUSE_LIMIT);
+
+        // The final byte can be a separate read at the frame limit.
+        let mut record = vec![b'x'; 1 << 20];
+        record.push(b'\n');
+        let mut reader = BufReader::with_capacity(8192, record.as_slice());
+        let Frame::Line(frame) = bounded_line(&mut reader, record.len()).unwrap() else {
+            panic!("missing the last byte")
+        };
+        assert_eq!(frame, record);
+        assert!(frame.capacity() <= record.len());
     }
 
     #[test]

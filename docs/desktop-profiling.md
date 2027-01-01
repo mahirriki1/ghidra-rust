@@ -459,13 +459,39 @@ including the warm-up. The report contains each measurement, the median
 and median absolute deviation. It also records host CPU usage over the
 whole driver launch, including verification and shutdown.
 
+For a compatibility check, stage both revisions with `--with-hot-paths`
+and supply `--client target/after/worker-profile.exe` together with
+`--compat-client target/before/worker-profile.exe`. After timing, the
+second client opens the very same file with each worker. All four
+combinations must agree on the full reply digest. The extra checks stay
+out of the timing distributions. Separate invocations recreate the input
+and can differ in both path and file identity even with identical bytes.
+
+To isolate the effect of a Windows launcher's temporary language directory,
+pass the **same candidate worker path twice** with both clients and add
+`--pair-clients`. This separate run alternates the compatibility client
+and current client, in that order in the report. Verify the worker digest,
+the reply digest and the registry bytes for both groups. A launcher without
+a directory should report zero registry bytes. Check the worker's own
+engine and registry times to distinguish initialization from changes in
+launcher setup, transport and parsing.
+
 - `worker_start` measures the client's input protection, process creation
   and channel setup. `worker_spawn` is the process creation portion.
 - `open_to_reader`, `graph_to_reader` and `decompile_to_reader` measure
   dispatch through the end of each reply's validation on the reader thread.
   They exclude the polling delay before the driver sees the validated reply.
 - On Windows, the worker's own trace also supplies Open, engine setup,
-  scan-copy time and retained image payloads. On Linux, use the separate
+  scan-copy time and retained image payloads. Compare
+  `open_engine_and_registry` to include preparing processor descriptions
+  as well as initializing the engine. The scan-copy time includes any
+  temporary expansion during Open. For the generated PE cases, the
+  report also isolates reading, metadata and hashing, PE parsing,
+  inventory construction, symbol names, JSON encoding, pipe writes and
+  client parsing. It checks the encoded and received frame lengths,
+  including the newline. These intervals can overlap and use separate
+  process clocks. Client parsing always measures the chosen fixed client.
+  On Linux, use the separate
   trace-enabled bubblewrap run below to see those internal phases.
 
 ### Trace-enabled Linux worker
@@ -480,7 +506,8 @@ cargo +1.98.1 build --release --locked --features performance --bin ghidra-rust
 python3 -I -B scripts/profile-engine.py /path/to/reference /path/to/candidate --repeats 20
 ```
 
-Add `--large` for the optional mapped 32 MiB input. The same generated
+Add `--large` for the optional mapped 32 MiB input or `--scale` for that
+input and both sparse and dense 8 MiB layouts. The same generated
 inputs are available in the [native desktop workload](desktop-performance.md#workload).
 
 Use only trusted builds. Each launch runs a fresh worker in bubblewrap with
@@ -509,12 +536,14 @@ that emit ownership markers. An older worker without those markers gets
 `null`. On Windows the native desktop runner collects the same fields
 separately for the initial worker and the worker that reopened the project.
 
-| Field | Logical input bytes held immediately after engine initialization |
+| Field | Logical image payload at Open |
 | --- | --- |
-| `scan_bytes` | Immutable copy used for metadata-bound byte responses, scanning and discovery |
+| `scan_bytes` | Complete logical length of the immutable snapshot used for bytes, scanning and discovery |
+| `staged_bytes` | Snapshot data held while constructing the engine |
+| `retained_snapshot_bytes` | Snapshot data held upon returning from Open |
 | `loader_bytes` | Pinned engine's initialized object load image |
 | `builder_bytes` | Original vector kept by the engine builder, or zero once released |
-| `duplicate_bytes` | Payload beyond one image, calculated as scan plus builder bytes |
+| `duplicate_bytes` | Payload beyond one image, calculated as retained snapshot plus builder bytes |
 
 The pinned engine's `ObjectArchitecture::build_loader` copies the input
 vector. The worker releases the builder after verifying the language,
@@ -522,15 +551,30 @@ loader and translator. It never reinitializes that architecture or restores
 engine XML. Reopening or restarting constructs a fresh worker and checks
 the file identity and digest again. Review ownership at each engine update.
 The scan snapshot and loader must remain independent of subsequent file
-changes. All three copies can coexist during initialization. Logical byte
-counts exclude vector slack, indexes and allocator overhead. Use the
+changes. All three full copies can coexist during initialization on dense
+inputs. Logical byte counts exclude vector slack, indexes and allocator
+overhead. Use the
 [tree sampler](desktop-performance.md#desktop-memory-and-idle-cpu) for
 observed process memory.
 
-### Linux processor descriptions
+For an input of at least 1 MiB, the worker can omit whole 16 KiB blocks
+verified to contain only zeros. The last short block is checked in full.
+It keeps this representation only when the remaining payload is at most
+one quarter of the original. With debug recovery enabled, embedded
+DWARF or a possible companion keeps the original contiguous snapshot
+so lazy debug lookups share the same certified allocation. Byte and
+memory-search ranges come from that snapshot. Parsers requiring a
+contiguous slice can temporarily
+materialize one complete image, shared until the end of the request.
+The loader still holds its own copy. A compact snapshot therefore does
+not imply that peak memory falls by the same amount as retained bytes.
+Earlier builds without these markers count the full scan length as both
+staged and retained.
 
-Native Linux builds use the pinned engine's public API to expand the x86,
-x86-64, AArch64 and Apple Silicon SLEIGH descriptions once during the
+### Native processor descriptions
+
+Native Linux and Windows builds use the pinned engine's public API to expand
+the supported SLEIGH descriptions once during the
 build. The build writes zlib versions to Cargo's output directory, checks
 that the engine decodes each one to exactly the original bytes, and embeds
 them alongside the original XZ versions. An engine update must pass these
@@ -547,9 +591,32 @@ lazy reads. It disappears with the sandbox, including on abrupt worker exit.
 No path from a project or analyzed image is used to select language files.
 
 This trades additional build work, executable size and per-worker tmpfs
-space for less CPU work on cold opens. The data is private to each worker.
-There is no persistent cache or new host mount. Windows, unbound workers
-and direct in-process analysis keep the engine's embedded registry.
+space. The data is private to each worker. There is no persistent cache or
+new host mount.
+
+On Windows, the launcher pins a fresh local temporary directory and
+its ancestors until the worker exits. Only the three pipe handles are
+inherited. Each worker's private environment block includes a random
+directory name under its temporary root. The worker rejects reparse
+points and unexpected entries, creates files exclusively and holds
+them against replacement with delete-on-close handles.
+
+On each bound Open, the Windows worker uses the validated target to
+select four bundled files. These are the language index, SLEIGH
+description, processor specification and compiler specification. It
+checks the bytes through the engine and requires the same full language
+and compiler IDs as the embedded registry. The temporary registry is
+active only during engine construction. The previous registry is restored
+and the files close even if initialization fails. Another Open can select
+a different target. If staging or verification fails, the worker keeps
+the embedded registry. The `open_language_registry` span reports the
+staged payload separately from `open_engine_image`.
+
+When a job is killed, the files close before the launcher releases the
+directory. Neither side recursively deletes a tree by name. No analyzed
+bytes are written there. Windows jobs still provide no filesystem or
+network sandbox. Unbound workers and direct in-process analysis keep the
+embedded registry on either platform.
 
 ### Cold worker measurements
 
