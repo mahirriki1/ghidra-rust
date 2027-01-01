@@ -467,6 +467,12 @@ combinations must agree on the full reply digest. The extra checks stay
 out of the timing distributions. Separate invocations recreate the input
 and can differ in both path and file identity even with identical bytes.
 
+Current Windows x64 workers use an AppContainer and the embedded registry.
+They do not receive the host's `GHIDRA_RUST_PERF_DIR`. Host timing spans
+remain available. Historical worker trace and language staging comparisons
+below require the corresponding earlier builds. Do not mix their worker
+executables with a current controller.
+
 To isolate the effect of a Windows launcher's temporary language directory,
 pass the **same candidate worker path twice** with both clients and add
 `--pair-clients`. This separate run alternates the compatibility client

@@ -472,6 +472,7 @@ impl Container {
         let budgets = crate::resources::budgets();
         for key in [
             "APPDATA",
+            "GHIDRA_RUST_DEBUG_TRACE",
             crate::resources::IMAGE_SETTING,
             crate::resources::RESULTS_SETTING,
             "LOCALAPPDATA",
@@ -481,6 +482,14 @@ impl Container {
             "USERPROFILE",
         ] {
             let value = match key {
+                // Only the presence of this opt-in diagnostic switch matters.
+                // Never pass its value or a host profiling directory.
+                "GHIDRA_RUST_DEBUG_TRACE" => {
+                    if std::env::var_os(key).is_none() {
+                        continue;
+                    }
+                    "1".into()
+                }
                 crate::resources::IMAGE_SETTING => {
                     (budgets.image / (1024 * 1024)).to_string().into()
                 }
