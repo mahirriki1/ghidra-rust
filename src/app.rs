@@ -17651,8 +17651,12 @@ mod tests {
             text_rect(&output, "int entry(void)").union(text_rect(&output, "    return café + 1;"));
         assert!(text_rect(&output, "  int café = 1;").intersects(rows));
         assert_eq!(context.memory(|memory| memory.focused()), Some(before));
-        // Tab passes the header controls, then leaves the pane in one step.
-        let mut visited = Vec::new();
+        // Keep the existing fold buttons in the tab order. Nothing else in
+        // the source rows, including the new full-width click targets, may
+        // interrupt keyboard traversal.
+        let fold_lines = [text_rect(&output, "{"), text_rect(&output, "  if (café)")];
+        let mut folds = 0;
+        let mut visited_header = false;
         for step in 0..40 {
             frame(
                 &mut app,
@@ -17664,14 +17668,23 @@ mod tests {
                 break;
             }
             let rect = context.read_response(focused).unwrap().rect;
-            assert!(
-                rect.bottom() <= rows.top(),
-                "a source row took focus at {rect:?}"
-            );
-            visited.push(focused);
+            if rect.bottom() <= rows.top() {
+                visited_header = true;
+            } else {
+                assert!(
+                    rect.width() == pseudocode_folds::GUTTER
+                        && rect.right() <= rows.left()
+                        && fold_lines
+                            .get(folds)
+                            .is_some_and(|line| line.y_range().contains(rect.center().y)),
+                    "a source row took focus at {rect:?}"
+                );
+                folds += 1;
+            }
         }
         assert_eq!(context.memory(|memory| memory.focused()), Some(after));
-        assert!(!visited.is_empty(), "the header controls stay reachable");
+        assert!(visited_header, "the header controls stay reachable");
+        assert_eq!(folds, fold_lines.len(), "both folds stay reachable");
 
         // A pointer click on unused width chooses the line and leaves Space
         // to switch the Listing to the Graph.
