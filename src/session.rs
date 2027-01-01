@@ -1410,7 +1410,8 @@ mod tests {
             write(4, pre).unwrap().annotations[&0x1000].pre_comment,
             "above"
         );
-        let error = write(6, pre).unwrap_err();
+        assert_eq!(write(6, pre).unwrap().version, 6);
+        let error = write(7, pre).unwrap_err();
         assert!(error.contains("Unsupported session version"), "{error}");
         let error = write(
             1,

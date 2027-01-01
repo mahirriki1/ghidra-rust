@@ -10,6 +10,7 @@ pub(super) enum Workflow {
     Pre(u64),
     Type(u64),
     Apply(u64),
+    ShowPreview(u64),
     Preview(u64),
     ReturnToEdit(u64),
     SaveInline(u64),
@@ -17,8 +18,10 @@ pub(super) enum Workflow {
     HexPage(u64, Option<(u64, egui::Pos2)>),
     HexClick(u64, Option<u64>),
     HexComment(u64),
+    FocusHex(u64, u8),
     CancelHex,
     BackToMarks,
+    ShowMarks(u8),
     Mark(usize),
     Detached,
     History,
@@ -207,8 +210,10 @@ impl Run {
                     return Err("Pre comment did not receive text input".into());
                 }
                 self.click_control(ctx, "Preview")?;
-                Preview(pc)
+                ShowPreview(pc)
             }
+            // The click changes the mode after the control's caption is painted.
+            ShowPreview(pc) => Preview(pc),
             Preview(pc) => {
                 self.click_control(ctx, "Write")?;
                 ReturnToEdit(pc)
@@ -286,6 +291,24 @@ impl Run {
                 {
                     return Err("The comment shortcut did not follow the clicked byte".into());
                 }
+                FocusHex(base, 0)
+            }
+            FocusHex(base, attempt) => {
+                if attempt < 8
+                    && self.app.current_comment_address() == Some(base)
+                    && self.app.notes.editing()
+                    && !ctx.text_edit_focused()
+                {
+                    return Ok(Step::Workflow(FocusHex(base, attempt + 1)));
+                }
+                if self.app.current_comment_address() != Some(base) || !ctx.text_edit_focused() {
+                    return Err(format!(
+                        "No focused Hex editor at {base:#x} after layout. Active {}, focus pending {}, widget {:?}",
+                        self.app.notes.editing(),
+                        self.app.focus_comment,
+                        ctx.memory(|m| m.focused())
+                    ));
+                }
                 self.events.push(Event::Text("unsaved byte draft".into()));
                 CancelHex
             }
@@ -302,7 +325,16 @@ impl Run {
                 }
                 self.app.tab = Tab::Listing;
                 self.app.open_comment(self.entry);
-                Mark(0)
+                ShowMarks(0)
+            }
+            ShowMarks(attempt) => {
+                // Manage opens a new window after Escape closes the Hex editor.
+                // Wait for a visible, stable button before sending the click.
+                if attempt < 8 && (attempt == 0 || super::docking::label(ctx, "Plate").is_err()) {
+                    return Ok(Step::Workflow(ShowMarks(attempt + 1)));
+                }
+                self.apply_mark_input(ctx, 0)?;
+                Mark(1)
             }
             Mark(index) => {
                 if self.apply_mark_input(ctx, index)? {

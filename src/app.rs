@@ -3008,6 +3008,7 @@ impl DesktopApp {
         if let Some(address) = self.current_comment_address() {
             self.start_inline(address, kind);
         } else {
+            self.switch_comment_kind(kind);
             self.focus_comment = false;
             if self.comment_origin == CommentOrigin::CodeLine(None) {
                 self.status = "No comment address on this line.".into();

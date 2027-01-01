@@ -109,13 +109,20 @@ impl DesktopApp {
             if draft.changed() {
                 self.notes.pending.insert(key, draft);
             }
-            self.comment_edit.clear();
-            self.comment_draft_address = None;
-            self.focus_comment = false;
-            self.annotations_open = false;
-            if self.analyst.kind == CommentKind::Function {
-                self.analyst.kind = CommentKind::EndOfLine;
-            }
+            self.close_inline();
+        }
+    }
+
+    fn close_inline(&mut self) {
+        self.notes.active = None;
+        self.comment_edit.clear();
+        self.comment_draft_address = None;
+        self.focus_comment = false;
+        self.annotations_open = false;
+        // Manage exposes only address comments. Never let a hidden function
+        // kind follow the cursor to a non-entry address.
+        if self.analyst.kind == CommentKind::Function {
+            self.analyst.kind = CommentKind::EndOfLine;
         }
     }
 
@@ -238,10 +245,7 @@ impl DesktopApp {
             };
         }
         self.apply_note(pc, note)?;
-        self.notes.active = None;
-        self.comment_draft_address = None;
-        self.annotations_open = false;
-        self.focus_comment = false;
+        self.close_inline();
         self.status = format!("{} at {pc:#x} applied · Ctrl+Z to undo", kind.title());
         Ok(())
     }
@@ -285,7 +289,9 @@ impl DesktopApp {
             .unwrap()
             .1
             .conflicts(self.note_at(pc), kind);
-        let id = ui.make_persistent_id("inline-text");
+        // One field per program, even when the same draft moves between
+        // Listing, Decompiler and the floating editor.
+        let id = egui::Id::unique("inline-note-text");
         let mut action = None;
         let mut selected = kind;
         let mut jump = None;
@@ -293,7 +299,9 @@ impl DesktopApp {
         let can_undo = self.can_undo_edit();
         let narrow = ui.available_width() < 320.;
         let ctx = ui.ctx().clone();
-        let focus = std::mem::take(&mut self.focus_comment);
+        // Request focus even on the floating window's sizing pass so that
+        // immediate typing on the next frame reaches this exact field.
+        let focus = enabled && std::mem::take(&mut self.focus_comment);
         if focus {
             analyst::clear_input(&ctx, id);
         }
@@ -480,10 +488,7 @@ impl DesktopApp {
         if let Some(action) = action {
             analyst::clear_input(&ctx, id);
             if matches!(action, Action::Cancel) {
-                self.notes.active = None;
-                self.annotations_open = false;
-                self.comment_edit.clear();
-                self.comment_draft_address = None;
+                self.close_inline();
             } else if let Err(error) = self.commit_inline(matches!(action, Action::Delete)) {
                 self.status = error;
             }

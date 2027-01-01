@@ -54,6 +54,7 @@ fn function_and_plate_keep_distinct_styles_bookmarks_and_undo() {
         d.toggle = kind == CommentKind::Plate;
         app.commit_inline(false).unwrap();
     }
+    assert_eq!(app.analyst.kind, CommentKind::EndOfLine);
     let saved = app.note_at(pc).unwrap().clone();
     assert_eq!(saved.plate_comment, "header");
     assert_eq!(saved.function_note, "details");
