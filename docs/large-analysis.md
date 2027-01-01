@@ -251,3 +251,87 @@ files must reopen with matching annotations and image hashes. The probe
 also times loading each file with and without a writer, then making the
 first guarded replacement after reopen. This replacement must reuse zero
 records from the opened database.
+
+## Windows release observations
+
+These observations use the x64 MSVC build at `0db9ef2`, Rust 1.98.1,
+Windows 26300.10253 and a Ryzen 9 8945HS. The machine reported AC power
+at the beginning and end of every run. The tests used one test thread
+and a fresh process for each generated PE. Repeated cases verified the
+same SHA-256 and counts. The fixtures have simple functions and dense
+file-backed data. Results describe this Rust host API workload, with
+debug recovery disabled. They do not establish desktop timings or a
+performance comparison with Ghidra.
+
+### Increasing file size
+
+Medians of three runs with 64 entries, in ascending, descending and
+interleaved size order. Each pass produced 64 graphs, 64 pseudocode
+results and 63 direct calls. The first session closed before the
+separate indexing pass. Build includes project load, worker startup,
+replay and indexing. Reopen starts another session. Attach rebuilds
+the reference lookup. Read loads just the last function after attachment.
+Times are milliseconds. Private and working set are median observed
+process-tree peaks in MiB over the entire run.
+
+| Image (MiB) | Open | Build (range) | Reopen | Attach | Read | Private | Working set |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 305 | 706 (697–885) | 314 | 3.52 | 1.14 | 59.5 | 78.1 |
+| 8 | 319 | 759 (644–788) | 316 | 3.01 | 0.85 | 84.7 | 96.5 |
+| 32 | 314 | 937 (854–1,067) | 460 | 4.13 | 1.21 | 156.2 | 166.0 |
+| 128 | 462 | 2,349 (1,683–2,431) | 1,385 | 6.20 | 1.32 | 444.8 | 456.0 |
+| 160 | 531 | 1,879 (1,769–2,375) | 1,661 | 12.07 | 1.44 | 539.0 | 550.1 |
+| 256 | 622 | 3,591 (3,238–3,602) | 2,991 | 20.12 | 1.30 | 825.8 | 836.2 |
+
+With the original worker kept open during indexing, median peak private
+memory across three runs rose to 142.1, 269.9, 908.4 and 1,385.6 MiB for
+8, 32, 160 and 256 MiB respectively. At 256 MiB the controller alone
+peaked around 7 MiB. Most memory belonged to the workers. Allow for both
+workers when choosing an input budget. These peaks include any overlap
+while a previous worker exits. The OS file cache was not flushed.
+
+### Increasing function count
+
+Medians of three runs per 1 MiB image with the original worker closed.
+Times are milliseconds. The Callers column measures paging through all
+direct calls to one target. The Miss column measures checking both
+fields for an absent literal. The filter answered that query without
+decoding any function. The pseudocode query matched exactly one line
+per function.
+
+| Functions | Build | Attach | Read last | Callers | Miss | Search for `return` | Private (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 706 | 3.52 | 1.14 | 0.13 | 2.10 | 4.66 | 59.5 |
+| 257 | 1,781 | 7.93 | 0.71 | 0.15 | 5.71 | 12.20 | 60.9 |
+| 1,025 | 6,005 | 23.71 | 0.66 | 1.80 | 20.30 | 45.64 | 68.9 |
+| 4,096 | 23,098 | 91.05 | 0.75 | 0.93 | 76.99 | 184.18 | 99.6 |
+
+The 4,096-function index used 5,168,332 bytes. With 8 MiB of result
+memory and 16 MiB for the index, a separate 32 MiB image with 1,025
+functions completed with all 1,024 calls in both configurations.
+The one run with the original worker closed peaked at 152.8 MiB private,
+and the one with it kept open peaked at 263.4 MiB. Attachment took
+234 and 231 ms respectively. All 41 index runs together produced 6,238
+complete memory samples. The sampling limitations above still apply.
+
+### Repeated embedded saves
+
+Medians in milliseconds for four pairs per image. Each incremental save
+reused the embedded image and updated one logical record. The last column
+uses two observations of the first guarded save after reopen, which
+rebuilds the database.
+
+| Image (MiB) | Full (range) | Reusing records (range) | First guarded save |
+| ---: | ---: | ---: | ---: |
+| 1 | 45 (41–61) | 40.5 (33–50) | 98.5 |
+| 8 | 119.5 (98–166) | 97.5 (97–105) | 121.5 |
+| 32 | 304.5 (153–334) | 314 (273–343) | 229.5 |
+| 128 | 1,155 (792–1,802) | 1,329.5 (672–1,958) | 1,611.5 |
+| 160 | 1,335 (940–2,341) | 1,091.5 (738–1,423) | 1,920.5 |
+| 256 | 1,542 (807–2,829) | 1,619.5 (1,461–1,811) | 1,973.5 |
+
+Record reuse did not consistently reduce elapsed time. Copying the
+database and checking both the checkpoint and retained input still
+scale with file size. Guarded load also has a cost. For the 256 MiB
+fixture, median load time over the two files was 1,544 ms without the
+writer and 2,157.5 ms with it.
