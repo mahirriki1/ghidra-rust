@@ -56,7 +56,7 @@ Startup and transport failures return a failing process exit status.
 | Command kind | Fields | Result |
 | --- | --- | --- |
 | `info` | — | Verified image metadata, debug setting and status, known functions, unapplied saved signatures and memory type warnings |
-| `annotations` | — | Session annotations, local renames and signatures. Version 5 adds separate pre, post and plate comments and analyst markings. Version 6 adds function notes and per-note colors. |
+| `annotations` | — | Session annotations, local renames and signatures. Version 5 adds separate pre, post and plate comments and analyst markings. Version 6 adds function notes and per-note colors. Version 7 adds reviewed regions and analyst references, separate from computed xrefs. |
 | `function` | `address`, optional `refresh` (false) | Listing/CFG, pseudocode, mappings, semantic data, origins, cache status |
 | `discover` | — | One bounded discovery step, committed snapshot, and `complete` |
 | `strings` | `minimum_length` | ASCII and printable-ASCII UTF-16LE results, with truncation status |

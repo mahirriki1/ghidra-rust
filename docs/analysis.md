@@ -1037,7 +1037,7 @@ Code-only edits do not require a type layout. Older versions start without
 manual listing decisions.
 
 If any signature uses an extended type or convention, the project stores
-all overrides together in `prototypes` and uses annotation version 4 or 5.
+all overrides together in `prototypes` and uses annotation versions 4 through 7.
 Otherwise scalar overrides stay inline, even when another extension requires
 version 9. Removing the last extended override lets project saves use the
 older formats again. Without extensions, assignments select version 8,
@@ -1084,7 +1084,8 @@ Annotation version 5 adds pre, post and plate comments, bookmarks, tags
 and colors. Version 6 adds an independent `function_note` and optional
 `note_colors` in end-of-line, pre, post, plate and function order. Each
 color is either null or an RGB byte triple attached to nonempty text.
-Older sessions keep their version until a new field is needed. Both
+Version 7 adds reviewed region metadata and analyst references.
+Older sessions keep their version until a new field is needed. These
 versions retain the existing SQLite schema. Historical version 4
 pre comments are migrated on read, including the earlier version 6 project
 format. A version 9 project with extended signatures still requires the
@@ -1096,8 +1097,8 @@ project to transfer definitions and assignments.
 Project saves and annotation exports verify the retained image before atomic
 publication and protect the input binary from being overwritten.
 [Analyst workflow](analyst-workflow.md) covers optional recovery copies
-and reviewed imports from Ghidra PROGRAM XML. The desktop cannot open
-Ghidra or IDA project databases directly.
+and reviewed imports from Ghidra XML, plus optional local Ghidra 12.2
+conversion of packed programs and local project copies.
 
 ## Resource limits and trust boundaries
 

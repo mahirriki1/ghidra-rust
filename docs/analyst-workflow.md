@@ -136,16 +136,104 @@ cleans up recovery files automatically.
 
 ## Importing from Ghidra
 
-1. In Ghidra 12.2, open the program and export **XML**. Include comments,
-   bookmarks and symbols. Include functions to bring over their regular
-   comments. Limit the selection or omit large unrelated tables if needed.
-2. Open the corresponding binary or project in ghidra-rust. Verify the
-   image base and addresses yourself. Ghidra XML cannot establish binary
-   identity. The importer reads absolute hexadecimal addresses, including
-   the ordinary `ram:` prefix. There is no automatic rebase.
-3. Choose **File → Import Ghidra XML…**. Review the source name, image
-   base, destination and proposed fields. Canceling leaves the program
-   unchanged.
+Open the matching binary or ghidra-rust project first. Choose
+**File → Import Ghidra XML or project…** and select one source.
+
+- For standard Ghidra 12.2 **XML**, include comments, bookmarks, symbols,
+  functions, data types, memory map and markup as needed. Omit memory
+  contents. The desktop reads XML natively and ignores file paths.
+- For more complete metadata, run
+  [GhidraMigration.java](../scripts/ghidra/GhidraMigration.java) in
+  Ghidra 12.2 Script Manager and choose a **new** XML file. This export
+  includes original offsets, compiler, program SHA-256, supported
+  signatures, locals, user references, colors and function tags. Obtain
+  the script from the matching source release.
+- For a local **.gpr** with its sibling **.rep** directory, close Ghidra
+  and select the marker file. Confirm conversion and choose the program
+  from the copied local database. For a packed **.gzf**, select the
+  packed program and confirm conversion. Both use the optional local
+  bridge described below.
+
+### Review destinations
+
+Check the program and image base. For a matching declared SHA-256,
+the importer intersects original file offsets with the open image's
+file-backed sections. All intersections must agree on one signed
+hexadecimal shift. Conflicting shifts or overlapping target file
+ranges stop migration. Without evidence the initial shift is zero.
+Standard XML memory-content offsets describe exported bytes and cannot
+establish this shift. Enter an override only after verifying the layout.
+Overrides that contradict file evidence are rejected. A declared digest
+is a consistency check, not proof of origin.
+
+Choose **Prepare review**. The same checked shift applies to annotations,
+both reference endpoints, region starts and function entries. Stack
+offsets and type member offsets stay relative. Unmapped destinations,
+overflow and incomplete region spans are skipped. A simple notes-only
+document without a base can open the annotation review directly.
+
+**Review annotations and mappings** opens the field chooser. Select
+additions and explicitly select any replacements. One Undo restores the
+batch. Inspect accepted references and regions in the notes sidebar.
+They describe analyst intent only. They do not change the worker's
+mapping, executable ranges, permissions, bytes or inferred xrefs.
+An address can have one reviewed region and up to 16 user references.
+Review replaces the reference set at that address together. Standard XML
+can omit the kind, shown as `UNSPECIFIED`. Conflicting, incomplete and
+offset-based groups are skipped.
+
+Use **Resume review…** to return between edits. Each accepted step is
+independent. Closing the remaining review leaves accepted edits in place.
+Save a **project** to retain imported definitions and local types.
+Annotation JSON v7 adds `region` and `analyst_refs` only when needed and
+does not change the SQLite container.
+
+### Types, signatures and locals
+
+- The type review requires an exact language and compiler. It uses the
+  Data Type Manager's normal dependency, conflict and undo workflow.
+  Check names, categories, sizes, offsets and alignment before applying.
+  The adapter handles explicit structures, unions, enums, typedefs,
+  function definitions, native pointers, arrays and named dependencies.
+  Unsupported connected definitions are skipped together. Standard XML
+  can omit alignment, enum signedness or a function definition's calling
+  convention. Inspect defaults carefully. Dynamic types, bit fields,
+  exotic pointers and opaque external libraries may be unavailable.
+- The assisted and extended XML paths offer individual manual signatures
+  at known entries for a matching binary and ABI. Native scalar and
+  pointer parameters must agree with the compiler storage plan. Check
+  the return location and parameter list before replacing a signature.
+  For named types, import the definitions first and choose **Recheck
+  project types**. A category, name or transitive definition mismatch
+  blocks the edit. Variadic, custom storage and unrecognized register
+  layouts require manual editing. The importer ignores standard XML
+  prototype text because it lacks verified argument locations.
+- Open and freshly decompile the function to review a local. Only a
+  unique stack slot with matching width, first use zero and current
+  engine identity qualifies. Register, reused and partial-lifetime
+  candidates require manual review. Confirm the name separately from
+  the proposed type. The local type editor uses the
+  current live verification key. Standard XML alone lacks this evidence.
+
+### Assisted conversion limits
+
+Set `GHIDRA_RUST_GHIDRA_HOME` to the absolute root of a trusted official
+Ghidra 12.2 installation and `JAVA_HOME` to a compatible JDK with
+`javac` before launching the desktop. Only the optional conversion runs
+Java. Use trusted local data. The helper runs under your account and
+has **no filesystem or network sandbox**. It compiles the bundled
+exporter, reads a private copy in immutable mode and never opens the
+original program in Ghidra. It does not load project tools or scripts.
+Shared repositories, linked programs and databases requiring upgrade
+are outside this workflow.
+
+The copy limit is 512 MiB, 8,192 entries and 16 directory levels.
+The chooser lists up to 512 local programs. Each subprocess has a
+two-minute timeout. Canceling stops the current conversion without
+applying changes. The helper needs a recorded executable SHA-256.
+The extended reader admits up to 120,000 retained elements and
+attributes and 8 MiB of attribute text, with up to 4,096 type records.
+Use smaller exports for large programs.
 
 The reader accepts UTF-8 PROGRAM XML up to 16 MiB and checks the declared
 processor language and byte order when supplied. It reads primary
@@ -160,9 +248,8 @@ The import runs in a background file job. It accepts the inert PROGRAM
 element and attribute declarations used by the exporter. The reader
 limits nesting to 32 levels, with up to 500,000 events and 512 KiB of
 input per event. It rejects additional namespaces, external entities and
-unsupported declarations. It never follows paths in the XML. Native
-Ghidra project databases, packed programs, memory contents, analysis
-results, data types, prototypes and local names are outside this import.
+unsupported declarations. It never follows paths in the XML or loads
+exported memory bytes or cached analysis.
 
 ### Optional Ghidra tags and colors
 
@@ -177,7 +264,7 @@ including the entries of any tagged functions. Run **ExportAnalystMarks**
 and choose a new XML file. The script reads the selection without
 changing the program. It requires a recorded executable SHA-256.
 
-Choose **File → Import Ghidra XML…** in ghidra-rust and open this file.
+Choose **File → Import Ghidra XML or project…** in ghidra-rust and open this file.
 The importer checks the declared digest and processor against the open
 program. A matching declaration does not authenticate the file. Check
 the image base and destinations before accepting any changes. Tags
@@ -185,7 +272,7 @@ require an existing function entry. Each colored address counts as one
 field. RGB colors become address colors, with no inferred function
 ranges or transparency. Overlay and non-default address spaces are
 skipped. Export smaller selections if a review would exceed its limits.
-The desktop does not load Ghidra or require Java.
+Reading XML requires neither Java nor Ghidra.
 
 ## Moving notes to another build
 
