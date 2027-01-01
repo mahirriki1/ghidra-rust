@@ -1,6 +1,7 @@
 //! Explicit image settings are scoped to the selected input. A normal Open
 //! never reuses settings from the active tab or a cancelled dialog.
 use super::*;
+use crate::inspection::managed::{Handler, HandlerKind, Method, Operation, Runtime};
 use crate::loader::{Loader, MAX_MAP_TEXT, RAW_TARGETS};
 
 pub(super) const PROJECT_REQUIRED: &str = "Use Save project for this image. JSON annotations cannot identify the selected memory map or slice.";
@@ -35,6 +36,7 @@ pub(super) struct Dialog {
     inspection: Option<crate::inspection::Report>,
     error: Option<String>,
     index: usize,
+    managed_rows: MethodRows,
     path: PathBuf,
     cpu: &'static str,
     entry: String,
@@ -50,6 +52,7 @@ impl Dialog {
             inspection: None,
             error: None,
             index: 0,
+            managed_rows: MethodRows::default(),
             cpu: "x86-64",
             entry: "0x10000".into(),
             map: format!("code rom 0 0x10000 {:#x}", length.unwrap_or(0)),
@@ -128,7 +131,7 @@ impl Dialog {
                 ui.selectable_value(&mut self.mode, Mode::Firmware, "Raw firmware");
             });
             if self.mode == Mode::Managed {
-                managed_methods(ui, inventory, &mut self.index);
+                managed_methods(ui, inventory, &mut self.index, &mut self.managed_rows);
                 return None;
             }
         } else if let Some(report) = &self.inspection
@@ -200,12 +203,113 @@ impl Dialog {
     }
 }
 
+// An instruction occupies one row followed by one row per switch target.
+// Index just the selected method. No formatting of off-screen case labels.
+#[derive(Default)]
+struct MethodRows {
+    method_id: u32,
+    ends: Vec<usize>,
+}
+
+fn is_switch(runtime: Runtime, op: &Operation) -> bool {
+    matches!(
+        (runtime, op.opcode),
+        (Runtime::Jvm, 0xaa | 0xab) | (Runtime::Dotnet, 0x45)
+    )
+}
+
+impl MethodRows {
+    fn count(&mut self, runtime: Runtime, method: &Method) -> usize {
+        if self.method_id != method.id {
+            self.method_id = method.id;
+            self.ends.clear();
+            let mut end = 0;
+            for op in &method.instructions {
+                end += 1;
+                if is_switch(runtime, op) {
+                    end += op.targets.len();
+                }
+                self.ends.push(end);
+            }
+        }
+        method.handlers.len() + self.ends.last().copied().unwrap_or_default()
+    }
+
+    fn operation(&self, row: usize) -> (usize, usize) {
+        let index = self.ends.partition_point(|&end| end <= row);
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        (index, row - start)
+    }
+}
+
+fn handler_line(h: &Handler) -> String {
+    use std::fmt::Write;
+    let kind = match h.kind {
+        HandlerKind::Catch => "catch",
+        HandlerKind::CatchAll => "catch all",
+        HandlerKind::Filter => "filter",
+        HandlerKind::Finally => "finally",
+        HandlerKind::Fault => "fault",
+    };
+    let mut text = format!("try [{:04x}, {:04x})  {kind}", h.start, h.end);
+    if let Some(token) = h.catch {
+        let _ = write!(text, " {token:#x}");
+    }
+    if let Some(pc) = h.filter {
+        let _ = write!(text, " {pc:04x}");
+    }
+    match h.handler_end {
+        Some(end) => {
+            let _ = write!(text, " → [{:04x}, {end:04x})", h.handler);
+        }
+        None => {
+            let _ = write!(text, " → {:04x}", h.handler);
+        }
+    }
+    text
+}
+
+fn operation_line(runtime: Runtime, op: &Operation, subrow: usize) -> String {
+    use std::fmt::Write;
+    if subrow != 0 {
+        let i = subrow - 1;
+        let target = op.targets[i];
+        // JVM switch tables include their default first. CIL falls through.
+        if runtime == Runtime::Jvm && i == 0 {
+            return format!("       default → {target:04x}");
+        }
+        let key = op.keys[i - usize::from(runtime == Runtime::Jvm)];
+        return format!("       case {key} → {target:04x}");
+    }
+    let mut line = format!("{:04x}   {}", op.offset, op.mnemonic);
+    if let Some(value) = op.operand {
+        if op.reference.is_empty() {
+            let _ = write!(line, "  {value}");
+        } else {
+            let _ = write!(
+                line,
+                "  {value:#x}  {}",
+                theme::display_label(&op.reference)
+            );
+        }
+    }
+    if let Some(extra) = op.extra {
+        let _ = write!(line, ", {extra}");
+    }
+    if is_switch(runtime, op) {
+        let _ = write!(line, "  ({} cases)", op.keys.len());
+    } else if let Some(target) = op.targets.first() {
+        let _ = write!(line, "  → {target:04x}");
+    }
+    line
+}
+
 fn managed_methods(
     ui: &mut egui::Ui,
     inventory: &crate::inspection::managed::Managed,
     selected: &mut usize,
+    index: &mut MethodRows,
 ) {
-    use crate::inspection::managed::Runtime;
     let runtime = match inventory.runtime {
         Runtime::Jvm => "JVM",
         Runtime::Dotnet => ".NET",
@@ -262,42 +366,36 @@ fn managed_methods(
     egui::ScrollArea::vertical()
         .id_salt(("managed-code", method.id))
         .max_height(height * 0.6)
-        .show_rows(ui, row, method.instructions.len(), |ui, rows| {
-            use std::fmt::Write;
-            for i in rows {
-                let op = &method.instructions[i];
-                let mut line = format!("{:04x}   {}", op.offset, op.mnemonic);
-                if let Some(value) = op.operand {
-                    if op.reference.is_empty() {
-                        let _ = write!(line, "  {value}");
-                    } else {
-                        let _ = write!(
-                            line,
-                            "  {value:#x}  {}",
-                            theme::display_label(&op.reference)
-                        );
+        .show_rows(
+            ui,
+            row,
+            index.count(inventory.runtime, method),
+            |ui, rows| {
+                for i in rows {
+                    if let Some(handler) = method.handlers.get(i) {
+                        let line = handler_line(handler);
+                        ui.add_sized(
+                            [ui.available_width(), row],
+                            egui::Label::new(egui::RichText::new(&line).monospace()).truncate(),
+                        )
+                        .on_hover_text(line);
+                        continue;
                     }
+                    let (op_index, subrow) = index.operation(i - method.handlers.len());
+                    let op = &method.instructions[op_index];
+                    let line = operation_line(inventory.runtime, op, subrow);
+                    ui.add_sized(
+                        [ui.available_width(), row],
+                        egui::Label::new(egui::RichText::new(&line).monospace()).truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "File {:#x}, {} bytes\n{line}",
+                        start + u64::from(op.offset),
+                        op.length
+                    ));
                 }
-                if let Some(extra) = op.extra {
-                    let _ = write!(line, ", {extra}");
-                }
-                for (n, target) in op.targets.iter().take(12).enumerate() {
-                    let _ = write!(line, "  {}{target:04x}", if n == 0 { "→ " } else { "" });
-                }
-                if op.targets.len() > 12 {
-                    let _ = write!(line, "  … ({} targets)", op.targets.len());
-                }
-                ui.add_sized(
-                    [ui.available_width(), row],
-                    egui::Label::new(egui::RichText::new(&line).monospace()).truncate(),
-                )
-                .on_hover_text(format!(
-                    "File {:#x}, {} bytes\n{line}",
-                    start + u64::from(op.offset),
-                    op.length
-                ));
-            }
-        });
+            },
+        );
 }
 
 impl DesktopApp {

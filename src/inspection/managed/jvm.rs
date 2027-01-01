@@ -133,16 +133,24 @@ impl<'a> Pool<'a> {
                 self.class(c.a)?
             };
             let descriptor = self.text(pair.b)?;
-            if c.tag != 9 {
+            if c.tag == 9 {
+                field_slots(&descriptor)?;
+            } else {
                 let slots = parameter_slots(&descriptor)?;
                 if op.opcode == 0xb9 && op.extra != Some(1 + i32::from(slots)) {
                     return Err("Invalid JVM invokeinterface argument count".into());
                 }
             }
             op.reference = format!("{owner}.{} {descriptor}", self.text(pair.a)?);
+        } else if c.tag == 17 {
+            let pair = self.get(c.b, &[12])?;
+            if (field_slots(&self.text(pair.b)?)? == 2) != (op.opcode == 0x14) {
+                return Err("JVM dynamic constant has the wrong load width".into());
+            }
         } else if c.tag == 7 {
             op.reference = self.text(c.a)?;
             if op.opcode == 0xc5 {
+                field_slots(&op.reference)?;
                 let rank = op.reference.bytes().take_while(|&b| b == b'[').count();
                 if rank > 255 || op.extra.is_none_or(|n| n as usize > rank) {
                     return Err("JVM multianewarray exceeds the declared array rank".into());
@@ -216,6 +224,15 @@ fn field(r: &mut Reader<'_>) -> Result<u16> {
         _ => return Err("Invalid JVM descriptor type".into()),
     }
     Ok(1)
+}
+
+fn field_slots(descriptor: &str) -> Result<u16> {
+    let mut r = Reader::new(descriptor.as_bytes());
+    let result = field(&mut r)?;
+    if r.left() != 0 {
+        return Err("Trailing JVM field descriptor bytes".into());
+    }
+    Ok(result)
 }
 
 fn parameter_slots(descriptor: &str) -> Result<u16> {
@@ -324,10 +341,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Managed> {
     for _ in 0..r.be16()? {
         attrs.pool.get(r.be16()?, &[7])?;
     }
+    let mut checked_fields = std::collections::BTreeSet::new();
     for _ in 0..r.be16()? {
         r.skip(2)?;
         attrs.pool.get(r.be16()?, &[1])?;
-        attrs.pool.get(r.be16()?, &[1])?;
+        let descriptor = r.be16()?;
+        if checked_fields.insert(descriptor) {
+            field_slots(&attrs.pool.text(descriptor)?)?;
+        }
         attrs.read(&mut r, false)?;
     }
     let count = usize::from(r.be16()?);
@@ -388,6 +409,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Managed> {
                     attrs.pool.get(class, &[7])?;
                 }
                 method.handlers.push(Handler {
+                    kind: if class == 0 {
+                        HandlerKind::CatchAll
+                    } else {
+                        HandlerKind::Catch
+                    },
                     start,
                     end,
                     handler,

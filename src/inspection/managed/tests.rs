@@ -94,6 +94,7 @@ fn cli_prefix_chains_are_indivisible_at_flow_and_exception_boundaries() {
     assert!(managed(Runtime::Dotnet, &body).is_err());
     assert!(managed(Runtime::Dotnet, &[0xfe, 0x13]).is_err());
     result.methods[0].handlers.push(Handler {
+        kind: HandlerKind::Finally,
         start: 0,
         end: 2,
         handler: 7,
@@ -112,6 +113,26 @@ fn untrusted_operands_cannot_synthesize_a_call_or_exceed_the_encoded_width() {
     result.methods[0].instructions[0].operand = Some(-1);
     result.methods[0].instructions[1].reference = "other.method ()V".into();
     assert!(result.validate(19).is_err());
+}
+
+#[test]
+fn switches_without_cases_preserve_default_or_fallthrough() {
+    // An empty lookupswitch still has a default. The return starts after
+    // the padded opcode, four-byte displacement and zero pair count.
+    let jvm = managed(
+        Runtime::Jvm,
+        &[0xab, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0xb1],
+    )
+    .unwrap();
+    let ops = &jvm.methods[0].instructions;
+    assert!(ops[0].keys.is_empty());
+    assert_eq!(ops[0].targets, [12]);
+    assert_eq!(ops[1].offset, 12);
+
+    let cli = managed(Runtime::Dotnet, &[0x45, 0, 0, 0, 0, 0x2a]).unwrap();
+    let ops = &cli.methods[0].instructions;
+    assert!(ops[0].keys.is_empty() && ops[0].targets.is_empty());
+    assert_eq!(ops[1].offset, 5);
 }
 
 #[test]

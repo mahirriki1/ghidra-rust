@@ -27,6 +27,13 @@ pub(super) struct Tables<'a> {
     guid: usize,
 }
 
+pub(super) struct Owners {
+    pub methods: Vec<usize>,
+    // TypeDef.FieldList is monotone. Keep one starting index per type
+    // rather than an additional vector for up to a million field rows.
+    field_starts: Vec<usize>,
+}
+
 pub(super) struct Definition<'a> {
     pub rva: u32,
     pub flags: u16,
@@ -299,13 +306,23 @@ impl<'a> Tables<'a> {
         Ok(self.text(&mut module)?.to_owned())
     }
 
-    pub(super) fn owners(&self) -> Result<Vec<usize>> {
+    pub(super) fn owners(&self) -> Result<Owners> {
         let count = self.rows(6);
         let mut owners = Vec::with_capacity(count);
+        let mut field_starts = Vec::with_capacity(self.rows(2));
         let mut previous = 0;
         for i in 1..=self.rows(2) {
             let mut r = self.row(2, i)?;
-            r.skip(4 + 2 * self.string + self.coded(2, TYPE) + self.simple(4))?;
+            r.skip(4 + 2 * self.string + self.coded(2, TYPE))?;
+            let field = index(&mut r, self.simple(4))?;
+            if field == 0
+                || field > self.rows(4) + 1
+                || field_starts.last().is_some_and(|&last| last > field)
+                || (i == 1 && field != 1)
+            {
+                return Err("Invalid CLI TypeDef field range".into());
+            }
+            field_starts.push(field);
             let start = index(&mut r, self.simple(6))?;
             if start == 0 || start > count + 1 || start < previous || (i == 1 && start != 1) {
                 return Err("Invalid CLI TypeDef method range".into());
@@ -314,7 +331,15 @@ impl<'a> Tables<'a> {
             previous = start;
         }
         owners.resize(count, self.rows(2));
-        Ok(owners)
+        Ok(Owners {
+            methods: owners,
+            field_starts,
+        })
+    }
+
+    pub(super) fn standalone(&self, token: u32) -> Result<&'a [u8]> {
+        let (_, n) = self.token(token, &[17])?;
+        self.blob(&mut self.row(17, n)?)
     }
 
     pub(super) fn type_name(&self, id: usize, n: usize) -> Result<String> {
@@ -366,6 +391,45 @@ impl<'a> Tables<'a> {
         Ok(((id as u32) << 24) | n as u32)
     }
 
+    fn member_ref(&self, n: usize, owners: &[usize]) -> Result<(String, &'a str, &'a [u8])> {
+        let mut r = self.row(10, n)?;
+        let coded = index(&mut r, self.coded(3, MEMBER))?;
+        let id = *MEMBER
+            .get(coded & 7)
+            .ok_or("Invalid CLI MemberRef parent")?;
+        let row = coded >> 3;
+        self.row(id, row)?;
+        let owner = match id {
+            1 | 2 => self.type_name(id, row)?,
+            6 => self.type_name(2, owners[row - 1])?,
+            _ => format!("token({:#x})", (id << 24) + row),
+        };
+        Ok((owner, self.text(&mut r)?, self.blob(&mut r)?))
+    }
+
+    fn field_name(&self, token: u32, owners: &Owners) -> Result<String> {
+        let (table, n) = self.token(token, &[4, 10])?;
+        let (owner, name, signature) = if table == 4 {
+            let owner = owners.field_starts.partition_point(|&start| start <= n);
+            let mut r = self.row(4, n)?;
+            r.skip(2)?;
+            (
+                self.type_name(2, owner)?,
+                self.text(&mut r)?,
+                self.blob(&mut r)?,
+            )
+        } else {
+            self.member_ref(n, &owners.methods)?
+        };
+        if name.is_empty() {
+            return Err("Missing CLI field name".into());
+        }
+        Ok(format!(
+            "{owner}.{name} {}",
+            signatures::field(self, signature)?
+        ))
+    }
+
     fn method_name(&self, token: u32, owners: &[usize]) -> Result<String> {
         let (mut table, mut n) = self.token(token, &[6, 10, 43])?;
         if table == 43 {
@@ -382,37 +446,30 @@ impl<'a> Tables<'a> {
             let def = self.definition(n)?;
             (self.type_name(2, owners[n - 1])?, def.name, def.signature)
         } else {
-            let mut r = self.row(10, n)?;
-            let coded = index(&mut r, self.coded(3, MEMBER))?;
-            let id = *MEMBER
-                .get(coded & 7)
-                .ok_or("Invalid CLI MemberRef parent")?;
-            let row = coded >> 3;
-            self.row(id, row)?;
-            let owner = match id {
-                1 | 2 => self.type_name(id, row)?,
-                6 => self.type_name(2, owners[row - 1])?,
-                _ => format!("token({:#x})", (id << 24) + row),
-            };
-            (owner, self.text(&mut r)?, self.blob(&mut r)?)
+            self.member_ref(n, owners)?
         };
         if name.is_empty() {
             return Err("Missing CLI call name".into());
         }
         Ok(format!(
             "{owner}.{name} {}",
-            signatures::method(self, signature)?
+            signatures::method(self, signature)?.text
         ))
     }
 
-    pub(super) fn resolve(&self, op: &mut Operation, owners: &[usize]) -> Result<()> {
+    pub(super) fn resolve(&self, op: &mut Operation, owners: &Owners) -> Result<()> {
         let token = op.operand.unwrap_or_default() as u32;
         let allowed: &[usize] = match op.opcode {
             0x27 | 0x28 | 0x6f | 0x73 | 0xfe06 | 0xfe07 => {
-                op.reference = self.method_name(token, owners)?;
+                op.reference = self.method_name(token, &owners.methods)?;
                 return Ok(());
             }
-            0x29 => &[17],
+            0x29 => {
+                // calli requires a standalone call-site signature. It cannot
+                // name a local-variable list sharing the same metadata table.
+                signatures::method(self, self.standalone(token)?)?;
+                return Ok(());
+            }
             0x72 => {
                 if token >> 24 != 0x70
                     || blob_at(self.user, (token & 0xffffff) as usize)?.len() % 2 != 1
@@ -421,7 +478,10 @@ impl<'a> Tables<'a> {
                 }
                 return Ok(());
             }
-            0x7b..=0x80 => &[4, 10],
+            0x7b..=0x80 => {
+                op.reference = self.field_name(token, owners)?;
+                return Ok(());
+            }
             0xd0 => &[1, 2, 4, 6, 10, 27],
             0x70
             | 0x71

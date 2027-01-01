@@ -21,7 +21,7 @@ const MAX_METADATA: usize = 16 * 1024 * 1024;
 /// Count both target offsets and switch keys. Optional fields can be present
 /// on untrusted replies, so validate their shape again after deserialization.
 pub(crate) const REPLY_NODES: usize =
-    64 + MAX_METHODS * 19 + MAX_OPS * 19 + MAX_TARGETS * 2 + MAX_HANDLERS * 13;
+    64 + MAX_METHODS * 19 + MAX_OPS * 19 + MAX_TARGETS * 2 + MAX_HANDLERS * 15;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -99,15 +99,42 @@ pub struct Operation {
     pub keys: Vec<i32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandlerKind {
+    Catch,
+    CatchAll,
+    Filter,
+    Finally,
+    Fault,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Handler {
+    pub kind: HandlerKind,
     pub start: u32,
     pub end: u32,
     pub handler: u32,
     pub handler_end: Option<u32>,
     pub filter: Option<u32>,
     pub catch: Option<u32>,
+}
+
+impl Handler {
+    fn valid_clause(&self, runtime: Runtime) -> bool {
+        use HandlerKind::*;
+        match (runtime, self.kind, self.catch, self.filter) {
+            (Runtime::Jvm, Catch, Some(index), None) => (1..=0xfffe).contains(&index),
+            (Runtime::Jvm, CatchAll, None, None)
+            | (Runtime::Dotnet, Filter, None, Some(_))
+            | (Runtime::Dotnet, Finally | Fault, None, None) => true,
+            (Runtime::Dotnet, Catch, Some(token), None) => {
+                matches!(token >> 24, 1 | 2 | 27) && token & 0x00ff_ffff != 0
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -217,18 +244,14 @@ impl Managed {
             charge(&mut budget.handlers, method.handlers.len(), MAX_HANDLERS)?;
             let is_end = |offset| offset == method.length || is_pc(offset);
             for h in &method.handlers {
-                if !is_pc(h.start)
+                if !h.valid_clause(self.runtime)
+                    || !is_pc(h.start)
                     || !is_pc(h.handler)
                     || h.end <= h.start
                     || !is_end(h.end)
                     || h.handler_end.is_some() != (self.runtime == Runtime::Dotnet)
                     || h.handler_end.is_some_and(|n| n <= h.handler || !is_end(n))
-                    || h.filter.is_some_and(|pc| {
-                        !is_pc(pc)
-                            || pc >= h.handler
-                            || h.catch.is_some()
-                            || self.runtime == Runtime::Jvm
-                    })
+                    || h.filter.is_some_and(|pc| !is_pc(pc) || pc >= h.handler)
                 {
                     return Err("Invalid managed exception range".into());
                 }

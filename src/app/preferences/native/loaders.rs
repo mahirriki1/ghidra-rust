@@ -66,6 +66,8 @@ pub(super) enum Stage {
     Select(Case),
     Confirm(Case),
     Read(Case),
+    Cases(Case),
+    Catch(Case),
     Navigate(Case),
     Check(Case),
     Graph(Case),
@@ -153,6 +155,37 @@ impl Run {
                     "0006   call"
                 };
                 docking::starts_with(ctx, prefix)?;
+                let classify = if case == Class {
+                    "00000004   Readings.classify"
+                } else {
+                    "06000003   Sensors.Readings.Classify"
+                };
+                self.events
+                    .extend(pointer_events(docking::starts_with(ctx, classify)?));
+                Cases(case)
+            }
+            Cases(case) => {
+                let ratio = if case == Class {
+                    docking::label(ctx, "       default → 002d")?;
+                    docking::label(ctx, "       case 2 → 0024")?;
+                    "00000005   Readings.ratio"
+                } else {
+                    docking::label(ctx, "       case 0 → 001c")?;
+                    "06000004   Sensors.Readings.Ratio"
+                };
+                self.events
+                    .extend(pointer_events(docking::starts_with(ctx, ratio)?));
+                Catch(case)
+            }
+            Catch(case) => {
+                docking::starts_with(
+                    ctx,
+                    if case == Class {
+                        "try [0000, 0004)  catch "
+                    } else {
+                        "try [0000, 0007)  catch "
+                    },
+                )?;
                 self.events
                     .extend(pointer_events(docking::label(ctx, "Close")?));
                 Close(case)

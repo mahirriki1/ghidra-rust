@@ -133,6 +133,9 @@ fn valid_operand(runtime: Runtime, op: &Operation, width: u32) -> bool {
         (Runtime::Dotnet, 0x27 | 0x28 | 0x6f | 0x73 | 0xfe06 | 0xfe07) => {
             return symbol && matches!(v >> 24, 6 | 10 | 43) && v & 0xff_ffff != 0;
         }
+        (Runtime::Dotnet, 0x7b..=0x80) => {
+            return symbol && matches!(v >> 24, 4 | 10) && v & 0xff_ffff != 0;
+        }
         _ if symbol => return false,
         _ => {}
     }

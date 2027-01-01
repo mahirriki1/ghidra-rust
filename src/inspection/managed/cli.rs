@@ -152,16 +152,18 @@ fn handlers(r: &mut Reader<'_>, budget: &mut Budget, tables: &Tables<'_>) -> Res
                 .checked_add(length(r)?)
                 .ok_or("CLI handler range overflow")?;
             let payload = r.le32()?;
-            let (filter, catch) = match kind {
+            let (kind, filter, catch) = match kind {
                 0 => {
                     tables.token(payload, &[1, 2, 27])?;
-                    (None, Some(payload))
+                    (HandlerKind::Catch, None, Some(payload))
                 }
-                1 => (Some(payload), None),
-                2 | 4 if payload == 0 => (None, None),
+                1 => (HandlerKind::Filter, Some(payload), None),
+                2 if payload == 0 => (HandlerKind::Finally, None, None),
+                4 if payload == 0 => (HandlerKind::Fault, None, None),
                 _ => return Err("Invalid CLI exception clause flags".into()),
             };
             handlers.push(Handler {
+                kind,
                 start,
                 end,
                 handler,
@@ -175,6 +177,21 @@ fn handlers(r: &mut Reader<'_>, budget: &mut Budget, tables: &Tables<'_>) -> Res
         }
     }
     Err("Too many chained CLI exception sections".into())
+}
+
+fn check_slot(op: &Operation, args: u32, locals: u32) -> Result<()> {
+    let (index, limit) = match op.opcode {
+        0x02..=0x05 => (u32::from(op.opcode - 2), args),
+        0x06..=0x09 => (u32::from(op.opcode - 6), locals),
+        0x0a..=0x0d => (u32::from(op.opcode - 10), locals),
+        0x0e..=0x10 | 0xfe09..=0xfe0b => (op.operand.unwrap_or(-1) as u32, args),
+        0x11..=0x13 | 0xfe0c..=0xfe0e => (op.operand.unwrap_or(-1) as u32, locals),
+        _ => return Ok(()),
+    };
+    if index >= limit {
+        return Err("CLI argument or local index is out of range".into());
+    }
+    Ok(())
 }
 
 pub(super) fn parse(
@@ -209,22 +226,25 @@ pub(super) fn parse(
     budget.label(&version)?;
     budget.label(&module)?;
     let owners = tables.owners()?;
-    let mut methods = Vec::with_capacity(owners.len());
+    let mut methods = Vec::with_capacity(owners.methods.len());
     let mut ranges = vec![
         (header_offset, header_offset + header.len()),
         (metadata_offset, metadata_offset + metadata.len()),
     ];
-    for (index, &owner) in owners.iter().enumerate() {
+    for (index, &owner) in owners.methods.iter().enumerate() {
         let n = index + 1;
         let def = tables.definition(n)?;
         let name = format!("{}.{}", tables.type_name(2, owner)?, def.name);
         let signature = signatures::method(&tables, def.signature)?;
+        if signature.instance == (def.flags & 0x10 != 0) {
+            return Err("CLI MethodDef static flag conflicts with its signature".into());
+        }
         budget.label(&name)?;
-        budget.label(&signature)?;
+        budget.label(&signature.text)?;
         let mut method = Method {
             id: 0x06000000 | n as u32,
             name,
-            signature,
+            signature: signature.text,
             flags: def.flags,
             file_offset: None,
             length: 0,
@@ -247,6 +267,7 @@ pub(super) fn parse(
         let mut r = Reader::new(body);
         let first = r.byte()?;
         let mut more = false;
+        let mut locals = 0;
         match first & 3 {
             2 => {
                 method.length = u32::from(first >> 2);
@@ -260,9 +281,9 @@ pub(super) fn parse(
                 more = word & 8 != 0;
                 method.max_stack = r.le16()?;
                 method.length = r.le32()?;
-                let locals = r.le32()?;
-                if locals != 0 {
-                    tables.token(locals, &[17])?;
+                let token = r.le32()?;
+                if token != 0 {
+                    locals = signatures::locals(&tables, tables.standalone(token)?)?;
                 }
             }
             _ => return Err("Invalid CLI method header".into()),
@@ -270,6 +291,7 @@ pub(super) fn parse(
         method.file_offset = Some((offset + r.at) as u64);
         let data = r.take(method.length as usize)?;
         method.instructions = code::decode(data, Runtime::Dotnet, &mut budget, |op| {
+            check_slot(op, signature.slots, locals)?;
             tables.resolve(op, &owners)
         })?;
         if more {

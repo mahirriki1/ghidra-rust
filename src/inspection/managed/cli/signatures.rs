@@ -103,16 +103,26 @@ impl Signature<'_, '_> {
     }
 }
 
-pub(super) fn method(tables: &Tables<'_>, bytes: &[u8]) -> Result<String> {
+pub(super) struct MethodSignature {
+    pub text: String,
+    pub instance: bool,
+    pub slots: u32,
+}
+
+fn start<'a, 'b>(tables: &'a Tables<'b>, bytes: &'a [u8]) -> Result<Signature<'a, 'b>> {
     if bytes.len() > 4096 {
-        return Err("CLI method signature exceeds its limit".into());
+        return Err("CLI signature exceeds its limit".into());
     }
-    let mut sig = Signature {
+    Ok(Signature {
         tables,
         input: Reader::new(bytes),
         output: String::new(),
         remaining: 256,
-    };
+    })
+}
+
+pub(super) fn method(tables: &Tables<'_>, bytes: &[u8]) -> Result<MethodSignature> {
+    let mut sig = start(tables, bytes)?;
     let flags = sig.input.byte()?;
     if !matches!(flags & 0x8f, 0 | 5) || flags & 0x40 != 0 {
         return Err("Unsupported CLI method signature convention".into());
@@ -135,5 +145,45 @@ pub(super) fn method(tables: &Tables<'_>, bytes: &[u8]) -> Result<String> {
     if sig.input.left() != 0 {
         return Err("Trailing CLI method signature data".into());
     }
+    let instance = flags & 0x20 != 0;
+    Ok(MethodSignature {
+        text: sig.output,
+        instance,
+        slots: count + u32::from(instance),
+    })
+}
+
+pub(super) fn field(tables: &Tables<'_>, bytes: &[u8]) -> Result<String> {
+    let mut sig = start(tables, bytes)?;
+    if sig.input.byte()? != 6 {
+        return Err("Expected CLI field signature".into());
+    }
+    sig.ty(0, false)?;
+    if sig.input.left() != 0 {
+        return Err("Trailing CLI field signature data".into());
+    }
     Ok(sig.output)
+}
+
+pub(super) fn locals(tables: &Tables<'_>, bytes: &[u8]) -> Result<u32> {
+    let mut sig = start(tables, bytes)?;
+    if sig.input.byte()? != 7 {
+        return Err("Expected CLI local signature".into());
+    }
+    let count = compressed(&mut sig.input)?;
+    if !(1..=256).contains(&count) {
+        return Err("Invalid or unsupported CLI local count".into());
+    }
+    for _ in 0..count {
+        // PINNED is a local constraint, never a parameter or field type.
+        if sig.input.bytes.get(sig.input.at) == Some(&0x45) {
+            sig.input.skip(1)?;
+        }
+        sig.ty(0, false)?;
+        sig.output.clear();
+    }
+    if sig.input.left() != 0 {
+        return Err("Trailing CLI local signature data".into());
+    }
+    Ok(count)
 }
