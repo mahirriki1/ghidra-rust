@@ -286,6 +286,11 @@ cold or busy system, the function can keep its inferred prototype with
 the `performance` host trace to measure the phases. Linux timings say nothing
 about Windows latency. [Debug information](analysis.md#debug-information)
 
+If Windows cannot confirm that an optional debug peer has exited, that
+analysis session stops launching peers. Later requests for optional debug
+work keep the inferred rendering with a shutdown warning. Save your work
+and restart. Closing the program reports the failed cleanup.
+
 ## Reproduce the Windows checks and portable ZIP
 
 Install Python 3.11+ on PATH as `python` to collect dependency notices during

@@ -697,6 +697,8 @@ pub(crate) struct PeerSlot(Arc<PeerSlotState>);
 #[derive(Default)]
 struct PeerSlotState {
     active: Mutex<Option<Arc<AtomicBool>>>,
+    // Set before releasing a failed reservation, never reset for this primary.
+    failed: std::sync::OnceLock<FailedReap>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     cleaning_profile: Mutex<()>,
     reaped: Condvar,
@@ -704,9 +706,20 @@ struct PeerSlotState {
     setup: Mutex<Option<SetupSample>>,
 }
 
+struct FailedReap {
+    error: String,
+    // The fallback reaper owns its own lease. Keep an additional reference
+    // for this primary if even the fallback cannot confirm termination.
+    _source: Option<Arc<dyn Send + Sync>>,
+}
+
+pub(crate) const REAP_WARNING: &str =
+    "Debug peer shutdown could not be confirmed. Save your work and restart.";
+
 /// The result of waiting for the slot.
 pub(crate) enum Reserve {
     Reserved(PeerReservation),
+    Failed,
     Cancelled,
     Deadline,
 }
@@ -731,6 +744,9 @@ impl PeerSlot {
             .active
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if let Some(failed) = self.0.failed.get() {
+            return Err(failed.error.clone());
+        }
         if active.is_some() {
             return Err("Previous debug peer is still retiring".into());
         }
@@ -755,6 +771,9 @@ impl PeerSlot {
             if now >= until {
                 return Reserve::Deadline;
             }
+            if self.reap_failed() {
+                return Reserve::Failed;
+            }
             if active.is_none() {
                 return Reserve::Reserved(self.claim(&mut active));
             }
@@ -766,6 +785,10 @@ impl PeerSlot {
                 .unwrap_or_else(|error| error.into_inner())
                 .0;
         }
+    }
+
+    pub(crate) fn reap_failed(&self) -> bool {
+        self.0.failed.get().is_some()
     }
 
     pub(crate) fn cancel(&self) {
@@ -813,6 +836,9 @@ impl PeerSlot {
         if active.is_some() {
             return Err("Cannot stop and reap the optional debug peer".into());
         }
+        if let Some(failed) = self.0.failed.get() {
+            return Err(failed.error.clone());
+        }
         Ok(())
     }
 }
@@ -830,17 +856,29 @@ impl PeerReservation {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 impl PeerReservation {
     pub(crate) fn reap(self, client: WorkerClient) -> Result<(), String> {
-        let child = client.stop_and_reap()?;
+        let mut client = client;
+        let child = client.stop_and_reap().map_err(|cause| {
+            let error = format!("{REAP_WARNING} {cause}");
+            self.slot.0.failed.get_or_init(|| FailedReap {
+                error: error.clone(),
+                _source: client.source_lease.clone(),
+            });
+            error
+        })?;
+        drop(client);
+        #[cfg(all(windows, target_arch = "x86_64"))]
         self.after_reap(|| drop(child));
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        drop(child);
         Ok(())
     }
 
     /// Only after confirmed process exit. At most one previous profile
     /// cleanup can overlap the next peer. If it is still outstanding, hold
     /// the reservation throughout this cleanup to bound outstanding work.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn after_reap(self, cleanup: impl FnOnce()) {
         let slot = self.slot.clone();
         if let Ok(_guard) = slot.0.cleaning_profile.try_lock() {
@@ -902,6 +940,8 @@ pub(crate) struct PeerContext {
 /// How a sibling's attempt ended.
 #[derive(Debug)]
 pub(crate) enum PeerEnd {
+    /// An earlier peer's termination could not be confirmed.
+    CleanupFailed,
     /// Nothing was attempted: start, Open, identity, replay or digest
     /// failure.
     NotLaunched(String),
@@ -952,6 +992,7 @@ impl PeerEnd {
             Self::RenderCutoff => 5,
             Self::Expired => 6,
             Self::Cancelled => 7,
+            Self::CleanupFailed => 8,
         }
     }
 }
@@ -1053,12 +1094,15 @@ pub(crate) fn start_peer(
             // Wire ids restart in every peer; the trace uses the logical id.
             let _context = crate::performance::context(job.ticket.logical_id);
             count(|stats| stats.peers += 1);
-            let mut peer = Reaping(None);
-            let stop = &reservation.cancel;
+            let stop = Arc::clone(&reservation.cancel);
+            let mut peer = Reaping {
+                client: None,
+                reservation: Some(reservation),
+            };
             if cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
                 stop.store(true, Ordering::Release);
             }
-            let result = run_peer(&context, &job, &shared, stop, &mut peer);
+            let result = run_peer(&context, &job, &shared, &stop, &mut peer);
             // Close the phases first: a host polling from now on waits for
             // this end instead of claiming a cutoff of its own.
             let closed = shared.finish();
@@ -1068,7 +1112,7 @@ pub(crate) fn start_peer(
                 (Ok(end), None) => end,
                 (Err(_), None) if stop.load(Ordering::Acquire) => PeerEnd::Cancelled,
                 (Err(_), None) if direct => {
-                    if peer.0.as_ref().is_some_and(WorkerClient::process_lost) {
+                    if peer.client.as_ref().is_some_and(WorkerClient::process_lost) {
                         PeerEnd::Expired
                     } else {
                         PeerEnd::Invalid
@@ -1105,7 +1149,7 @@ pub(crate) fn start_peer(
                         _ => {}
                     }
                 }
-                PeerEnd::NotLaunched(_) => stats.peer_not_launched += 1,
+                PeerEnd::NotLaunched(_) | PeerEnd::CleanupFailed => stats.peer_not_launched += 1,
                 PeerEnd::Expired if !matches!(closed, EndCause::Cutoff { .. }) => {
                     stats.peer_expired += 1
                 }
@@ -1125,15 +1169,7 @@ pub(crate) fn start_peer(
                 wake();
             }
             let reap = Instant::now();
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if let Some(client) = peer.0.take() {
-                let _ = reservation.reap(client);
-            }
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            {
-                drop(peer);
-                drop(reservation);
-            }
+            drop(peer);
             crate::performance::interval("sibling_reap", reap, Instant::now(), 0);
         })
         .map_err(|error| format!("Cannot start debug peer thread: {error}"))?;
@@ -1145,13 +1181,19 @@ pub(crate) fn start_peer(
 }
 
 /// Stops and reaps a peer before its lease is released, on every path.
-struct Reaping(Option<WorkerClient>);
+struct Reaping {
+    client: Option<WorkerClient>,
+    reservation: Option<PeerReservation>,
+}
 impl Drop for Reaping {
     fn drop(&mut self) {
-        if let Some(worker) = self.0.take() {
-            // A failed reap falls back to the client's own asynchronous drop,
-            // which still keeps the lease until the process exits.
-            let _ = worker.stop_and_wait();
+        if let (Some(client), Some(reservation)) = (self.client.take(), self.reservation.take())
+            && let Err(error) = reservation.reap(client)
+        {
+            // The result may already be published. Preserve that settlement,
+            // and report the failure on later attempts and explicit shutdown.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{error}");
         }
     }
 }
@@ -1166,11 +1208,11 @@ fn run_peer(
     let check = || timing.check(cancel, Instant::now());
     let startup = Instant::now();
     timing.enter(SetupStage::Startup, cancel, startup)?;
-    peer.0 = Some(WorkerClient::start_peer(&context.launch)?);
+    peer.client = Some(WorkerClient::start_peer(&context.launch)?);
     let opening = Instant::now();
     crate::performance::interval("sibling_startup", startup, opening, 0);
     timing.enter(SetupStage::Open, cancel, opening)?;
-    let worker = peer.0.as_mut().expect("started peer");
+    let worker = peer.client.as_mut().expect("started peer");
     let path = worker
         .protection()
         .path()
@@ -1863,10 +1905,75 @@ mod tests {
                 Reserve::Reserved(reservation) => ("reserved", Some(reservation)),
                 Reserve::Cancelled => ("cancelled", None),
                 Reserve::Deadline => ("deadline", None),
+                Reserve::Failed => ("failed", None),
             };
             (outcome.0, outcome.1, Instant::now())
         });
         (waited, handle)
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn managed_scheduler_unconfirmed_reap_closes_slot_retains_source_and_fails_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.elf");
+        std::fs::write(&path, crate::analysis::tests::elf_fixture()).unwrap();
+        let (primary, _requests) = WorkerClient::with_queued_events(Vec::new());
+        let slot = primary.peer_slot.clone();
+        let held = slot.try_reserve().unwrap();
+        let mut client = WorkerClient::start_using_executable(
+            Default::default(),
+            &path,
+            &crate::app::test_worker().unwrap(),
+        )
+        .unwrap();
+        let (_, staging) = client.isolation_details();
+        let lease = Arc::new(());
+        let retained = Arc::downgrade(&lease);
+        client.retain_source(lease);
+        // Force stop_and_reap to fail before its process wait. The live
+        // client must transfer both process and source to its fallback reaper.
+        client.peer_slot.0.failed.get_or_init(|| FailedReap {
+            error: "unconfirmed fixture shutdown".into(),
+            _source: None,
+        });
+        let (waiting, pending) = waiter(
+            &slot,
+            Instant::now() + 10 * SECOND,
+            Arc::new(AtomicBool::new(false)),
+        );
+        waiting.recv_timeout(5 * SECOND).unwrap();
+        let shutdown = std::thread::spawn(move || primary.stop_and_wait());
+        let start = Instant::now();
+        while !held.is_cancelled() {
+            assert!(start.elapsed() < 5 * SECOND);
+            std::thread::sleep(MS);
+        }
+        assert!(!shutdown.is_finished());
+        drop(Reaping {
+            client: Some(client),
+            reservation: Some(held),
+        });
+        assert_eq!(pending.join().unwrap().0, "failed");
+        let failure = shutdown.join().unwrap().unwrap_err();
+        assert!(failure.contains(REAP_WARNING) && failure.contains("unconfirmed fixture shutdown"));
+        assert_eq!(slot.try_reserve().err().unwrap(), failure);
+        assert!(matches!(
+            slot.wait_reserve(Instant::now() + SECOND, &|| false),
+            Reserve::Failed
+        ));
+        assert!(matches!(
+            slot.wait_reserve(Instant::now() + SECOND, &|| true),
+            Reserve::Cancelled
+        ));
+        while staging.try_exists().unwrap() {
+            assert!(start.elapsed() < 10 * SECOND);
+            std::thread::sleep(5 * MS);
+        }
+        assert_eq!(slot.stop_and_wait().unwrap_err(), failure);
+        assert!(retained.upgrade().is_some());
+        drop(slot);
+        assert!(retained.upgrade().is_none());
     }
 
     #[test]

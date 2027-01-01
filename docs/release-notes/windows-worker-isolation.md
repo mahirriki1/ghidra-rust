@@ -23,3 +23,6 @@
   while Windows removes that peer's temporary profile. This keeps profile
   deletion from spending the next request's setup budget. Busy systems can
   still report a setup timeout and show inferred names.
+- Stop admitting optional debug peers when the previous peer's exit cannot
+  be confirmed. Later optional renders keep the baseline with a shutdown
+  warning and explicit shutdown reports the failure.

@@ -270,6 +270,8 @@ mod tests {
         let mut client =
             WorkerClient::start_using_executable(ctx.clone(), &binary, &test_worker().unwrap())
                 .unwrap();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let staging = client.isolation_details().1;
         let (reaped, closing) = mpsc::channel();
         let (release, receiver) = mpsc::channel();
         client.retain_source(Arc::new(Lease {
@@ -283,16 +285,36 @@ mod tests {
         // deliberately held to make that interval observable without sleeps.
         app.start_open(binary, true, None, &ctx);
         closing.recv_timeout(DEADLINE).unwrap();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // The source destructor has just started. Both private paths
+            // must already have been retired by this primary's reaper.
+            let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+                .join("Packages")
+                .join(staging.file_name().unwrap());
+            assert!(!staging.try_exists().unwrap());
+            assert!(!profile.try_exists().unwrap());
+        }
         assert!(app.workspace.workers.ready().is_err());
         assert!(app.client.is_none() && app.opening.is_some());
         app.cancel_analysis();
-        release.send(()).unwrap();
-        let event = app.file_job.take().unwrap().recv_timeout(DEADLINE).unwrap();
+        // Cancellation can finish independently of the deliberately held
+        // source. Do not use its delivery as a cleanup completion signal.
+        let event = app
+            .file_job
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
         assert!(matches!(
             &event,
             FileEvent::WorkerStarted { result: Err(reason), .. } if reason == "Analysis cancelled"
         ));
         app.apply_file_event(event, &ctx);
+        assert!(app.workspace.workers.ready().is_err());
+        assert!(app.client.is_none() && app.opening.is_none());
+        release.send(()).unwrap();
+        wait(app.workspace.workers.closing.as_ref()).unwrap();
         assert!(app.workspace.workers.ready().is_ok());
         assert!(app.client.is_none() && app.opening.is_none());
     }
