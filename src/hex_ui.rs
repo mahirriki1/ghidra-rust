@@ -73,7 +73,7 @@ pub(crate) struct HexPanel {
     selection: Option<(usize, usize)>,
     byte_clicked: bool,
     #[cfg(all(test, windows, target_arch = "x86_64"))]
-    pub(crate) first_visible_cell: Option<(u64, egui::Pos2)>,
+    pub(crate) first_visible_cell: Option<(u64, egui::Pos2, bool)>,
     scroll_row: Option<usize>,
     error: Option<String>,
     navigation_error: Option<String>,
@@ -767,7 +767,8 @@ impl HexPanel {
                                 && view == "hex"
                                 && response.interact_rect.contains(cell.center())
                             {
-                                self.first_visible_cell = Some((byte_address, cell.center()));
+                                self.first_visible_cell =
+                                    Some((byte_address, cell.center(), response.hovered()));
                             }
                             if selected
                                 .as_ref()

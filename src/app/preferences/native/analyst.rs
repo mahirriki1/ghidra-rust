@@ -235,18 +235,20 @@ impl Run {
                     return Err("The Hex page read stole the pseudocode target".into());
                 }
                 self.app.hex.loaded_page().ok_or("Missing Hex page")?;
-                let cell = self
+                let (address, center, hovered) = self
                     .app
                     .hex
                     .first_visible_cell
                     .ok_or("No visible Hex cell")?;
-                // Allow the scrollbar and the section table to settle before
-                // delivering the pointer events to the next frame.
-                if previous != Some(cell) {
-                    return Ok(Step::Workflow(HexPage(pc, Some(cell))));
+                // A fast page read can finish while the closed annotation
+                // window still intercepts input. Require the byte cell itself
+                // to receive a real hover at its settled position first.
+                if previous != Some((address, center)) || !hovered {
+                    self.events.push(Event::PointerMoved(center));
+                    return Ok(Step::Workflow(HexPage(pc, Some((address, center)))));
                 }
-                self.events.extend(pointer_events(cell.1));
-                HexClick(cell.0, self.app.selected)
+                self.events.extend(pointer_events(center));
+                HexClick(address, self.app.selected)
             }
             HexClick(base, selection) => {
                 if self.app.hex.focused_span() != Some((base, 1))
