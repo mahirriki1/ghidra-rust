@@ -1155,7 +1155,8 @@ conversion of packed programs and local project copies.
 Linux isolates the analysis worker with bubblewrap. On Windows x64, managed
 analysis workers run in separate AppContainers without network capabilities.
 Windows jobs and watchdogs also limit resources. Use
-trusted Windows inputs. SQLite parses projects in the desktop process.
+trusted Windows inputs. The Windows x64 desktop and headless controller
+isolate SQLite project reads. Linux reads project databases in the host.
 Windows x64 desktop trace Open and Compare use a disposable AppContainer.
 Linux reads traces in the desktop. Use trusted files even when a binary
 hash matches. The debugger runs programs with your permissions.

@@ -203,7 +203,8 @@ spans, manual bytes, UTF-8 boundaries and semantic mappings. Checksums
 detect damage. They cannot authenticate saved analysis or guarantee that
 a search filter from an untrusted source is complete.
 
-Use trusted projects and inputs. Project parsing runs in the host.
+Use trusted projects and inputs. The Windows x64 desktop and headless
+controller isolate SQLite project reads. The host decodes returned records.
 Windows x64 runs managed analysis workers in disposable AppContainers
 with job limits and watchdogs. Linux analysis retains its bubblewrap
 requirements. See [resource limits and trust boundaries](analysis.md#resource-limits-and-trust-boundaries).

@@ -8,4 +8,8 @@
   permission to create a profile. Analysis stops if isolation fails.
 - Allow asynchronous cleanup to finish at normal host exit. Forced shutdown
   or a timeout can leave temporary files or profiles. Continue to use trusted
-  files. Project databases are still read in the host.
+  files.
+- Open Windows x64 projects and recovery copies with a disposable SQLite
+  reader. Returned records are checked in the host. Opening needs extra
+  temporary disk space. Project saves and direct Rust `load` calls still
+  use SQLite in process.

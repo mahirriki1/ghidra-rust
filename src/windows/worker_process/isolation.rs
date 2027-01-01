@@ -558,13 +558,24 @@ pub(crate) fn parse<T: Send + 'static>(
     mut input: File,
     maximum: u64,
     role: &'static str,
+    cancelled: Option<&dyn Fn() -> bool>,
     receive: impl FnOnce(PipeReader) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let fail = |error| format!("Cannot run isolated reader: {error}");
+    let check = || {
+        if cancelled.is_some_and(|stop| stop()) {
+            Err("Isolated read cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let mut container = Container::for_program(executable).map_err(fail)?;
+    check()?;
     container
         .copy(&mut input, "snapshot", FILE_GENERIC_READ, maximum)
         .map_err(fail)?;
+    check()?;
     let mut child = container
         .launch(
             &["--analysis-worker", role].map(OsStr::new),
@@ -583,9 +594,18 @@ pub(crate) fn parse<T: Send + 'static>(
         })
         .map_err(fail)
         .and_then(|_| {
-            receiver
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .map_err(|e| format!("Isolated reader stopped or timed out: {e}"))?
+            loop {
+                check()?;
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("Isolated reader timed out".into());
+                }
+                match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(25))) {
+                    Ok(reply) => break reply,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break Err("Isolated reader disconnected".into()),
+                }
+            }
         });
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let status = child.wait_for_exit(if result.is_ok() {

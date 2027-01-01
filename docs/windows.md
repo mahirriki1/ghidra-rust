@@ -239,8 +239,15 @@ checks the suspended child's identity, restrictions and job before resuming
 it. It passes read-only handles to the retained image and selected companion.
 The worker uses embedded language definitions. An unrestricted worker
 launch is refused. Direct in-process Rust analysis, the live debugger and
-other Windows architectures do not have this boundary. SQLite parses
-projects and verifies newly written trace databases in the host.
+other Windows architectures do not have this boundary.
+
+When opening a project or a recovery copy, the x64 desktop and headless
+controller run SQLite in a separate AppContainer on a bounded snapshot.
+The host accepts a fixed set of records, checks the project version, decodes
+the returned data and verifies the embedded image hash. It still requires
+explicit selection of external images. Allow temporary space for snapshot
+copies, returned records and any extracted image. Saving and verification
+of newly written project and trace databases still run in the host.
 
 For [trace Open and Compare](tracing.md#format-and-limits), the x64 desktop
 starts a separate least-privileged AppContainer with no network capabilities.

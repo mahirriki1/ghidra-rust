@@ -13,6 +13,7 @@ pub fn load_with_executable(path: &Path, executable: &Path) -> Result<Trace, Str
         source,
         MAX_FILE_BYTES,
         crate::worker::TRACE_ARGUMENT,
+        None,
         |pipe| receive(io::BufReader::new(pipe)),
     )
 }

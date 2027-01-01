@@ -3,7 +3,6 @@
 use super::{encode, read_blob, records, session};
 use crate::session::Session;
 use crate::signatures::{FunctionSignature, MAX_SIGNATURE_BYTES, MAX_SIGNATURES};
-use rusqlite::Connection;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -38,7 +37,11 @@ pub(super) fn split(session: &Session) -> Result<Encoded, String> {
     })
 }
 
-pub(super) fn load(db: &Connection, annotations: &[u8]) -> Result<Session, String> {
+pub(super) fn load(
+    db: &impl super::RecordReader,
+    version: i64,
+    annotations: &[u8],
+) -> Result<Session, String> {
     let mut session: Session = serde_json::from_slice(annotations)
         .map_err(|e| format!("Invalid project annotations: {e}"))?;
     if let Some(bytes) = read_blob(db, records::PROTOTYPES, MAX_SIGNATURE_BYTES)? {
@@ -59,9 +62,6 @@ pub(super) fn load(db: &Connection, annotations: &[u8]) -> Result<Session, Strin
     } else if session.version == 4 {
         // Only the earlier comment writer emitted v4 without a prototypes
         // record, including after its last pre comment was deleted.
-        let version: i64 = db
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(super::sql_error)?;
         if version != super::UNTYPED_VERSION {
             return Err("Version 4 project annotations require a prototypes record".into());
         }

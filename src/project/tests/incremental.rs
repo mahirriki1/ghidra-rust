@@ -1,5 +1,49 @@
 use super::*;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn isolated_project_open_preserves_embedded_external_and_replacement_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, guard) = sample(dir.path());
+    let path = dir.path().join("selected.grproj");
+    let exe = crate::app::test_worker().unwrap();
+    let open = || ProjectWriter::load_with_executable(&path, &exe, None);
+    for embedded in [false, true] {
+        ProjectWriter::default()
+            .save(&data, &path, &guard, embedded)
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let (project, writer) = open().unwrap();
+        assert_eq!(project.binary.is_some(), embedded);
+        assert_eq!(project.data.info.sha256, data.info.sha256);
+        assert_eq!(project.data.session.annotations, data.session.annotations);
+        assert!(
+            ProjectWriter::load_with_executable(&path, &path.with_extension("missing"), None)
+                .is_err()
+        );
+        let calls = std::cell::Cell::new(0);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 7
+        };
+        assert!(
+            ProjectWriter::load_with_executable(&path, &exe, Some(&cancel))
+                .err()
+                .unwrap()
+                .contains("cancelled")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE foreign_data(x)")
+            .unwrap();
+        let changed = fs::read(&path).unwrap();
+        assert!(open().is_err());
+        assert!(writer.save(&data, &path, &guard, embedded).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+    }
+}
+
 #[test]
 fn repeated_checkpoints_keep_only_current_records_and_verify_the_exact_source() {
     for embed in [true, false] {

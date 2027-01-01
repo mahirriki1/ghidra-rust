@@ -3,6 +3,8 @@
 //! A project stores bounded per-function caches, annotations, and optionally
 //! the exact analyzed input. The decompiler's internal database is rebuilt on open.
 mod incremental;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod isolated;
 #[cfg(test)]
 pub(crate) use incremental::EXIT_AT_PUBLICATION;
 pub mod index;
@@ -389,7 +391,7 @@ fn type_context(types: &[u8], sources: Option<&[u8]>) -> [u8; 32] {
 
 // V7 and v8 encode a particular kind of type store. V9 instead records
 // independent extensions. Only type_sources binds a second document to types.
-fn load_types(db: &Connection, version: i64, body: &Body) -> Result<ProjectTypes, String> {
+fn load_types(db: &impl RecordReader, version: i64, body: &Body) -> Result<ProjectTypes, String> {
     let sources = read_blob(db, records::TYPE_SOURCES, MAX_SOURCE_BYTES)?;
     let Some(bytes) = read_blob(db, "types", MAX_STORE_BYTES)? else {
         if sources.is_some()
@@ -819,6 +821,8 @@ impl ProjectData {
             .map_err(|e| format!("Cannot create private project snapshot: {e}"))
     }
 
+    /// In-process loader for trusted projects. Windows x64 controllers use
+    /// ProjectWriter::load_with_executable to isolate the SQLite reader.
     pub fn load(path: &Path) -> Result<LoadedProject, String> {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let mut snapshot = Self::private_snapshot()?;
@@ -855,16 +859,16 @@ impl ProjectData {
         snapshot
             .flush()
             .map_err(|e| format!("Cannot flush project snapshot: {e}"))?;
-        let uri = immutable_uri(snapshot.path())?;
-        let db = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map_err(sql_error)?;
-        configure(&db, true)?;
+        let db = open_snapshot(snapshot.path())?;
         let version = verify_database(&db)?;
+        Self::load_records(db, version, check)
+    }
+
+    fn load_records(
+        db: impl RecordReader,
+        version: i64,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<LoadedProject, String> {
         check()?;
         let body_bytes = read_blob(&db, "body", MAX_BODY)?.ok_or("Project metadata is missing")?;
         check_json_budget(&body_bytes)?;
@@ -911,7 +915,7 @@ impl ProjectData {
         check()?;
         let annotations = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)?
             .ok_or("Project annotations are missing")?;
-        let session = prototypes::load(&db, &annotations)?;
+        let session = prototypes::load(&db, version, &annotations)?;
         drop(annotations);
         if version < UNTYPED_VERSION && session.version >= 5 {
             return Err("Project analyst annotations require version 6".into());
@@ -1066,21 +1070,18 @@ impl ProjectData {
             data.definitions.validate_discovery(&discovery)?;
             data.discovery = Some(Arc::new(discovery));
         }
-        let binary = if let Some((rowid, length)) = blob_properties(&db, "binary", MAX_BINARY)? {
+        let binary = if let Some(Record { length, mut reader }) = db.record("binary", MAX_BINARY)? {
             if length as u64 != data.info.file_len {
                 return Err("Embedded binary length does not match project metadata".into());
             }
             let mut file = tempfile::NamedTempFile::new()
                 .map_err(|e| format!("Cannot create private embedded binary: {e}"))?;
-            let mut blob = db
-                .blob_open("main", "project_data", "value", rowid, true)
-                .map_err(sql_error)?;
             let mut hash = Sha256::new();
             let mut buffer = [0_u8; 64 * 1024];
             let mut copied = 0usize;
             loop {
                 check()?;
-                let length = blob
+                let length = reader
                     .read(&mut buffer)
                     .map_err(|e| format!("Cannot read embedded binary: {e}"))?;
                 if length == 0 {
@@ -1422,6 +1423,18 @@ pub(crate) fn protect_source(
     Ok(())
 }
 
+fn open_snapshot(path: &Path) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(
+        immutable_uri(path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(sql_error)?;
+    configure(&db, true)?;
+    Ok(db)
+}
+
 /// Returns the accepted project version.
 fn verify_database(db: &Connection) -> Result<i64, String> {
     let application: i64 = db
@@ -1500,24 +1513,26 @@ fn verify_written_database(
     .map_err(sql_error)?;
     configure(&db, true)?;
     verify_database(&db)?;
-    for (key, limit) in [
-        ("body", MAX_BODY),
-        ("discovery", MAX_BODY),
-        ("types", MAX_STORE_BYTES),
-        (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
-        (records::LISTING, crate::listing_edits::MAX_DOCUMENT),
-        (records::PROTOTYPES, crate::signatures::MAX_SIGNATURE_BYTES),
-        ("functions", MAX_FUNCTION_RESULTS),
-        ("annotations", session::MAX_SESSION_BYTES as usize),
-        ("decompiled", MAX_DECOMPILED_BYTES),
-        ("binary", MAX_BINARY),
-    ] {
+    for (key, limit) in RECORD_LIMITS {
         blob_properties(&db, key, limit)?;
     }
     file.rewind()
         .map_err(|e| format!("Cannot rewind staged project: {e}"))?;
     Ok(file)
 }
+
+const RECORD_LIMITS: [(&str, usize); 10] = [
+    ("body", MAX_BODY),
+    ("discovery", MAX_BODY),
+    ("types", MAX_STORE_BYTES),
+    (records::TYPE_SOURCES, MAX_SOURCE_BYTES),
+    (records::LISTING, crate::listing_edits::MAX_DOCUMENT),
+    (records::PROTOTYPES, crate::signatures::MAX_SIGNATURE_BYTES),
+    ("functions", MAX_FUNCTION_RESULTS),
+    ("annotations", session::MAX_SESSION_BYTES as usize),
+    ("decompiled", MAX_DECOMPILED_BYTES),
+    ("binary", MAX_BINARY),
+];
 
 /// Binary metadata bounds shared by projects and worker `Opened` replies.
 /// Counts and sections are checked before any per-element address work; the
@@ -2008,25 +2023,47 @@ fn blob_properties(
     }
     Ok(Some((rowid, length as usize)))
 }
-fn read_blob(db: &Connection, key: &str, maximum: usize) -> Result<Option<Vec<u8>>, String> {
-    let Some((rowid, length)) = blob_properties(db, key, maximum)? else {
+struct Record<'a> {
+    length: usize,
+    reader: Box<dyn Read + 'a>,
+}
+
+trait RecordReader {
+    fn record(&self, key: &str, maximum: usize) -> Result<Option<Record<'_>>, String>;
+}
+
+impl RecordReader for Connection {
+    fn record(&self, key: &str, maximum: usize) -> Result<Option<Record<'_>>, String> {
+        let Some((rowid, length)) = blob_properties(self, key, maximum)? else {
+            return Ok(None);
+        };
+        // Use the checked row directly. SELECT value would first materialize
+        // the entire record in SQLite and then copy it into the Rust buffer.
+        let blob = self
+            .blob_open("main", "project_data", "value", rowid, true)
+            .map_err(sql_error)?;
+        if blob.len() != length {
+            return Err(format!("Project {key} length changed during load"));
+        }
+        Ok(Some(Record {
+            length,
+            reader: Box::new(blob),
+        }))
+    }
+}
+
+fn read_blob(db: &impl RecordReader, key: &str, maximum: usize) -> Result<Option<Vec<u8>>, String> {
+    let Some(Record { length, mut reader }) = db.record(key, maximum)? else {
         return Ok(None);
     };
-    // Use the checked row directly. SELECT value would first materialize
-    // the entire record in SQLite and then copy it into the Rust buffer.
-    let blob = db
-        .blob_open("main", "project_data", "value", rowid, true)
-        .map_err(sql_error)?;
-    if blob.len() != length {
-        return Err(format!("Project {key} length changed during load"));
-    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
         .map_err(|_| format!("Insufficient memory for project {key}"))?;
     bytes.resize(length, 0);
-    blob.read_at_exact(&mut bytes, 0).map_err(sql_error)?;
-    blob.close().map_err(sql_error)?;
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("Cannot read project {key}: {e}"))?;
     Ok(Some(bytes))
 }
 

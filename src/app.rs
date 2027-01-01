@@ -5971,6 +5971,14 @@ impl DesktopApp {
                 if let Some(source) = &recovery {
                     source.check(&project_path)?;
                 }
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let (mut project, project_writer) =
+                    crate::project::ProjectWriter::load_with_executable(
+                        &project_path,
+                        &worker_executable().map_err(|e| e.to_string())?,
+                        None,
+                    )?;
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
                 let (mut project, project_writer) =
                     crate::project::ProjectWriter::load(&project_path)?;
                 if let Some(source) = &recovery {

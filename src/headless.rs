@@ -784,12 +784,19 @@ impl Analyzer {
                 external_binary,
             } => {
                 let cancelled = || options.cancellation.is_cancelled();
-                let (project, writer) = if indexing {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let opened = crate::project::ProjectWriter::load_with_executable(
+                    &path,
+                    executable,
+                    Some(&cancelled),
+                );
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                let opened = if indexing {
                     crate::project::ProjectWriter::load_until(&path, Some(&cancelled))
                 } else {
                     crate::project::ProjectWriter::load(&path)
-                }
-                .map_err(|e| {
+                };
+                let (project, writer) = opened.map_err(|e| {
                     Error::new(
                         if cancelled() {
                             ErrorCode::Cancelled
