@@ -112,6 +112,120 @@ pub(super) struct Follow {
 }
 
 impl DesktopApp {
+    /// The compact debugger is a read-only projection of the verified stop.
+    /// Never substitute whichever function happens to be open in Analysis.
+    pub(super) fn debug_source_view(&self, ui: &mut egui::Ui) {
+        let Some((owner, pc)) = self.debug_follow.active.filter(|_| {
+            !self.live_debugger.manual
+                && self.live_debugger.snapshot().is_some_and(|s| {
+                    !s.pending
+                        && matches!(s.status, Status::Paused(_))
+                        && s.view.is_some_and(|v| {
+                            v.frame == 0
+                                && self.debug_follow.handled
+                                    == Some(Key {
+                                        image: self.generation,
+                                        session: self.live_debugger.session_epoch,
+                                        stop: v.stop_number,
+                                        thread: v.thread,
+                                        listing_revision: None,
+                                    })
+                        })
+                })
+        }) else {
+            ui.weak(if self.info.is_none() {
+                "Open the same executable in Analysis to link pseudocode."
+            } else {
+                &self.live_debugger.mapping
+            });
+            return;
+        };
+        let Some(code) = self.code.as_deref().filter(|code| {
+            code.address() == owner && self.view().is_some_and(|v| v.address == owner)
+        }) else {
+            ui.weak(if self.pending.is_some() {
+                "Decompilation pending…"
+            } else {
+                "No pseudocode for this stop."
+            });
+            return;
+        };
+        if self.saved_analysis {
+            ui.colored_label(theme::WARNING, "Saved analysis");
+        }
+        // The same exact engine ranges used by the static listing are
+        // available after select_live_pc, including disjoint expressions.
+        let ranges = if self.semantic.addresses.len() == 1 && self.semantic.addresses.contains(&pc)
+        {
+            self.semantic.ranges.as_slice()
+        } else {
+            &[]
+        };
+        let id = ui.scope_id().with("debug-source-stop");
+        let key = (
+            self.live_debugger.session_epoch,
+            self.code_text_revision,
+            pc,
+        );
+        let changed = ui.data_mut(|data| {
+            if data.get_temp(id) == Some(key) {
+                return false;
+            }
+            data.insert_temp(id, key);
+            true
+        });
+        let reveal = ranges
+            .first()
+            .filter(|_| changed)
+            .map(|r| code.lines().partition_point(|(_, end)| *end <= r.start));
+        let width = theme::glyph_width(ui) * (self.code_chars as f32 + 7.);
+        theme::rows::<()>(
+            ui,
+            ("debug-source", owner),
+            code.lines().len(),
+            23.,
+            width,
+            reveal,
+            |ui, i, rect| {
+                let (start, end) = code.lines()[i];
+                let line = code.text()[start..end].trim_end_matches(['\r', '\n']);
+                let length = decompiler_line_len(line);
+                let current = ranges
+                    .get(ranges.partition_point(|r| r.end <= start))
+                    .is_some_and(|r| r.start < start + length);
+                if current {
+                    theme::paint_row_selection(ui, rect);
+                }
+                let p = ui.painter();
+                p.text(
+                    rect.left_center() + egui::vec2(31., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    (i + 1).to_string(),
+                    egui::FontId::monospace(12.),
+                    if current {
+                        theme::WARNING
+                    } else {
+                        theme::MUTED
+                    },
+                );
+                let mut job = code
+                    .highlighted()
+                    .line_job(code.text(), start..start + length, 13.);
+                self.preferences.appearance().tint(&mut job);
+                if length < line.len() {
+                    job.append("…", 0., theme::mono_format(theme::MUTED));
+                }
+                let galley = p.layout_job(job);
+                p.galley(
+                    rect.left_center() + egui::vec2(44., -galley.size().y * 0.5),
+                    galley,
+                    theme::TEXT,
+                );
+                None
+            },
+        );
+    }
+
     pub(super) fn browse_live_address(&mut self, address: u64, revision: u64) {
         self.debug_follow.browse = Some(Browse {
             revision,

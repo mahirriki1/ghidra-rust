@@ -40,19 +40,19 @@ not isolate a target. Use a disposable VM for unfamiliar programs.
 | --- | --- |
 | `F5` | Continue |
 | `F6` | Pause |
-| `F9` | Toggle a breakpoint on the selected Live listing instruction |
+| `F9` | Toggle a breakpoint on the selected disassembly instruction |
 | `F11` | Step one machine instruction |
 | `F10` | Step over an instruction, including a call |
 | `Shift+F11` | Run to the current frame’s return when GDB can unwind it |
 | `Shift+F5` | Terminate a launched target or detach from an attached one |
 
 Session controls sit on the main toolbar. Hover over an icon for its action
-and shortcut. Drag the top edge of the lower panel to resize it. Toggle
-the inspector icon at the end of the controls to hide or show the inspector
-while keeping the controls and stepping shortcuts available. While paused,
-select **Output** to see logpoints and any captured terminal output. The
+and shortcut. Drag dividers to resize panes. The layout menu at the right
+offers **Focus code**, **Classic** and **Hide inspector**. Open the red count
+to manage breakpoints. While paused, select **… → Output** to see logpoints
+and any captured terminal output. The
 last 32 KiB remain available after exit until you close or replace the
-session. The decompiler stays visible on the right.
+session. Narrow windows put the decompiler in a tab beside disassembly.
 
 End the session explicitly before quitting. On normal desktop shutdown GDB is asked to quit,
 which terminates a launched process or detaches from an attached one.
@@ -63,10 +63,10 @@ For a first run, launch an executable with symbols. Open **Breakpoints**, enter
 `main`, choose **Add breakpoint** and continue with `F5`. When it stops, open
 **Call stack** and select a frame to see its code.
 
-- **Live listing** shows instructions decoded by GDB at runtime addresses.
+- **Disassembly** shows instructions decoded by GDB at runtime addresses.
   Click the gutter or select an instruction and press `F9` to add or remove
-  a software breakpoint. **Go to RIP** returns to the live instruction.
-  **Run to cursor** continues to a different selected instruction. The
+  a software breakpoint. **… → Go to RIP** returns to the live instruction.
+  Right-click another instruction for **Run to cursor**. The
   temporary destination expires at the next visible stop, including an
   interruption. Choose an address without an existing breakpoint.
 - **Breakpoints** accepts a runtime address prefixed with `0x` or a simple
@@ -75,13 +75,13 @@ For a first run, launch an executable with symbols. Open **Breakpoints**, enter
   address to open the live listing or watched memory. The 64-point limit
   includes disabled points, watchpoints and the run-to-cursor destination.
 - **Registers** shows general and segment registers, flags, x87, XMM0–15 and
-  MXCSR when available. Hover over a flag for its meaning. Use the memory
-  or code icon beside a value to inspect that address. The filter icon shows
-  changed registers only. The Previous column compares consecutive observed
+  MXCSR when available. Click a register to inspect memory or right-click
+  to open its address in disassembly. The filter icon shows changed registers
+  only. Earlier values appear inline when space allows and on hover for consecutive observed
   stops on the same thread and frame.
 - **Memory** shows 256 bytes per page in hex and ASCII. **Follow stack**
-  tracks the selected frame’s stack pointer. Enter a hex address and choose
-  **Go** to pin a page across stops. Unavailable bytes appear as `??`.
+  tracks the selected frame’s stack pointer. Type a hex address and press
+  Enter to pin a page across stops. Unavailable bytes appear as `??`.
   Color highlights changed registers and bytes compared with the preceding stop
   when the thread and frame level match.
 - **Threads** selects a thread and refreshes its stack and registers.
@@ -100,7 +100,7 @@ never persisted in them.
 
 ### Breakpoint options
 
-Select **Breakpoint options** in the live listing to copy an instruction
+Right-click an instruction and choose **Breakpoint options** to copy its
 address, or enter a runtime address beginning with `0x` in **Breakpoints**.
 Symbol names support ordinary software breakpoints only.
 
@@ -119,22 +119,24 @@ Symbol names support ordinary software breakpoints only.
 
 ### Map, watches and live edits
 
-**Map** shows up to 8,192 regions from at most 2 MiB of the process memory
+**… → Memory map** shows up to 8,192 regions from at most 2 MiB of the process memory
 map. A partial map is marked. Click a base to inspect memory or **Code** to
 disassemble an executable region. **Static** checks the map base or selected
 live instruction against the open image. It turns off Follow RIP and uses
 the same identity, byte and exact-instruction checks described below.
 Browsing does not add an observed stop or increment block counts.
 
-**Watches** accepts 16 distinct expressions of up to 96 ASCII characters
+Click **+** in **Watches** to add an expression. Right-click a watch to
+remove it. Click a value to inspect memory at that address.
+The debugger accepts 16 distinct expressions of up to 96 ASCII characters
 each. Use a register or number with one optional checked offset. Numbers
 are decimal unless prefixed with `0x`. For example, `RSP + 0x20` gives an
 address and `[RSP + 0x20]` reads eight bytes there in little-endian order.
 Unavailable values stay explicit. Watches do not run arbitrary GDB commands
 or stop execution when values change.
 
-**Edits** changes the live process only. Select frame 0, then choose the
-pencil beside a register or **Edit** on a writable memory row, or enter a destination directly.
+**Edits** changes the live process only. Select frame 0, then right-click
+a register or writable memory row, or enter a destination under **… → Edits**.
 Use a hexadecimal value for a general register or `eflags`. Only CF, PF, AF,
 ZF, SF and OF may change. For memory, enter a `0x` address and 1–32 hex byte
 pairs within one private, writable, non-executable region (`rw-p`).

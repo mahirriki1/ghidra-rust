@@ -1,6 +1,7 @@
 mod record;
 pub(crate) mod timeline;
 mod views;
+mod workspace;
 use super::live::{Command, LiveSession, Snapshot, Status, Target};
 use crate::theme::{self, icons::Icon};
 use eframe::egui::{self, Key, Modifiers};
@@ -217,6 +218,10 @@ impl LivePanel {
             .as_ref()
             .map(LiveSession::recording)
             .unwrap_or_default();
+        if self.compact() {
+            self.transport(ui, enabled, &s);
+            return;
+        }
         if ui.available_size_before_wrap().x < self.control_width()
             && ui.max_rect().width() >= self.control_width()
         {
@@ -257,52 +262,12 @@ impl LivePanel {
         ui.add_enabled_ui(enabled, |ui| {
             if s.status == Status::Ended {
                 self.record_controls(ui, &s, &recording);
-                if let Some(session) = &self.session
-                    && session.can_relaunch()
-                    && Icon::Restart
-                        .button(ui, "Relaunch with breakpoints", true, false)
-                        .clicked()
-                {
-                    match session.relaunch() {
-                        Ok(next) => self.started(next, ui.ctx()),
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
-                }
-                let new = Icon::Add.button(ui, "New session", true, false).clicked();
-                if new
-                    || Icon::Close
-                        .button(ui, "Close session", true, false)
-                        .clicked()
-                {
-                    self.session = None;
-                    self.static_request = None;
-                    self.error = None;
-                    self.open = new;
-                    self.analysis = false;
-                }
+                self.end_controls(ui);
                 if self.analysis || self.collapsed {
                     ui.label(&s.message);
                 }
             } else {
-                for (cmd, icon, label) in [
-                    if s.status == Status::Running {
-                        (Command::Pause, Icon::Pause, "Pause (F6)")
-                    } else {
-                        (Command::Resume, Icon::Resume, "Continue (F5)")
-                    },
-                    (Command::Next, Icon::Over, "Step over (F10)"),
-                    (Command::Step, Icon::Into, "Step into (F11)"),
-                    (Command::Finish, Icon::Out, "Step out (Shift+F11)"),
-                    if s.attached {
-                        (Command::Detach, Icon::Detach, "Detach (Shift+F5)")
-                    } else {
-                        (Command::Terminate, Icon::Stop, "Stop (Shift+F5)")
-                    },
-                ] {
-                    if icon.button(ui, label, s.allows(&cmd), false).clicked() {
-                        self.request(&s, cmd);
-                    }
-                }
+                self.execution_controls(ui, &s);
                 ui.separator();
                 if Icon::Follow
                     .button(ui, "Follow RIP", true, !self.manual)
@@ -315,9 +280,10 @@ impl LivePanel {
                     ui.spinner();
                 }
             }
-            if Icon::Inspector
-                .button(ui, "Show or hide debug inspector", true, self.expanded())
-                .clicked()
+            if !(self.views.classic() && self.expanded())
+                && Icon::Inspector
+                    .button(ui, "Show or hide debug inspector", true, self.expanded())
+                    .clicked()
             {
                 self.collapsed = self.expanded();
                 self.analysis = false;
@@ -325,10 +291,39 @@ impl LivePanel {
                     self.cancel_preview(&s);
                 }
             }
+            if self.views.classic() && self.expanded() {
+                self.views.layout_menu(
+                    ui,
+                    !s.pending && s.view.as_ref().is_none_or(|v| v.tools.preview.is_none()),
+                    &mut self.collapsed,
+                );
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(theme::ERROR, e);
             }
         });
+    }
+
+    fn execution_controls(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        for (cmd, icon, label) in [
+            if s.status == Status::Running {
+                (Command::Pause, Icon::Pause, "Pause (F6)")
+            } else {
+                (Command::Resume, Icon::Resume, "Continue (F5)")
+            },
+            (Command::Next, Icon::Over, "Step over (F10)"),
+            (Command::Step, Icon::Into, "Step into (F11)"),
+            (Command::Finish, Icon::Out, "Step out (Shift+F11)"),
+            if s.attached {
+                (Command::Detach, Icon::Detach, "Detach (Shift+F5)")
+            } else {
+                (Command::Terminate, Icon::Stop, "Stop (Shift+F5)")
+            },
+        ] {
+            if icon.button(ui, label, s.allows(&cmd), false).clicked() {
+                self.request(s, cmd);
+            }
+        }
     }
 
     fn started(&mut self, session: LiveSession, ctx: &egui::Context) {
@@ -423,60 +418,90 @@ impl LivePanel {
                                 });
                             }
                         });
-                        if let Some(action) = ui
+                        let action = ui
                             .add_enabled_ui(!s.pending, |ui| self.views.show(ui, v, r.rip))
-                            .inner
-                        {
-                            self.request(&s, Command::Inspect(action));
-                        }
-                        if let Some(pc) = self.views.run_to.take() {
-                            self.request(&s, Command::RunTo(pc));
-                        }
-                        if let Some(pc) = self.views.open_static.take() {
-                            self.request(&s, Command::Inspect(super::live::Inspect::Listing(pc)));
-                            if self.error.is_none() {
-                                self.manual = true;
-                                self.static_request = Some((pc, s.revision + 1));
-                            }
-                        }
+                            .inner;
+                        self.dispatch(&s, action);
                         if !self.views.output() {
                             return;
                         }
                     }
-                    if !s.attached
-                        || cfg!(windows)
-                        || self.views.output()
-                        || s.status == Status::Ended
-                    {
-                        // Console text can arrive without a change of state.
-                        // Refresh it at a bounded rate only while it is visible.
-                        if s.status != Status::Ended {
-                            ui.ctx().request_repaint_after(Duration::from_millis(60));
-                        }
-                        ui.weak(if cfg!(windows) {
-                            "Debug strings and logpoints · last 32 KiB"
-                        } else if s.attached {
-                            "Logpoints · last 32 KiB"
-                        } else {
-                            "Program output and logpoints · last 32 KiB"
-                        });
-                        if !matches!(s.status, Status::Paused(_)) {
-                            ui.label(&s.message);
-                        }
-                        egui::ScrollArea::both()
-                            .id_salt("debug-output")
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if let Some(session) = &self.session {
-                                    ui.monospace(session.output());
-                                }
-                            });
-                    } else {
-                        ui.label(&s.message);
-                    }
+                    self.console(ui, &s);
                 });
             });
     }
+    fn end_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(session) = &self.session
+            && session.can_relaunch()
+            && Icon::Restart
+                .button(ui, "Relaunch with breakpoints", true, false)
+                .clicked()
+        {
+            match session.relaunch() {
+                Ok(next) => self.started(next, ui.ctx()),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        let new = Icon::Add.button(ui, "New session", true, false).clicked();
+        if new
+            || Icon::Close
+                .button(ui, "Close session", true, false)
+                .clicked()
+        {
+            self.session = None;
+            self.static_request = None;
+            self.error = None;
+            self.open = new;
+            self.analysis = false;
+        }
+    }
+
+    fn console(&self, ui: &mut egui::Ui, s: &Snapshot) {
+        if !s.attached || cfg!(windows) || self.views.output() || s.status == Status::Ended {
+            // Console text can arrive without a change of state.
+            // Refresh it at a bounded rate only while it is visible.
+            if s.status != Status::Ended {
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+            }
+            ui.weak(if cfg!(windows) {
+                "Debug strings and logpoints · last 32 KiB"
+            } else if s.attached {
+                "Logpoints · last 32 KiB"
+            } else {
+                "Program output and logpoints · last 32 KiB"
+            });
+            if !matches!(s.status, Status::Paused(_)) {
+                ui.label(&s.message);
+            }
+            egui::ScrollArea::both()
+                .id_salt("debug-output")
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if let Some(session) = &self.session {
+                        ui.monospace(session.output());
+                    }
+                });
+        } else {
+            ui.label(&s.message);
+        }
+    }
+
+    fn dispatch(&mut self, s: &Snapshot, action: Option<super::live::Inspect>) {
+        if let Some(action) = action {
+            self.request(s, Command::Inspect(action));
+        }
+        if let Some(pc) = self.views.run_to.take() {
+            self.request(s, Command::RunTo(pc));
+        }
+        if let Some(pc) = self.views.open_static.take() {
+            self.request(s, Command::Inspect(super::live::Inspect::Listing(pc)));
+            if self.error.is_none() {
+                self.manual = true;
+                self.static_request = Some((pc, s.revision + 1));
+            }
+        }
+    }
+
     fn setup(&mut self, ui: &mut egui::Ui, source: Option<&std::path::Path>) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.attach, false, "Launch");

@@ -21,8 +21,15 @@ enum Tab {
     Modules,
 }
 
+mod workspace;
+
 #[derive(Default)]
 pub(super) struct Views {
+    layout: workspace::Layout,
+    source: bool,
+    threads: bool,
+    add_watch: bool,
+    memory_origin: Option<u64>,
     tab: Tab,
     latest: Values,
     previous: Option<Values>,
@@ -334,6 +341,7 @@ impl Views {
             Inspect::Memory(_) => self.tab = Tab::Memory,
             Inspect::Frame(_) | Inspect::Listing(_) | Inspect::Thread(_) => {
                 self.tab = Tab::Listing;
+                self.source = false;
                 self.selected = None;
             }
             _ => {}
@@ -386,7 +394,7 @@ impl Views {
     }
 
     pub fn f9(&self, view: &StopView) -> Option<Inspect> {
-        if self.tab != Tab::Listing {
+        if self.tab != Tab::Listing || self.source {
             return None;
         }
         self.selected
@@ -434,6 +442,9 @@ impl Views {
         if previous == Tab::Edits && self.tab != previous && view.tools.preview.is_some() {
             return Some(Inspect::Cancel);
         }
+        self.content(ui, view, rip)
+    }
+    fn content(&mut self, ui: &mut Ui, view: &StopView, rip: u64) -> Option<Inspect> {
         let mut action = None;
         match self.tab {
             Tab::Listing => {
@@ -1038,6 +1049,93 @@ mod tests {
         };
         view.tools.watches.push(("rax".into(), Some(value)));
         view
+    }
+
+    #[test]
+    fn adaptive_workspace_preserves_live_targets_and_frame_scoped_comparisons() {
+        let mut views = Views::default();
+        let mut view = comparison_view(2, 7, 0, 0x42);
+        views.observe(1, &comparison_view(1, 7, 0, 0x41));
+        views.observe(2, &view);
+        for address in [0x401020, 0x401021] {
+            view.listing.push(crate::debugger::live::Instruction {
+                address,
+                bytes: vec![0x90],
+                text: "nop".into(),
+                function_delta: None,
+            });
+        }
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [728., 1190.] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 560.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let (action, code) = views.workspace(ui, &view, 0x401020, Some(""));
+                assert!(action.is_none());
+                assert_eq!(code.is_some(), width > 1000.);
+            });
+            output.textures_delta.clear();
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                "Disassembly",
+                "Decompiler",
+                "Registers",
+                "Watches",
+                "Memory",
+                "Call stack",
+                "00401021",
+                "0x41 →",
+            ] {
+                assert!(
+                    text.contains(&expected),
+                    "{expected} missing at {width}: {text:?}"
+                );
+            }
+            let mut click = input;
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "00401021" => {
+                        Some(t.pos + egui::vec2(5., 5.))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            click.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                click.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut clicked = ctx.run_ui(click, |ui| {
+                let (action, _) = views.workspace(ui, &view, 0x401020, Some(""));
+                assert!(action.is_none());
+            });
+            clicked.textures_delta.clear();
+            assert_eq!(views.f9(&view), Some(Inspect::BreakAt(0x401021)));
+        }
+        views.source = true;
+        assert!(views.f9(&view).is_none());
+        views.source = false;
+        views.tab = Tab::Breakpoints;
+        assert!(views.f9(&view).is_none());
     }
 
     fn changed_inspector(views: &mut Views, revision: u64, view: &StopView) -> Vec<String> {

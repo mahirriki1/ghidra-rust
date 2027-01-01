@@ -555,6 +555,20 @@ impl DesktopApp {
         let width = ui.available_width();
         let (sidebar_range, code_range) = dock_ranges(width);
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
+        if self.live_debugger.compact() {
+            let enabled = !self.navigation_commands_blocked();
+            if let Some(mut code) = self
+                .live_debugger
+                .workspace(ui, enabled, self.info.is_some())
+            {
+                self.debug_source_view(&mut code);
+            }
+            if let Some((address, revision)) = self.live_debugger.static_request.take() {
+                self.browse_live_address(address, revision);
+            }
+            return;
+        }
+        #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         let debugging = self.live_debugger.expanded();
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows))))]
         let debugging = false;
