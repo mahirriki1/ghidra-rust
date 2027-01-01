@@ -16,7 +16,7 @@ offers the same choices. Opening an input for static analysis never runs it.
 | RISC-V ELF32 or ELF64 | Little-endian ILP32D or LP64D with RVC | Types, prototype overrides, direct flow and pseudocode |
 | MIPS32 and MIPS32r2 ELF | O32, little- or big-endian | Experimental ordinary delay slots, flow and pseudocode |
 | PowerPC ELF | Big-endian 32-bit SysV or little-endian 64-bit ELFv2 | Experimental direct flow and pseudocode |
-| ELF relocatable or standard COFF object | Little-endian x86, x86-64 or AArch64 | Synthetic section addresses and selected local relocations |
+| ELF relocatable or standard COFF object | Little-endian x86, x86-64 or AArch64, plus RISC-V for ELF only | Synthetic section addresses and selected local relocations |
 | Raw firmware | User-selected processor, sparse regions and entry | Explicit map with the corresponding ELF compiler model |
 
 Native analysis requires file-backed code. Loading a header does not
@@ -26,6 +26,24 @@ or overlapping control flow can leave a partial graph. Pseudocode selection
 uses only real engine addresses and may omit optimized-away instructions.
 The type editor and ABI-specific debug recovery are independent capabilities.
 ARM32, MIPS and PowerPC have no manual type-layout or prototype editor yet.
+
+## Engine and compiler models
+
+The native worker uses the public API of the
+[pinned Rust decompiler](https://github.com/koute/ghidra-decompiler/tree/268c3a406d8d964bc00ae2ead4d3e1e1373aaa27).
+Linked images use `Program::from_image` with an explicit language.
+For firmware and relocatable objects, `Program::from_raw_bytes` initializes
+the language. `Sleigh::from_base` and a bounded `LoadImage` then supply
+the same sparse map to the decoder and the data reader. Only a decoder
+fetch may read ahead past a region. The resulting instruction must still
+fit entirely inside executable file-backed bytes.
+
+The engine's `assign_storage_glb` API exposes the selected compiler model's
+register choices. The worker sets `TMode` ranges before decoding ARM,
+uses `__stdcall_softfp` for the base EABI and `__stdcall` for hard-float,
+and reads MIPS instruction shapes through `obtain_pcode_context` before
+asking the translator to include a delay slot. These names refer to
+processor-specific compiler models in the pinned language files.
 
 ## ARM and Thumb
 
@@ -104,8 +122,16 @@ The pinned default language definitions provide the double-float compiler
 models. The engine requires joined register pieces to total the type size.
 An aggregate that needs absent physical bytes for padding cannot be installed
 through this API. Extra ELF flags, soft- or single-float conventions, uncompressed-only
-images, embedded-register ABIs, long instructions, GP initialization,
-RISC-V object relocations and DWARF prototype recovery are outside coverage.
+images, embedded-register ABIs, long instructions and GP initialization
+are outside coverage.
+
+Linked supported RISC-V ELF images can supply embedded DWARF types for
+review and scalar prototypes for decompilation. The worker checks entry
+locations against both the compiler model and the
+[RISC-V psABI](https://riscv-non-isa.github.io/riscv-elf-psabi-doc/).
+Missing, compound, stack or conflicting argument locations leave the
+prototype unlocked. Manual signatures take precedence. This debug path
+does not apply to object files or raw maps.
 
 ## Relocatable objects
 
@@ -119,9 +145,22 @@ original object and reconstructs the view when reopened.
 | Object | Supported fields |
 | --- | --- |
 | ELF x86 and x86-64 | PC32, PLT32, 32, plus 32S and 64 for x86-64 |
-| ELF AArch64 | ABS32, ABS64, PREL32, CALL26 and JUMP26 |
+| ELF AArch64 | ABS32, ABS64, PREL32, CALL26, JUMP26, ADR_PREL_LO21, ADR_PREL_PG_HI21 with or without _NC, ADD_ABS_LO12_NC and LDST8/16/32/64/128_ABS_LO12_NC |
+| ELF RISC-V ILP32D and LP64D | RELA 32, 64, 32_PCREL, CALL, CALL_PLT, JAL, BRANCH, RVC_JUMP, RVC_BRANCH and absolute or PC-relative HI20 and LO12_I/S |
 | COFF i386 and AMD64 | REL32, 32-bit absolute and image-relative addresses, plus AMD64 REL32_1 through REL32_5 and ADDR64 |
-| COFF ARM64 | REL32, ADDR32, ADDR32NB, ADDR64 and BRANCH26 |
+| COFF ARM64 | REL32, ADDR32, ADDR32NB, ADDR64, BRANCH26, REL21, PAGEBASE_REL21, PAGEOFFSET_12A and PAGEOFFSET_12L |
+
+AArch64 instruction fixups check the opcode, field width and required
+alignment. [ELF RELA](https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst)
+supplies explicit addends. [COFF](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+encodes addends in the instructions. The synthetic image base is zero
+for image-relative fields.
+
+RISC-V PC-relative low fixups use a label in the same section as the
+matching AUIPC. The loader checks RELAX hints but never shortens code.
+A relocated AUIPC and JALR remain separate instructions. A transfer into
+the second instruction can bypass the first, so the graph can still show
+an indirect call. An unresolved CALL leaves an eight-byte gap.
 
 An unresolved field leaves a gap to prevent a placeholder from becoming
 a direct call or pointer. Unsupported fixups, out-of-range values or
@@ -169,12 +208,16 @@ unsupported. Treat indirect `BR` and `BLR` targets as potentially unresolved.
 Use **Open with loader** or `--inspect` on one JVM `.class` file or an
 IL-only .NET PE with compressed `#~` metadata tables. The native reader
 lists methods, signatures, code file offsets, bytecode, explicit branch
-destinations, switches, exception regions and declared call references.
+destinations, switch keys, exception regions and declared method and
+field references. JVM switches show their default destination first.
+CIL switch keys are zero-based indices after any compiler-generated
+arithmetic. CIL handlers distinguish catches, filters, finally and fault.
 No JDK, CLR or Python interpreter is required by the desktop or worker.
 A declared method does not establish a runtime dispatch target.
 
 Offsets are relative to each method's first code byte. Inspection verifies
-instruction boundaries and handler ranges. It does not run a bytecode
+instruction boundaries, handler ranges, JVM local variable indices and
+CIL argument and local indices. It does not run a bytecode
 verifier, evaluate bootstrap methods, resolve assemblies or open archives.
 Unsupported signatures, mixed-mode images, precompiled native headers and
 malformed bodies can stop inspection. The reader accepts JVM major versions
@@ -199,6 +242,9 @@ annotation sidecar has no map or slice identity. Version 10 projects
 bind these selections, object layouts, ARM modes, MIPS, PowerPC and Apple
 variants to the worker's fresh metadata. Manual edits and compatible
 extension records survive reopen. Saved evidence retains its provenance.
+When opening earlier linked RISC-V projects, rerun discovery to include
+register-based address evidence. Compatible cached function results
+and manual edits stay available.
 [Project formats](analysis.md)
 
 Function-start pattern scans cover x86-64 ELF and PE, while pointer-table

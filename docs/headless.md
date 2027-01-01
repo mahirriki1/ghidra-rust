@@ -59,8 +59,14 @@ ghidra-rust-headless --binary flash.bin --raw arm --entry 0x08000000 \
 
 Managed method offsets and branch targets are byte offsets relative to
 the method's first opcode. A JVM switch lists its default target first.
-CIL uses the next instruction as its default. A reference string names
-a declaration. Its numeric operand preserves the pool index or token.
+JVM `keys` correspond to `targets` after that default. CIL uses the next
+instruction as its default and pairs each zero-based key with one target.
+Each handler protects a half-open interval `[start, end)`. Its `kind` is
+`catch`, `catch_all`, `filter`, `finally` or `fault`. JVM entries supply a
+handler start only. CIL also supplies an exclusive `handler_end`. A typed
+catch retains its class index or token, and filters retain a code offset.
+A reference string names a field or method declaration. Its numeric
+operand preserves the pool index or token.
 Method IDs are one-based JVM ordinals or .NET MethodDef tokens. A method
 without a body has a null `file_offset`. Inspection cannot start a managed
 analysis session or write a project.

@@ -7,8 +7,14 @@
 - Define types and edit prototypes for RV32 ILP32D and RV64 LP64D with RVC.
   Signature storage accounts for integer and floating-point arguments,
   aggregate returns and values split between a register and the stack.
+  Review embedded DWARF types and recover scalar prototypes on linked
+  images when entry registers agree with the compiler model.
+  Earlier RISC-V projects need fresh discovery for register-based address
+  references. Compatible decompilations and manual edits are preserved.
 - Analyze supported little-endian x86, x86-64 and AArch64 ELF and COFF
-  objects in a synthetic address space. Unresolved relocation fields leave
+  objects in a synthetic address space. Resolve supported AArch64 page
+  and low-offset pairs for local data. RISC-V ELF objects support selected
+  local fixups without linker relaxation. Unresolved relocation fields leave
   gaps, and unsupported relocations stop loading.
 - Inspect MIPS32 O32 ELF in either byte order. Ordinary delay slots appear
   as separate instructions. Compressed modes and annulled slots are excluded.
@@ -22,7 +28,8 @@
   explicitly in memory searches.
 - Inspect single JVM classes and supported IL-only .NET libraries or
   executables in Open with loader or with --inspect. Browse method signatures,
-  bytecode, branches and declared references without executing the input.
+  bytecode, branch and switch destinations, exception regions and declared
+  method and field references without executing the input.
   Managed inspection has no native decompiler or editable project.
 - Save new image interpretations in version 10 projects. Use project saves
   for explicit firmware maps and Mach-O slices because a binary-only JSON
