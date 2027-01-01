@@ -188,7 +188,7 @@ fn protocol<R: Read>(
     let mut loaded: Option<LoadedProgram> = None;
     let mut peer = PeerState::default();
     let mut last_id = 0;
-    const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+    const MAX_REQUEST_BYTES: u64 = crate::replay_frames::MAX_LINE as u64;
     loop {
         let mut line = Vec::new();
         let length = (&mut input)
@@ -214,7 +214,11 @@ fn protocol<R: Read>(
         if line.last() != Some(&b'\n') {
             return Err("Truncated worker request.".into());
         }
-        let request: WorkerRequest = match serde_json::from_slice(&line) {
+        let decoded = match crate::replay_frames::receive(&line, &mut input, last_id)? {
+            Some(request) => Ok(request),
+            None => serde_json::from_slice::<WorkerRequest>(&line),
+        };
+        let request = match decoded {
             Ok(request) => request,
             Err(error) => {
                 // Preserve an available id, even when the request body is invalid.

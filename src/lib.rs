@@ -60,6 +60,8 @@ pub mod performance;
 mod pointer_discovery;
 pub mod program_listing;
 pub mod project;
+mod replay_frames;
+mod resources;
 pub mod result_store;
 mod save_guards;
 pub mod search;

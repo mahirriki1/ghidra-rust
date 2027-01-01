@@ -98,7 +98,8 @@ impl Change {
 pub(crate) struct Edit {
     pub(crate) address: u64,
     scope: Scope,
-    before: Definitions,
+    before: Arc<[u8]>,
+    prior_digest: String,
     function: Option<Option<FunctionInfo>>,
     types: Option<crate::type_store::history::Step>,
     expected: String,
@@ -106,7 +107,7 @@ pub(crate) struct Edit {
 
 impl Edit {
     pub(crate) fn bytes(&self) -> usize {
-        self.before.history_bytes()
+        self.before.len()
             + self.scope.bytes()
             + 256
             + self
@@ -138,13 +139,14 @@ impl Edit {
         Self {
             address: self.address,
             scope: self.scope.clone(),
-            before: defs.clone(),
+            before: defs.0.encoded.clone(),
+            prior_digest: defs.digest().to_owned(),
             function: self
                 .function
                 .as_ref()
                 .map(|_| function_at(&info.functions, self.address).cloned()),
             types: self.types.clone(),
-            expected: self.before.digest().to_owned(),
+            expected: self.prior_digest.clone(),
         }
     }
 
@@ -187,14 +189,13 @@ impl Edit {
                 _ => return Err("Function inventory changed since this edit".into()),
             }
         }
-        let mut prepared = Prepared::checked(
-            info,
-            self.before.clone(),
-            types,
-            self.address,
-            self.scope.clone(),
-            None,
-        )?;
+        let before = if self.before.is_empty() {
+            Definitions::default()
+        } else {
+            Definitions::decode(&self.before, &info)?
+        };
+        let mut prepared =
+            Prepared::checked(info, before, types, self.address, self.scope.clone(), None)?;
         prepared.redo = redo;
         Ok(prepared)
     }
@@ -699,7 +700,8 @@ impl Definitions {
         let undo = Edit {
             address,
             scope: scope.clone(),
-            before: self.clone(),
+            before: self.0.encoded.clone(),
+            prior_digest: self.digest().to_owned(),
             function,
             types: data_undo,
             expected: next.digest().to_owned(),

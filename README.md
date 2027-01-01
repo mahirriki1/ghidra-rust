@@ -47,7 +47,7 @@ Press `F1` for active shortcuts or `Ctrl+Shift+P` to search commands.
 ## What you can open
 
 The host running Ghidra Rust and the architecture of the file can differ.
-The input limit is **128 MiB**. Native analysis requires file-backed code.
+The default input limit is **256 MiB**. Native analysis requires file-backed code.
 
 | Input | Supported architectures |
 | --- | --- |
@@ -96,6 +96,10 @@ results. It includes the binary by default. Turn off **File → Include binary
 in project** to store it separately. When reopening an external project,
 select the matching binary so the app can check its SHA-256. **Saved analysis**
 marks cached results until they are recomputed. [Project formats and saved analysis](docs/analysis.md#project-formats-and-saved-analysis)
+
+For larger inventories, save the project and choose **Analysis → Project index…**.
+You can resume an interrupted pass, search saved disassembly or pseudocode,
+and follow indexed references. [Large projects and resource limits](docs/large-analysis.md)
 
 | Task | Where to start |
 | --- | --- |

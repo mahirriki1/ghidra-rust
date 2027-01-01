@@ -154,7 +154,7 @@ fn worker_job() -> io::Result<Handle> {
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    limits.ProcessMemoryLimit = 2 * 1024 * 1024 * 1024;
+    limits.ProcessMemoryLimit = crate::resources::WORKER_BYTES as usize;
     // SAFETY: initialized limits structure and a live, owned job handle.
     if unsafe {
         SetInformationJobObject(

@@ -40,9 +40,8 @@ pub(super) struct Budget {
 impl Budget {
     pub fn index() -> Self {
         Self {
-            // An image never exceeds MAX_IMAGE_BYTES, so this covers any
-            // whole .debug_info; records and attributes bound the work.
-            bytes: crate::analysis::MAX_IMAGE_BYTES as usize,
+            // Bound DWARF work independently of the admitted image size.
+            bytes: 128 * 1024 * 1024,
             attributes: abbreviations::MAX_ATTRIBUTE_WORK,
             records: super::MAX_DIES,
         }

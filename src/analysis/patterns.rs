@@ -260,6 +260,7 @@ mod tests {
             linkage: None,
             search: None,
             signatures: Vec::new(),
+            signature_digest: String::new(),
             applied_signatures: BTreeSet::new(),
             signature_state: SignatureState::Fresh,
             analysis_started: false,

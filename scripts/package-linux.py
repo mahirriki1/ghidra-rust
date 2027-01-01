@@ -353,7 +353,7 @@ def main():
         write_json(bundle / "HEADLESS-BUILD-INFO.json", build_info(bundled_headless, compiler, headless=True))
         for relative in ("README.md", "LICENSE", "NOTICE", "docs/releases.md",
                          "docs/crypto-signatures.md", "docs/architectures.md", "docs/headless.md",
-                         "docs/analysis.md", "docs/tracing.md"):
+                         "docs/analysis.md", "docs/large-analysis.md", "docs/tracing.md"):
             copy_file(package_file(ROOT, relative), bundle / relative)
         for relative in ("docs/linux.md", "docs/windows.md"):
             if (ROOT / relative).exists():

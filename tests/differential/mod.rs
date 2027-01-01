@@ -486,7 +486,7 @@ fn verify_strip_correspondence(unstripped: &Path, stripped: &Path) -> Result<(),
 fn admit(path: &Path) -> Result<(String, u64, u64), String> {
     let bytes = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if bytes > ghidra_rust::analysis::MAX_IMAGE_BYTES {
-        return Err(format!("{} exceeds the 128 MiB limit", path.display()));
+        return Err(format!("{} exceeds the image size limit", path.display()));
     }
     let base = load_base(&fs::read(path).map_err(|e| e.to_string())?)?;
     Ok((ghidra_rust::session::fingerprint(path)?, bytes, base))

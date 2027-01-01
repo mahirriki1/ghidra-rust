@@ -669,7 +669,7 @@ fn declared(
 
 /// Escape a bounded window beginning at the match (with a little leading
 /// context). Each scalar is appended whole, including its escaped spelling.
-fn snippet(text: &str, range: Range<usize>) -> String {
+pub(crate) fn snippet(text: &str, range: Range<usize>) -> String {
     let mut start = range.start.saturating_sub(24);
     while !text.is_char_boundary(start) {
         start += 1;

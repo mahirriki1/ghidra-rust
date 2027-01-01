@@ -19,7 +19,7 @@ pub(crate) fn prepare(path: &Path) -> Result<Prepared, String> {
     };
     let file = open(&path).map_err(|e| format!("Cannot use debug companion: {e}"))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > crate::analysis::MAX_IMAGE_BYTES {
+    if !metadata.is_file() || metadata.len() > crate::resources::COMPANION_BYTES {
         return Err("Debug companion must be a regular file of at most 128 MiB".into());
     }
     Ok(Prepared {
