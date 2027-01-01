@@ -91,6 +91,7 @@ pub(super) enum TypeFilter {
     Headers,
     TypeLibraries,
     Annotations,
+    GhidraXml,
     Pe,
     Pdb,
 }
@@ -107,6 +108,7 @@ impl TypeFilter {
             FileDialogKind::OpenProject | FileDialogKind::SaveProject => {
                 &[Self::Projects, Self::All]
             }
+            FileDialogKind::OpenGhidraXml => &[Self::GhidraXml, Self::All],
             FileDialogKind::OpenAnnotations | FileDialogKind::SaveAnnotations => {
                 &[Self::Annotations, Self::All]
             }
@@ -129,6 +131,7 @@ impl TypeFilter {
             Self::Headers => "C headers (*.h, *.inc, *.i)",
             Self::TypeLibraries => "Type libraries (*.grtypes)",
             Self::Annotations => "Annotations (*.json)",
+            Self::GhidraXml => "Ghidra (*.xml, *.gzf, *.gpr)",
             Self::Pe => "PE files (*.exe, *.dll, *.sys)",
             Self::Pdb => "Program databases (*.pdb)",
         }
@@ -143,6 +146,7 @@ impl TypeFilter {
             Self::Headers => &["h", "inc", "i"],
             Self::TypeLibraries => &["grtypes"],
             Self::Annotations => &["json"],
+            Self::GhidraXml => &["xml", "gzf", "gpr"],
             Self::Pe => &["exe", "dll", "sys"],
             Self::Pdb => &["pdb"],
         }

@@ -318,6 +318,11 @@ impl super::DesktopApp {
         self.commands.open()
             || self.loader_dialog.is_some()
             || self.docks.dialog_open()
+            || self.preferences.editing_appearance()
+            || self.history_dialog.is_some()
+            || self.recovery.editing()
+            || self.transfer.is_some()
+            || self.migration.as_ref().is_some_and(|m| m.visible)
             || self.extensions.open
             || self.comparing()
             || self.listing_edit.active()
@@ -441,7 +446,17 @@ impl super::DesktopApp {
                             follow_target(view, listing, info, instruction.address)
                         });
                 } else {
-                    index = step(index, action, listing.len(), page);
+                    index = match (index, action) {
+                        (Some(row), Command::PageUp | Command::PageDown) => {
+                            Some(self.comment_rows.listing.page(
+                                row,
+                                listing.len(),
+                                action == Command::PageDown,
+                                page,
+                            ))
+                        }
+                        _ => step(index, action, listing.len(), page),
+                    };
                     moved = true;
                 }
                 follow.is_some()
@@ -488,6 +503,7 @@ impl super::DesktopApp {
         });
         if clicked {
             cursor.active = Some(key);
+            self.comment_origin = super::CommentOrigin::AddressSelection;
         }
     }
 
@@ -499,6 +515,7 @@ impl super::DesktopApp {
         if self.selected != Some(address) {
             self.select_instruction(address);
         }
+        self.comment_origin = super::CommentOrigin::AddressSelection;
         self.pending_listing_scroll = Some(row);
         if let Some(canvas) = &mut self.canvas {
             canvas.reveal_instruction(address);

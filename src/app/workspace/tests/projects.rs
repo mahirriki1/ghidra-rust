@@ -424,7 +424,8 @@ fn discovery_survives_worker_replacement_only_for_the_same_live_input() {
                 comment: "keep".into(),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let epoch = app.worker_epoch;
         app.start_discovery(&ctx);
         // Adopt the initial seed list without dispatching its first batch.
@@ -509,7 +510,8 @@ fn riscv_tabs_with_the_same_call_address_restore_their_own_instruction_starts() 
                 comment: name.to_string(),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
     }
     for (name, bytes, return_site) in images {
         frame(&mut app, &ctx, key(Key::PageDown));
@@ -668,7 +670,8 @@ fn each_v9_subset_survives_worker_replay_keyboard_edits_close_and_reopen_in_both
                         comment: note.into(),
                         ..Default::default()
                     },
-                );
+                )
+                .unwrap();
                 frame(&mut app, &ctx, key(Key::Z));
                 assert_eq!(
                     app.session
@@ -763,7 +766,8 @@ fn embedded_and_external_v9_tabs_keep_their_own_types_prototypes_listing_and_his
                 comment: choice.count.into(),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert!(app.dirty());
     }
     let original_right = fs::read(&right.path).unwrap();
@@ -941,7 +945,8 @@ fn legacy_desktop_checkpoints_keep_notes_types_and_storage_mode_after_a_keyboard
                     comment: "After migration".into(),
                     ..Default::default()
                 },
-            );
+            )
+            .unwrap();
             frame(&mut app, &ctx, key(Key::S));
             settle(&mut app, &ctx);
             assert!(

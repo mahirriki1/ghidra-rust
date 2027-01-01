@@ -406,7 +406,8 @@ mod tests {
                 comment: "Source label".into(),
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert!(!app.can_redo_edit());
         assert_eq!(app.history_label(false), "Undo annotation");
         app.undo(&ctx);

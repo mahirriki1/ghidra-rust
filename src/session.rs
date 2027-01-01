@@ -307,12 +307,286 @@ impl BinaryProtection {
     }
 }
 
+/// Which comment of an address. The JSON key `comment` predates comment kinds
+/// and keeps its end-of-line meaning, so legacy files need no rewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommentKind {
+    EndOfLine,
+    Pre,
+    Post,
+    Plate,
+    Function,
+}
+
+impl CommentKind {
+    pub const ALL: [Self; 4] = [Self::EndOfLine, Self::Pre, Self::Post, Self::Plate];
+    pub const EDITABLE: [Self; 5] = [
+        Self::EndOfLine,
+        Self::Pre,
+        Self::Post,
+        Self::Plate,
+        Self::Function,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::EndOfLine => "End of line",
+            Self::Pre => "Pre",
+            Self::Post => "Post",
+            Self::Plate => "Plate",
+            Self::Function => "Function note",
+        }
+    }
+
+    pub fn field(self, annotation: &Annotation) -> &str {
+        match self {
+            Self::EndOfLine => &annotation.comment,
+            Self::Pre => &annotation.pre_comment,
+            Self::Post => &annotation.post_comment,
+            Self::Plate => &annotation.plate_comment,
+            Self::Function => &annotation.function_note,
+        }
+    }
+
+    pub fn field_mut(self, annotation: &mut Annotation) -> &mut String {
+        match self {
+            Self::EndOfLine => &mut annotation.comment,
+            Self::Pre => &mut annotation.pre_comment,
+            Self::Post => &mut annotation.post_comment,
+            Self::Plate => &mut annotation.plate_comment,
+            Self::Function => &mut annotation.function_note,
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub label: String,
+    /// End-of-line comment. The JSON key predates comment kinds and is always
+    /// written, because earlier releases require it.
     pub comment: String,
+    /// Rendered above its line. New markup uses version 5 and is omitted when empty
+    /// so sessions without one keep their earlier version and exact shape.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_comment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_comment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plate_comment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function_note: String,
+    /// EOL, pre, post, plate, function. Independent of address and function colors.
+    #[serde(default, skip_serializing_if = "no_note_colors")]
+    pub note_colors: [Option<[u8; 3]>; 5],
+    #[serde(default, skip_serializing_if = "Markings::is_empty")]
+    pub marks: Markings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ReviewedRegion>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, MAX_ANALYST_REFS>"
+    )]
+    pub analyst_refs: Vec<AnalystReference>,
     #[serde(deserialize_with = "deserialize_decoded")]
     pub decoded: Vec<DecodedAnnotation>,
+}
+
+pub const MAX_ANALYST_REFS: usize = 16;
+
+/// Analyst evidence only. Never consulted by the loader or the CFG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedRegion {
+    pub name: String,
+    pub length: u64,
+    pub permissions: String,
+}
+impl ReviewedRegion {
+    pub(crate) fn valid(&self) -> bool {
+        self.length != 0
+            && !self.name.trim().is_empty()
+            && self.name.len() <= 128
+            && !self.name.chars().any(crate::theme::label_control)
+            && matches!(
+                self.permissions.as_str(),
+                "" | "r" | "w" | "x" | "rw" | "rx" | "wx" | "rwx"
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalystReference {
+    pub to: u64,
+    pub operand: i32,
+    pub kind: String,
+    pub primary: bool,
+}
+impl AnalystReference {
+    pub(crate) fn valid(&self) -> bool {
+        (-1..=255).contains(&self.operand)
+            && (1..=32).contains(&self.kind.len())
+            && self
+                .kind
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }
+}
+
+fn no_note_colors(colors: &[Option<[u8; 3]>; 5]) -> bool {
+    colors.iter().all(Option::is_none)
+}
+
+impl Annotation {
+    fn needs_styles(&self) -> bool {
+        !self.function_note.is_empty() || !no_note_colors(&self.note_colors)
+    }
+    pub(crate) fn check_styles(&self) -> Result<(), String> {
+        check_field("Function note", self.function_note.len(), MAX_COMMENT_BYTES)?;
+        if CommentKind::EDITABLE
+            .into_iter()
+            .any(|k| k.field(self).is_empty() && self.note_colors[k as usize].is_some())
+        {
+            return Err("Note color requires text of the same kind".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn has_evidence(&self) -> bool {
+        self.region.is_some() || !self.analyst_refs.is_empty()
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.payload_bytes()
+            + self.decoded.len() * std::mem::size_of::<DecodedAnnotation>()
+            + self.marks.tags.len() * std::mem::size_of::<String>()
+            + self.analyst_refs.len() * std::mem::size_of::<AnalystReference>()
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.label.len()
+            + self.comment.len()
+            + self.pre_comment.len()
+            + self.post_comment.len()
+            + self.plate_comment.len()
+            + self.function_note.len()
+            + self.marks.payload_bytes()
+            + self
+                .region
+                .as_ref()
+                .map_or(0, |r| r.name.len() + r.permissions.len())
+            + self
+                .analyst_refs
+                .iter()
+                .map(|r| r.kind.len())
+                .sum::<usize>()
+            + self
+                .decoded
+                .iter()
+                .map(|d| d.text.len() + d.parameters.len() + d.operation.len())
+                .sum::<usize>()
+    }
+
+    pub fn has_comment(&self) -> bool {
+        CommentKind::EDITABLE
+            .iter()
+            .any(|kind| !kind.field(self).is_empty())
+    }
+
+    fn has_markup(&self) -> bool {
+        !self.pre_comment.is_empty() || self.has_v5_fields() || self.needs_styles()
+    }
+
+    fn has_v5_fields(&self) -> bool {
+        !self.post_comment.is_empty() || !self.plate_comment.is_empty() || !self.marks.is_empty()
+    }
+
+    /// Decoded buffers alone do not mark a new address in Program Listing.
+    pub(crate) fn has_listing_mark(&self) -> bool {
+        !self.label.is_empty()
+            || !self.comment.is_empty()
+            || self.has_markup()
+            || self.has_evidence()
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        !self.has_listing_mark() && self.decoded.is_empty()
+    }
+}
+
+pub const MAX_TAGS: usize = 16;
+pub const MAX_MARK_NAME: usize = 80;
+
+/// Each address can have a bookmark and address color. Function attributes
+/// belong to an exact entry and survive temporary loss of its inventory row.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Markings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<Bookmark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function_color: Option<[u8; 3]>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::bounded::vec::<_, _, MAX_TAGS>"
+    )]
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bookmark {
+    pub category: String,
+    pub text: String,
+}
+
+impl Markings {
+    pub fn is_empty(&self) -> bool {
+        self.bookmark.is_none() && self.address_color.is_none() && !self.has_function_marks()
+    }
+
+    pub fn has_function_marks(&self) -> bool {
+        self.function_color.is_some() || !self.tags.is_empty()
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.bookmark
+            .as_ref()
+            .map_or(0, |b| b.category.len() + b.text.len())
+            + self.tags.iter().map(String::len).sum::<usize>()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= MAX_MARK_NAME
+                && s.trim() == s
+                && s.chars()
+                    .all(|c| crate::annotation_display::display_char(c) == c)
+        };
+        if let Some(bookmark) = &self.bookmark {
+            if !valid(&bookmark.category) {
+                return Err(format!(
+                    "Bookmark category must use 1–{MAX_MARK_NAME} visible bytes without surrounding spaces"
+                ));
+            }
+            check_field("Bookmark text", bookmark.text.len(), 1024)?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.tags.len() > MAX_TAGS
+            || self
+                .tags
+                .iter()
+                .any(|tag| !valid(tag) || tag.contains(',') || !seen.insert(tag))
+        {
+            return Err(format!(
+                "Use up to {MAX_TAGS} distinct tags of 1–{MAX_MARK_NAME} visible bytes each, separated by commas"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,13 +627,32 @@ impl Session {
         }
     }
 
-    /// Minimum format that can preserve every annotation in this session.
-    pub fn needed_version(&self) -> u32 {
-        if self
-            .signatures
+    pub(crate) fn has_extended_signatures(&self) -> bool {
+        self.signatures
             .iter()
             .any(crate::signatures::FunctionSignature::extended)
+    }
+
+    /// The pre-comment branch also used v4. Upgrade that exact shape on
+    /// input, before validation, without accepting any v5-only fields in v4.
+    pub(crate) fn migrate_pre_comments(&mut self) {
+        if self.version == 4
+            && self.annotations.values().any(|a| !a.pre_comment.is_empty())
+            && !self.annotations.values().any(Annotation::has_v5_fields)
         {
+            self.version = 5;
+        }
+    }
+
+    /// Minimum format that can preserve every annotation in this session.
+    pub fn needed_version(&self) -> u32 {
+        if self.annotations.values().any(Annotation::has_evidence) {
+            7
+        } else if self.annotations.values().any(Annotation::needs_styles) {
+            6
+        } else if self.annotations.values().any(Annotation::has_markup) {
+            5
+        } else if self.has_extended_signatures() {
             4
         } else if !self.signatures.is_empty()
             || self
@@ -378,6 +671,45 @@ impl Session {
     /// Never downgrade a session after removing annotations or editing locals.
     pub fn upgrade_version(&mut self) {
         self.version = self.version.max(self.needed_version());
+    }
+
+    /// Limit the aggregate live text before taking any more copies. Only
+    /// lengths are visited here. Serialization separately checks escaped JSON
+    /// and structural overhead, including signatures and local names.
+    fn check_payload(&self, except: Option<u64>, initial: usize) -> Result<(), String> {
+        let used = self
+            .annotations
+            .iter()
+            .filter(|(address, _)| Some(**address) != except)
+            .fold(initial, |bytes, (_, note)| {
+                bytes.saturating_add(note.payload_bytes())
+            });
+        if used > MAX_SESSION_BYTES as usize {
+            return Err("Annotation text exceeds the 8 MiB limit".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_annotation_edit(
+        &self,
+        address: u64,
+        next: &Annotation,
+    ) -> Result<(), String> {
+        let size = next.payload_bytes();
+        if size
+            > self
+                .annotations
+                .get(&address)
+                .map_or(0, Annotation::payload_bytes)
+        {
+            self.check_payload(Some(address), size)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bounded_copy(&self) -> Result<Self, String> {
+        self.check_payload(None, 0)?;
+        Ok(self.clone())
     }
 
     pub fn load(path: &Path, expected_sha256: &str) -> Result<Self, String> {
@@ -426,8 +758,9 @@ impl Session {
         if bytes.len() as u64 > MAX_SESSION_BYTES {
             return Err("Session exceeds the 8 MiB size limit".into());
         }
-        let session: Self = serde_json::from_slice(&bytes)
+        let mut session: Self = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Invalid session JSON: {error}"))?;
+        session.migrate_pre_comments();
         session.validate()?;
         if session.binary_sha256 != expected_sha256 {
             return Err("Session belongs to a different binary (SHA-256 mismatch)".into());
@@ -445,6 +778,12 @@ impl Session {
     ) -> Result<(), String> {
         self.validate_ranges_with(&crate::selection::MappedRanges::new(sections)?)?;
 
+        if self.annotations.iter().any(|(&pc, a)| {
+            (a.marks.has_function_marks() || !a.function_note.is_empty())
+                && !crate::call_analysis::code_address_in_sections(sections, architecture, pc)
+        }) {
+            return Err("Function tags and colors require executable file-backed code".into());
+        }
         if self.local_renames.iter().any(|r| {
             !crate::call_analysis::code_address_in_sections(
                 sections,
@@ -477,7 +816,23 @@ impl Session {
                 return Err("Signature function is outside mapped memory".into());
             }
         }
-        for annotation in self.annotations.values() {
+        for (&address, annotation) in &self.annotations {
+            if annotation
+                .region
+                .as_ref()
+                .is_some_and(|r| !ranges.contains_span(address, r.length))
+                || (!annotation.analyst_refs.is_empty()
+                    && (!ranges.contains(address)
+                        || annotation
+                            .analyst_refs
+                            .iter()
+                            .any(|r| !ranges.contains(r.to))))
+            {
+                return Err("Analyst reference or region outside mapped memory".into());
+            }
+            if !annotation.marks.is_empty() && !ranges.contains(address) {
+                return Err("Bookmark or color is outside mapped memory".into());
+            }
             for decoded in &annotation.decoded {
                 if decoded.source_length == 0 {
                     return Err("Decoded source range must contain at least one byte".into());
@@ -525,11 +880,7 @@ impl Session {
             return Err("Session is not bound to the protected binary snapshot".into());
         }
         protection.verify_current_snapshot()?;
-        // Cap output while serializing, before allocating an unbounded JSON copy.
-        // In particular, JSON escaping can expand otherwise valid field contents.
-        let mut output = CappedOutput(Vec::new());
-        serde_json::to_writer_pretty(&mut output, self)
-            .map_err(|error| format!("Cannot serialize session: {error}"))?;
+        let output = self.checked_json()?;
         let path = safe_destination(path, protection)?;
         guards.check(&path)?;
         let directory = path
@@ -539,7 +890,7 @@ impl Session {
         let filename = path.file_name().ok_or("Session path must name a file")?;
         let (temporary, mut file) = create_temporary(directory, filename)?;
         let result = (|| {
-            file.write_all(&output.0)
+            file.write_all(&output)
                 .map_err(|error| format!("Cannot write session: {error}"))?;
             #[cfg(unix)]
             if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -579,23 +930,36 @@ impl Session {
         result
     }
 
+    /// Apply the export cap during serialization. Escaping can expand otherwise
+    /// valid fields, so a transfer must check the complete projected document.
+    pub(crate) fn checked_json(&self) -> Result<Vec<u8>, String> {
+        let mut output = CappedOutput(Vec::new());
+        serde_json::to_writer_pretty(&mut output, self)
+            .map_err(|error| format!("Cannot serialize session: {error}"))?;
+        Ok(output.0)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(self.version, 1..=4) {
+        if !matches!(self.version, 1..=7) {
             return Err(format!(
-                "Unsupported session version {} (expected 1 to 4)",
+                "Unsupported session version {} (expected 1 to 7)",
                 self.version
             ));
         }
         if self.version == 1 && !self.local_renames.is_empty() {
             return Err("Session v1 cannot contain local names; use version 2".into());
         }
-        if self.version < self.needed_version() {
-            if self.needed_version() == 4 {
-                return Err("Extended prototypes require session version 4".into());
-            }
-            return Err(
-                "Session signatures and signature-context local names require version 3".into(),
-            );
+        let needed = self.needed_version();
+        if self.version < needed {
+            return Err(match needed {
+                6 => "Function notes and note colors require version 6".into(),
+                7 => "Analyst references and regions require version 7".into(),
+                5 => "Analyst annotations require version 5".into(),
+                4 => "Extended prototypes require session version 4".into(),
+                _ => {
+                    "Session signatures and signature-context local names require version 3".into()
+                }
+            });
         }
         crate::semantic::validate_renames(&self.local_renames, None)?;
         crate::signatures::validate_signatures(&self.signatures)?;
@@ -610,6 +974,36 @@ impl Session {
                 annotation.comment.len(),
                 MAX_COMMENT_BYTES,
             )?;
+            check_field(
+                "Annotation pre comment",
+                annotation.pre_comment.len(),
+                MAX_COMMENT_BYTES,
+            )?;
+            check_field(
+                "Annotation post comment",
+                annotation.post_comment.len(),
+                MAX_COMMENT_BYTES,
+            )?;
+            check_field(
+                "Annotation plate comment",
+                annotation.plate_comment.len(),
+                MAX_COMMENT_BYTES,
+            )?;
+            annotation.marks.validate()?;
+            annotation.check_styles()?;
+            if annotation.region.as_ref().is_some_and(|r| !r.valid())
+                || annotation.analyst_refs.len() > MAX_ANALYST_REFS
+                || annotation.analyst_refs.iter().any(|r| !r.valid())
+                || annotation.analyst_refs.windows(2).any(|w| w[0] >= w[1])
+                || annotation.analyst_refs.iter().enumerate().any(|(i, r)| {
+                    annotation.analyst_refs[..i].iter().any(|prev| {
+                        prev.operand == r.operand
+                            && (prev.to == r.to || (prev.primary && r.primary))
+                    })
+                })
+            {
+                return Err("Invalid analyst region or unordered references".into());
+            }
             if annotation.decoded.len() > MAX_DECODED_PER_ANNOTATION {
                 return Err("Annotation exceeds the 32 decoded results limit".into());
             }
@@ -1056,6 +1450,127 @@ mod tests {
     }
 
     #[test]
+    fn legacy_comment_is_end_of_line_and_keeps_its_version_and_shape() {
+        let directory = TestDirectory::new();
+        let path = directory.path("legacy.json");
+        let hash = fixture_hash();
+        let annotations = r#"{"4198400":{"label":"entry","comment":"saved\nnote","decoded":[]}}"#;
+        let mut v3 = Session::new(hash.clone());
+        v3.version = 3;
+        v3.signatures.push(signature(0x1000));
+        let signatures = serde_json::to_string(&v3.signatures).unwrap();
+        for (version, extra) in [
+            (1, String::new()),
+            (3, format!(r#","signatures":{signatures}"#)),
+        ] {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{annotations}{extra}}}"#
+                ),
+            )
+            .unwrap();
+            let mut loaded = Session::load(&path, &hash).unwrap();
+            let note = &loaded.annotations[&0x401000];
+            assert_eq!(CommentKind::EndOfLine.field(note), "saved\nnote");
+            assert_eq!(CommentKind::Pre.field(note), "");
+            loaded.upgrade_version();
+            assert_eq!(loaded.version, version);
+            loaded.save(&path, &directory.protection()).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["version"], version);
+            assert_eq!(
+                saved["annotations"]["4198400"],
+                serde_json::json!({"label": "entry", "comment": "saved\nnote", "decoded": []})
+            );
+            let reloaded = Session::load(&path, &hash).unwrap();
+            assert_eq!(reloaded.annotations[&0x401000].comment, "saved\nnote");
+            assert!(reloaded.annotations[&0x401000].pre_comment.is_empty());
+            assert_eq!(reloaded.signatures, loaded.signatures);
+        }
+    }
+
+    #[test]
+    fn pre_comments_require_version_5_and_round_trip() {
+        let directory = TestDirectory::new();
+        let path = directory.path("pre.json");
+        let hash = fixture_hash();
+        let mut session = populated_session(hash.clone());
+        assert_eq!(session.needed_version(), 1);
+        *CommentKind::Pre.field_mut(session.annotations.get_mut(&0x401000).unwrap()) =
+            "Decrypts the payload\nusing key 0x2a".into();
+        assert_eq!(session.needed_version(), 5);
+        assert!(session.save(&path, &directory.protection()).is_err());
+        assert!(!path.exists());
+        session.upgrade_version();
+        assert_eq!(session.version, 5);
+        session.save(&path, &directory.protection()).unwrap();
+        let loaded = Session::load(&path, &hash).unwrap();
+        assert_eq!(loaded.version, 5);
+        let note = &loaded.annotations[&0x401000];
+        assert_eq!(note.comment, "Reads the configuration");
+        assert_eq!(note.pre_comment, "Decrypts the payload\nusing key 0x2a");
+        assert_eq!(note.label, "decode_payload");
+        assert_eq!(note.decoded.len(), 1);
+        // Removing the only pre comment never downgrades the session.
+        session
+            .annotations
+            .get_mut(&0x401000)
+            .unwrap()
+            .pre_comment
+            .clear();
+        session.upgrade_version();
+        assert_eq!(session.version, 5);
+        session.save(&path, &directory.protection()).unwrap();
+        assert_eq!(Session::load(&path, &hash).unwrap().version, 5);
+    }
+
+    #[test]
+    fn misversioned_or_unknown_comment_fields_are_rejected() {
+        let directory = TestDirectory::new();
+        let path = directory.path("misversioned.json");
+        let hash = fixture_hash();
+        let write = |version: u32, annotation: &str| {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{"4096":{annotation}}}}}"#
+                ),
+            )
+            .unwrap();
+            Session::load(&path, &hash)
+        };
+        let pre = r#"{"label":"","comment":"","pre_comment":"above","decoded":[]}"#;
+        for version in 1..=3 {
+            let error = write(version, pre).unwrap_err();
+            assert!(error.contains("require version 5"), "{error}");
+        }
+        assert_eq!(
+            write(4, pre).unwrap().annotations[&0x1000].pre_comment,
+            "above"
+        );
+        assert_eq!(write(6, pre).unwrap().version, 6);
+        let error = write(8, pre).unwrap_err();
+        assert!(error.contains("Unsupported session version"), "{error}");
+        let error = write(
+            1,
+            r#"{"label":"","comment":"","repeatable":"x","decoded":[]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("repeatable"), "{error}");
+        // The legacy key stays required, since earlier releases read it.
+        assert!(write(4, r#"{"label":"","pre_comment":"x","decoded":[]}"#).is_err());
+        let oversized = "x".repeat(MAX_COMMENT_BYTES + 1);
+        let error = write(
+            4,
+            &format!(r#"{{"label":"","comment":"","pre_comment":"{oversized}","decoded":[]}}"#),
+        )
+        .unwrap_err();
+        assert!(error.contains("pre comment"), "{error}");
+    }
+
+    #[test]
     fn signatures_and_context_local_identities_cannot_use_legacy_versions() {
         let directory = TestDirectory::new();
         let path = directory.path("misversioned.json");
@@ -1306,6 +1821,7 @@ mod tests {
             Annotation {
                 label: "decode_payload".into(),
                 comment: "Reads the configuration".into(),
+                pre_comment: String::new(),
                 decoded: vec![DecodedAnnotation {
                     operation: "xor".into(),
                     source_address: 0x402000,
@@ -1313,6 +1829,7 @@ mod tests {
                     parameters: "key=2a".into(),
                     text: "secret".into(),
                 }],
+                ..Default::default()
             },
         );
         session
@@ -1531,7 +2048,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid session JSON")
         );
-        for version in [0, 5, u32::MAX] {
+        for version in [0, 8, u32::MAX] {
             fs::write(
                 &path,
                 format!(r#"{{"version":{version},"binary_sha256":"{hash}","annotations":{{}}}}"#),
@@ -1591,7 +2108,7 @@ mod tests {
             "decode_payload"
         );
         let saved = fs::read(&path).unwrap();
-        replacement.version = 5;
+        replacement.version = 8;
         assert!(replacement.save(&path, &directory.protection()).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);

@@ -375,6 +375,18 @@ impl GraphCanvas {
         related: &BTreeSet<u64>,
         menu: impl FnOnce(&mut egui::Ui, Option<u64>),
     ) -> Option<GraphAction> {
+        self.show_marked(ui, view, selected, related, |_| Default::default(), menu)
+    }
+
+    pub(crate) fn show_marked(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &FunctionView,
+        selected: Option<u64>,
+        related: &BTreeSet<u64>,
+        marker: impl Fn(u64) -> crate::annotation_display::Marker,
+        menu: impl FnOnce(&mut egui::Ui, Option<u64>),
+    ) -> Option<GraphAction> {
         // The app replaces the canvas with its graph; geometry is never
         // rebuilt here for another view.
         if self.function != view.address {
@@ -585,6 +597,7 @@ impl GraphCanvas {
         }
         accents.sort_unstable();
         accents.dedup();
+        let palette = theme::syntax::Appearance::get(ui);
         let mut clicked = None;
         let secondary = response.secondary_clicked();
         if secondary {
@@ -697,6 +710,9 @@ impl GraphCanvas {
                             theme::ACCENT,
                         );
                     }
+                    if line.kind == RowKind::Instruction {
+                        marker(line.address).paint(&node_painter, area);
+                    }
                     let color = match line.kind {
                         RowKind::Instruction => theme::TEXT,
                         RowKind::Comment => theme::SYNTAX_COMMENT,
@@ -723,6 +739,7 @@ impl GraphCanvas {
                             },
                         );
                     }
+                    palette.tint(&mut job);
                     let galley = node_painter.layout_job(job);
                     node_painter.galley(
                         area.left_center() + vec2(8.0 * zoom, -galley.size().y * 0.5),
@@ -760,7 +777,9 @@ impl GraphCanvas {
                         ),
                         0.0,
                         match line.kind {
-                            RowKind::Comment if per_mark == 1 => theme::SYNTAX_COMMENT,
+                            RowKind::Comment if per_mark == 1 => {
+                                palette.color(theme::SYNTAX_COMMENT)
+                            }
                             _ => theme::MUTED.gamma_multiply(0.6),
                         },
                     );

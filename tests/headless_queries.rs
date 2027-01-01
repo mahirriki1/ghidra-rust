@@ -2148,6 +2148,140 @@ fn integer_spellings_follow_the_v1_wire_rule() {
     console.finish();
 }
 
+/// An end-of-line comment with a zero-width space, a bidi override and a tab.
+const LEGACY_COMMENT: &str = "legacy review_kind é\u{200b}needle\u{202e}\t🦀";
+
+#[test]
+fn search_text_reports_all_comment_kinds_and_annotations_preserve_marks() {
+    let Some(f) = fixture() else {
+        return;
+    };
+    let project = f.folder.join("comment-kinds.grproj");
+    let mut console = Console::binary(
+        &f,
+        &[
+            std::ffi::OsStr::new("--output-project"),
+            project.as_os_str(),
+        ],
+    );
+    console.ok(json!({"kind":"save_project"}));
+    let fresh = console.ok(json!({"kind":"annotations"}));
+    assert_eq!(fresh["session"]["version"], 1);
+    console.finish();
+
+    let mut data = editable_project(&f.path, &project);
+    data.session.annotations.insert(
+        f.function,
+        ghidra_rust::session::Annotation {
+            comment: "end of line review_kind".into(),
+            pre_comment: "é above review_kind\nsecond line".into(),
+            post_comment: "after review_kind".into(),
+            plate_comment: "Heading review_kind".into(),
+            marks: ghidra_rust::session::Markings {
+                bookmark: Some(ghidra_rust::session::Bookmark {
+                    category: "Review".into(),
+                    text: "Check later".into(),
+                }),
+                tags: vec!["counter".into()],
+                address_color: Some([10, 20, 30]),
+                function_color: Some([30, 20, 10]),
+            },
+            ..Default::default()
+        },
+    );
+    data.session.annotations.insert(
+        f.message,
+        ghidra_rust::session::Annotation {
+            comment: LEGACY_COMMENT.into(),
+            ..Default::default()
+        },
+    );
+    data.session.upgrade_version();
+    write_project(&f.path, &project, &data);
+
+    let mut console = Console::start(&[std::ffi::OsStr::new("--project"), project.as_os_str()]);
+    let hits = console.indexed(
+        json!({"kind":"search_text","query":"review_kind","sources":["comments"]}),
+        "hits",
+    );
+    let kinds: Vec<_> = hits
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit["source"], "comments");
+            assert_eq!(hit["field"], "text");
+            (
+                hit["address"].as_u64().unwrap(),
+                hit["comment_kind"].as_str().unwrap(),
+                hit["range"]["start"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    // Preserve address order and deterministic kind order at each address.
+    let mut expected = vec![
+        (f.function, "end_of_line", 12),
+        (f.function, "pre", 9),
+        (f.function, "post", 6),
+        (f.function, "plate", 8),
+        (f.message, "end_of_line", 7),
+    ];
+    expected.sort_by_key(|hit| hit.0);
+    assert_eq!(kinds, expected);
+    // Other sources never name a comment kind.
+    let labels = console.ok(json!({"kind":"search_text","query":"main","sources":["names"]}));
+    assert!(
+        labels["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit.get("comment_kind").is_none())
+    );
+    let session = &console.ok(json!({"kind":"annotations"}))["session"];
+    assert_eq!(session["version"], 5);
+    let note = &session["annotations"][f.function.to_string()];
+    assert_eq!(note["comment"], "end of line review_kind");
+    assert_eq!(note["pre_comment"], "é above review_kind\nsecond line");
+    assert_eq!(note["post_comment"], "after review_kind");
+    assert_eq!(note["plate_comment"], "Heading review_kind");
+    assert_eq!(
+        note["marks"],
+        json!({
+            "bookmark": {"category": "Review", "text": "Check later"},
+            "tags": ["counter"],
+            "address_color": [10, 20, 30],
+            "function_color": [30, 20, 10],
+        })
+    );
+    let legacy = &session["annotations"][f.message.to_string()];
+    // The stored field keeps its original scalars.
+    assert_eq!(legacy["comment"], LEGACY_COMMENT);
+    assert!(legacy.get("pre_comment").is_none());
+
+    // A comment snippet is a display excerpt: format scalars show as spaces,
+    // while the range indexes the original field.
+    let reply = console.frame(
+        json!({"kind":"search_text","query":"needle","sources":["comments"]}),
+        "\n",
+        true,
+    );
+    let hits = reply["result"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{reply}");
+    let hit = &hits[0];
+    assert_eq!(hit["address"], f.message);
+    assert_eq!(hit["comment_kind"], "end_of_line");
+    assert_eq!(hit["snippet"], "legacy review_kind é needle \\t🦀");
+    let range = |key: &str| hit["range"][key].as_u64().unwrap() as usize;
+    assert_eq!(&LEGACY_COMMENT[range("start")..range("end")], "needle");
+    // The current schema accepts this hit, and the same reply as an older
+    // server sent it, without `comment_kind`.
+    let mut older = reply.clone();
+    older["result"]["hits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("comment_kind");
+    console.schema.check("reply", &older).unwrap();
+    console.finish();
+}
+
 #[test]
 fn incompatible_checkpoints_keep_saved_labels_saved() {
     let Some(f) = fixture() else {

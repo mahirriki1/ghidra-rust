@@ -205,7 +205,7 @@ impl TypedRow<'_> {
         ui.label(
             egui::RichText::new(crop(&self.store.describe_type(self.ty), 280))
                 .monospace()
-                .color(theme::SYNTAX_TYPE),
+                .color(theme::syntax::Appearance::get(ui).color(theme::SYNTAX_TYPE)),
         );
         ui.monospace(format!(
             "{:#x}  ·  {} B  ·  +{:#x}",
@@ -369,6 +369,7 @@ impl DesktopApp {
                 mnemonic: &mnemonic,
                 operands: &operands,
                 callee: note.label,
+                comment_color: self.note_color(start, crate::session::CommentKind::EndOfLine),
                 comment: note.comment,
             },
         );

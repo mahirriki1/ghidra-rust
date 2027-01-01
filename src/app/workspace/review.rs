@@ -24,7 +24,8 @@ impl DesktopApp {
     }
 
     pub(in crate::app) fn needs_confirmation(&self, intent: &Intent) -> bool {
-        (self.dirty() && !matches!(intent, Intent::OpenDialog | Intent::OpenProjectDialog))
+        ((self.dirty() || self.notes.has_drafts())
+            && !matches!(intent, Intent::OpenDialog | Intent::OpenProjectDialog))
             || self.recording_loss(intent)
     }
 
@@ -33,9 +34,14 @@ impl DesktopApp {
             return;
         };
         let recordings = self.recording_loss(intent);
-        let project = self.dirty() || !recordings;
+        let drafts = self.notes.has_drafts();
+        let project = self.dirty() || (!recordings && !drafts);
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("unsaved-annotations")).show(context, |ui| {
+            if drafts {
+                ui.heading("Unapplied annotation drafts");
+                ui.label("Continuing discards drafts, even if you save the project. Cancel to review them in Annotations → Drafts.");
+            }
             if recordings {
                 ui.set_max_width((context.content_rect().width() - 60.).clamp(300., 520.));
                 ui.heading("Unexported debugger recordings");
@@ -57,7 +63,7 @@ impl DesktopApp {
                 if project && ui.button(save).clicked() {
                     choice = Some(Decision::Save);
                 }
-                if ui.button(discard).clicked() {
+                if ui.button(if drafts {"Discard drafts and unsaved changes"}else{discard}).clicked() {
                     choice = Some(Decision::Discard);
                 }
                 if ui.button("Cancel").clicked() {

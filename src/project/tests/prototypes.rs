@@ -4,6 +4,86 @@ use crate::signatures::{
 };
 use crate::type_store::{BuiltinId, Composite, Field, Kind, Ty, TypeRecord};
 
+#[test]
+fn styled_notes_and_extended_prototypes_round_trip_without_container_changes() {
+    for version in [6, 7] {
+        check_styled(version);
+    }
+}
+fn check_styled(expected: u32) {
+    use crate::session::{AnalystReference, CommentKind, ReviewedRegion};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut data, guard) = sample_with_data(dir.path());
+    add(&mut data);
+    assert_eq!(data.session.version, 4);
+    let pc = 0x1000;
+    let note = data.session.annotations.get_mut(&pc).unwrap();
+    note.plate_comment = "Public header".into();
+    note.function_note = "**Local** investigation".into();
+    note.note_colors[CommentKind::Plate as usize] = Some([11, 22, 33]);
+    note.note_colors[CommentKind::Function as usize] = Some([44, 55, 66]);
+    if expected == 7 {
+        note.region = Some(ReviewedRegion {
+            name: ".sample".into(),
+            length: 1,
+            permissions: "rx".into(),
+        });
+        note.analyst_refs.push(AnalystReference {
+            to: pc,
+            kind: "READ".into(),
+            operand: -1,
+            primary: true,
+        });
+    }
+    data.session.upgrade_version();
+    assert_eq!(data.session.version, expected);
+    let sidecar = dir.path().join("notes.json");
+    data.session.save(&sidecar, &guard).unwrap();
+    let restored = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(restored.annotations, data.session.annotations);
+    assert_eq!(restored.signatures, data.session.signatures);
+    for embedded in [false, true] {
+        let path = dir.path().join(format!("styled-{embedded}.grproj"));
+        for bad in [None, Some(expected - 1), Some(8), Some(expected)] {
+            data.save(&path, &guard, embedded).unwrap();
+            assert_eq!(version(&path), 9);
+            if let Some(v) = bad {
+                let db = Connection::open(&path).unwrap();
+                rewrite_json(&db, "annotations", |value| {
+                    value["version"] = v.into();
+                    if v == expected {
+                        value["signatures"] = serde_json::json!(data.session.signatures);
+                    }
+                });
+                drop(db);
+                assert!(
+                    ProjectData::load(&path).is_err(),
+                    "invalid or duplicate v{v}"
+                );
+            } else {
+                let session = ProjectData::load(&path).unwrap().data.session;
+                assert_eq!(session.version, expected);
+                assert_eq!(session.annotations, restored.annotations);
+                assert_eq!(session.signatures, restored.signatures);
+            }
+        }
+    }
+    let mut orphan = data.session.clone();
+    orphan
+        .annotations
+        .get_mut(&pc)
+        .unwrap()
+        .plate_comment
+        .clear();
+    assert!(orphan.validate().is_err());
+    let original = orphan.annotations[&pc].bytes();
+    orphan.annotations.get_mut(&pc).unwrap().function_note =
+        "a".repeat(crate::session::MAX_COMMENT_BYTES + 1);
+    assert!(orphan.annotations[&pc].bytes() > original);
+    orphan.annotations.get_mut(&pc).unwrap().note_colors = [None; 5];
+    assert!(orphan.validate().is_err());
+}
+
 fn version(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
@@ -390,4 +470,117 @@ fn convention_only_session_needs_no_definition_blob_and_old_purge_caches_are_dro
     let loaded = ProjectData::load(&path).unwrap();
     assert!(loaded.cache_compatible && loaded.data.types.pristine());
     assert_eq!(loaded.data.session.signatures, data.session.signatures);
+}
+
+#[test]
+fn analyst_v5_preserves_split_prototypes_and_both_v4_dialects() {
+    use crate::session::{Bookmark, Markings};
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("markup.grproj");
+    let sidecar = directory.path().join("markup.json");
+    let (mut data, guard) = sample(directory.path());
+    let pc = 0x1000;
+    data.session.annotations.get_mut(&pc).unwrap().pre_comment = "before".into();
+    data.session.upgrade_version();
+    data.save(&project, &guard, false).unwrap();
+    assert_eq!(version(&project), 6);
+    // Historical pre-comment writer used v4 in a version 6 project.
+    let db = Connection::open(&project).unwrap();
+    rewrite_json(&db, "annotations", |v| v["version"] = 4.into());
+    drop(db);
+    let old = ProjectData::load(&project).unwrap().data.session;
+    assert_eq!(old.version, 5);
+    assert_eq!(old.annotations[&pc].pre_comment, "before");
+
+    let note = data.session.annotations.get_mut(&pc).unwrap();
+    note.plate_comment = "Parser".into();
+    note.post_comment = "after".into();
+    note.marks = Markings {
+        bookmark: Some(Bookmark {
+            category: "Checks".into(),
+            text: "Inspect".into(),
+        }),
+        tags: vec!["parser".into(), "tested".into()],
+        address_color: Some([1, 2, 3]),
+        function_color: Some([42, 91, 144]),
+    };
+    add(&mut data);
+    assert_eq!(data.session.version, 5);
+    data.session.save(&sidecar, &guard).unwrap();
+    let notes = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(notes.signatures, data.session.signatures);
+    assert_eq!(notes.annotations, data.session.annotations);
+    for embedded in [false, true] {
+        data.save(&project, &guard, embedded).unwrap();
+        assert_eq!(version(&project), 9);
+        let reopened = ProjectData::load(&project).unwrap().data;
+        assert_eq!(reopened.session.signatures, notes.signatures);
+        assert_eq!(reopened.session.annotations, notes.annotations);
+        assert_eq!(reopened.session.version, 5);
+        let db = Connection::open(&project).unwrap();
+        assert!(
+            read_blob(&db, "prototypes", session::MAX_SESSION_BYTES as usize)
+                .unwrap()
+                .is_some()
+        );
+        rewrite_json(&db, "annotations", |v| {
+            assert_eq!(v["signatures"], serde_json::json!([]));
+            v["version"] = 4.into();
+        });
+        drop(db);
+        assert!(
+            ProjectData::load(&project).is_err(),
+            "v4 must reject v5-only fields"
+        );
+    }
+    data.set_signature(pc, None).unwrap();
+    data.save(&project, &guard, false).unwrap();
+    let reopened = ProjectData::load(&project).unwrap().data.session;
+    assert!(reopened.signatures.is_empty());
+    assert_eq!(reopened.annotations, notes.annotations);
+    assert_eq!(reopened.version, 5);
+}
+
+#[test]
+fn mixed_v4_preserves_pre_comments_and_bound_signatures_without_weakening_split_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("mixed.grproj");
+    let sidecar = directory.path().join("mixed.json");
+    let (mut data, guard) = sample(directory.path());
+    add(&mut data);
+    let pc = 0x1000;
+    data.session.annotations.get_mut(&pc).unwrap().pre_comment = "Check returned reading".into();
+
+    // Test an input assembled with both historical v4 fields. A sidecar
+    // carries the whole signature. A v9 project must still split it.
+    assert_eq!(data.session.version, 4);
+    std::fs::write(&sidecar, serde_json::to_vec(&data.session).unwrap()).unwrap();
+    let imported = Session::load(&sidecar, &data.info.sha256).unwrap();
+    assert_eq!(imported.version, 5);
+    assert_eq!(imported.signatures, data.session.signatures);
+    assert_eq!(imported.annotations, data.session.annotations);
+    data.session = imported;
+    data.save(&project, &guard, false).unwrap();
+    let db = Connection::open(&project).unwrap();
+    rewrite_json(&db, "annotations", |v| {
+        v["version"] = 4.into();
+        assert_eq!(v["signatures"], serde_json::json!([]));
+    });
+    drop(db);
+    let reopened = ProjectData::load(&project).unwrap().data;
+    assert_eq!(reopened.session.version, 5);
+    assert_eq!(reopened.session.annotations, data.session.annotations);
+    assert_eq!(reopened.session.signatures, data.session.signatures);
+    reopened.session.signatures[0]
+        .check_types(&reopened.types)
+        .unwrap();
+
+    let db = Connection::open(&project).unwrap();
+    db.execute_batch("DELETE FROM project_data WHERE key='prototypes'")
+        .unwrap();
+    rewrite_json(&db, "annotations", |v| {
+        v["signatures"] = serde_json::to_value(&data.session.signatures).unwrap();
+    });
+    drop(db);
+    assert!(ProjectData::load(&project).is_err());
 }

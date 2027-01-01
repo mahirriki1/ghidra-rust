@@ -71,6 +71,9 @@ pub(crate) struct HexPanel {
     loaded: Option<Page>,
     // Both endpoints are offsets in the single page; the anchor survives Shift.
     selection: Option<(usize, usize)>,
+    byte_clicked: bool,
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) first_visible_cell: Option<(u64, egui::Pos2, bool)>,
     scroll_row: Option<usize>,
     error: Option<String>,
     navigation_error: Option<String>,
@@ -83,6 +86,11 @@ impl HexPanel {
         sections: &[SectionInfo],
         definitions: &crate::listing_edits::Definitions,
     ) -> Option<HexAction> {
+        self.byte_clicked = false;
+        #[cfg(all(test, windows, target_arch = "x86_64"))]
+        {
+            self.first_visible_cell = None;
+        }
         let mut action = self.initialize(sections);
         if sections.is_empty() {
             ui.weak("No mapped sections");
@@ -300,6 +308,12 @@ impl HexPanel {
                 None
             }
         }
+    }
+
+    /// An intentional click on a hex or ASCII cell in the last show pass,
+    /// even if that cell was already selected. Reads and scrolling never count.
+    pub(crate) fn byte_clicked(&self) -> bool {
+        self.byte_clicked
     }
 
     /// The selected byte span of the current page target, as start and length.
@@ -746,6 +760,16 @@ impl HexPanel {
                                 ui.scope_id().with(("hex-byte", offset, view)),
                                 egui::Sense::click(),
                             );
+                            // The native driver must click the actual cell. A two-digit
+                            // label also occurs in other rows and in other panels.
+                            #[cfg(all(test, windows, target_arch = "x86_64"))]
+                            if self.first_visible_cell.is_none()
+                                && view == "hex"
+                                && response.interact_rect.contains(cell.center())
+                            {
+                                self.first_visible_cell =
+                                    Some((byte_address, cell.center(), response.hovered()));
+                            }
                             if selected
                                 .as_ref()
                                 .is_some_and(|range| range.contains(&offset))
@@ -796,6 +820,7 @@ impl HexPanel {
         );
         if let Some((offset, shift)) = click {
             self.select_offset(offset, shift);
+            self.byte_clicked = true;
             ui.ctx().request_repaint();
         }
     }

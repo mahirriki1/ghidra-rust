@@ -219,6 +219,20 @@ struct Record<G, D> {
 }
 
 impl<G, D> Record<G, D> {
+    fn hit(&self, local_override_state: &str) -> Hit<G, D> {
+        Hit {
+            graph: self
+                .graph
+                .as_ref()
+                .map(|graph| (graph.value.clone(), graph.origin)),
+            decompiled: self
+                .decompiled
+                .as_ref()
+                .filter(|(state, _)| state == local_override_state)
+                .map(|(_, code)| (code.value.clone(), code.origin)),
+        }
+    }
+
     fn indexed(&self) -> (usize, usize) {
         let mut total = 0;
         let mut pinned = 0;
@@ -416,17 +430,21 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         self.clock += 1;
         if let Some(record) = self.records.get_mut(&key.address) {
             record.used = self.clock;
-            hit.graph = record
-                .graph
-                .as_ref()
-                .map(|graph| (graph.value.clone(), graph.origin));
-            hit.decompiled = record
-                .decompiled
-                .as_ref()
-                .filter(|(state, _)| state == local_override_state)
-                .map(|(_, code)| (code.value.clone(), code.origin));
+            hit = record.hit(local_override_state);
         }
         hit
+    }
+
+    /// Read a single charged result without promoting a hovered row in the LRU.
+    pub(crate) fn preview(
+        &self,
+        key: &FunctionKey,
+        local_override_state: &str,
+    ) -> Option<Hit<G, D>> {
+        if self.context.as_ref()? != &key.context {
+            return None;
+        }
+        Some(self.records.get(&key.address)?.hit(local_override_state))
     }
 
     pub(crate) fn resident_graphs(&self) -> impl Iterator<Item = &Shared<G>> {
@@ -1279,6 +1297,15 @@ mod tests {
         let pinned = store.lookup(&key(&current, 3), "").graph.unwrap().0;
         let again = store.lookup(&key(&current, 3), "").graph.unwrap().0;
         assert_eq!(store.usage().charged, unit() * 3);
+        // A tooltip on the least-recently used function must not evict another.
+        assert!(
+            store
+                .preview(&key(&current, 2), "")
+                .unwrap()
+                .graph
+                .is_some()
+        );
+        assert!(store.preview(&key(&context("other"), 2), "").is_none());
         store.admit_graph(&key(&current, 4), Blob(UNIT), ResultOrigin::Computed, None);
         assert!(store.lookup(&key(&current, 2), "").graph.is_none());
         assert!(store.lookup(&key(&current, 1), "").graph.is_some());

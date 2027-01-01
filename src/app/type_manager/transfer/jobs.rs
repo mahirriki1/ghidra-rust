@@ -17,6 +17,7 @@ use std::{
 };
 
 pub(super) enum Job {
+    Ghidra(Box<crate::type_library::Catalog>),
     Debug(Source),
     ReviewDebug(Box<(Binding, Recovered)>),
     Header,
@@ -58,6 +59,7 @@ impl Context {
     fn run(self, job: Job) -> Result<Option<Output>, String> {
         let choose = |kind| request_file(&self.sender, kind, self.directory.clone());
         let catalog = match job {
+            Job::Ghidra(catalog) => *catalog,
             Job::Debug(_) => return Err("Debug input must come from the analysis worker".into()),
             Job::ReviewDebug(payload) => {
                 let (binding, reply) = *payload;
@@ -175,6 +177,25 @@ impl DesktopApp {
                 state.error = Some("Unexpected debug type response. Worker stopped.".into());
                 self.stop_worker();
             }
+        }
+    }
+
+    pub(in crate::app) fn review_migration_types(
+        &mut self,
+        catalog: crate::type_library::Catalog,
+        ctx: &egui::Context,
+    ) {
+        self.begin_type_manager();
+        if let Some(mut manager) = self.type_manager.take() {
+            let mut transfer = super::Transfer::new(
+                crate::type_store::CategoryId::ROOT,
+                super::Item::Folder(crate::type_store::CategoryId::ROOT),
+                false,
+            );
+            transfer.request = Some(Job::Ghidra(Box::new(catalog)));
+            manager.transfer = Some(Box::new(transfer));
+            self.start_type_transfer(&mut manager, ctx);
+            self.type_manager = Some(manager);
         }
     }
 

@@ -61,7 +61,7 @@ pub(super) struct Editor {
     draft_id: u64,
     target: Target,
     name: String,
-    ty: Ty,
+    pub(super) ty: Ty,
     picker: picker::State,
     from_manager: bool,
     source: Option<Weak<Stored<PreparedDecompilation>>>,

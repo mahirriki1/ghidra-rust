@@ -584,6 +584,10 @@ impl DesktopApp {
                 }
             }
             MenuCommand::Comment => match source {
+                MenuSource::Code { line, byte, .. } => {
+                    self.select_decompiled_line(line, byte);
+                    self.begin_comment_edit();
+                }
                 MenuSource::Instruction { pc, .. } => self.open_comment(pc),
                 MenuSource::FunctionRow(address) => {
                     if self.view().is_none_or(|view| view.address != address) {
@@ -934,6 +938,7 @@ impl DesktopApp {
                             MenuItem::new(MenuCommand::SetType, "Set variable type…")
                                 .enabled(local.is_some(), "No verified storage identity"),
                         );
+                        edit.push(MenuItem::new(MenuCommand::Comment, "Comment…"));
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyToken, "Copy token"));
                     }
@@ -968,6 +973,7 @@ impl DesktopApp {
                                 ));
                             }
                         }
+                        edit.push(MenuItem::new(MenuCommand::Comment, "Comment…"));
                         xref_items(edit, &mapped(), Some(entry));
                         copy.push(MenuItem::new(MenuCommand::CopyLine, "Copy line"));
                     }
@@ -1647,6 +1653,7 @@ mod tests {
                         ..Default::default()
                     },
                 )
+                .unwrap()
             }),
             ("undo", |app| app.undo(&egui::Context::default())),
             ("navigation away and back", |app| {
@@ -1668,7 +1675,8 @@ mod tests {
                         comment: "before".into(),
                         ..Default::default()
                     },
-                );
+                )
+                .unwrap();
             }
             let mut desk = Desk::new(app);
             desk.open(Pane::Listing, "00001001", 3);
@@ -2058,13 +2066,15 @@ mod tests {
         let menu = desk.open(Pane::Listing, "00001001", 3);
         desk.choose(Pane::Listing, &menu, "Rename…");
         desk.app.browser_dialog.as_mut().unwrap().text = "renamed".into();
-        desk.app.edit_annotation(
-            0x1007,
-            Annotation {
-                comment: "elsewhere".into(),
-                ..Default::default()
-            },
-        );
+        desk.app
+            .edit_annotation(
+                0x1007,
+                Annotation {
+                    comment: "elsewhere".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let app = &mut desk.app;
         let mut output = desk.context.run_ui(
             egui::RawInput {

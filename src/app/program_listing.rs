@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{DesktopApp, MAX_HOVER_NAME, Pending, Tab, crop, hex, name_hover};
+use super::{DesktopApp, MAX_HOVER_NAME, Pending, ScheduledAction, crop, hex, name_hover};
 use crate::function_presentation::{Listing, PreparedGraph};
 use crate::function_results::ResultBinding;
 use crate::listing_evidence::{EvidenceKind, ListingEvidence};
@@ -286,6 +286,21 @@ impl ProgramPane {
 }
 
 impl DesktopApp {
+    fn with_row_marks<'a>(
+        &'a self,
+        mut draw: impl FnMut(&mut egui::Ui, usize, &Row, egui::Rect) + 'a,
+    ) -> impl FnMut(&mut egui::Ui, usize, &Row, egui::Rect) + 'a {
+        move |ui, index, row, rect| {
+            draw(ui, index, row, rect);
+            let owner = match row {
+                Row::Function { entry } => Some(*entry),
+                Row::Instruction { owner, .. } => Some(*owner),
+                _ => None,
+            };
+            self.paint_mark(ui, rect, row.position().address, owner);
+        }
+    }
+
     pub(super) fn program_scope(&self) -> bool {
         self.program.scope == ListingScope::Program
     }
@@ -545,7 +560,7 @@ impl DesktopApp {
         evidence.epoch = evidence.epoch.wrapping_add(1);
     }
 
-    /// The label or comment at `address` changed. A current index updates
+    /// A visible annotation at `address` changed. A current index updates
     /// the address's mark in place; a stale one is rebuilt anyway.
     pub(super) fn program_evidence_annotation(&mut self, address: u64) {
         if !self.program_evidence_current() {
@@ -555,7 +570,7 @@ impl DesktopApp {
             .session
             .as_ref()
             .and_then(|session| session.annotations.get(&address))
-            .is_some_and(|note| !note.label.is_empty() || !note.comment.is_empty());
+            .is_some_and(crate::session::Annotation::has_listing_mark);
         let evidence = &mut self.program.evidence;
         if marked {
             evidence.index.add_mark(address);
@@ -600,7 +615,7 @@ impl DesktopApp {
             xrefs: self.xref_count(address),
             comment: self
                 .annotation_browser
-                .comments
+                .listing
                 .get(&address)
                 .map(String::as_str),
         }
@@ -744,7 +759,16 @@ impl DesktopApp {
         );
         let bar = egui::Rect::from_min_max(egui::pos2(bar_left, body.top()), full.max);
         ui.allocate_rect(header, egui::Sense::hover());
-        let page = ((body.height() / theme::ROW_HEIGHT).floor() as usize).max(1);
+        let editor = self.listing_editor();
+        let reserved = if editor.is_some() {
+            body.height()
+                .min(if body.width() < 310. { 222. } else { 168. })
+                .min((body.height() - theme::ROW_HEIGHT * 2.).max(0.))
+        } else {
+            0.
+        };
+        let listing_body = body.with_max_y(body.bottom() - reserved);
+        let page = ((listing_body.height() / theme::ROW_HEIGHT).floor() as usize).max(1);
         self.program.page = page;
         let Some(info) = self.info.as_ref() else {
             return;
@@ -919,14 +943,10 @@ impl DesktopApp {
         let mut pointer = None;
         let bytes = &self.program.bytes;
         let evidence = &self.program.evidence.index;
-        let anchored = theme::anchored_rows(
-            ui,
-            body,
-            &window.rows,
-            window.top,
-            self.program.offset,
-            window.at_end,
-            |ui, _, row, rect| match *row {
+        let mut editor_rect = None;
+        let clip = ui.clip_rect().intersect(body);
+        let anchored = {
+            let mut paint = self.with_row_marks(|ui, _, row, rect| match *row {
                 Row::Section { section, start } => {
                     let Some(section) = info.sections.get(section) else {
                         return;
@@ -1033,53 +1053,31 @@ impl DesktopApp {
                             callee: suggestion
                                 .as_deref()
                                 .or_else(|| callee.map(|(name, _)| name)),
+                            comment_color: self
+                                .note_color(start, crate::session::CommentKind::EndOfLine),
                             comment: self
                                 .annotation_browser
-                                .comments
+                                .listing
                                 .get(&start)
                                 .map(String::as_str),
                         },
                     );
-                    let mut hover = Vec::new();
-                    if self.definitions.unit_at(start).is_some() {
-                        hover.push("Manually defined instruction".to_string());
-                    }
-                    if let Some((_, Some(raw))) = callee {
-                        hover.push(crop(raw, MAX_HOVER_NAME));
-                    }
-                    if elided.address || elided.bytes || elided.code {
-                        hover.push(format!(
-                            "{start:0digits$x}  {}  {} {}",
-                            hex(&instruction.bytes),
-                            instruction.mnemonic,
-                            instruction.operands
-                        ));
-                        if let Some((name, _)) = callee {
-                            hover.push(crop(name, MAX_HOVER_NAME));
-                        }
-                    }
-                    if let Some(note) = self
-                        .session
-                        .as_ref()
-                        .and_then(|session| session.annotations.get(&start))
-                    {
-                        hover.push(format!(
-                            "{}\n{}",
-                            crate::annotation_display::preview(&note.label, 80),
-                            crate::annotation_display::preview(&note.comment, 400)
-                        ));
-                    }
-                    if let Some(hint) = inferred {
-                        hover.push(hint.description());
-                    }
-                    if let Some(evidence) = call.and_then(|call| call.no_return) {
-                        hover.push(evidence.description());
-                    }
-                    let response = if hover.is_empty() {
-                        response
-                    } else {
-                        response.on_hover_text(hover.join("\n\n"))
-                    };
+                    let response = instruction_hover(
+                        response,
+                        InstructionHover {
+                            instruction,
+                            digits,
+                            elided: elided.address || elided.bytes || elided.code,
+                            callee,
+                            note: self
+                                .session
+                                .as_ref()
+                                .and_then(|session| session.annotations.get(&start)),
+                            inferred,
+                            manual: self.definitions.unit_at(start).is_some(),
+                            no_return: call.and_then(|call| call.no_return),
+                        },
+                    );
                     if response.clicked() {
                         clicked = Some((owner, row.position()));
                     }
@@ -1116,9 +1114,11 @@ impl DesktopApp {
                             mnemonic: &instruction.mnemonic,
                             operands: &instruction.operands,
                             callee: None,
+                            comment_color: self
+                                .note_color(start, crate::session::CommentKind::EndOfLine),
                             comment: self
                                 .annotation_browser
-                                .comments
+                                .listing
                                 .get(&start)
                                 .map(String::as_str),
                         },
@@ -1366,8 +1366,33 @@ impl DesktopApp {
                     )
                     .on_hover_text(format!("{start:#x}–{end:#x}"));
                 }
-            },
-        );
+            });
+            theme::anchored_rows(
+                ui,
+                listing_body,
+                &window.rows,
+                window.top,
+                self.program.offset,
+                window.at_end,
+                |ui, i, row, mut rect| {
+                    if reserved > 0. {
+                        ui.set_clip_rect(clip);
+                        if editor_rect.is_some() {
+                            rect = rect.translate(egui::vec2(0., reserved));
+                        } else if Some(row.position()) == cursor
+                            && Some(row.position().address) == editor
+                        {
+                            editor_rect = Some(egui::Rect::from_min_size(
+                                rect.left_bottom(),
+                                egui::vec2(rect.width(), reserved),
+                            ));
+                            super::inline::rows::accent(ui, rect);
+                        }
+                    }
+                    paint(ui, i, row, rect);
+                },
+            )
+        };
         // Re-anchor at the row the wheel reached, and record what is shown.
         // Scrolling ends a pinned reveal; the view then anchors by address.
         if anchored.scrolled {
@@ -1484,6 +1509,9 @@ impl DesktopApp {
             context.request_repaint();
         }
         self.listing_cursor_drawn(ui, body);
+        if let Some(rect) = editor_rect {
+            self.insert_editor(ui, rect, clip);
+        }
         if let Some((owner, position)) = clicked {
             self.navigate_location(position.address, Some(owner), false, context);
             self.program.cursor = Some(position);
@@ -1523,7 +1551,7 @@ impl DesktopApp {
                 || self.pending.as_ref().is_some_and(|p| decompile(&p.request))
         });
         self.program_scope()
-            && self.tab == Tab::Listing
+            && self.listing_visible()
             && self.pending.is_none()
             && self.opening.is_none()
             && self.queue.is_empty()
@@ -1567,7 +1595,9 @@ impl DesktopApp {
         );
         let undisplayed = self.undisplayed_call;
         self.program.quiet = Some(self.selection_generation.wrapping_add(1));
-        self.navigate_to(address, focus, false, context);
+        // Not a new choice of comment target: a line owner expires with the
+        // rebuilt pseudocode instead of returning the command to an address.
+        self.navigate_action(address, focus, false, ScheduledAction::Ordinary, context);
         self.program.reveal = reveal;
         self.program.follow = follow;
         self.program.cursor = cursor;
@@ -1582,7 +1612,7 @@ impl DesktopApp {
     /// (also on another function's row) and any follow it armed.
     pub(super) fn reopen_after_rename(&mut self, address: u64, context: &egui::Context) {
         if !self.program_scope() {
-            self.navigate(address, false, context);
+            self.navigate_action(address, None, false, ScheduledAction::Ordinary, context);
             return;
         }
         self.reresolve_displayed(address, self.selected, context);
@@ -1775,7 +1805,7 @@ impl DesktopApp {
     /// the next batch. Discovery holds while the turn is outstanding, at most
     /// [`LISTING_TURN_WAIT`].
     pub(super) fn grant_listing_turn(&mut self) {
-        if self.discovery_running && self.program_scope() && self.tab == Tab::Listing {
+        if self.discovery_running && self.program_scope() && self.listing_visible() {
             self.program.discovery_turn = Some(Turn {
                 granted: Instant::now(),
                 ready: None,
@@ -1816,7 +1846,7 @@ impl DesktopApp {
         }
         let turn = self.program.discovery_turn?;
         if !self.program_scope()
-            || self.tab != Tab::Listing
+            || !self.listing_visible()
             || self.program.drawn_empty
             || turn.granted.elapsed() > LISTING_TURN_CAP
             || turn
@@ -2041,11 +2071,136 @@ fn pinned_top(
     ))
 }
 
+/// What an instruction row of either Listing scope can show on hover.
+pub(super) struct InstructionHover<'a> {
+    pub instruction: &'a crate::model::Instruction,
+    pub digits: usize,
+    /// Whether any cell was elided, so the full row joins the hover.
+    pub elided: bool,
+    /// Display name and, when it differs, the raw name of a direct callee.
+    pub callee: Option<(&'a str, Option<&'a str>)>,
+    pub note: Option<&'a crate::session::Annotation>,
+    pub no_return: Option<crate::model::NoReturnEvidence>,
+    pub manual: bool,
+    pub inferred: Option<crate::model::IndirectTarget>,
+}
+
+/// Attaches an instruction row's hover. Each frame decides presence from
+/// flags and emptiness only; names, bytes and comment text are formatted
+/// inside the callback, which egui runs only while the tooltip is open.
+/// Characters of each comment kept in a row's accessible description.
+const ACCESSIBLE_PREVIEW: usize = 400;
+
+pub(super) fn instruction_hover(
+    response: egui::Response,
+    hover: InstructionHover<'_>,
+) -> egui::Response {
+    let note = hover.note.filter(|note| !note.empty());
+    let raw = hover.callee.and_then(|(_, raw)| raw);
+    if raw.is_none()
+        && !hover.elided
+        && note.is_none()
+        && hover.no_return.is_none()
+        && !hover.manual
+        && hover.inferred.is_none()
+    {
+        return response;
+    }
+    // A screen reader still hears what the tooltip holds: bounded previews,
+    // built only while this row has an accessibility node.
+    if response.ctx.has_accesskit_node(response.id) {
+        let preview = crate::annotation_display::preview;
+        let mut parts = Vec::new();
+        if let Some(raw) = raw {
+            parts.push(crop(raw, MAX_HOVER_NAME));
+        }
+        if hover.elided {
+            let instruction = hover.instruction;
+            parts.push(format!(
+                "{:0digits$x} {} {}",
+                instruction.address,
+                instruction.mnemonic,
+                instruction.operands,
+                digits = hover.digits,
+            ));
+        }
+        if let Some(note) = note {
+            for (text, mark) in [
+                (&note.label, ""),
+                (&note.comment, "; "),
+                (&note.pre_comment, "↑ "),
+                (&note.post_comment, "↓ "),
+                (&note.function_note, "Function note "),
+                (&note.plate_comment, "Plate "),
+            ] {
+                if !text.is_empty() {
+                    parts.push(format!("{mark}{}", preview(text, ACCESSIBLE_PREVIEW)));
+                }
+            }
+            if !note.marks.is_empty() {
+                parts.push(crate::annotation_display::mark_summary(note));
+            }
+        }
+        if hover.manual {
+            parts.push("Manually defined instruction".into());
+        }
+        if let Some(hint) = hover.inferred {
+            parts.push(hint.description());
+        }
+        if let Some(evidence) = hover.no_return {
+            parts.push(evidence.description());
+        }
+        let text = parts.join(" · ");
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            if node.description().is_none() {
+                node.set_description(text.clone());
+            }
+            if node.labelled_by().is_empty() && node.label().is_none_or(str::is_empty) {
+                node.set_label(text);
+            }
+        });
+    }
+    let id = response.id.with("instruction-hover");
+    response.on_hover_ui(|ui| {
+        let instruction = hover.instruction;
+        let mut parts = Vec::new();
+        if let Some(raw) = raw {
+            parts.push(crop(raw, MAX_HOVER_NAME));
+        }
+        if hover.elided {
+            parts.push(format!(
+                "{:0digits$x}  {}  {} {}",
+                instruction.address,
+                hex(&instruction.bytes),
+                instruction.mnemonic,
+                instruction.operands,
+                digits = hover.digits,
+            ));
+            if let Some((name, _)) = hover.callee {
+                parts.push(crop(name, MAX_HOVER_NAME));
+            }
+        }
+        if let Some(text) = note.and_then(crate::annotation_display::annotation_hover) {
+            parts.push(text);
+        }
+        if hover.manual {
+            parts.push("Manually defined instruction".into());
+        }
+        if let Some(hint) = hover.inferred {
+            parts.push(hint.description());
+        }
+        if let Some(evidence) = hover.no_return {
+            parts.push(evidence.description());
+        }
+        theme::scrolling_tooltip(ui, id, parts.join("\n\n"));
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::super::tests as fixture;
+    use super::super::{Tab, tests as fixture};
     use super::*;
     use crate::model::{BasicBlock, FunctionInfo, Instruction, Response, SectionInfo};
 
@@ -2300,6 +2455,250 @@ mod tests {
         }
     }
 
+    /// The screen rectangle of `needle`'s first glyph in a painted hover
+    /// galley (one holding a `↑` pre comment, unlike any Listing cell), with
+    /// the clip rectangle it was painted under.
+    fn glyph(output: &egui::FullOutput, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text().contains("\n↑ ") => {
+                let byte = text.galley.text().find(needle)?;
+                let index = text.galley.text()[..byte].chars().count();
+                let rect = text
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(index))
+                    .translate(text.pos.to_vec2());
+                Some((rect, shape.clip_rect))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn instruction_rows_describe_comments_and_markings_to_screen_readers_without_a_tooltip() {
+        use crate::annotation_display::HOVER_TEXT_CALLS;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        for scope in [ListingScope::Function, ListingScope::Program] {
+            let mut app = program_app();
+            app.set_listing_scope(scope);
+            app.edit_annotation(
+                0x1000,
+                crate::session::Annotation {
+                    comment: format!("eol note {}", "x".repeat(5000)),
+                    pre_comment: "pre note".into(),
+                    post_comment: "post note".into(),
+                    plate_comment: "plate note".into(),
+                    marks: crate::session::Markings {
+                        bookmark: Some(crate::session::Bookmark {
+                            category: "Check".into(),
+                            text: format!("next\u{202e}row {}", "z".repeat(900)),
+                        }),
+                        tags: vec!["loop".into()],
+                        address_color: Some([0x12, 0x34, 0x56]),
+                        function_color: Some([0xAB, 0xCD, 0xEF]),
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let context = egui::Context::default();
+            theme::install(&context);
+            context.enable_accesskit();
+            HOVER_TEXT_CALLS.with(|calls| calls.borrow_mut().clear());
+            let mut output = None;
+            for time in 1..=3 {
+                let mut frame = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(time)),
+                        events: vec![egui::Event::PointerGone],
+                        ..Default::default()
+                    },
+                    |ui| app.main_panel(ui),
+                );
+                frame.textures_delta.clear();
+                output = Some(frame);
+            }
+            let update = output
+                .unwrap()
+                .platform_output
+                .accesskit_update
+                .expect("an accessibility tree");
+            let row = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.description())
+                .find(|text| text.contains("; eol note"))
+                .unwrap_or_else(|| panic!("{scope:?}: the commented row is described"));
+            for phrase in [
+                "↑ pre note",
+                "↓ post note",
+                "Plate plate note",
+                "Bookmark · Check  next row",
+                "Tags · loop",
+                "Address #123456",
+                "Function #ABCDEF",
+            ] {
+                assert!(row.contains(phrase), "{scope:?} missing {phrase} in {row}");
+            }
+            assert!(!row.contains('\u{202e}'));
+            assert!(row.len() < 1_024, "{scope:?} bounded");
+            assert!(
+                HOVER_TEXT_CALLS.with(|calls| calls.borrow().is_empty()),
+                "{scope:?}: no tooltip text is formatted without a hover"
+            );
+        }
+    }
+
+    #[test]
+    fn instruction_hovers_format_only_while_open_and_scroll_to_the_pre_comment() {
+        use crate::annotation_display::HOVER_TEXT_CALLS;
+        let probe = || HOVER_TEXT_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let visible = |output: &egui::FullOutput, needle: &str| {
+            glyph(output, needle)
+                .is_some_and(|(rect, clip)| clip.contains_rect(rect) && screen.contains_rect(rect))
+        };
+        for scope in [ListingScope::Function, ListingScope::Program] {
+            let mut app = program_app();
+            app.set_listing_scope(scope);
+            for address in [0x1000_u64, 0x1004, 0x1008, 0x100c] {
+                // 40 lines of 90 ordinary characters, then a short pre comment.
+                let comment = (0..40)
+                    .map(|line| format!("E{address:x} {line:02} {}", "ordinary ".repeat(9)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                app.edit_annotation(
+                    address,
+                    crate::session::Annotation {
+                        comment,
+                        pre_comment: format!("P{address:x} sentinel"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let context = egui::Context::default();
+            theme::install(&context);
+            context.all_styles_mut(|style| {
+                style.animation_time = 0.0;
+                style.scroll_animation = egui::style::ScrollAnimation::none();
+            });
+            let mut time = 0.0;
+            let mut frame = |app: &mut DesktopApp, events: Vec<egui::Event>| {
+                time += 1.0;
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.main_panel(ui),
+                );
+                output.textures_delta.clear();
+                output
+            };
+            probe();
+            let mut output = frame(&mut app, vec![egui::Event::PointerGone]);
+            for _ in 0..3 {
+                output = frame(&mut app, vec![]);
+            }
+            let rows = fixture::rendered_text(&output);
+            for address in ["00001000", "00001004", "00001008", "0000100c"] {
+                assert!(rows.iter().any(|row| row == address), "{scope:?} {rows:?}");
+            }
+            assert!(
+                probe().is_empty(),
+                "{scope:?}: no comment formatted off-hover"
+            );
+
+            // Hovering one row formats only that row, once the delay passes.
+            let row = fixture::exact_text(&output, "00001004")[0];
+            frame(&mut app, vec![egui::Event::PointerMoved(row)]);
+            for _ in 0..2 {
+                output = frame(&mut app, vec![]);
+            }
+            assert!(visible(&output, "E1004 00"), "{scope:?} EOL start shown");
+            assert!(!visible(&output, "P1004 sentinel"), "{scope:?}");
+            let calls = probe();
+            assert!(
+                calls.iter().any(|call| call == "E1004 "),
+                "{scope:?} {calls:?}"
+            );
+            assert!(
+                calls.iter().any(|call| call == "P1004 "),
+                "{scope:?} {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call == "E1004 " || call == "P1004 "),
+                "{scope:?} {calls:?}"
+            );
+
+            // The pointer travels onto the popup and drags its scroll bar to
+            // the pre comment. (egui closes any tooltip on a wheel event.)
+            let (eol, _) = glyph(&output, "E1004 00").unwrap();
+            let popup = context
+                .memory(|memory| {
+                    memory
+                        .layer_ids()
+                        .filter(|layer| layer.order == egui::Order::Tooltip)
+                        .filter_map(|layer| memory.area_rect(layer.id))
+                        .find(|rect| rect.contains(eol.center()))
+                })
+                .expect("the hover popup");
+            assert!(
+                screen.contains_rect(popup),
+                "{scope:?} popup fits {popup:?}"
+            );
+            let margin = context.global_style().spacing.menu_margin;
+            let bar = popup.right() - f32::from(margin.right) - 2.0;
+            let top = egui::pos2(bar, popup.top() + f32::from(margin.top) + 4.0);
+            let bottom = egui::pos2(bar, popup.bottom() - f32::from(margin.bottom) - 2.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![egui::Event::PointerMoved(top)]);
+            frame(&mut app, vec![button(top, true)]);
+            for step in 1..=4 {
+                let pos = top.lerp(bottom, step as f32 / 4.0);
+                frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            frame(&mut app, vec![button(bottom, false)]);
+            output = frame(&mut app, vec![]);
+            assert!(
+                visible(&output, "P1004 sentinel"),
+                "{scope:?} pre reachable"
+            );
+            let (pre, _) = glyph(&output, "P1004 sentinel").unwrap();
+            assert!(popup.contains_rect(pre), "{scope:?} in the open popup");
+            assert!(
+                !visible(&output, "E1004 00"),
+                "{scope:?} the popup scrolled"
+            );
+            assert_eq!(
+                fixture::exact_text(&output, "00001004")[0],
+                row,
+                "{scope:?} the Listing stays in place"
+            );
+            assert!(
+                probe()
+                    .iter()
+                    .all(|call| call == "E1004 " || call == "P1004 ")
+            );
+
+            // Clicks still select through the same row response.
+            frame(&mut app, vec![egui::Event::PointerGone]);
+            let other = fixture::exact_text(&frame(&mut app, vec![]), "00001008")[0];
+            frame(&mut app, fixture::pointer_events(other));
+            assert_eq!(app.selected, Some(0x1008), "{scope:?}");
+        }
+    }
+
     fn long_app() -> DesktopApp {
         let mut app = program_app();
         // 0x1000 covers all of .text: 64 four-byte rows.
@@ -2487,9 +2886,39 @@ mod tests {
         }
     }
 
+    /// Shows pseudocode for 0x1000 whose line 2 holds 0x1008, selects
+    /// 0x1010 and clicks beside line 2: the line owns the comment command.
+    fn own_comment_line(app: &mut DesktopApp) {
+        let text = "int entry(void)\n{\n  a = 1;\n}\n";
+        let start = text.find("a = 1;").unwrap();
+        fixture::show_code(
+            app,
+            text,
+            vec![crate::model::CodeMapping {
+                start,
+                end: start + "a = 1;".len(),
+                addresses: vec![0x1008],
+            }],
+            Default::default(),
+        );
+        app.comment_rows_key = None;
+        app.select_instruction(0x1010);
+        app.select_decompiled_line(2, None);
+        assert_eq!(app.current_comment_address(), Some(0x1008));
+    }
+
+    /// The comment command reports a line miss.
+    fn assert_comment_miss(app: &mut DesktopApp) {
+        assert_eq!(app.current_comment_address(), None);
+        app.begin_comment_edit();
+        assert!(!app.focus_comment);
+        assert_eq!(app.status, "No comment address on this line.");
+    }
+
     #[test]
     fn result_input_changes_re_resolve_without_moving_the_program_view() {
         let mut h = Harness::new(long_app());
+        own_comment_line(&mut h.app);
         // As a user scroll would: it ends the initial reveal's pin.
         h.app.program.pin = None;
         h.app.program.top = Some(Position::new(0x2000, Rank::Section));
@@ -2532,11 +2961,21 @@ mod tests {
         );
         h.app.settle_graph();
         assert!(h.app.view().is_some());
-        assert_eq!(h.app.selected, Some(0x1000));
+        assert_eq!(h.app.selected, Some(0x1010));
+        // The rebuilt view restores the selection, not the line's command.
+        assert_comment_miss(&mut h.app);
         for _ in 0..3 {
             h.frame(vec![]);
             assert_eq!(h.top(), away, "the Program view stays where it was");
         }
+        // A stored graph adopts during the re-resolution itself.
+        own_comment_line(&mut h.app);
+        h.app.reresolve_displayed(0x1000, h.app.selected, &context);
+        assert!(h.app.view().is_some(), "a store hit");
+        assert_eq!(h.app.selected, Some(0x1010));
+        assert_comment_miss(&mut h.app);
+        h.frame(vec![]);
+        assert_eq!(h.top(), away);
         // A user navigation still reveals its destination.
         h.app.navigate(0x1000, true, &context);
         h.frame(vec![]);

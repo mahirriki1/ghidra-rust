@@ -350,6 +350,7 @@ fn real_windows_worker_and_embedded_project_round_trip() {
             label: "saved_function".into(),
             comment: "Windows project 日本語 round-trip".into(),
             decoded: vec![],
+            ..Default::default()
         },
     );
     let mut project = ProjectData {

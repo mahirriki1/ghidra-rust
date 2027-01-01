@@ -454,9 +454,12 @@ signatures alone.
 - **L** renames functions, address labels, and supported locals. A local needs
   verified whole register or stack storage. When an override no longer
   matches, it stays saved and shows **not applied**.
-- **;** edits a comment. Comments appear in the Listing and Graph and beside
-  mapped pseudocode where possible. **View → Annotations** browses edits.
-  Ctrl+Z undoes project edits outside text fields.
+- **;** opens an end-of-line comment. **Shift+;** opens a pre comment.
+  After you click pseudocode, including indentation or trailing space, the
+  editor uses an instruction whose first engine mapping is on that line.
+  If none qualifies, the status bar reports the missing target. A fresh
+  instruction selection in Listing or Graph restores address-based editing.
+  [Comments, bookmarks and colors](analyst-workflow.md)
 - **Signature…** edits the open function and updates direct calls to its
   exact entry. **T** on a parameter retypes the variable in this function only.
 
@@ -1056,7 +1059,7 @@ Code-only edits do not require a type layout. Older versions start without
 manual listing decisions.
 
 If any signature uses an extended type or convention, the project stores
-all overrides together in `prototypes` and uses version 4 annotations.
+all overrides together in `prototypes` and uses annotation versions 4 through 7.
 Otherwise scalar overrides stay inline, even when another extension requires
 version 9. On images that do not require version 10, removing the last extended
 override lets project saves use the older formats again. Without extensions, assignments select version 8,
@@ -1098,14 +1101,26 @@ Program row when possible. Reopening labels results **Saved analysis**.
 checks file identity while the saved analysis retains its own provenance.
 
 **Export annotations (JSON)…** and **Open annotations…** support sidecars.
-Versions 1–3 remain readable. Version 4 keeps signatures inline in the JSON.
+Versions 1–4 remain readable. Sidecars keep signatures inline.
+Annotation version 5 adds pre, post and plate comments, bookmarks, tags
+and colors. Version 6 adds an independent `function_note` and optional
+`note_colors` in end-of-line, pre, post, plate and function order. Each
+color is either null or an RGB byte triple attached to nonempty text.
+Version 7 adds reviewed region metadata and analyst references.
+Older sessions keep their version until a new field is needed. These
+versions retain the existing SQLite schema. Historical version 4
+pre comments are migrated on read, including the earlier version 6 project
+format. A version 9 project with extended signatures still requires the
+separate prototypes record. Unknown annotation fields are rejected.
 An override using named types includes their project IDs and a digest
 of their transitive definitions. Import these sidecars into the matching
 project. Missing or changed definitions reject the import. Use the full
 project to transfer definitions and assignments.
 Project saves and annotation exports verify the retained image before atomic
-publication and protect the input binary from being overwritten. There is no
-autosave or Ghidra/IDA project import.
+publication and protect the input binary from being overwritten.
+[Analyst workflow](analyst-workflow.md) covers optional recovery copies
+and reviewed imports from Ghidra XML, plus optional local Ghidra 12.2
+conversion of packed programs and local project copies.
 
 ## Resource limits and trust boundaries
 

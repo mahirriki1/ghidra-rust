@@ -210,7 +210,7 @@ impl Run {
                         comment: "first save".into(),
                         ..Default::default()
                     },
-                );
+                )?;
                 app.save_project(false, ctx);
                 FirstSave
             }
@@ -224,7 +224,7 @@ impl Run {
                         comment: "saved twice".into(),
                         ..Default::default()
                     },
-                );
+                )?;
                 app.save_project(false, ctx);
                 SecondSave
             }

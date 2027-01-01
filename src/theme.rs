@@ -4,6 +4,7 @@
 //! tabs and the syntax colors follow One Dark. Controls remain native egui
 //! widgets.
 pub(crate) mod icons;
+pub(crate) mod syntax;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui,
 };
@@ -466,12 +467,60 @@ pub fn dock_header_actions<A: Copy>(
     pane_header(ui, title, saved, actions, None)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub(crate) enum DesktopTab {
+    #[default]
+    Listing = 0,
+    Graph = 1,
+    Strings = 2,
+    Crypto = 3,
+    Decode = 4,
+    Hex = 5,
+    References = 6,
+    /// Results of the current memory or program-text search.
+    Search = 7,
+}
+
+impl DesktopTab {
+    /// The order of keys in a saved layout is stable even when the default
+    /// tab strip is rearranged.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Listing,
+        Self::Graph,
+        Self::Strings,
+        Self::Crypto,
+        Self::Decode,
+        Self::Hex,
+        Self::References,
+        Self::Search,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Listing => "Listing",
+            Self::Graph => "Function Graph",
+            Self::Strings => "Strings",
+            Self::Crypto => "FindCrypt",
+            Self::Decode => "Decode",
+            Self::Hex => "Hex / Memory Map",
+            Self::References => "References",
+            Self::Search => "Search",
+        }
+    }
+}
+
 /// Only the registered pane titles are drag sources. Program tabs and
 /// pinned pseudocode use the same strip without opting in to docking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DockPane {
     Sidebar,
     Decompiler,
+    Tree,
+    Analysis,
+    Annotations,
+    Tab(DesktopTab),
 }
 
 pub(crate) fn pane_header<A: Copy>(
@@ -488,7 +537,7 @@ pub(crate) fn pane_header<A: Copy>(
         &[(false, title)],
         saved,
         actions,
-        pane,
+        |_| pane,
         |_| {},
     )
     .action
@@ -517,7 +566,17 @@ pub(crate) fn pane_tabs<T: PartialEq + Copy>(
     pane: Option<DockPane>,
     passive: impl FnOnce(&mut Ui),
 ) -> bool {
-    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, passive).changed
+    dock_strip::<T, ()>(ui, current, tabs, saved, &[], |_| pane, passive).changed
+}
+
+pub(crate) fn movable_tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    tabs: &[(T, &str)],
+    saved: Option<(&str, &str)>,
+    pane: impl Fn(T) -> Option<DockPane>,
+) -> bool {
+    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, |_| {}).changed
 }
 
 /// A header control declared up front, so a narrow strip can move it into
@@ -693,7 +752,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
     tabs: &[(T, &str)],
     saved: Option<(&str, &str)>,
     actions: &[DockAction<'_, A>],
-    pane: Option<DockPane>,
+    pane_for: impl Fn(T) -> Option<DockPane>,
     passive: impl FnOnce(&mut Ui),
 ) -> DockResponse<A> {
     let mut response = DockResponse {
@@ -868,6 +927,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
         );
         x = tab.right() + measure.tab_gap;
         let interact = tab.intersect(tab_clip);
+        let pane = pane_for(*value);
         let sense = if pane.is_some() {
             egui::Sense::click_and_drag()
         } else {
@@ -878,10 +938,7 @@ fn dock_strip<T: PartialEq + Copy, A: Copy>(
             if tab_response.drag_started_by(egui::PointerButton::Primary) {
                 egui::DragAndDrop::set_payload(ui.ctx(), pane);
             }
-            let hint = match pane {
-                DockPane::Sidebar => "Drag to move the sidebar left or right",
-                DockPane::Decompiler => "Drag to dock the decompiler left, right or below",
-            };
+            let hint = "Drag to an edge to dock this pane, or to Detach for a separate window";
             tab_response
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text(hint)
@@ -1062,6 +1119,26 @@ fn warning_list(ui: &mut Ui, warnings: &[String]) {
             for warning in warnings {
                 ui.add(egui::Label::new(RichText::new(warning).color(WARNING)).wrap());
             }
+        });
+}
+
+/// A tooltip body that wraps within the viewport and scrolls once it would
+/// exceed half the usable height (at most 360 points), so text at its end
+/// stays reachable. Short text shrinks to its content.
+pub fn scrolling_tooltip(ui: &mut egui::Ui, id: egui::Id, text: String) {
+    let screen = ui.ctx().content_rect();
+    let width = ui
+        .spacing()
+        .tooltip_width
+        .min(screen.width() - 2.0 * ui.spacing().window_margin.sum().x)
+        .max(ROW_HEIGHT * 4.0);
+    let height = (screen.height() * 0.5).clamp(ROW_HEIGHT * 3.0, 360.0);
+    ui.set_max_width(width);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(text).wrap());
         });
 }
 
@@ -1319,6 +1396,7 @@ pub struct ListingRow<'a> {
     pub mnemonic: &'a str,
     pub operands: &'a str,
     pub callee: Option<&'a str>,
+    pub comment_color: Color32,
     pub comment: Option<&'a str>,
 }
 
@@ -1347,6 +1425,7 @@ fn paint_listing_cell(
         return !job.text.is_empty();
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(cell.width());
+    syntax::Appearance::get(ui).tint(&mut job);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let truncated = galley.elided;
     ui.painter()
@@ -1425,7 +1504,11 @@ pub fn listing_cells(
         );
     }
     if let Some(comment) = row.comment {
-        code.append(&format!("  ; {comment}"), 0.0, mono_format(SYNTAX_COMMENT));
+        code.append(
+            &format!("  ; {comment}"),
+            0.0,
+            mono_format(row.comment_color),
+        );
     }
     elided.code |= paint(columns.operands, code);
     elided

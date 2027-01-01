@@ -112,12 +112,23 @@ impl DesktopApp {
     }
 
     pub(in crate::app) fn begin_local_type(&mut self, index: usize) {
+        self.prefill_local_type(index, None);
+    }
+    pub(in crate::app) fn prefill_local_type(
+        &mut self,
+        index: usize,
+        ty: Option<crate::type_store::Ty>,
+    ) {
         if let (Some(code), Some(local)) = (&self.code, self.semantics().locals.get(index))
             && self
                 .view()
                 .is_some_and(|v| v.address == local.identity.function)
         {
-            self.open_type_editor(Some(Editor::variable(local, code, self.types.store())));
+            let mut editor = Editor::variable(local, code, self.types.store());
+            if let Some(ty) = ty {
+                editor.ty = ty;
+            }
+            self.open_type_editor(Some(editor));
         } else {
             self.status = "Select a variable with a verified storage identity".into();
         }
@@ -152,8 +163,15 @@ impl DesktopApp {
         if local.is_none() && global.is_none() {
             return;
         }
-        let Ok(abi) = self.manager_abi() else { return };
+        let abi = self.manager_abi().ok();
+        if abi.is_none() && !self.preferences.appearance().previews {
+            return;
+        }
         response.clone().on_hover_ui(|ui| {
+            self.variable_preview(ui, byte);
+            // Semantic uses can be shown on architectures without an editable
+            // type ABI. Never invent a storage description or offer T there.
+            let Some(abi) = abi else { return };
             let store = self.types.store();
             let ty = if let Some(var) = local {
                 let id = &var.identity;
@@ -180,7 +198,9 @@ impl DesktopApp {
             if let Some(ty) = ty {
                 let name = store.describe_type(ty);
                 ui.colored_label(
-                    crate::theme::SYNTAX_TYPE,
+                    self.preferences
+                        .appearance()
+                        .color(crate::theme::SYNTAX_TYPE),
                     crate::app::crop(&name, crate::app::MAX_HOVER_NAME),
                 );
             }

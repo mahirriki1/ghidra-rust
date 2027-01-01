@@ -483,7 +483,9 @@ fn real_worker_browses_decompiles_decodes_scans_and_recovers_from_bad_open() {
         ghidra_rust::session::Annotation {
             label: "renamed_loop".into(),
             comment: "project round-trip".into(),
+            pre_comment: String::new(),
             decoded: vec![],
+            ..Default::default()
         },
     );
     let project = ghidra_rust::project::ProjectData {

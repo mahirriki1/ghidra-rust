@@ -70,7 +70,13 @@ pub enum TextSourceKey {
     Import(u32),
     Export(u32),
     Label(u64),
+    /// An end-of-line comment (the session's `comment` key).
     Comment(u64),
+    /// Ordered after every end-of-line comment so corpus keys stay increasing.
+    PreComment(u64),
+    PostComment(u64),
+    PlateComment(u64),
+    FunctionNote(u64),
     String(usize),
 }
 impl TextSourceKey {
@@ -80,7 +86,11 @@ impl TextSourceKey {
             Self::Import(_) => TextSources::IMPORTS,
             Self::Export(_) => TextSources::EXPORTS,
             Self::Label(_) => TextSources::LABELS,
-            Self::Comment(_) => TextSources::COMMENTS,
+            Self::Comment(_)
+            | Self::PreComment(_)
+            | Self::PostComment(_)
+            | Self::PlateComment(_)
+            | Self::FunctionNote(_) => TextSources::COMMENTS,
             Self::String(_) => TextSources::STRINGS,
         }
     }
@@ -197,7 +207,7 @@ impl TextCorpusBuilder {
         self.corpus.partial = true;
     }
 
-    /// Capture mutable fields only, in key order (Names, Labels, Comments,
+    /// Capture mutable fields only, in key order (Names, Labels, comment kinds,
     /// Strings). The admission callback must grow this builder's reservation.
     /// False means stop capture: no part of that record was copied.
     pub fn push(
@@ -213,13 +223,21 @@ impl TextCorpusBuilder {
         }
         if matches!(key, TextSourceKey::Import(_) | TextSourceKey::Export(_))
             || self.last.is_some_and(|last| last >= key)
-            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) if a != address)
+            || matches!(key, TextSourceKey::Name(a) | TextSourceKey::Label(a) | TextSourceKey::Comment(a) | TextSourceKey::PreComment(a) | TextSourceKey::PostComment(a) | TextSourceKey::PlateComment(a) | TextSourceKey::FunctionNote(a) if a != address)
         {
             return Err("Invalid mutable text record identity/order".into());
         }
         let count_limit = match key {
             TextSourceKey::Name(_) => MAX_FUNCTIONS,
-            TextSourceKey::Label(_) | TextSourceKey::Comment(_) => crate::session::MAX_ANNOTATIONS,
+            TextSourceKey::Label(_) => crate::session::MAX_ANNOTATIONS,
+            // All comment kinds of an annotation share the comments source.
+            TextSourceKey::Comment(_)
+            | TextSourceKey::PreComment(_)
+            | TextSourceKey::PostComment(_)
+            | TextSourceKey::PlateComment(_)
+            | TextSourceKey::FunctionNote(_) => {
+                crate::session::CommentKind::EDITABLE.len() * crate::session::MAX_ANNOTATIONS
+            }
             TextSourceKey::String(index) if index < MAX_PROJECT_STRINGS => MAX_PROJECT_STRINGS,
             _ => return Err("Invalid captured text source".into()),
         };
@@ -478,7 +496,19 @@ impl Matching<'_> {
             self.partial = true;
             return;
         }
-        let snippet = snippet(text, range.clone());
+        let comment = matches!(
+            key,
+            TextSourceKey::Comment(_)
+                | TextSourceKey::PreComment(_)
+                | TextSourceKey::PostComment(_)
+                | TextSourceKey::PlateComment(_)
+                | TextSourceKey::FunctionNote(_)
+        );
+        let snippet = if comment {
+            snippet_with_mode(text, range.clone(), true)
+        } else {
+            snippet(text, range.clone())
+        };
         let extra = snippet.capacity();
         if self
             .result_bytes
@@ -670,6 +700,26 @@ fn declared(
 /// Escape a bounded window beginning at the match (with a little leading
 /// context). Each scalar is appended whole, including its escaped spelling.
 pub(crate) fn snippet(text: &str, range: Range<usize>) -> String {
+    snippet_with_mode(text, range, false)
+}
+
+/// Comments also show invisible format and bidi scalars as a
+/// space, like every other comment display; the matched field is unchanged.
+fn snippet_with_mode(text: &str, range: Range<usize>, comment: bool) -> String {
+    let shown = |ch: char| {
+        if comment && !ch.is_control() {
+            crate::annotation_display::display_char(ch)
+        } else {
+            ch
+        }
+    };
+    let escaped_len = |ch: char| {
+        if ch.is_control() {
+            ch.escape_default().count()
+        } else {
+            shown(ch).len_utf8()
+        }
+    };
     let mut start = range.start.saturating_sub(24);
     while !text.is_char_boundary(start) {
         start += 1;
@@ -698,21 +748,15 @@ pub(crate) fn snippet(text: &str, range: Range<usize>) -> String {
                 snippet.push(c);
             }
         } else {
-            snippet.push(ch);
+            snippet.push(shown(ch));
         }
+        // The cursor advances over the original scalar.
         end += ch.len_utf8();
     }
     if end < text.len() {
         snippet.push('…');
     }
     snippet
-}
-fn escaped_len(ch: char) -> usize {
-    if ch.is_control() {
-        ch.escape_default().count()
-    } else {
-        ch.len_utf8()
-    }
 }
 
 #[cfg(test)]
@@ -1038,6 +1082,70 @@ mod tests {
     }
 
     #[test]
+    fn comment_snippets_show_format_scalars_as_spaces_over_original_ranges() {
+        let text = "é\u{200b}needle\u{202e}\t🦀";
+        let corpus = |store: &mut FunctionResults| {
+            let mut capture = builder(store);
+            for key in [
+                TextSourceKey::Label(5),
+                TextSourceKey::Comment(5),
+                TextSourceKey::PreComment(5),
+            ] {
+                push(&mut capture, store, key, 5, text, TextProvenance::Live);
+            }
+            capture.finish(None, None, [SourceStatus::Available; 6])
+        };
+        let mut store = FunctionResults::default();
+        let sources = TextSources(TextSources::COMMENTS.0 | TextSources::LABELS.0);
+        let captured = corpus(&mut store);
+        let result = search(&mut store, captured, "needle", sources);
+        let mut kinds = Vec::new();
+        for hit in &result.hits {
+            assert_eq!(hit.text_range, 5..11);
+            assert_eq!(&text[hit.text_range.clone()], "needle");
+            let expected = match hit.key {
+                TextSourceKey::Comment(_)
+                | TextSourceKey::PreComment(_)
+                | TextSourceKey::PostComment(_)
+                | TextSourceKey::PlateComment(_)
+                | TextSourceKey::FunctionNote(_) => "é needle \\t🦀",
+                // Other sources keep their established snippet.
+                _ => "é\u{200b}needle\u{202e}\\t🦀",
+            };
+            assert_eq!(hit.snippet, expected, "{:?}", hit.key);
+            kinds.push(hit.key);
+        }
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        // The invisible scalar itself stays searchable in the original field.
+        let captured = corpus(&mut store);
+        let result = search(&mut store, captured, "\u{200b}", TextSources::COMMENTS);
+        assert_eq!(result.hits.len(), 2);
+        for hit in &result.hits {
+            assert_eq!(hit.text_range, 2..5);
+            assert_eq!(hit.snippet, "é needle \\t🦀");
+        }
+        // Near the byte cap, multibyte context and replaced scalars are
+        // measured as shown, and every emitted scalar stays whole.
+        let long = format!(
+            "{}\u{200b}MATCH{}",
+            "é".repeat(30),
+            "\u{202e}🦀\u{feff}".repeat(200)
+        );
+        let start = long.find("MATCH").unwrap();
+        let shown = snippet_with_mode(&long, start..start + 5, true);
+        assert!(shown.len() <= MAX_SEARCH_SNIPPET_BYTES, "{}", shown.len());
+        assert!(shown.starts_with('…') && shown.ends_with('…'));
+        assert!(shown.contains("é MATCH 🦀  🦀"), "{shown}");
+        assert!(
+            shown
+                .chars()
+                .all(|ch| crate::annotation_display::display_char(ch) == ch)
+        );
+        let raw = snippet(&long, start..start + 5);
+        assert!(raw.contains("\u{200b}MATCH\u{202e}🦀\u{feff}"));
+    }
+
+    #[test]
     fn source_toggles_saved_previews_and_utf8_ranges_never_shift_addresses() {
         let mut store = FunctionResults::default();
         let mut capture = builder(&mut store);
@@ -1124,7 +1232,8 @@ mod tests {
             }
             accepted += 1;
         }
-        assert!(accepted > 128 && accepted < 512); // Live comments can exceed the 8 MiB file cap.
+        // Stress the corpus budget independently of the session payload limit.
+        assert!(accepted > 128 && accepted < 512);
         assert!(capture.bytes() <= MAX_SEARCH_CORPUS_BYTES);
         let result = search(
             &mut store,

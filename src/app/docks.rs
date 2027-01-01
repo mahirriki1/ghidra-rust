@@ -1,55 +1,199 @@
-//! A fixed set of panes with user-controlled edges and split positions.
+//! Docked and native detached pane groups with per-layout split positions.
 //! Fractions of the available area adapt the saved layout to a new viewport.
 use super::*;
 use serde::{Deserialize, Serialize};
 
 mod drag;
+mod floating;
+mod stacks;
+use floating::{PANES, placement};
+use stacks::Tabs;
+
+pub(super) const GROUPS: usize = 2 + Tab::ALL.len();
+
+pub(super) fn initial_tabs() -> [Tab; GROUPS] {
+    let mut tabs = [Tab::Listing; GROUPS];
+    tabs[1] = Tab::Strings;
+    tabs[2..].copy_from_slice(&Tab::ALL);
+    tabs
+}
 
 const MAX_LAYOUTS: usize = 12;
 const MAX_NAME: usize = 40;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Sidebar {
-    #[default]
-    Left,
-    Right,
-    Hidden,
-}
+use crate::theme::DockPane;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Decompiler {
-    Left,
+enum Dock {
     #[default]
+    Left,
     Right,
+    Top,
     Bottom,
+    Floating,
     Hidden,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+impl Dock {
+    fn panel(self, id: &'static str) -> Option<egui::Panel> {
+        Some(match self {
+            Self::Top => egui::Panel::top(id),
+            Self::Bottom => egui::Panel::bottom(id),
+            Self::Left => egui::Panel::left(id),
+            Self::Right => egui::Panel::right(id),
+            Self::Floating | Self::Hidden => return None,
+        })
+    }
+
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Floating => "Detach",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+const POSITIONS: [Dock; 5] = [
+    Dock::Left,
+    Dock::Right,
+    Dock::Top,
+    Dock::Bottom,
+    Dock::Floating,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
-    sidebar: Sidebar,
-    decompiler: Decompiler,
+    #[serde(default, skip_serializing_if = "Panels::grouped")]
+    panels: Panels,
+    #[serde(default, skip_serializing_if = "Tabs::classic")]
+    tabs: Tabs,
+    sidebar: Dock,
+    decompiler: Dock,
     tree_below: bool,
     sidebar_width: Option<f32>,
     tree_height: Option<f32>,
     code_width: Option<f32>,
     code_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<Dock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis: Option<Dock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    annotations: Option<Position>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis_size: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    dock: Dock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Panels([Option<Position>; Tab::ALL.len()]);
+
+impl Panels {
+    fn grouped(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            panels: Panels::default(),
+            tabs: Tabs::default(),
+            sidebar: Dock::Left,
+            decompiler: Dock::Right,
+            tree_below: false,
+            sidebar_width: None,
+            tree_height: None,
+            code_width: None,
+            code_height: None,
+            tree: None,
+            analysis: None,
+            annotations: None,
+            tree_size: None,
+            analysis_size: None,
+        }
+    }
 }
 
 impl Layout {
+    fn dock(&self, pane: DockPane) -> Option<Dock> {
+        match pane {
+            DockPane::Sidebar => Some(self.sidebar),
+            DockPane::Decompiler => Some(self.decompiler),
+            DockPane::Tree => self.tree,
+            DockPane::Analysis => self.analysis,
+            DockPane::Annotations => self.annotations.map(|p| p.dock),
+            DockPane::Tab(tab) => self.panels.0[tab as usize].map(|p| p.dock),
+        }
+    }
+
+    fn place(&mut self, pane: DockPane, target: Option<Dock>) {
+        match pane {
+            DockPane::Sidebar => self.sidebar = target.unwrap_or(Dock::Left),
+            DockPane::Decompiler => self.decompiler = target.unwrap_or(Dock::Right),
+            DockPane::Tree => self.tree = target,
+            DockPane::Analysis => self.analysis = target,
+            DockPane::Annotations => {
+                self.annotations = target.map(|dock| Position {
+                    dock,
+                    size: self.annotations.and_then(|p| p.size),
+                });
+            }
+            DockPane::Tab(tab) => {
+                self.tabs.detach(tab, target.is_none());
+                let position = &mut self.panels.0[tab as usize];
+                *position = target.map(|dock| Position {
+                    dock,
+                    size: position.and_then(|p| p.size),
+                });
+            }
+        }
+    }
+
     fn valid(self) -> bool {
         [
             self.sidebar_width,
             self.tree_height,
             self.code_width,
             self.code_height,
+            self.analysis_size,
+            self.tree_size,
         ]
         .into_iter()
         .flatten()
         .all(|v| v.is_finite() && v > 0. && v < 1.)
+            && self
+                .panels
+                .0
+                .iter()
+                .flatten()
+                .chain(self.annotations.iter())
+                .all(|p| {
+                    p.dock != Dock::Hidden
+                        && p.size.is_none_or(|v| v.is_finite() && v > 0. && v < 1.)
+                })
+            && self.tabs.valid(&self.panels)
+            && self.analysis != Some(Dock::Hidden)
+            && self.tree != Some(Dock::Hidden)
     }
 }
 
@@ -146,10 +290,61 @@ pub(super) struct Docks {
     restore_sidebar: bool,
     restore_tree: bool,
     restore_code: bool,
-    last_sidebar: Sidebar,
+    last_sidebar: Dock,
+    restore_separate: [bool; GROUPS + 1],
+    headers: [Option<egui::Rect>; Tab::ALL.len()],
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    rendered_native: bool,
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    rendered_annotations: bool,
 }
 
 impl Docks {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(super) fn detach_fixture(&mut self) {
+        self.current
+            .place(DockPane::Decompiler, Some(Dock::Floating));
+        self.current.place(DockPane::Tree, Some(Dock::Left));
+        self.current.place(DockPane::Analysis, Some(Dock::Bottom));
+        self.current
+            .place(DockPane::Annotations, Some(Dock::Floating));
+        self.reapply();
+        self.rendered_native = false;
+        self.rendered_annotations = false;
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(super) fn rendered_fixture(&self) -> bool {
+        self.rendered_native
+            && self.rendered_annotations
+            && self.separate_tree()
+            && self.split_analysis()
+    }
+
+    pub(super) fn annotations_docked(&self) -> bool {
+        self.current.annotations.is_some()
+    }
+
+    pub fn separate_tree(&self) -> bool {
+        self.current.tree.is_some()
+    }
+
+    pub(super) fn host(&self, tab: Tab) -> Option<DockPane> {
+        if let Some(host) = self.current.tabs.host(tab) {
+            Some(DockPane::Tab(host))
+        } else if self.current.panels.0[tab as usize].is_some() {
+            Some(DockPane::Tab(tab))
+        } else if self.split_analysis() && !matches!(tab, Tab::Listing | Tab::Graph) {
+            Some(DockPane::Analysis)
+        } else {
+            None
+        }
+    }
+
+    pub fn split_analysis(&self) -> bool {
+        self.current.analysis.is_some()
+    }
+
     pub fn dialog_open(&self) -> bool {
         self.editor.is_some()
     }
@@ -163,17 +358,18 @@ impl Docks {
         self.restore_sidebar = true;
         self.restore_tree = true;
         self.restore_code = true;
+        self.restore_separate.fill(true);
         if !self.sidebar_hidden() {
             self.last_sidebar = self.current.sidebar;
         }
     }
 
     pub(super) fn decompiler_hidden(&self) -> bool {
-        self.current.decompiler == Decompiler::Hidden
+        self.current.decompiler == Dock::Hidden
     }
 
     pub fn sidebar_hidden(&self) -> bool {
-        self.current.sidebar == Sidebar::Hidden
+        self.current.sidebar == Dock::Hidden
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -181,7 +377,7 @@ impl Docks {
             self.last_sidebar
         } else {
             self.last_sidebar = self.current.sidebar;
-            Sidebar::Hidden
+            Dock::Hidden
         }
     }
 
@@ -219,42 +415,43 @@ impl DesktopApp {
         let mut apply = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("desktop-layouts")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.).clamp(300., 510.));
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(220., 510.));
             ui.heading("Desktop layouts");
-            ui.weak("Drag pane edges in the desktop, then apply here to keep their sizes.");
-            ui.separator();
-            let layout = &mut editor.draft.active;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Sidebar");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Left, "Left");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Right, "Right");
-                ui.selectable_value(&mut layout.sidebar, Sidebar::Hidden, "Hidden");
-            });
-            ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Decompiler");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Left, "Left");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Right, "Right");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Bottom, "Bottom");
-                ui.selectable_value(&mut layout.decompiler, Decompiler::Hidden, "Hidden");
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Classic").clicked() {
-                    editor.draft.active = Layout::default();
-                    editor.name.clear();
-                    editor.error = None;
-                }
-                if ui.button("Current desktop").clicked() {
-                    editor.draft.active = self.docks.current;
-                    editor.name.clear();
-                    editor.error = None;
-                }
-            });
-            let mut remove = None;
             ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.24)
+                .id_salt("layout-choices")
+                .max_height((ctx.content_rect().height() - 145.).max(54.))
                 .show(ui, |ui| {
+                    ui.weak("Drag pane edges in the desktop, then apply here to keep their sizes.");
+                    ui.separator();
+                    let layout = &mut editor.draft.active;
+                    for (pane, title) in PANES {
+                        ui.push_id(title, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(title);
+                                placement(ui, pane, layout);
+                            });
+                        });
+                    }
+                    ui.collapsing("Individual panels", |ui| {
+                        layout.arrange_tabs(ui);
+                    });
+                    if layout.tree.is_none() {
+                        ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Classic").clicked() {
+                            editor.draft.active = Layout::default();
+                            editor.name.clear();
+                            editor.error = None;
+                        }
+                        if ui.button("Current desktop").clicked() {
+                            editor.draft.active = self.docks.current;
+                            editor.name.clear();
+                            editor.error = None;
+                        }
+                    });
+                    let mut remove = None;
                     for (i, item) in editor.draft.saved.iter().enumerate() {
                         ui.horizontal(|ui| {
                             if ui.small_button("Remove").clicked() {
@@ -270,44 +467,44 @@ impl DesktopApp {
                             }
                         });
                     }
+                    if let Some(i) = remove {
+                        editor.draft.saved.remove(i);
+                        editor.name.clear();
+                        editor.error = None;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut editor.name)
+                                .hint_text("Layout name")
+                                .char_limit(MAX_NAME)
+                                .desired_width(230.),
+                        );
+                        let name = editor.name.trim();
+                        let exists = editor
+                            .draft
+                            .saved
+                            .iter()
+                            .any(|n| n.name.eq_ignore_ascii_case(name));
+                        if ui
+                            .add_enabled(
+                                !name.is_empty(),
+                                egui::Button::new(if exists {
+                                    "Update preset"
+                                } else {
+                                    "Add preset"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            editor.error = editor.draft.remember(name).err();
+                        }
+                    });
+                    if let Some(error) = &editor.error {
+                        ui.colored_label(theme::WARNING, error);
+                    }
                 });
-            if let Some(i) = remove {
-                editor.draft.saved.remove(i);
-                editor.name.clear();
-                editor.error = None;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut editor.name)
-                        .hint_text("Layout name")
-                        .char_limit(MAX_NAME)
-                        .desired_width(230.),
-                );
-                let name = editor.name.trim();
-                let exists = editor
-                    .draft
-                    .saved
-                    .iter()
-                    .any(|n| n.name.eq_ignore_ascii_case(name));
-                if ui
-                    .add_enabled(
-                        !name.is_empty(),
-                        egui::Button::new(if exists {
-                            "Update preset"
-                        } else {
-                            "Add preset"
-                        }),
-                    )
-                    .clicked()
-                {
-                    editor.error = editor.draft.remember(name).err();
-                }
-            });
-            if let Some(error) = &editor.error {
-                ui.colored_label(theme::WARNING, error);
-            }
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 apply = ui.button("Apply and save").clicked();
                 cancel = ui.button("Cancel").clicked();
                 ui.weak("Active layout and presets apply to all programs.");
@@ -322,7 +519,38 @@ impl DesktopApp {
         }
     }
 
+    pub(super) fn tab_belongs_to(&self, tab: Tab, pane: Option<DockPane>) -> bool {
+        self.docks.host(tab) == pane && (tab != Tab::Search || self.searches.current.is_some())
+    }
+
+    /// Focus is global, but a split group continues drawing its selected tab.
+    /// The renderer and on-demand Listing jobs must agree about visibility.
+    pub(super) fn panel_selection(&self, pane: Option<DockPane>) -> Option<(Tab, Option<usize>)> {
+        let group = match pane {
+            None => Some(0),
+            Some(DockPane::Analysis) => Some(1),
+            Some(DockPane::Tab(tab)) => Some(2 + tab as usize),
+            _ => None,
+        };
+        let focus = if self.tab == Tab::Search && self.searches.current.is_none() {
+            Tab::Listing
+        } else {
+            self.tab
+        };
+        let tab = std::iter::once(focus)
+            .chain(group.map(|index| self.split_tabs[index]))
+            .chain(self.docks.tab_order())
+            .find(|&tab| self.tab_belongs_to(tab, pane))?;
+        Some((tab, group))
+    }
+
+    pub(super) fn listing_visible(&self) -> bool {
+        self.panel_selection(self.docks.host(Tab::Listing))
+            .is_some_and(|(selected, _)| selected == Tab::Listing)
+    }
+
     pub(super) fn desktop_panes(&mut self, ui: &mut egui::Ui) {
+        self.docks.headers.fill(None);
         let bounds = ui.available_rect_before_wrap();
         let width = ui.available_width();
         let (sidebar_range, code_range) = dock_ranges(width);
@@ -333,11 +561,8 @@ impl DesktopApp {
 
         // Preserve the debugger's full-height decompiler and its lower
         // inspector spanning navigation + listing. Bottom code stacks above it.
-        let full_height = debugging
-            && matches!(
-                self.docks.current.decompiler,
-                Decompiler::Left | Decompiler::Right
-            );
+        let full_height =
+            debugging && matches!(self.docks.current.decompiler, Dock::Left | Dock::Right);
         if full_height {
             let remaining = width
                 - if self.docks.sidebar_hidden() {
@@ -355,45 +580,71 @@ impl DesktopApp {
                 self.browse_live_address(address, revision);
             }
         }
-        if !self.docks.sidebar_hidden() {
-            let panel = if self.docks.current.sidebar == Sidebar::Left {
-                egui::Panel::left("navigation-dock-v2")
+        let sidebar = self.docks.current.sidebar;
+        if let Some(panel) = sidebar.panel("navigation-dock-v2") {
+            let horizontal = sidebar.horizontal();
+            let (span, sidebar_range) = if horizontal {
+                let height = ui.available_height().max(0.);
+                (
+                    height,
+                    egui::Rangef::new(120f32.min(height * 0.3), height * 0.5),
+                )
             } else {
-                egui::Panel::right("navigation-dock-v2")
+                (width, sidebar_range)
             };
             let size = self
                 .docks
                 .current
                 .sidebar_width
-                .map_or(260., |ratio| width * ratio);
+                .map_or(260., |ratio| span * ratio);
             let response = divided(panel, size, sidebar_range, &mut self.docks.restore_sidebar)
                 .frame(theme::view_frame())
                 .show(ui, |ui| self.navigation_panel(ui))
                 .response;
             record(
                 &mut self.docks.current.sidebar_width,
-                response.rect.width(),
-                width,
+                if horizontal {
+                    response.rect.height()
+                } else {
+                    response.rect.width()
+                },
+                span,
             );
         }
         if !full_height {
             self.decompiler_dock(ui, code_range(ui.available_width()), ui.available_width());
         }
+        if self.annotations_open && !self.notes.editing() {
+            self.separate_dock(ui, DockPane::Annotations, GROUPS, "notes-only");
+        }
+        self.separate_dock(ui, DockPane::Tree, 0, "tree-only");
+        if self.panel_selection(Some(DockPane::Analysis)).is_some() {
+            self.separate_dock(ui, DockPane::Analysis, 1, "analysis-only");
+        }
+        for tab in self.docks.tab_order() {
+            let pane = DockPane::Tab(tab);
+            if self.docks.current.dock(pane).is_some() && self.panel_selection(Some(pane)).is_some()
+            {
+                self.separate_dock(ui, pane, 2 + tab as usize, tab.title());
+            }
+        }
         egui::CentralPanel::default()
             .frame(theme::view_frame())
             .show(ui, |ui| self.main_panel(ui));
+        self.floating_panes(ui.ctx());
         self.pane_targets(ui.ctx(), bounds);
     }
 
     fn decompiler_dock(&mut self, ui: &mut egui::Ui, range: egui::Rangef, width: f32) {
         let layout = self.docks.current;
-        let panel = match layout.decompiler {
-            Decompiler::Left => egui::Panel::left("decompiler-dock-v2"),
-            Decompiler::Right => egui::Panel::right("decompiler-dock-v2"),
-            Decompiler::Bottom => egui::Panel::bottom("decompiler-below"),
-            Decompiler::Hidden => return,
+        let Some(panel) = layout.decompiler.panel(if layout.decompiler.horizontal() {
+            "decompiler-below"
+        } else {
+            "decompiler-dock-v2"
+        }) else {
+            return;
         };
-        let bottom = layout.decompiler == Decompiler::Bottom;
+        let bottom = layout.decompiler.horizontal();
         let (range, size, span) = if bottom {
             let height = ui.available_height();
             (
@@ -428,6 +679,23 @@ impl DesktopApp {
         }
     }
 
+    fn tree_contents(&mut self, ui: &mut egui::Ui) {
+        let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
+        let pane = self.draggable_pane(ui.ctx(), DockPane::Tree);
+        theme::pane_tabs(
+            ui,
+            &mut self.program_tree,
+            &[(false, "Symbol Tree"), (true, "Program Trees")],
+            cached.then_some((
+                "Saved",
+                "Saved tree results; recompute each analysis to verify.",
+            )),
+            pane,
+            |_| {},
+        );
+        self.symbol_tree(ui);
+    }
+
     pub(super) fn tree_dock(&mut self, ui: &mut egui::Ui) {
         let height = ui.available_height();
         let panel = if self.docks.current.tree_below {
@@ -445,20 +713,7 @@ impl DesktopApp {
             .frame(theme::inner_frame())
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                let cached = self.cached_functions || self.cached_strings || self.cached_crypto;
-                let pane = self.draggable_pane(ui.ctx(), theme::DockPane::Sidebar);
-                theme::pane_tabs(
-                    ui,
-                    &mut self.program_tree,
-                    &[(false, "Symbol Tree"), (true, "Program Trees")],
-                    cached.then_some((
-                        "Saved",
-                        "Saved tree results; recompute each analysis to verify.",
-                    )),
-                    pane,
-                    |_| {},
-                );
-                self.symbol_tree(ui);
+                self.tree_contents(ui);
             })
             .response;
         record(
@@ -501,12 +756,45 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_split_listing_keeps_its_worker_turn_without_stealing_focus() {
+        let mut app = keyboard_app();
+        app.set_listing_scope(program_listing::ListingScope::Program);
+        app.tab = Tab::Graph;
+        assert!(!app.listing_may_dispatch());
+        app.docks
+            .current
+            .place(DockPane::Tab(Tab::Listing), Some(Dock::Floating));
+        assert!(app.listing_may_dispatch());
+        app.discovery_running = true;
+        app.grant_listing_turn();
+        assert!(app.listing_turn_outstanding());
+        assert_eq!(app.tab, Tab::Graph);
+        app.docks.current.place(DockPane::Tab(Tab::Listing), None);
+        assert_eq!(app.next_listing_entries(), None);
+        assert!(!app.listing_turn_outstanding());
+        app.discovery_running = false;
+        app.tab = Tab::Strings;
+        app.docks
+            .current
+            .place(DockPane::Analysis, Some(Dock::Bottom));
+        app.split_tabs[0] = Tab::Listing;
+        assert!(app.listing_may_dispatch());
+        app.split_tabs[0] = Tab::Graph;
+        assert!(!app.listing_may_dispatch());
+        app.docks
+            .current
+            .place(DockPane::Tab(Tab::Graph), Some(Dock::Right));
+        assert!(app.listing_may_dispatch());
+        assert_eq!(app.tab, Tab::Strings);
+    }
+
+    #[test]
     fn saved_placement_survives_a_fresh_context_and_classic_can_be_reapplied() {
         let mut app = keyboard_app();
         let mut book = Layouts {
             active: Layout {
-                sidebar: Sidebar::Right,
-                decompiler: Decompiler::Bottom,
+                sidebar: Dock::Right,
+                decompiler: Dock::Bottom,
                 tree_below: true,
                 code_height: Some(0.4),
                 tree_height: Some(0.45),
@@ -570,7 +858,7 @@ mod tests {
 
         let right = pos2(1360., 410.);
         let overlay = drag_title(&mut app, &ctx, "Functions", right);
-        assert!(!rendered_text(&overlay).iter().any(|s| s == "Dock below"));
+        assert!(rendered_text(&overlay).iter().any(|s| s == "Dock below"));
         position(&overlay, "Dock right");
         assert!(app.navigation_shortcuts_blocked(&ctx));
         frame(&mut app, &ctx, vec![pointer(right, false)]);
@@ -616,18 +904,18 @@ mod tests {
             vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         frame(&mut app, &ctx, vec![pointer(target, false)]);
-        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+        assert_eq!(app.docks.current.sidebar, Dock::Left);
 
         let center = pos2(680., 430.);
         drag_title(&mut app, &ctx, "Decompiler", center);
         frame(&mut app, &ctx, vec![pointer(center, false)]);
-        assert_eq!(app.docks.current.decompiler, Decompiler::Right);
+        assert_eq!(app.docks.current.decompiler, Dock::Right);
 
         drag_title(&mut app, &ctx, "Symbol Tree", target);
         let (_sender, receiver) = mpsc::channel();
         app.file_job = Some(receiver);
         frame(&mut app, &ctx, vec![pointer(target, false)]);
-        assert_eq!(app.docks.current.sidebar, Sidebar::Left);
+        assert_eq!(app.docks.current.sidebar, Dock::Left);
         assert!(!egui::DragAndDrop::has_any_payload(&ctx));
         app.file_job = None;
         assert!(!app.dirty());
@@ -658,6 +946,191 @@ mod tests {
     }
 
     #[test]
+    fn moving_annotations_keeps_the_selected_record_draft_and_undo_stack() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let pc = app.selected.unwrap();
+        app.open_comment(pc);
+        let pane = DockPane::Annotations;
+        app.docks.current.place(pane, Some(Dock::Bottom));
+        app.docks.reapply();
+        frame(&mut app, &ctx, vec![]);
+        app.comment_edit = "saved value".into();
+        app.apply_comment(pc);
+        frame(&mut app, &ctx, vec![]);
+        let revision = app.revision;
+        app.comment_edit = "unapplied draft".into();
+        for location in [Dock::Floating, Dock::Right, Dock::Bottom] {
+            app.docks.current.place(pane, Some(location));
+            app.docks.reapply();
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.current_comment_address(), Some(pc));
+            assert_eq!(app.comment_edit, "unapplied draft");
+            assert_eq!(app.note_at(pc).unwrap().comment, "saved value");
+            assert_eq!(app.revision, revision);
+            assert!(app.can_undo_edit());
+        }
+        let center = pos2(700., 560.);
+        let overlay = drag_title(&mut app, &ctx, "Annotations", center);
+        position(&overlay, "Window");
+        frame(&mut app, &ctx, vec![pointer(center, false)]);
+        assert!(!app.docks.annotations_docked());
+        assert!(app.annotations_open);
+        assert_eq!(app.comment_edit, "unapplied draft");
+        app.undo(&ctx);
+        assert!(app.note_at(pc).is_none_or(|note| note.comment.is_empty()));
+    }
+
+    #[test]
+    fn detached_and_split_groups_keep_their_program_and_restore_from_presets() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let address = app.selected;
+        let mut settings = Layouts::default();
+        settings.active.place(DockPane::Tree, Some(Dock::Top));
+        settings
+            .active
+            .place(DockPane::Analysis, Some(Dock::Bottom));
+        settings
+            .active
+            .place(DockPane::Decompiler, Some(Dock::Floating));
+        settings.remember("Split").unwrap();
+        app.save_layouts(settings, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(position(&output, "Symbol Tree").y < position(&output, "Listing").y);
+        assert!(position(&output, "Listing").y < position(&output, "Strings").y);
+        assert_eq!(app.selected, address);
+        assert!(!app.dirty());
+        app.restore_classic_layout(&ctx);
+        assert!(!app.docks.separate_tree());
+        app.apply_named_layout("Split", &ctx);
+        assert!(app.docks.separate_tree());
+        assert_eq!(app.docks.current.decompiler, Dock::Floating);
+        app.docks.current.place(DockPane::Decompiler, None);
+        assert_eq!(app.docks.current.decompiler, Dock::Right);
+        app.docks.current.place(DockPane::Analysis, None);
+        assert!(!app.docks.split_analysis());
+    }
+
+    #[test]
+    fn dragging_individual_tabs_preserves_selection_and_restores_their_default_group() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let address = app.selected;
+        let bottom = pos2(655., 820.);
+        drag_title(&mut app, &ctx, "Function Graph", bottom);
+        frame(&mut app, &ctx, vec![pointer(bottom, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(position(&output, "Function Graph").y > position(&output, "Listing").y);
+        assert_eq!(app.docks.host(Tab::Graph), Some(DockPane::Tab(Tab::Graph)));
+        assert_eq!(app.docks.host(Tab::Listing), None);
+        assert_eq!(app.tab, Tab::Graph);
+        assert_eq!(app.selected, address);
+
+        app.edit_layouts();
+        let mut preset = app.docks.editor.take().unwrap().draft;
+        preset.remember("Independent").unwrap();
+        let encoded = serde_json::to_vec(&preset).unwrap();
+        let restored: Layouts = serde_json::from_slice(&encoded).unwrap();
+        restored.validate().unwrap();
+        app.docks.restore(&restored);
+        let center = pos2(700., 560.);
+        let overlay = drag_title(&mut app, &ctx, "Function Graph", center);
+        position(&overlay, "Group");
+        frame(&mut app, &ctx, vec![pointer(center, false)]);
+        assert_eq!(app.docks.host(Tab::Graph), None);
+        assert_eq!(app.tab, Tab::Graph);
+        assert_eq!(app.selected, address);
+        assert!(!app.dirty());
+        app.docks.restore(&restored);
+        assert_eq!(
+            app.docks.current.dock(DockPane::Tab(Tab::Graph)),
+            Some(Dock::Bottom)
+        );
+    }
+
+    #[test]
+    fn dropping_a_tab_on_another_panel_header_keeps_one_live_selected_tab_per_group() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let address = app.selected;
+        let pane = DockPane::Tab(Tab::Graph);
+        app.docks.current.place(pane, Some(Dock::Bottom));
+        app.docks.reapply();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let output = frame(&mut app, &ctx, vec![]);
+        let target = position(&output, "Function Graph");
+        let overlay = drag_title(&mut app, &ctx, "Strings", target);
+        position(&overlay, "Join Function Graph");
+        frame(&mut app, &ctx, vec![pointer(target, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.docks.host(Tab::Strings), Some(pane));
+        assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Strings);
+        assert!(app.listing_visible());
+        app.tab = Tab::Listing;
+        assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Strings);
+        assert_eq!(app.selected, address);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn closing_search_keeps_its_sibling_listing_available() {
+        let mut app = keyboard_app();
+        let pane = DockPane::Tab(Tab::Search);
+        app.docks.current.place(pane, Some(Dock::Floating));
+        app.docks.current.join(Tab::Listing, Tab::Search);
+        app.tab = Tab::Search;
+        assert!(app.searches.current.is_none());
+        assert!(app.listing_visible());
+        let (visible, group) = app.panel_selection(Some(pane)).unwrap();
+        assert_eq!(visible, Tab::Listing);
+        assert!(group.is_some());
+        assert!(!app.tab_belongs_to(Tab::Search, Some(pane)));
+        assert!(!app.tab_belongs_to(Tab::Listing, None));
+    }
+
+    #[test]
+    fn individual_placements_override_the_group_and_keep_distinct_sizes() {
+        let mut docks = Docks::default();
+        docks.current.place(DockPane::Analysis, Some(Dock::Top));
+        for tab in Tab::ALL {
+            let pane = DockPane::Tab(tab);
+            let expected = if matches!(tab, Tab::Listing | Tab::Graph) {
+                None
+            } else {
+                Some(DockPane::Analysis)
+            };
+            assert_eq!(docks.host(tab), expected);
+            docks.current.place(pane, Some(Dock::Right));
+            *docks.current.pane_size(pane).unwrap() = Some(0.1 + (tab as usize as f32) / 100.);
+            assert_eq!(docks.host(tab), Some(pane));
+        }
+        assert!(docks.current.valid());
+        let pane = DockPane::Tab(Tab::Listing);
+        docks.current.place(pane, Some(Dock::Hidden));
+        assert!(!docks.current.valid());
+        docks.current.place(pane, None);
+        let pane = DockPane::Tab(Tab::Hex);
+        assert_eq!(*docks.current.pane_size(pane).unwrap(), Some(0.1 + 0.05));
+        *docks.current.pane_size(pane).unwrap() = Some(f32::INFINITY);
+        assert!(!docks.current.valid());
+        docks.current.place(pane, None);
+        assert_eq!(docks.host(Tab::Hex), Some(DockPane::Analysis));
+        assert!(docks.current.valid());
+    }
+
+    #[test]
     fn presets_are_bounded_and_do_not_replace_classic() {
         let mut layouts = Layouts::default();
         assert!(layouts.remember("classic").is_err());
@@ -667,9 +1140,9 @@ mod tests {
             layouts.remember(&format!("preset {n}")).unwrap();
         }
         assert!(layouts.remember("one more").is_err());
-        layouts.active.decompiler = Decompiler::Hidden;
+        layouts.active.decompiler = Dock::Hidden;
         layouts.remember("PRESET 0").unwrap();
-        assert_eq!(layouts.saved[0].layout.decompiler, Decompiler::Hidden);
+        assert_eq!(layouts.saved[0].layout.decompiler, Dock::Hidden);
         layouts.validate().unwrap();
         let mut oversized = layouts.clone();
         oversized.saved.push(layouts.saved[0].clone());

@@ -2,6 +2,36 @@ use super::*;
 use crate::app::tests::{key_event, keyboard_app, pointer_events, rendered_text};
 use egui::Modifiers;
 
+#[test]
+fn ghidra_import_rejects_ambiguous_loaders_before_opening_any_source() {
+    use crate::loader::Loader;
+
+    let mut app = keyboard_app();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.bin");
+    std::fs::write(&path, [0u8; 256]).unwrap();
+    app.binary_protection = Some(BinaryProtection::open(&path).unwrap());
+    assert!(app.action_available(Action::ImportGhidra).is_ok());
+    let ctx = egui::Context::default();
+    for loader in [
+        Loader::raw("x86-64", "0x1000", "code rom 0 0x1000 16").unwrap(),
+        Loader::MachSlice {
+            index: 1,
+            sha256: "a".repeat(64),
+        },
+    ] {
+        app.info.as_mut().unwrap().loader = loader;
+        assert_eq!(
+            app.action_available(Action::ImportGhidra).unwrap_err(),
+            transfer::MIGRATION_LOADER_ERROR
+        );
+        app.status.clear();
+        app.import_ghidra(&ctx);
+        assert_eq!(app.status, transfer::MIGRATION_LOADER_ERROR);
+        assert!(app.file_job.is_none() && app.migration_cancel.is_none());
+    }
+}
+
 fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
     let down = key_event(key, modifiers);
     let mut up = down.clone();
