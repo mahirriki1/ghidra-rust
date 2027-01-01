@@ -249,6 +249,13 @@ explicit selection of external images. Allow temporary space for snapshot
 copies, returned records and any extracted image. Saving and verification
 of newly written project and trace databases still run in the host.
 
+An index open, search or function lookup uses a disposable reader for the
+whole operation. The host verifies page and record checksums before sending
+bounded data over pipes. The reader checks the page directory and inflates
+and parses requested records without opening index paths. The host repeats
+JSON and program checks on replies. Index file management, result validation
+and the temporary reference lookup stay in the host.
+
 For [trace Open and Compare](tracing.md#format-and-limits), the x64 desktop
 starts a separate least-privileged AppContainer with no network capabilities.
 It grants the temporary identity read access to a snapshot and read/execute

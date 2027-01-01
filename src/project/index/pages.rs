@@ -21,6 +21,49 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"GRINDEX1";
 const FOOTER: u64 = 32 + 4 + MAGIC.len() as u64;
 const MAX_TABLE: usize = 128 * 1024;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod isolated;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use isolated::read_isolated;
+
+/// A traversal shares one disposable decoder. Nothing lives on an idle tab.
+pub(super) struct Decoder<'a> {
+    token: &'a CancellationToken,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    worker: PathBuf,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    session: Option<isolated::Session>,
+}
+
+impl<'a> Decoder<'a> {
+    pub(super) fn new(_index: &ProjectIndex, token: &'a CancellationToken) -> Self {
+        Self {
+            token,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            worker: _index.worker.clone(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            session: None,
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn parse(
+        &mut self,
+        kind: Option<IndexRecord>,
+        bytes: Vec<u8>,
+        length: usize,
+    ) -> Result<Vec<u8>, String> {
+        cancelled(self.token)?;
+        if self.session.is_none() {
+            self.session = Some(isolated::Session::start(&self.worker)?);
+        }
+        self.session
+            .as_mut()
+            .unwrap()
+            .request(kind, bytes, length, self.token)
+    }
+}
 const MAX_PAGE: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = MAX_FUNCTIONS / 4;
 pub(crate) const OWNERS: usize = 32;
@@ -228,26 +271,48 @@ impl Chunk {
         Ok(u64::from(self.encoded))
     }
 
-    fn read(&self, file: &mut File, position: u64, kind: IndexRecord) -> Result<Vec<u8>, String> {
+    fn read(
+        &self,
+        file: &mut File,
+        position: u64,
+        kind: IndexRecord,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<Vec<u8>, String> {
+        cancelled(decoder.token)?;
         file.seek(SeekFrom::Start(position)).map_err(io)?;
         let mut bytes = vec![0; self.checked()? as usize];
         file.read_exact(&mut bytes).map_err(io)?;
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.digest {
             return Err("Index record checksum mismatch".into());
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let raw = decoder.parse(Some(kind), bytes, self.raw as usize)?;
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let raw = Self::inflate(&bytes, self.raw as usize)?;
+        kind.check(&raw)?;
+        Ok(raw)
+    }
+
+    fn inflate(bytes: &[u8], length: usize) -> Result<Vec<u8>, String> {
+        if length == 0
+            || length > MAX_FUNCTION_RESULTS
+            || bytes.is_empty()
+            || bytes.len() > MAX_FUNCTION_RESULTS
+        {
+            return Err("Invalid compressed index record size".into());
+        }
         let mut decoded = Decompress::new(true);
-        let mut raw = vec![0; self.raw as usize + 1];
+        let mut raw = vec![0; length + 1];
         let status = decoded
-            .decompress(&bytes, &mut raw, FlushDecompress::Finish)
+            .decompress(bytes, &mut raw, FlushDecompress::Finish)
             .map_err(|e| format!("Invalid compressed index record: {e}"))?;
         if status != Status::StreamEnd
-            || decoded.total_out() != u64::from(self.raw)
+            || decoded.total_out() != length as u64
             || decoded.total_in() != bytes.len() as u64
         {
             return Err("Invalid compressed index record length".into());
         }
-        raw.truncate(self.raw as usize);
-        kind.check(&raw)?;
+        raw.truncate(length);
         Ok(raw)
     }
 
@@ -277,14 +342,9 @@ fn rechecks_encoded_framing_and_bounded_json_even_with_a_matching_checksum() {
         z.finish().unwrap()
     }
     fn check(payload: &[u8], raw: usize) -> Result<Vec<u8>, String> {
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(payload).unwrap();
-        Chunk {
-            encoded: payload.len() as u32,
-            raw: raw as u32,
-            digest: Sha256::digest(payload).into(),
-        }
-        .read(&mut file, 0, IndexRecord::References)
+        let bytes = Chunk::inflate(payload, raw)?;
+        IndexRecord::References.check(&bytes)?;
+        Ok(bytes)
     }
     let raw = br#"{"references":[]}"#;
     let payload = encoded(raw);
@@ -342,7 +402,9 @@ impl Table {
         file: &mut File,
         program: &Program,
         start: usize,
+        decoder: &mut Decoder<'_>,
     ) -> Result<(Self, [u8; 32], u64), String> {
+        cancelled(decoder.token)?;
         let size = file.metadata().map_err(io)?.len();
         let offset = size.checked_sub(FOOTER).ok_or("Missing index footer")?;
         file.seek(SeekFrom::Start(offset)).map_err(io)?;
@@ -363,6 +425,14 @@ impl Table {
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != seal {
             return Err("Index page directory is damaged".into());
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let bytes = {
+            let reply = decoder.parse(None, bytes, length)?;
+            if <[u8; 32]>::from(Sha256::digest(&reply)) != seal {
+                return Err("Index directory changed in transit".into());
+            }
+            reply
+        };
         let table: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid index directory: {e}"))?;
         if table.key != program.key || table.start != start || table.rows.is_empty() {
@@ -420,6 +490,7 @@ impl OpenPage {
         &mut self,
         program: &Program,
         index: usize,
+        decoder: &mut Decoder<'_>,
     ) -> Result<Option<SavedFunction>, String> {
         let row = self
             .table
@@ -435,7 +506,7 @@ impl OpenPage {
                 .filter_map(|r| r.result.as_ref())
                 .map(|c| u64::from(c.encoded))
                 .sum::<u64>();
-        let bytes = chunk.read(&mut self.file, position, IndexRecord::Function)?;
+        let bytes = chunk.read(&mut self.file, position, IndexRecord::Function, decoder)?;
         let saved: SavedFunction =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid indexed function: {e}"))?;
         if row.code != saved.decompiled.is_some() {
@@ -452,10 +523,14 @@ impl ProjectIndex {
             .join(format!("{}-{start:06x}.gri", self.prefix))
     }
 
-    pub(super) fn open_page(&self, page: &Page) -> Result<OpenPage, String> {
+    pub(super) fn open_page(
+        &self,
+        page: &Page,
+        decoder: &mut Decoder<'_>,
+    ) -> Result<OpenPage, String> {
         check_directory(&self.directory)?;
         let mut file = open_regular_file(&self.path(page.start), MAX_PAGE)?;
-        let (table, seal, _) = Table::read(&mut file, &self.program, page.start)?;
+        let (table, seal, _) = Table::read(&mut file, &self.program, page.start, decoder)?;
         if page.seal != seal {
             return Err("Index page changed since attachment".into());
         }
@@ -464,6 +539,7 @@ impl ProjectIndex {
 
     pub(crate) fn open(
         project: &Path,
+        #[cfg(all(windows, target_arch = "x86_64"))] worker: &Path,
         program: Program,
         resume: bool,
         token: &CancellationToken,
@@ -489,6 +565,8 @@ impl ProjectIndex {
                 .ok_or("Index size overflow")?;
         }
         let mut index = Self {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            worker: worker.to_owned(),
             prefix: program.key.prefix(),
             progress: Progress {
                 total: program.addresses.len(),
@@ -504,6 +582,7 @@ impl ProjectIndex {
             file_count,
             budget,
         };
+        let mut decoder = Decoder::new(&index, token);
         while index.progress.committed < index.progress.total {
             cancelled(token)?;
             let start = index.progress.committed;
@@ -512,12 +591,13 @@ impl ProjectIndex {
                 break;
             }
             let mut file = open_regular_file(&path, MAX_PAGE)?;
-            let (table, seal, size) = Table::read(&mut file, &index.program, start)?;
+            let (table, seal, size) = Table::read(&mut file, &index.program, start, &mut decoder)?;
             index.check_budget(&table, size)?;
             let evidence: CallAnalysis = serde_json::from_slice(&table.evidence.read(
                 &mut file,
                 0,
                 IndexRecord::References,
+                &mut decoder,
             )?)
             .map_err(|e| format!("Invalid indexed references: {e}"))?;
             if resume {

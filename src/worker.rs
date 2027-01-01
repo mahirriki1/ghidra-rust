@@ -55,6 +55,7 @@ pub(crate) const BOUND_ARGUMENT: &str = "--bound-worker-inputs";
 pub(crate) const EXPLICIT_ARGUMENT: &str = "--bound-worker-explicit-companion";
 pub(crate) const TRACE_ARGUMENT: &str = "--isolated-trace-reader";
 pub(crate) const PROJECT_ARGUMENT: &str = "--isolated-project-reader";
+pub(crate) const INDEX_ARGUMENT: &str = "--isolated-index-reader";
 pub(crate) const ISOLATED_ANALYSIS: &str = "--isolated-analysis";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +85,7 @@ pub fn internal_argument(argument: &std::ffi::OsStr) -> bool {
         argument == PEER_ARGUMENT
             || argument == TRACE_ARGUMENT
             || argument == PROJECT_ARGUMENT
+            || argument == INDEX_ARGUMENT
             || argument == ISOLATED_ANALYSIS
             || argument == BOUND_ARGUMENT
             || argument == EXPLICIT_ARGUMENT
@@ -104,6 +106,13 @@ pub fn run_worker_with(
     #[cfg(all(windows, target_arch = "x86_64"))]
     let (arguments, isolated) = {
         let mut args = arguments.into_iter().peekable();
+        if args.peek().is_some_and(|arg| arg == INDEX_ARGUMENT) {
+            args.next();
+            if args.next().is_some() {
+                return Err("Unexpected analysis worker argument".into());
+            }
+            return crate::project::index::read_isolated();
+        }
         if args
             .peek()
             .is_some_and(|arg| arg == TRACE_ARGUMENT || arg == PROJECT_ARGUMENT)

@@ -2,6 +2,8 @@
 //! pages are published. The portable project, editable annotations and worker
 //! discovery queue are independent of this disposable saved evidence.
 mod pages;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use pages::read_isolated;
 mod references;
 mod search;
 #[cfg(test)]
@@ -288,6 +290,8 @@ pub(crate) struct Destination<'a> {
 /// An open index stores the page directory and the incoming/outgoing
 /// reference lookup. Graphs, text and mappings remain on disk until read.
 pub struct ProjectIndex {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    worker: PathBuf,
     program: Program,
     directory: PathBuf,
     prefix: String,
@@ -333,8 +337,10 @@ impl ProjectIndex {
         };
         let page_index = self.pages.partition_point(|page| page.start <= ordinal) - 1;
         let page = &self.pages[page_index];
-        let mut file = self.open_page(page)?;
-        file.read_function(&self.program, ordinal - page.start)
+        let token = CancellationToken::default();
+        let mut decoder = pages::Decoder::new(self, &token);
+        let mut file = self.open_page(page, &mut decoder)?;
+        file.read_function(&self.program, ordinal - page.start, &mut decoder)
     }
 }
 

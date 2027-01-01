@@ -93,6 +93,8 @@ impl Analyzer {
         self.protection.ensure_bound(&self.data.info.sha256)?;
         ProjectIndex::open(
             project,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            &self.executable,
             self.index_program(mode, self.index_key(mode)?)?,
             false,
             &self.options.cancellation,
@@ -129,7 +131,15 @@ impl Analyzer {
         };
         let _lease = destination.lock(project, &self.data.info)?;
         let token = self.cancellation();
-        let mut index = ProjectIndex::open(project, program, true, &token, &mut notify)?;
+        let mut index = ProjectIndex::open(
+            project,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            &self.executable,
+            program,
+            true,
+            &token,
+            &mut notify,
+        )?;
         let total = self.data.info.functions.len();
         let ranges = crate::selection::MappedRanges::new(&self.data.info.sections)?;
         let mut owners = OWNERS;

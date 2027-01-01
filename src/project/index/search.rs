@@ -186,10 +186,11 @@ impl ProjectIndex {
         query.add(&search.query);
         let mut buffer = String::new();
         let mut result = SearchResult::default();
+        let mut decoder = super::pages::Decoder::new(self, token);
         cancelled(token)?;
         for page in &self.pages {
             cancelled(token)?;
-            let mut file = self.open_page(page)?;
+            let mut file = self.open_page(page, &mut decoder)?;
             for i in 0..file.rows().len() {
                 cancelled(token)?;
                 let row = &file.rows()[i];
@@ -203,7 +204,7 @@ impl ProjectIndex {
                     continue;
                 }
                 let owner = row.address;
-                let Some(saved) = file.read_function(&self.program, i)? else {
+                let Some(saved) = file.read_function(&self.program, i, &mut decoder)? else {
                     continue;
                 };
                 result.decoded += 1;

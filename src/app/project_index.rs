@@ -320,10 +320,15 @@ impl DesktopApp {
                 context,
                 move |token, meter| {
                     crate::project::index::verify_snapshot(&protection, length, &token)?;
-                    let index =
-                        ProjectIndex::open(&project, snapshot.prepare()?, false, &token, |p| {
-                            update(&meter, p)
-                        })?;
+                    let index = ProjectIndex::open(
+                        &project,
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        &worker_executable().map_err(|e| e.to_string())?,
+                        snapshot.prepare()?,
+                        false,
+                        &token,
+                        |p| update(&meter, p),
+                    )?;
                     if index.progress().committed == 0 {
                         return Err("No saved pages match this project and mode".into());
                     }

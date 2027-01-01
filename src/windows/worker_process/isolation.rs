@@ -637,7 +637,7 @@ pub(crate) fn snapshot() -> Result<std::path::PathBuf, String> {
     Ok(directory.join("snapshot"))
 }
 
-fn verify_current() -> Result<std::path::PathBuf, String> {
+pub(crate) fn verify_current() -> Result<std::path::PathBuf, String> {
     crate::limits::configure_worker()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = exe.parent().ok_or("Missing isolation directory")?;

@@ -133,13 +133,26 @@ pub(crate) fn start(
         let _ = child.wait_for_exit(10_000);
         return Err(error);
     }
+    Ok(retain(child, container))
+}
+
+pub(crate) fn start_index(executable: &Path) -> io::Result<WorkerProcess> {
+    let container = Container::for_program(executable)?;
+    let child = container.launch(
+        &["--analysis-worker", crate::worker::INDEX_ARGUMENT].map(OsStr::new),
+        Policy::Restricted,
+    )?;
+    Ok(retain(child, container))
+}
+
+fn retain(mut child: WorkerProcess, container: Container) -> WorkerProcess {
     child.isolated = Some(Lease {
         _profile: container.profile,
         _pins: container.pins,
         _directory: container.directory,
         _lifetime: container.lifetime,
     });
-    Ok(child)
+    child
 }
 
 // Field order releases file pins before removing the staging directory.

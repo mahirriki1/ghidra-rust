@@ -13,3 +13,7 @@
   reader. Returned records are checked in the host. Opening needs extra
   temporary disk space. Project saves and direct Rust `load` calls still
   use SQLite in process.
+- Check Windows x64 index directories and decompress saved results in a
+  disposable reader. A search shares one reader across pages. Opening an
+  indexed function may take longer because it starts a reader. The host
+  still validates the returned data and manages index files.

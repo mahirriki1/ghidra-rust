@@ -158,7 +158,7 @@ impl WorkerProcess {
             .ok_or_else(|| io::Error::other("Infinite worker wait timed out"))
     }
 
-    fn wait_for_exit(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+    pub(crate) fn wait_for_exit(&mut self, timeout: u32) -> io::Result<Option<ExitStatus>> {
         let status = wait_for_exit(&self.process, timeout)?;
         #[cfg(worker_sla)]
         if status.is_some() {
