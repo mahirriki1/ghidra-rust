@@ -6,6 +6,11 @@ use ghidra_rust::headless::{Analyzer, Command, FunctionAnalysis, Input, Options,
 use ghidra_rust::model::{ArmMode, BinaryInfo};
 use std::path::{Path, PathBuf};
 
+#[path = "architectures/riscv_debug.rs"]
+mod riscv_debug;
+#[path = "architectures/riscv_objects.rs"]
+mod riscv_objects;
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(
         std::env::var_os("GHIDRA_RUST_TEST_ARCHITECTURES")
@@ -340,7 +345,13 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
     use ghidra_rust::project::ProjectData;
     use ghidra_rust::session::BinaryProtection;
     use ghidra_rust::signatures::*;
-    for name in ["proto32.elf", "proto64.elf"] {
+    use ghidra_rust::type_library as library;
+    use ghidra_rust::type_store::{Abi, CategoryId, sources::SourceKind};
+    const ROOT: CategoryId = CategoryId::ROOT;
+    for (name, expected_abi, other) in [
+        ("proto32.elf", Abi::Riscv32D, Abi::Riscv64D),
+        ("proto64.elf", Abi::Riscv64D, Abi::Riscv32D),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let original = fixture(name);
         let project = dir.path().join("source.grproj");
@@ -374,6 +385,61 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
         // The project deliberately serialized no live file capability.
         // Adopt the verified input descriptor just as Analyzer::open does.
         loaded.data.info.source_identity = meta.source_identity;
+        let protection = BinaryProtection::open(&original)
+            .unwrap()
+            .bind_snapshot(&meta)
+            .unwrap();
+        let abi = Abi::for_container(&meta.architecture, object::BinaryFormat::Elf).unwrap();
+        assert_eq!(abi, expected_abi);
+        let headers = [library::Header {
+            name: "reading.h".into(),
+            text: "typedef int SensorReading;".into(),
+        }];
+        let source = library::parse_headers(&headers, abi, &loaded.data.types, ROOT).unwrap();
+        source
+            .preview(&loaded.data.types, abi, &source.all(ROOT))
+            .unwrap()
+            .apply(&mut loaded.data)
+            .unwrap();
+        let id = loaded
+            .data
+            .types
+            .store()
+            .find(ROOT, "SensorReading")
+            .unwrap()
+            .id;
+        let archive = dir.path().join("reading.grtypes");
+        library::export(
+            &loaded.data.types,
+            abi,
+            &std::collections::BTreeSet::from([id]),
+            "Meter",
+            "1.0.0",
+        )
+        .unwrap()
+        .save(&archive, &protection, &original, &[])
+        .unwrap();
+        // Import the alias from the archive into the clean project. A scalar
+        // with coincident layout must still carry the exact library ABI.
+        assert!(loaded.data.undo_types().unwrap());
+        assert!(loaded.data.types.store().is_empty());
+        assert!(library::load(&archive, other).is_err());
+        let catalog = library::load(&archive, abi).unwrap();
+        catalog
+            .preview(&loaded.data.types, abi, &catalog.all(ROOT))
+            .unwrap()
+            .apply(&mut loaded.data)
+            .unwrap();
+        assert!(loaded.data.undo_types().unwrap());
+        assert!(loaded.data.types.store().is_empty());
+        assert!(loaded.data.redo_types().unwrap());
+        let reading = loaded
+            .data
+            .types
+            .store()
+            .find(ROOT, "SensorReading")
+            .unwrap()
+            .id;
         let ty = |base| SignatureType {
             base,
             pointer_depth: 0,
@@ -388,7 +454,7 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
             return_type: ty(SignatureBase::F64),
             parameters: [
                 ("factor", SignatureBase::F32),
-                ("reading", SignatureBase::I32),
+                ("reading", SignatureBase::Project(reading)),
                 ("extra", SignatureBase::F64),
             ]
             .into_iter()
@@ -403,10 +469,6 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
             .data
             .set_signature(entry, Some(manual.clone()))
             .unwrap();
-        let protection = BinaryProtection::open(&original)
-            .unwrap()
-            .bind_snapshot(&meta)
-            .unwrap();
         loaded.data.save(&edited, &protection, true).unwrap();
         let mut api = open(
             Input::Project {
@@ -420,18 +482,18 @@ fn riscv_manual_signatures_replay_through_the_real_worker() {
         );
         let result = function(&mut api, entry);
         exact_mapping(&result);
-        for parameter in ["factor", "reading", "extra"] {
+        for parameter in ["SensorReading", "factor", "reading", "extra"] {
             assert!(result.text.contains(parameter), "{name}: {}", result.text);
         }
         round_trip(api, restored.clone(), entry, None);
-        assert_eq!(
-            ProjectData::load(&restored)
-                .unwrap()
-                .data
-                .session
-                .signatures,
-            [manual]
-        );
+        let saved = ProjectData::load(&restored).unwrap();
+        assert_eq!(saved.data.session.signatures, [manual]);
+        let provenance = &saved.data.types.provenance(reading).unwrap().sources;
+        assert_eq!(provenance.len(), 2);
+        assert_eq!(provenance[0].kind, SourceKind::Header);
+        assert_eq!(provenance[0].name, "reading.h");
+        assert_eq!(provenance[1].kind, SourceKind::Library);
+        assert_eq!(provenance[1].name, "Meter");
     }
 }
 
@@ -530,6 +592,88 @@ fn local_relocations_resolve_calls_and_pointers_but_never_invent_external_calls(
         api.execute(Command::Discover {}).unwrap();
         round_trip(api, project, caller, (!coff).then(|| input.clone()));
         assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires Clang AArch64 objects and independently linked ELF and PE output"]
+fn aarch64_object_page_and_low_offsets_match_lld_instructions() {
+    use object::{Object, ObjectSection};
+    let dir = tempfile::tempdir().unwrap();
+    for (suffix, executable) in [("o", "elf"), ("obj", "exe")] {
+        let path = fixture(&format!("refs-aarch64.{suffix}"));
+        let source = std::fs::read(&path).unwrap();
+        let linked = std::fs::read(fixture(&format!("refs-aarch64.{executable}"))).unwrap();
+        let file = object::File::parse(source.as_slice()).unwrap();
+        let text = file.section_by_name(".text").unwrap();
+        let expected = object::File::parse(linked.as_slice()).unwrap();
+        let expected_text = expected.section_by_name(".text").unwrap();
+        assert_eq!(
+            expected.section_by_name(".data").unwrap().address() - expected_text.address(),
+            4096
+        );
+        let length = text.size() as usize;
+        assert_eq!(length, 40);
+        let mut api = open(Input::Binary(path.clone()), Options::default());
+        let Output::Bytes { bytes, .. } = api
+            .execute(Command::Bytes {
+                address: 0x10000,
+                length,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(bytes, &expected_text.data().unwrap()[..length]);
+        assert_ne!(bytes, text.data().unwrap());
+        for entry in [0x10000, 0x10010, 0x1001c] {
+            exact_mapping(&function(&mut api, entry));
+        }
+        let Output::Discovery { snapshot, .. } = api.execute(Command::Discover {}).unwrap() else {
+            unreachable!()
+        };
+        let data = &snapshot.report.data.as_ref().unwrap().references;
+        for (site, target, access) in [
+            (0x10004, 0x11004, ghidra_rust::model::DataAccess::Read),
+            (0x10014, 0x1100c, ghidra_rust::model::DataAccess::Write),
+        ] {
+            assert!(
+                data.iter().any(|r| r.address == site
+                    && r.target == target
+                    && r.access == access
+                    && r.size == 4),
+                "{suffix}: {data:x?}"
+            );
+        }
+        assert!(
+            snapshot
+                .report
+                .addresses
+                .as_ref()
+                .unwrap()
+                .references
+                .iter()
+                .any(|r| r.address == 0x10020 && r.target == 0x11014)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), source);
+        let text_start = text.file_range().unwrap().0 as usize;
+        for field in [0, 4, 0x20] {
+            let mut bad = source.clone();
+            bad[text_start + field..text_start + field + 4].fill(0);
+            let path = dir.path().join(format!("wrong-op-{field}.{suffix}"));
+            std::fs::write(&path, bad).unwrap();
+            let error = Analyzer::open(
+                Input::Binary(path),
+                Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
+                Options::default(),
+            )
+            .err()
+            .expect("admitted relocation on unrelated instruction");
+            assert!(
+                error.to_string().contains("instruction relocation"),
+                "{error}"
+            );
+        }
     }
 }
 
@@ -685,88 +829,6 @@ fn mips_delay_slots(name: &str, architecture: &str, be: bool) {
     api.execute(Command::Discover {}).unwrap();
     round_trip(api, project, meta.entry, (!be).then(|| file.clone()));
     assert_eq!(std::fs::read(&file).unwrap(), original);
-}
-
-#[test]
-#[ignore = "requires Clang AArch64 objects and independently linked ELF and PE output"]
-fn aarch64_object_page_and_low_offsets_match_lld_instructions() {
-    use object::{Object, ObjectSection};
-    let dir = tempfile::tempdir().unwrap();
-    for (suffix, executable) in [("o", "elf"), ("obj", "exe")] {
-        let path = fixture(&format!("refs-aarch64.{suffix}"));
-        let source = std::fs::read(&path).unwrap();
-        let linked = std::fs::read(fixture(&format!("refs-aarch64.{executable}"))).unwrap();
-        let file = object::File::parse(source.as_slice()).unwrap();
-        let text = file.section_by_name(".text").unwrap();
-        let expected = object::File::parse(linked.as_slice()).unwrap();
-        let expected_text = expected.section_by_name(".text").unwrap();
-        assert_eq!(
-            expected.section_by_name(".data").unwrap().address() - expected_text.address(),
-            4096
-        );
-        let length = text.size() as usize;
-        assert_eq!(length, 40);
-        let mut api = open(Input::Binary(path.clone()), Options::default());
-        let Output::Bytes { bytes, .. } = api
-            .execute(Command::Bytes {
-                address: 0x10000,
-                length,
-            })
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        assert_eq!(bytes, &expected_text.data().unwrap()[..length]);
-        assert_ne!(bytes, text.data().unwrap());
-        for entry in [0x10000, 0x10010, 0x1001c] {
-            exact_mapping(&function(&mut api, entry));
-        }
-        let Output::Discovery { snapshot, .. } = api.execute(Command::Discover {}).unwrap() else {
-            unreachable!()
-        };
-        let data = &snapshot.report.data.as_ref().unwrap().references;
-        for (site, target, access) in [
-            (0x10004, 0x11004, ghidra_rust::model::DataAccess::Read),
-            (0x10014, 0x1100c, ghidra_rust::model::DataAccess::Write),
-        ] {
-            assert!(
-                data.iter().any(|r| r.address == site
-                    && r.target == target
-                    && r.access == access
-                    && r.size == 4),
-                "{suffix}: {data:x?}"
-            );
-        }
-        assert!(
-            snapshot
-                .report
-                .addresses
-                .as_ref()
-                .unwrap()
-                .references
-                .iter()
-                .any(|r| r.address == 0x10020 && r.target == 0x11014)
-        );
-        assert_eq!(std::fs::read(path).unwrap(), source);
-        let text_start = text.file_range().unwrap().0 as usize;
-        for field in [0, 4, 0x20] {
-            let mut bad = source.clone();
-            bad[text_start + field..text_start + field + 4].fill(0);
-            let path = dir.path().join(format!("wrong-op-{field}.{suffix}"));
-            std::fs::write(&path, bad).unwrap();
-            let error = Analyzer::open(
-                Input::Binary(path),
-                Path::new(env!("CARGO_BIN_EXE_ghidra-rust")),
-                Options::default(),
-            )
-            .err()
-            .expect("admitted relocation on unrelated instruction");
-            assert!(
-                error.to_string().contains("instruction relocation"),
-                "{error}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -1061,6 +1123,115 @@ fn big_endian_elf_uses_native_slots_and_calls_and_refuses_abi_flags() {
 }
 
 #[test]
+#[ignore = "requires the compiler-generated data reference fixtures"]
+fn native_reference_sites_use_the_right_endian_bytes_and_instruction_starts() {
+    use ghidra_rust::model::DataAccess;
+    let mut incomplete = Vec::new();
+    for cpu in [
+        "arm", "soft", "thumb", "rv32", "rv64", "mips", "mipsel", "ppc", "ppc64le",
+    ] {
+        let path = fixture(&format!("refs-{cpu}.elf"));
+        let original = std::fs::read(&path).unwrap();
+        let mut api = open(Input::Binary(path.clone()), Options::default());
+        let meta = info(&mut api);
+        let Output::Bytes { bytes, .. } = api
+            .execute(Command::Bytes {
+                address: 0x24000,
+                length: 4,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let first = 0x11223344u32;
+        assert_eq!(
+            bytes,
+            if matches!(cpu, "mips" | "ppc") {
+                first.to_be_bytes()
+            } else {
+                first.to_le_bytes()
+            },
+            "{cpu}"
+        );
+        let Output::Discovery { snapshot, .. } = api.execute(Command::Discover {}).unwrap() else {
+            unreachable!()
+        };
+        let data = &snapshot.report.data.as_ref().unwrap().references;
+        let addresses = &snapshot.report.addresses.as_ref().unwrap().references;
+        // Instruction sites from llvm-objdump with the matching target
+        // triple. Both MIPS stores and address returns occupy delay slots.
+        let [load, store, form] = match cpu {
+            "arm" | "soft" => [0x10008, 0x1001c, 0x1002c],
+            "thumb" => [0x10008, 0x10016, 0x10022],
+            "rv32" | "rv64" => [0x10004, 0x10028, 0x10014],
+            "mips" | "mipsel" => [0x10008, 0x10038, 0x10020],
+            "ppc" => [0x10008, 0x10034, 0x1001c],
+            "ppc64le" => [0x10004, 0x10094, 0x10054],
+            _ => unreachable!(),
+        };
+        if cpu == "ppc64le" {
+            let toc = meta
+                .functions
+                .iter()
+                .find(|f| f.name == "load_with_toc")
+                .unwrap()
+                .address;
+            assert!(
+                !data
+                    .iter()
+                    .any(|r| r.function == toc && r.target == 0x24004)
+            );
+        }
+        for (name, target, access, site) in [
+            ("load_sample", 0x24004, Some(DataAccess::Read), load),
+            ("store_sample", 0x2400c, Some(DataAccess::Write), store),
+            ("sample_location", 0x24014, None, form),
+        ] {
+            let entry = meta
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .address;
+            let code = function(&mut api, entry);
+            exact_mapping(&code);
+            let is_start = |pc| {
+                code.view
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|i| i.address == pc)
+            };
+            assert!(
+                is_start(site),
+                "{cpu} {name} missing instruction at {site:#x}"
+            );
+            let found = if let Some(access) = access {
+                data.iter().any(|r| {
+                    r.function == entry
+                        && r.target == target
+                        && r.access == access
+                        && r.size == 4
+                        && r.address == site
+                })
+            } else {
+                addresses
+                    .iter()
+                    .any(|r| r.function == entry && r.target == target && r.address == site)
+            };
+            if !found {
+                incomplete.push((cpu, name));
+            }
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+    assert!(
+        incomplete.is_empty(),
+        "Missing reference evidence {incomplete:?}"
+    );
+}
+
+#[test]
 #[ignore = "requires the original Clang MIPS32 fixtures"]
 fn renamed_mips_abi_supplements_cannot_hide_unknown_flags() {
     use object::{Object, ObjectSection};
@@ -1200,6 +1371,10 @@ fn managed_methods_match_independent_metadata_and_disassembly() {
         let ratio = &inventory.methods[ordinal + 2];
         assert_eq!(ratio.handlers.len(), 1);
         let clause = &ratio.handlers[0];
+        assert_eq!(
+            clause.kind,
+            ghidra_rust::inspection::managed::HandlerKind::Catch
+        );
         assert!(clause.catch.is_some());
         assert_eq!(clause.start, 0);
         assert_eq!(
@@ -1337,6 +1512,155 @@ fn managed_inspection_rejects_interior_branches_bad_tokens_and_truncated_tables(
                 ghidra_rust::headless::inspect(&path, worker).is_err(),
                 "accepted {name} mutation {i}"
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the original javac and C# field fixtures"]
+fn managed_field_accesses_retain_the_distinct_declaring_type_and_operand_kind() {
+    use ghidra_rust::inspection::Details;
+    let worker = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    let dir = tempfile::tempdir().unwrap();
+    for (name, method, signature, expected) in [
+        (
+            "Fields.class",
+            "Fields.adjust",
+            "(I)I",
+            [
+                (2, "getfield", "Fields.offset I"),
+                (6, "putstatic", "Fields.last I"),
+                (9, "getstatic", "Fields.last I"),
+            ],
+        ),
+        (
+            "Fields.dll",
+            "Sensors.Fields.Adjust",
+            "instance i32 (i32)",
+            [
+                (2, "ldfld", "Sensors.Fields.Offset i32"),
+                (8, "stsfld", "Sensors.Fields.Last i32"),
+                (13, "ldsfld", "Sensors.Fields.Last i32"),
+            ],
+        ),
+    ] {
+        let input = fixture(name);
+        let bytes = std::fs::read(&input).unwrap();
+        let report = ghidra_rust::headless::inspect(&input, worker).unwrap();
+        let Details::Managed { inventory } = report.details else {
+            unreachable!()
+        };
+        use ghidra_rust::inspection::managed::HandlerKind;
+        let sample = inventory
+            .methods
+            .iter()
+            .find(|m| m.name.to_ascii_lowercase().ends_with(".sample"))
+            .unwrap();
+        assert_eq!(sample.handlers.len(), 1);
+        let handler = &sample.handlers[0];
+        assert_eq!(
+            handler.kind,
+            if name.ends_with("dll") {
+                HandlerKind::Finally
+            } else {
+                HandlerKind::CatchAll
+            }
+        );
+        assert!(handler.catch.is_none() && handler.filter.is_none());
+        assert_eq!(
+            (
+                handler.start,
+                handler.end,
+                handler.handler,
+                handler.handler_end
+            ),
+            if name.ends_with("dll") {
+                (0, 10, 10, Some(17))
+            } else {
+                (0, 6, 12, None)
+            }
+        );
+        let adjust = inventory.methods.iter().find(|m| m.name == method).unwrap();
+        assert_eq!(adjust.signature, signature);
+        let actual: Vec<_> = adjust
+            .instructions
+            .iter()
+            .filter(|op| !op.reference.is_empty())
+            .map(|op| (op.offset, op.mnemonic.as_str(), op.reference.as_str()))
+            .collect();
+        assert_eq!(actual, expected);
+        let at = adjust.file_offset.unwrap() as usize;
+        let mut changed = bytes.clone();
+        // A method token cannot stand in for a field, even when its row
+        // exists. Conversely the JVM descriptor must describe a field.
+        if name.ends_with("dll") {
+            changed[at + 3..at + 7].copy_from_slice(&0x06000001u32.to_le_bytes());
+        } else {
+            let descriptor = changed
+                .windows(4)
+                .position(|s| s == [1, 0, 1, b'I'])
+                .unwrap();
+            changed[descriptor + 3] = b'V';
+        }
+        let invalid = dir.path().join(name);
+        std::fs::write(&invalid, changed).unwrap();
+        assert!(ghidra_rust::headless::inspect(&invalid, worker).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
+}
+
+#[test]
+#[ignore = "requires the original C# field and exception fixtures"]
+fn managed_cli_argument_and_local_indices_must_fit_the_signature() {
+    use ghidra_rust::inspection::Details;
+    let worker = Path::new(env!("CARGO_BIN_EXE_ghidra-rust"));
+    let dir = tempfile::tempdir().unwrap();
+    for (name, method) in [
+        ("Fields.dll", "Sensors.Fields.Adjust"),
+        ("Readings.dll", "Sensors.Readings.Ratio"),
+    ] {
+        let input = fixture(name);
+        let bytes = std::fs::read(&input).unwrap();
+        let report = ghidra_rust::headless::inspect(&input, worker).unwrap();
+        let Details::Managed { inventory } = report.details else {
+            unreachable!()
+        };
+        let body = inventory.methods.iter().find(|m| m.name == method).unwrap();
+        let at = body.file_offset.unwrap() as usize;
+        let invalid = dir.path().join("invalid.dll");
+        let check = |offset: usize, replacement: &[u8]| {
+            let mut changed = bytes.clone();
+            changed[offset..offset + replacement.len()].copy_from_slice(replacement);
+            std::fs::write(&invalid, changed).unwrap();
+            let error = ghidra_rust::headless::inspect(&invalid, worker).unwrap_err();
+            assert!(
+                error.message.contains("CLI argument or local"),
+                "{name} {replacement:x?} {error}"
+            );
+        };
+        if name == "Fields.dll" {
+            // Instance receiver and one int, no locals. Cover implicit,
+            // short and two-byte-index operations.
+            for op in [
+                &[0x04][..],
+                &[0x06],
+                &[0x0e, 2],
+                &[0x11, 0],
+                &[0xfe, 9, 2, 0],
+                &[0xfe, 0x0e, 0xff, 0xff],
+            ] {
+                check(at, op);
+            }
+        } else {
+            // Remove the local signature from the fat header, then try a
+            // one-past-the-end local with the original signature present.
+            check(at - 4, &[0; 4]);
+            let store = body
+                .instructions
+                .iter()
+                .find(|op| op.mnemonic == "stloc.0")
+                .unwrap();
+            check(at + store.offset as usize, &[0x0b]);
         }
     }
 }

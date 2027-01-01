@@ -124,7 +124,10 @@ def riscv_objects(out, clang, linker, width, abi):
     link = [linker, "-flavor", "gnu", "-m", f"elf{width}lriscv", "--no-relax"]
     for prefix, source, flags in [
         ("abs", "riscv_object.c", ["-mcmodel=medlow", "-mno-relax"]),
-        ("pcrel", "riscv_object.c", ["-mcmodel=medany"]),
+        # Even with --no-relax, LLD removes R_RISCV_ALIGN padding.
+        # Keep such objects separate from the byte-for-byte oracle.
+        ("pcrel", "riscv_object.c", ["-mcmodel=medany", "-mno-relax"]),
+        ("aligned", "riscv_object.c", ["-mcmodel=medany", "-mrelax", "-falign-functions=16"]),
         ("unresolved", "arithmetic.c", ["-DRELOCATABLE"]),
     ]:
         bc = out / f"{prefix}-rv{width}.bc"
@@ -133,7 +136,7 @@ def riscv_objects(out, clang, linker, width, abi):
             "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-emit-llvm",
             "-c", SOURCES / source, "-o", bc)
         run(*link, "--lto-O1", "-r", "-o", obj, bc)
-        if prefix != "unresolved":
+        if prefix in ("abs", "pcrel"):
             run(*link, "-e", "read_channel", "--image-base=0",
                 "-Ttext=0x10000", "-Tdata=0x11000", "-o", bc.with_suffix(".elf"), obj)
 
