@@ -1,6 +1,7 @@
 //! Native launch gate for a worker without network or file capabilities.
 use super::*;
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek};
 use std::os::windows::fs::OpenOptionsExt;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::{
@@ -12,7 +13,9 @@ use windows_sys::Win32::Security::{
     *,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    WRITE_DAC,
 };
 
 struct Sid(PSID);
@@ -280,32 +283,91 @@ impl Drop for Profile {
 struct Container {
     sid: Sid,
     profile: Profile,
+    pins: Vec<File>,
     directory: tempfile::TempDir,
+}
+
+fn pin_directory(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::MetadataExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("Invalid isolation directory"));
+    }
+    Ok(file)
 }
 
 impl Container {
     fn new() -> io::Result<Self> {
+        let parent = std::path::absolute(std::env::temp_dir())?;
+        crate::windows::validate_local_path(&parent)?;
+        let chain: Vec<_> = parent.ancestors().collect();
+        if chain.len() > 32 {
+            return Err(io::Error::other("Isolation path too deep"));
+        }
+        let mut pins = chain
+            .into_iter()
+            .rev()
+            .map(pin_directory)
+            .collect::<io::Result<Vec<_>>>()?;
         let directory = tempfile::Builder::new()
             .prefix("grisolated")
             .rand_bytes(24)
-            .tempdir()?;
+            .tempdir_in(parent)?;
+        pins.push(pin_directory(directory.path())?);
         let (profile, sid) = Profile::new(directory.path().file_name().unwrap())?;
         Ok(Self {
             sid,
             profile,
+            pins,
             directory,
         })
     }
 
-    fn copy(&self, source: &mut File, name: &str, rights: u32) -> io::Result<()> {
+    fn copy(&mut self, source: &mut File, name: &str, rights: u32, maximum: u64) -> io::Result<()> {
+        let path = self.directory.path().join(name);
         let mut copy = OpenOptions::new()
             .write(true)
             .create_new(true)
             .share_mode(0)
             .access_mode(FILE_GENERIC_WRITE | WRITE_DAC | FILE_GENERIC_READ)
-            .open(self.directory.path().join(name))?;
-        io::copy(source, &mut copy)?;
-        self.sid.grant(&copy, rights)
+            .open(&path)?;
+        let identity = crate::windows::file_identity(&copy)?;
+        let length = source.metadata()?.len();
+        if length > maximum
+            || io::copy(&mut source.take(length.saturating_add(1)), &mut copy)? != length
+        {
+            return Err(io::Error::other("Isolated input changed length"));
+        }
+        self.sid.grant(&copy, rights)?;
+        drop(copy);
+        let mut pin = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        if identity != crate::windows::file_identity(&pin)? || pin.metadata()?.len() != length {
+            return Err(io::Error::other("Isolated copy replaced"));
+        }
+        source.rewind()?;
+        let mut original = [0u8; 32768];
+        let mut staged = [0u8; 32768];
+        let mut remaining = length;
+        while remaining > 0 {
+            let n = remaining.min(original.len() as u64) as usize;
+            source.read_exact(&mut original[..n])?;
+            pin.read_exact(&mut staged[..n])?;
+            if original[..n] != staged[..n] {
+                return Err(io::Error::other("Isolated copy changed"));
+            }
+            remaining -= n as u64;
+        }
+        self.pins.push(pin);
+        Ok(())
     }
 
     fn launch(&self, arguments: &[&OsStr], restriction: Policy) -> io::Result<WorkerProcess> {
@@ -427,7 +489,7 @@ impl Container {
         } == 0
         {
             return Err(io::Error::other(format!(
-                "CreateProcessW for isolated probe: {}",
+                "CreateProcessW for isolated worker: {}",
                 io::Error::last_os_error()
             )));
         }
@@ -457,6 +519,89 @@ impl Container {
             language: None,
         })
     }
+}
+
+/// One request per child. The caller supplies the executable, never the
+/// document. Keep all leases until the child is gone, including on timeout.
+pub(crate) fn parse<T: Send + 'static>(
+    executable: &Path,
+    mut input: File,
+    maximum: u64,
+    role: &'static str,
+    receive: impl FnOnce(PipeReader) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let fail = |error| format!("Cannot run isolated reader: {error}");
+    let mut container = Container::new().map_err(fail)?;
+    let mut program = File::open(executable).map_err(fail)?;
+    crate::windows::verify_regular_file(&program).map_err(fail)?;
+    container
+        .copy(
+            &mut program,
+            "child.exe",
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            u64::MAX,
+        )
+        .map_err(fail)?;
+    container
+        .copy(&mut input, "snapshot", FILE_GENERIC_READ, maximum)
+        .map_err(fail)?;
+    let mut child = container
+        .launch(
+            &["--analysis-worker", role].map(OsStr::new),
+            Policy::Restricted,
+        )
+        .map_err(fail)?;
+    drop(child.stdin.take());
+    drop(child.stderr.take());
+    let output = child.stdout.take().expect("private reply pipe");
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + crate::model::WORKER_REQUEST_TIMEOUT;
+    let result = std::thread::Builder::new()
+        .name("isolated-reply".into())
+        .spawn(move || {
+            let _ = sender.send(receive(output));
+        })
+        .map_err(fail)
+        .and_then(|_| {
+            receiver
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|e| format!("Isolated reader stopped or timed out: {e}"))?
+        });
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let status = child.wait_for_exit(if result.is_ok() {
+        remaining.as_millis() as u32
+    } else {
+        0
+    });
+    if !matches!(status, Ok(Some(_))) {
+        child.kill().map_err(fail)?;
+        child
+            .wait_for_exit(10_000)
+            .map_err(fail)?
+            .ok_or("Cannot reap isolated reader")?;
+    }
+    drop(child);
+    container.profile.remove().map_err(fail)?;
+    container.pins.clear();
+    container.directory.close().map_err(fail)?;
+    let value = result?;
+    if !status.map_err(fail)?.is_some_and(|status| status.success()) {
+        return Err("Isolated reader did not exit successfully".into());
+    }
+    Ok(value)
+}
+
+pub(crate) fn snapshot() -> Result<std::path::PathBuf, String> {
+    crate::limits::configure_worker()?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let directory = exe.parent().ok_or("Missing isolation directory")?;
+    let name = directory.file_name().ok_or("Missing isolation identity")?;
+    let sid = Sid::derive(name).map_err(|e| e.to_string())?;
+    // SAFETY: GetCurrentProcess is a pseudo handle for this process.
+    sid.verify(unsafe { GetCurrentProcess() }, Policy::Restricted)
+        .map_err(|e| e.to_string())?;
+    crate::limits::begin_request()?;
+    Ok(directory.join("snapshot"))
 }
 
 #[cfg(test)]

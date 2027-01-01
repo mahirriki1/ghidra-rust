@@ -53,6 +53,7 @@ enum Role {
 pub const PEER_ARGUMENT: &str = "--debug-peer-once";
 pub(crate) const BOUND_ARGUMENT: &str = "--bound-worker-inputs";
 pub(crate) const EXPLICIT_ARGUMENT: &str = "--bound-worker-explicit-companion";
+pub(crate) const TRACE_ARGUMENT: &str = "--isolated-trace-reader";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inputs {
@@ -79,6 +80,7 @@ pub const FAULT_ARGUMENT: &str = "--test-debug-fault=";
 pub fn internal_argument(argument: &std::ffi::OsStr) -> bool {
     argument.to_str().is_some_and(|argument| {
         argument == PEER_ARGUMENT
+            || argument == TRACE_ARGUMENT
             || argument == BOUND_ARGUMENT
             || argument == EXPLICIT_ARGUMENT
             || argument == NO_FORK_ARGUMENT
@@ -95,6 +97,18 @@ pub fn run_worker() -> Result<(), String> {
 pub fn run_worker_with(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<(), String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let arguments = {
+        let mut args = arguments.into_iter().peekable();
+        if args.peek().is_some_and(|arg| arg == TRACE_ARGUMENT) {
+            args.next();
+            if args.next().is_some() {
+                return Err("Unexpected analysis worker argument".into());
+            }
+            return crate::debugger::trace::store::read_isolated();
+        }
+        args
+    };
     let mut role = Role::Primary;
     let mut inputs = Inputs::Standalone;
     for argument in arguments {

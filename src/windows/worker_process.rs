@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::{JobObjects::*, Threading::*};
 
-#[cfg(test)]
-mod isolation;
+#[cfg(any(test, target_arch = "x86_64"))]
+pub(crate) mod isolation;
 
 pub(crate) struct WorkerProcess {
     process: Handle,

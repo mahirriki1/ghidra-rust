@@ -8,7 +8,7 @@ const ORIGINAL: &[u8] = b"original fixture\n";
 #[test]
 fn appcontainer_access_gate() {
     let mut container = Container::new().unwrap();
-    let directory = container.directory.path();
+    let directory = container.directory.path().to_owned();
     let unrelated = directory.join("private.txt");
     std::fs::write(&unrelated, ORIGINAL).unwrap();
     assert_eq!(std::fs::read(&unrelated).unwrap(), ORIGINAL);
@@ -17,6 +17,7 @@ fn appcontainer_access_gate() {
             &mut File::open(std::env::current_exe().unwrap()).unwrap(),
             "child.exe",
             FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            u64::MAX,
         )
         .unwrap();
     container
@@ -24,6 +25,7 @@ fn appcontainer_access_gate() {
             &mut File::open(&unrelated).unwrap(),
             "allowed.txt",
             FILE_GENERIC_READ,
+            ORIGINAL.len() as u64,
         )
         .unwrap();
 
@@ -101,6 +103,7 @@ fn appcontainer_access_gate() {
         drop(child);
     }
     container.profile.remove().unwrap();
+    container.pins.clear();
     container.directory.close().unwrap();
 }
 

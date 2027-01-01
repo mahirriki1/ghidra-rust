@@ -6,6 +6,8 @@
 mod update_directory;
 mod worker_process;
 pub(crate) use update_directory::{CleanupDirectory, PinnedUpdateDirectory};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use worker_process::isolation;
 pub(crate) use worker_process::{WorkerProcess, verify_worker_job};
 
 use crate::model::FileIdentity;

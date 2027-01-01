@@ -140,7 +140,12 @@ prefix and suffix deltas with a full checkpoint every 64 stops.
   Available registers, stack unwinding and module information depend on
   the debugger and target. Text fields are bounded to 512 UTF-8 bytes.
 - The reader checks a private copy, the exact schema, record sizes and a
-  checksum. SQLite parsing runs in the desktop process. A valid checksum
+  checksum. On Windows x64, **Open** and **Compare** read the database
+  and decompress records in a disposable AppContainer. The desktop
+  validates the returned stops before displaying them. Linux and the
+  low-level Rust `store::load` function parse in process. Windows x64 hosts
+  can call `store::load_with_executable` with a trusted worker executable.
+  A valid checksum
   can detect accidental changes and provides no proof of who made the
   file or what actually ran. Treat file histories as untrusted even after
   matching their recorded bytes to an executable.

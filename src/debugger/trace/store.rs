@@ -10,6 +10,13 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempDir};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod isolated;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use isolated::load_with_executable;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use isolated::read_isolated;
+
 const APPLICATION_ID: i64 = 0x47525443; // GRTC
 const VERSION: i64 = 1;
 const CHECKPOINT: usize = 64;
@@ -218,6 +225,8 @@ fn compress(bytes: &[u8]) -> Result<Vec<u8>, String> {
     encoder.finish().map_err(io_error)
 }
 
+/// In-process reader for trusted files. The Windows desktop uses
+/// `load_with_executable` for both Open and Compare.
 pub fn load(path: &Path) -> Result<Trace, String> {
     let source = session::open_regular_file(path, MAX_FILE_BYTES)?;
     let staging = private_directory(&std::env::temp_dir())?;
@@ -225,7 +234,11 @@ pub fn load(path: &Path) -> Result<Trace, String> {
     let copied =
         io::copy(&mut source.take(MAX_FILE_BYTES + 1), snapshot.as_file_mut()).map_err(io_error)?;
     snapshot.flush().map_err(io_error)?;
-    let db = open_database(snapshot.path(), copied)?;
+    load_snapshot(snapshot.path(), copied)
+}
+
+fn load_snapshot(path: &Path, copied: u64) -> Result<Trace, String> {
+    let db = open_database(path, copied)?;
     let (header, compressed, count, digest) = db
         .query_one(
             "SELECT CASE WHEN length(header)<=?1 THEN header END,
@@ -446,6 +459,11 @@ mod tests {
         }
         save(&path, &trace, false, &[]).unwrap();
         assert_eq!(load(&path).unwrap(), trace);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(
+            load_with_executable(&path, &crate::app::test_worker().unwrap()).unwrap(),
+            trace
+        );
 
         // All independent collection limits can be reached together. A
         // valid stop from the recorder must fit the JSON reader's node limit.
@@ -484,6 +502,11 @@ mod tests {
         let wide = dir.path().join("wide.grtrace");
         save(&wide, &trace, true, &[]).unwrap();
         assert_eq!(load(&wide).unwrap(), trace);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(
+            load_with_executable(&wide, &crate::app::test_worker().unwrap()).unwrap(),
+            trace
+        );
     }
 
     #[test]

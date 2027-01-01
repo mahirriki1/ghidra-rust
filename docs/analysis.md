@@ -1154,8 +1154,9 @@ conversion of packed programs and local project copies.
 
 Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs
 limit resources and leave filesystem and network access available. Use
-trusted Windows inputs. SQLite parses projects and debugger traces in the
-desktop process on both platforms. Use trusted files even when a binary
+trusted Windows inputs. SQLite parses projects in the desktop process.
+Windows x64 desktop trace Open and Compare use a disposable AppContainer.
+Linux reads traces in the desktop. Use trusted files even when a binary
 hash matches. The debugger runs programs with your permissions.
 [Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md) ·
 [Trace files](tracing.md#format-and-limits)

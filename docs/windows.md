@@ -233,9 +233,18 @@ when available and supported diagnostics settings. A watchdog limits CPU
 time per request and ends the worker with exit code 124, which the app
 reports as the CPU time limit.
 
-**Use trusted binaries, projects and debugger traces.** Workers retain
-access to the user's filesystem and network. SQLite parses projects and
-[debugger traces](tracing.md#format-and-limits) in the desktop process.
+**Use trusted binaries, projects and debugger traces.** Analysis workers
+retain access to the user's filesystem and network. SQLite parses projects
+and verifies newly written trace databases in the desktop process.
+
+For [trace Open and Compare](tracing.md#format-and-limits), the x64 desktop
+starts a separate least-privileged AppContainer with no network capabilities.
+It grants the temporary identity read access to a snapshot and read/execute
+access to a private copy of the worker. Setup needs a local temporary
+directory without reparse points and permission to register a disposable
+profile and run the private executable. If setup fails, the operation stops.
+The app removes the profile and staging files after normal completion.
+An abrupt host exit can leave temporary data behind.
 
 ### Debug info on Windows
 
