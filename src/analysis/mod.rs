@@ -27,6 +27,7 @@ mod patterns;
 mod pointers;
 mod relocatable;
 mod search;
+pub(crate) mod snapshot;
 mod strings;
 
 use cfg::*;
@@ -89,10 +90,9 @@ enum SignatureState {
 pub struct LoadedProgram {
     program: Program,
     target: crate::architecture::Target,
-    // The engine currently takes ownership of a Vec, so the immutable scan snapshot
-    // duplicates at most MAX_IMAGE_BYTES. Both copies originate from exactly the hashed bytes.
-    // This favors consistent analysis over live file reads; engine snapshot sharing is future work.
-    snapshot: Arc<[u8]>,
+    // The loader owns its own Vec. Retain the same hashed bytes for independent
+    // scans, storing large zero-filled ranges implicitly between requests.
+    snapshot: snapshot::Image,
     pe_ranges: Vec<(u64, u64)>,
     pe_imports: BTreeMap<u64, String>,
     upx_packed: bool,
@@ -1215,8 +1215,21 @@ impl LoadedProgram {
         if let Some(plan) = &object_plan {
             plan.apply(&mut bytes)?;
         }
+        let read_debug = debug_options.enabled && crate::architecture::debug_supported(&info);
         let snapshot_time = crate::performance::span("open_snapshot_copy");
-        let snapshot = Arc::from(bytes.as_slice());
+        // Lazy debug certificates must reference the same original Arc.
+        // Only probe a compact candidate, before moving bytes to the engine.
+        let mut snapshot = snapshot::Image::capture_if(&bytes, || {
+            !read_debug
+                || (debug_options.companion_path.is_none()
+                    && !(automatic_companion && info.format == "Mach-O")
+                    && crate::debug_info::DebugIndex::no_embedded_dwarf(&bytes))
+        });
+        #[cfg(feature = "performance")]
+        crate::performance::event(
+            "open_snapshot_staged_bytes",
+            snapshot.payload_bytes() as u64,
+        );
         snapshot_time.finish(bytes.len() as u64);
         let pe_time = crate::performance::span("open_pe_parse");
         let pe = if info.format == "PE" {
@@ -1225,7 +1238,11 @@ impl LoadedProgram {
             None
         };
         pe_time.finish(0);
-        let native = native::Image::new(&snapshot, &info, pe.as_ref());
+        let native = native::Image::new(&bytes, &info, pe.as_ref());
+        // Only a bound worker enables this scoped registry. Wait for the
+        // validated language including its compiler, even on a second Open.
+        #[cfg(all(worker_sla, windows))]
+        let registry = crate::worker::install_worker_language(target.language);
         let engine_load = crate::performance::span("open_engine_image");
         if let Some(slice) = selected {
             // SLEIGH's container loader uses LC_MAIN and section offsets
@@ -1255,6 +1272,8 @@ impl LoadedProgram {
             return Err("Engine image initialization is incomplete.".into());
         }
         arch.builder = None;
+        #[cfg(all(worker_sla, windows))]
+        drop(registry);
         // Logical payloads, excluding allocator capacity and temporary copies.
         #[cfg(feature = "performance")]
         {
@@ -1351,7 +1370,7 @@ impl LoadedProgram {
                     }),
             );
         }
-        if !upx_packed {
+        if !upx_packed && info.format == "ELF" {
             no_return.inspect_elf(&program, &info, &snapshot);
         }
         let marked = crate::no_return::mark_engine(&mut program, &no_return);
@@ -1374,16 +1393,17 @@ impl LoadedProgram {
             info.warnings.push("The binary entry point is not a supported aligned file-backed instruction address; select a function from the list.".into());
         }
         let mut pdb_rejection = None;
-        let read_debug = debug_options.enabled && crate::architecture::debug_supported(&info);
-        let debug = if read_debug {
+        let debug = if !read_debug {
+            Default::default()
+        } else if let snapshot::Image::Direct(image) = &snapshot {
             if info.format == "PE"
                 && allow_pdb
                 && let Some(path) = &debug_options.companion_path
             {
-                crate::debug_info::DebugIndex::with_pdb(&snapshot, &info, Path::new(path))
+                crate::debug_info::DebugIndex::with_pdb(image, &info, Path::new(path))
                     .unwrap_or_else(|reason| {
                         pdb_rejection = Some(reason);
-                        crate::debug_info::DebugIndex::build(&snapshot, &info)
+                        crate::debug_info::DebugIndex::build(image, &info)
                     })
             } else if info.format == "Mach-O" {
                 let companion = debug_options
@@ -1396,15 +1416,15 @@ impl LoadedProgram {
                             .flatten()
                     });
                 if let Some(path) = companion {
-                    crate::debug_info::DebugIndex::with_companion(&snapshot, &info, &path)
+                    crate::debug_info::DebugIndex::with_companion(image, &info, &path)
                 } else {
-                    crate::debug_info::DebugIndex::build(&snapshot, &info)
+                    crate::debug_info::DebugIndex::build(image, &info)
                 }
             } else {
-                crate::debug_info::DebugIndex::build(&snapshot, &info)
+                crate::debug_info::DebugIndex::build(image, &info)
             }
         } else {
-            Default::default()
+            crate::debug_info::DebugIndex::empty_for(&info)
         };
         if debug_options.enabled
             && debug_options.companion_path.is_some()
@@ -1442,6 +1462,12 @@ impl LoadedProgram {
                 _ => (),
             }
         }
+        snapshot.release();
+        #[cfg(feature = "performance")]
+        crate::performance::event(
+            "open_snapshot_retained_bytes",
+            snapshot.payload_bytes() as u64,
+        );
         Ok(Self {
             macho_legacy,
             native,
@@ -1882,14 +1908,21 @@ impl LoadedProgram {
     }
 
     /// The final reply of an ordinary request, cached when it is clean.
-    fn finish(&mut self, job: &PreparedJob, settled: &Settled, published: Published) -> Response {
+    fn finish(
+        &mut self,
+        job: &PreparedJob,
+        settled: &Settled,
+        mut published: Published,
+    ) -> Response {
         let warnings = self.debug_warnings(job, settled, &published.calls, &[]);
         let clean = warnings.is_empty();
         let cacheable = published.calls_complete;
-        let calls = published.calls.clone();
+        // Composition consumes only the display fields. Reuse the final
+        // render's owned call list for cache dependencies.
+        let calls = std::mem::take(&mut published.calls);
         let (text, mappings, semantics) = compose(published, &warnings, settled.debug_owned);
         if job.cacheable && clean && cacheable {
-            self.cache_final(job, &calls, &text, &mappings, &semantics);
+            self.cache_final(job, calls, &text, &mappings, &semantics);
         }
         Response::Decompiled {
             address: job.address,
@@ -1904,15 +1937,13 @@ impl LoadedProgram {
     fn cache_final(
         &mut self,
         job: &PreparedJob,
-        calls: &[u64],
+        mut dependencies: Vec<u64>,
         text: &str,
         mappings: &[CodeMapping],
         semantics: &crate::semantic::SemanticInfo,
     ) {
-        let mut dependencies = std::iter::once(job.address)
-            .chain(calls.iter().copied())
-            .chain(job.callees.iter().copied())
-            .collect::<Vec<_>>();
+        dependencies.push(job.address);
+        dependencies.extend_from_slice(&job.callees);
         dependencies.sort_unstable();
         dependencies.dedup();
         if dependencies
@@ -2760,26 +2791,29 @@ impl LoadedProgram {
         mappings: &[CodeMapping],
         semantics: &crate::semantic::SemanticInfo,
     ) {
-        let mut counter = EncodedLength(0);
-        if serde_json::to_writer(&mut counter, semantics).is_err() {
-            return;
+        // Charge the retained objects, independent of how compactly they
+        // serialize. Slice copies own their elements and each nested buffer.
+        let mut charge = crate::result_store::Bytes::of::<CachedResult>()
+            .plus(text.len())
+            .plus(context.len())
+            .slots::<(u64, crate::debug_info::EntryState, bool)>(dependencies.len())
+            .slots::<CodeMapping>(mappings.len())
+            .slots::<crate::semantic::LocalRename>(renames.len())
+            .add_total(crate::function_presentation::semantic_bytes(semantics));
+        for mapping in mappings {
+            charge = charge.slots::<u64>(mapping.addresses.len());
         }
-        let bytes = counter
-            .0
-            .saturating_add(text.len())
-            .saturating_add(
-                mappings
-                    .len()
-                    .saturating_mul(std::mem::size_of::<CodeMapping>()),
-            )
-            .saturating_add(dependencies.len().saturating_mul(std::mem::size_of::<(
-                u64,
-                crate::debug_info::EntryState,
-                bool,
-            )>()))
-            .saturating_add(context.len() + 256);
-        // A reduced session budget can be smaller than the entry ceiling.
-        // Avoid cloning a render that the cache cannot retain.
+        for rename in renames {
+            charge = charge
+                .plus(rename.name.len())
+                .plus(rename.identity.engine.len())
+                .plus(rename.identity.verification.len());
+        }
+        let Some(bytes) = charge.total() else {
+            return;
+        };
+        // Refuse over-budget entries before duplicating the text, mappings
+        // and semantic graph into the cache. The normal reply still owns them.
         if !ResultCache::entry_fits(bytes, crate::resources::budgets().worker_results()) {
             return;
         }
@@ -3070,6 +3104,16 @@ impl LoadedProgram {
     }
 
     pub(crate) fn handle_with_progress(
+        &mut self,
+        request: Request,
+        progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
+    ) -> Result<Response, String> {
+        let result = self.execute_request(request, progress);
+        self.snapshot.release();
+        result
+    }
+
+    fn execute_request(
         &mut self,
         request: Request,
         progress: &mut dyn FnMut(AnalysisProgress) -> Result<(), String>,
@@ -4338,9 +4382,26 @@ fn select_with_definitions(
         .filter(|f| code_entry(f.address))
         .map(|f| FunctionInfo {
             address: f.address,
-            name: bounded_name(&f.name),
+            name: if f.name.capacity() <= MAX_FUNCTION_NAME_BYTES {
+                f.name
+            } else {
+                bounded_name(&f.name)
+            },
         })
         .collect();
+    // The engine usually returns a complete ordered inventory. Keep that
+    // allocation when no manual entry needs verification or synthetic
+    // entry needs inserting. Oversized or duplicate inputs must still use
+    // priority admission, including the required evidence owners.
+    if definitions.entries().next().is_none()
+        && validate_functions(&entries, MAX_FUNCTION_NAME_BYTES, true).is_ok()
+        && (!code_entry(info.entry)
+            || entries
+                .binary_search_by_key(&info.entry, |f| f.address)
+                .is_ok())
+    {
+        return Ok((entries, false));
+    }
     let mut admitted = BTreeMap::new();
     let mut name_bytes = 0usize;
     let mut truncated = false;
@@ -4449,7 +4510,7 @@ fn bounded_name(name: &str) -> String {
 }
 
 fn read_virtual(
-    snapshot: &[u8],
+    snapshot: &snapshot::Image,
     sections: &[SectionInfo],
     address: u64,
     length: usize,
@@ -4462,19 +4523,34 @@ fn read_virtual(
         .ok_or("Byte range overflows address space")?;
     let mut output = vec![0; length];
     let mut written = 0;
+    let mut next = sections
+        .partition_point(|s| s.address <= address)
+        .saturating_sub(1);
     while written < length {
         let current = address + written as u64;
-        let section = crate::architecture::section_at(sections, current)
+        let section = sections
+            .get(next)
+            .filter(|s| current >= s.address && current - s.address < s.size)
             .ok_or_else(|| format!("Unmapped address {current:#x}; selection crosses a gap."))?;
+        next += 1;
         let offset = current - section.address;
         let count = (section.size - offset).min((length - written) as u64) as usize;
         let backed = section.file_size.saturating_sub(offset).min(count as u64) as usize;
         if backed > 0 {
-            let start = (section.file_offset + offset) as usize;
+            let start = section
+                .file_offset
+                .checked_add(offset)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("Section file offset overflows")?;
             let source = snapshot
-                .get(start..start + backed)
+                .range(
+                    start
+                        ..start
+                            .checked_add(backed)
+                            .ok_or("Section file offset overflows")?,
+                )
                 .ok_or("Section extends past immutable image snapshot")?;
-            output[written..written + backed].copy_from_slice(source);
+            output[written..written + backed].copy_from_slice(&source);
         }
         // Mapped uninitialized tails are zero-filled, unlike unmapped gaps.
         written += count;
@@ -4588,7 +4664,7 @@ pub(crate) mod tests {
             native: Default::default(),
             program: Program::from_raw_bytes(bytes.clone(), target.language, 0x1000).unwrap(),
             target,
-            snapshot: Arc::from(bytes),
+            snapshot: snapshot::Image::Direct(Arc::from(bytes)),
             info,
             pe_ranges: vec![],
             pe_imports: BTreeMap::new(),
@@ -5763,7 +5839,7 @@ pub(crate) mod tests {
             )
             .unwrap(),
             program,
-            snapshot: Arc::from(bytes),
+            snapshot: snapshot::Image::Direct(Arc::from(bytes)),
             info,
             pe_ranges: vec![(0x1000, 0x1005), (0x1010, 0x1016)],
             pe_imports: symbols.imports,
@@ -6171,8 +6247,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sparse_image_releases_scan_scratch_and_keeps_ranges_bound_to_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse");
+        let mut bytes = elf_fixture();
+        bytes.resize(2 << 20, 0);
+        bytes.extend_from_slice(b"end of unreferenced payload");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut loaded = LoadedProgram::open(path.to_str().unwrap()).unwrap();
+        let payload = loaded.snapshot.payload_bytes();
+        assert!(payload < bytes.len() / 4);
+        assert_eq!(loaded.info.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            loaded.snapshot.range(0..bytes.len()).unwrap().as_ref(),
+            bytes
+        );
+        // The first linkage request parses the contiguous image before it
+        // can reject a cursor from another table. A refused request must
+        // release that scratch too, while the published table stays usable.
+        assert!(
+            loaded
+                .handle(Request::Linkage {
+                    cursor: 1,
+                    digest: None,
+                })
+                .unwrap_err()
+                .contains("current table")
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        assert!(matches!(
+            loaded.handle(Request::Linkage {
+                cursor: 0,
+                digest: None,
+            }),
+            Ok(Response::Linkage { .. })
+        ));
+        let Response::Strings { strings, .. } = loaded.handle(Request::Strings).unwrap() else {
+            panic!("missing strings")
+        };
+        assert!(
+            strings
+                .iter()
+                .any(|s| s.address == 0x402000 && s.text == "fixture ASCII")
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        let Response::Bytes { bytes: actual, .. } = loaded
+            .handle(Request::Bytes {
+                address: 0x401000,
+                length: 13,
+            })
+            .unwrap()
+        else {
+            panic!("missing bytes")
+        };
+        assert_eq!(actual, &bytes[0x100..0x10d]);
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+        assert!(
+            loaded
+                .handle(Request::Bytes {
+                    address: 0x400fff,
+                    length: 2
+                })
+                .is_err()
+        );
+        assert_eq!(loaded.snapshot.payload_bytes(), payload);
+    }
+
+    #[test]
+    fn sparse_image_with_embedded_debug_data_keeps_the_certified_shared_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.elf");
+        let mut bytes = elf_fixture();
+        bytes.resize(2 << 20, 0);
+        // Add a non-allocated, empty DWARF section to the original ELF.
+        // Even a partial index can retain the image for later verification.
+        let section_name = b".debug_info\0";
+        bytes[0x260..0x260 + section_name.len()].copy_from_slice(section_name);
+        bytes[0x360..0x368].copy_from_slice(&(0x20 + section_name.len() as u64).to_le_bytes());
+        bytes[60..62].copy_from_slice(&5u16.to_le_bytes());
+        bytes[0x380..0x384].copy_from_slice(&0x20u32.to_le_bytes());
+        bytes[0x384..0x388].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = LoadedProgram::open(path.to_str().unwrap()).unwrap();
+        assert!(loaded.debug_summary().is_some());
+        assert_eq!(loaded.snapshot.payload_bytes(), bytes.len());
+        assert_eq!(&*loaded.snapshot, bytes);
+        drop(loaded);
+        let disabled = crate::debug_info::DebugOptions {
+            enabled: false,
+            ..Default::default()
+        };
+        let loaded = LoadedProgram::open_debug(path.to_str().unwrap(), &disabled).unwrap();
+        assert!(loaded.debug_summary().is_none());
+        assert!(loaded.snapshot.payload_bytes() < bytes.len() / 4);
+    }
+
+    #[test]
     fn mapped_reads_zero_fill_tails_and_refuse_gaps() {
-        let snapshot = [1, 2, 3, 4];
+        let snapshot = snapshot::Image::capture(&[1, 2, 3, 4]);
         let sections = [SectionInfo {
             arm_mode: None,
             name: "data".into(),
@@ -6192,6 +6364,32 @@ pub(crate) mod tests {
                 .contains("gap")
         );
         assert!(read_virtual(&snapshot, &sections, 0x4000, MAX_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn mapped_reads_follow_virtual_order_even_with_aliased_file_bytes() {
+        let mut input = vec![0; 2 << 20];
+        input[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let image = snapshot::Image::capture(&input);
+        let section = |address, file_offset| SectionInfo {
+            arm_mode: None,
+            name: "data".into(),
+            address,
+            size: 3,
+            file_offset,
+            file_size: 2,
+            executable: false,
+        };
+        let mut sections = [section(0x1000, 2), section(0x1003, 0), section(0x1006, 2)];
+        assert_eq!(
+            read_virtual(&image, &sections, 0x1001, 8).unwrap(),
+            [4, 0, 1, 2, 0, 3, 4, 0]
+        );
+        assert_eq!(read_virtual(&image, &sections, 0x1006, 2).unwrap(), [3, 4]);
+        sections[2].address += 1;
+        assert!(read_virtual(&image, &sections, 0x1001, 8).is_err());
+        assert!(read_virtual(&image, &sections, 0xfff, 2).is_err());
+        assert!(read_virtual(&image, &sections, u64::MAX, 2).is_err());
     }
 
     #[test]
@@ -6448,7 +6646,7 @@ pub(crate) mod tests {
 
     fn scan_test_strings(bytes: &[u8], minimum_length: usize) -> Result<Response, String> {
         scan_strings(
-            bytes,
+            &snapshot::Image::capture(bytes),
             &[SectionInfo {
                 arm_mode: None,
                 name: "test strings".into(),
@@ -6461,6 +6659,25 @@ pub(crate) mod tests {
             minimum_length,
             false,
         )
+    }
+
+    #[test]
+    fn zero_chunks_complete_split_wide_units_without_merging_runs() {
+        let mut bytes = vec![0; 4 * SCAN_CHUNK + 16];
+        let wide = b"a\0b\0c\0d\0e\0f";
+        let begin = SCAN_CHUNK - wide.len();
+        bytes[begin..SCAN_CHUNK].copy_from_slice(wide);
+        bytes[2 * SCAN_CHUNK..][..6].copy_from_slice(b"second");
+        let Response::Strings { strings, truncated } = scan_test_strings(&bytes, 6).unwrap() else {
+            panic!("expected strings");
+        };
+        assert!(!truncated);
+        assert_eq!(strings.len(), 2);
+        assert_eq!(strings[0].text, "abcdef");
+        assert_eq!(strings[0].address, 0x1000 + begin as u64);
+        assert_eq!(strings[0].length, Some(12));
+        assert_eq!(strings[1].text, "second");
+        assert_eq!(strings[1].address, 0x1000 + 2 * SCAN_CHUNK as u64);
     }
 
     #[test]
@@ -7132,6 +7349,92 @@ pub(crate) mod tests {
             semantics: Default::default(),
             bytes,
         }
+    }
+
+    #[test]
+    fn nested_cache_payloads_can_prevent_retention_without_losing_the_reply() {
+        use crate::semantic::{LocalIdentity, LocalRename, LocalStorage, LocalVariable};
+
+        let mut loaded = raw_x86(vec![0xc3; MAX_MAPPING_ADDRESSES]);
+        let (mut job, _) = loaded
+            .reference(0x1000, &[], Some(false), false, false)
+            .unwrap()
+            .unwrap();
+        // Exercise final publication independently of debug-index availability.
+        job.cacheable = true;
+        job.callees = vec![0x1001, 0x1003];
+        let mut check = |job: &PreparedJob, result: &Published, retained: bool| {
+            loaded.results.clear();
+            let Response::Decompiled {
+                text,
+                mappings,
+                semantics,
+                ..
+            } = loaded.finish(job, &Settled::default(), result.clone())
+            else {
+                panic!("cache pressure must not suppress a valid reply");
+            };
+            assert_eq!(text, result.text);
+            assert_eq!(mappings, result.mappings);
+            assert_eq!(semantics, result.semantics);
+            assert_eq!(
+                loaded
+                    .cached_result(job.address, &job.renames, &job.context)
+                    .is_some(),
+                retained
+            );
+            assert_eq!(loaded.results.bytes == 0, !retained);
+            if retained {
+                let dependencies = &loaded.results.entries.back().unwrap().dependencies;
+                assert!(dependencies.iter().map(|d| d.0).eq(0x1000..=0x1003));
+            }
+        };
+        let mut result = Published {
+            text: "x".repeat(RESULT_CACHE_MAX_ENTRY - 16 * 1024),
+            mappings: (0..48)
+                .map(|start| CodeMapping {
+                    start,
+                    end: start + 1,
+                    addresses: vec![0x1000],
+                })
+                .collect(),
+            semantics: Default::default(),
+            calls: vec![0x1002, 0x1000, 0x1001],
+            calls_complete: true,
+        };
+        check(&job, &result, true);
+        for mapping in &mut result.mappings {
+            mapping.addresses = (0x1000..0x1000 + MAX_MAPPING_ADDRESSES as u64).collect();
+        }
+        check(&job, &result, false);
+        result.mappings.clear();
+        job.renames = (0..crate::semantic::MAX_FUNCTION_RENAMES)
+            .map(|i| LocalRename {
+                identity: LocalIdentity {
+                    function: job.address,
+                    engine: crate::semantic::LOCAL_FINGERPRINT.into(),
+                    storage: LocalStorage::Stack,
+                    offset: u64::MAX - 7 - i as u64 * 8,
+                    size: 4,
+                    verification: "a".repeat(64),
+                },
+                name: format!("local_{i:058}"),
+            })
+            .collect();
+        crate::semantic::validate_renames(&job.renames, Some(job.address)).unwrap();
+        check(&job, &result, false);
+        result.semantics.locals = job
+            .renames
+            .drain(..)
+            .map(|rename| LocalVariable {
+                name: rename.name,
+                identity: rename.identity,
+                signature_parameter: None,
+            })
+            .collect();
+        check(&job, &result, false);
+        result.text.truncate(64);
+        check(&job, &result, true);
     }
 
     #[test]

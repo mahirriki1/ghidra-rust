@@ -7,7 +7,8 @@
 //! Only reconstructible analysis is stored; annotations never enter the store.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,8 +20,11 @@ pub const RESULT_STORE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Fixed bookkeeping charged per stored component: the index slot, the shared
 /// allocation header, and its key.
-// Includes sparse B-tree node slack, Arc headers, context and key storage.
+// Includes sparse B-tree node slack, Arc headers, context and key storage,
+// and up to one (last use, address) pair per record during eviction.
 const COMPONENT_OVERHEAD: usize = 2048;
+// At most 1 KiB of age/address hints, allocated only under pressure.
+const EVICTION_WINDOW: usize = 64;
 
 /// Allocation bytes a value retains, including its own size. `None` means the
 /// count overflowed; such a value can never be admitted.
@@ -229,21 +233,26 @@ impl<G, D> Record<G, D> {
         (total, pinned)
     }
 
-    /// Drops components no snapshot retains; returns the bytes released.
-    fn evict_unpinned(&mut self) -> usize {
+    /// Release only as much as necessary at this address. Prefer retaining
+    /// the graph (usable by itself for navigation) if either component fits.
+    fn evict_unpinned(&mut self, needed: usize) -> usize {
         let mut released = 0;
-        if self.graph.as_ref().is_some_and(|graph| !graph.pinned()) {
-            released += self.graph.take().map_or(0, |graph| graph.value.bytes);
-        }
-        if self
-            .decompiled
+        let graph = self
+            .graph
             .as_ref()
-            .is_some_and(|(_, code)| !code.pinned())
-        {
+            .filter(|v| !v.pinned())
+            .map_or(0, |v| v.value.bytes);
+        if self.decompiled.as_ref().is_some_and(|(_, code)| {
+            !code.pinned() && (code.value.bytes >= needed || graph < needed)
+        }) {
             released += self
                 .decompiled
                 .take()
                 .map_or(0, |(_, code)| code.value.bytes);
+        }
+        if released < needed && graph != 0 {
+            self.graph = None;
+            released += graph;
         }
         released
     }
@@ -309,6 +318,7 @@ impl MetadataOwner {
 pub struct ResultStore<G, D> {
     context: Option<Arc<ProgramContext>>,
     records: BTreeMap<u64, Record<G, D>>,
+    oldest: Vec<(u64, u64)>,
     external: RefCell<Vec<ExternalLease>>,
     /// Session metadata bytes, charged per owner so owners never overwrite
     /// each other's share of the budget.
@@ -325,6 +335,7 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         Self {
             context: None,
             records: BTreeMap::new(),
+            oldest: Vec::new(),
             external: RefCell::new(Vec::new()),
             metadata: [0; MetadataOwner::COUNT],
             ledger: Arc::default(),
@@ -390,6 +401,7 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
     fn invalidate_all(&mut self) {
         self.counters.invalidated += self.records.len() as u64;
         self.records.clear();
+        self.oldest = Vec::new();
     }
 
     /// The exact stored components; marks them most recently used.
@@ -469,6 +481,9 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         };
         if let Some(record) = self.records.get_mut(&key.address) {
             record.graph = None;
+            if record.is_empty() {
+                self.records.remove(&key.address);
+            }
         }
         if !self.make_room(bytes, &[key.address, protect.unwrap_or(key.address)]) {
             return Admission::Uncached(self.uncached(value));
@@ -498,6 +513,9 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
         };
         if let Some(record) = self.records.get_mut(&address) {
             record.decompiled = None;
+            if record.is_empty() {
+                self.records.remove(&address);
+            }
         }
         if !self.make_room(bytes, &[address, protect.unwrap_or(address)]) {
             return Admission::Uncached(self.uncached(value));
@@ -812,42 +830,94 @@ impl<G: Retained, D: Retained> ResultStore<G, D> {
             .filter(|&bytes| bytes <= self.budget)
     }
 
+    // A new, replaced or touched record is newer than every surviving
+    // member of this prefix. Pins and protection can change without
+    // updating an age, so recheck both every time. Never skip an eligible
+    // older record just because a later one is big enough.
+    fn single_victim(&mut self, needed: usize, protect: &[u64]) -> Option<u64> {
+        let mut i = 0;
+        while i < self.oldest.len() {
+            let (age, address) = self.oldest[i];
+            let Some(record) = self.records.get(&address).filter(|r| r.used == age) else {
+                self.oldest.remove(i);
+                continue;
+            };
+            i += 1;
+            if !protect.contains(&address) {
+                let (total, pinned) = record.indexed();
+                if total > pinned {
+                    return (total - pinned >= needed).then_some(address);
+                }
+            }
+        }
+        None
+    }
+
+    fn evict_at(&mut self, address: u64, needed: usize) {
+        let record = self.records.get_mut(&address).expect("current victim");
+        let released = record.evict_unpinned(needed);
+        if released > 0 {
+            self.counters.evicted += 1;
+            self.counters.evicted_bytes += released as u64;
+        }
+        if record.is_empty() {
+            self.records.remove(&address);
+        }
+    }
+
     /// Evicts least recently used, unprotected, unpinned components until
     /// `bytes` more fit. Pinned components stay: evicting them frees nothing.
     fn make_room(&mut self, bytes: usize, protect: &[u64]) -> bool {
         self.reap_external();
-        loop {
-            let charged = self.ledger.charged().saturating_add(self.metadata());
-            if charged
-                .checked_add(bytes)
-                .is_some_and(|total| total <= self.budget)
-            {
-                return true;
-            }
-            let victim = self
-                .records
-                .iter()
-                .filter(|(address, record)| {
-                    !protect.contains(address)
-                        && (record.graph.as_ref().is_some_and(|graph| !graph.pinned())
-                            || record
-                                .decompiled
-                                .as_ref()
-                                .is_some_and(|(_, code)| !code.pinned()))
-                })
-                .min_by_key(|(_, record)| record.used)
-                .map(|(&address, _)| address);
-            let Some(address) = victim else {
-                return false;
-            };
-            let record = self.records.get_mut(&address).expect("victim exists");
-            let released = record.evict_unpinned();
-            self.counters.evicted += 1;
-            self.counters.evicted_bytes += released as u64;
-            if record.is_empty() {
-                self.records.remove(&address);
+        let Some(limit) = self
+            .budget
+            .checked_sub(self.metadata())
+            .and_then(|n| n.checked_sub(bytes))
+        else {
+            return false;
+        };
+        let needed = self.ledger.charged().saturating_sub(limit);
+        if needed == 0 {
+            return true;
+        }
+        if let Some(address) = self.single_victim(needed, protect) {
+            self.evict_at(address, needed);
+            return self.ledger.charged() <= limit;
+        }
+        // First establish that the request can succeed. A pinned snapshot
+        // or a protected foreground view must not flush the rest of the
+        // cache for a reservation which will be refused anyway. The owner
+        // is the only source of new leases on unpinned records.
+        let mut available = 0;
+        let mut victims = Vec::with_capacity(self.records.len());
+        for (&address, record) in &self.records {
+            // Include currently ineligible records in the order. A released
+            // save or a navigation can make them the next correct victim.
+            victims.push(Reverse((record.used, address)));
+            if !protect.contains(&address) {
+                let (indexed, pinned) = record.indexed();
+                available += indexed - pinned;
             }
         }
+        if self.ledger.charged().saturating_sub(limit) > available {
+            return false;
+        }
+        // Heapify once instead of rescanning the entire index per victim.
+        let mut victims = BinaryHeap::from(victims);
+        self.oldest.clear();
+        while let Some(Reverse((age, address))) = victims.pop() {
+            let needed = self.ledger.charged().saturating_sub(limit);
+            if needed == 0 && self.oldest.len() == EVICTION_WINDOW {
+                return true;
+            }
+            if needed > 0 && !protect.contains(&address) {
+                self.evict_at(address, needed);
+            }
+            if self.oldest.len() < EVICTION_WINDOW && self.records.contains_key(&address) {
+                self.oldest.push((age, address));
+            }
+        }
+        self.ledger.charged() <= limit
     }
 
     /// Charges a displayable result to the uncached-current slot without
@@ -978,6 +1048,99 @@ mod tests {
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(store.usage().charged, 0);
         assert!(store.reserve_transient(8000, &[]).is_some());
+    }
+
+    #[test]
+    fn continuing_pressure_rechecks_age_protection_and_released_save_pins() {
+        let mut store = Store::new(unit() * 5);
+        let current = context("one");
+        store.set_context(current.clone());
+        let add = |store: &mut Store, address, protect| {
+            assert!(
+                store
+                    .admit_graph(
+                        &key(&current, address),
+                        Blob(UNIT),
+                        ResultOrigin::Computed,
+                        protect,
+                    )
+                    .stored()
+            );
+        };
+        let newest = |store: &Store| {
+            store
+                .snapshot(5)
+                .into_iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>()
+        };
+        add(&mut store, 1, None);
+        let pinned = store.snapshot(1);
+        for address in 2..=5 {
+            add(&mut store, address, None);
+        }
+        add(&mut store, 6, Some(2));
+        assert_eq!(newest(&store), [6, 5, 4, 2, 1]);
+        drop(pinned);
+        add(&mut store, 7, None);
+        assert_eq!(newest(&store), [7, 6, 5, 4, 2]);
+        assert!(store.lookup(&key(&current, 2), "").graph.is_some());
+        store.invalidate(4);
+        add(&mut store, 4, None);
+        add(&mut store, 8, None);
+        assert_eq!(newest(&store), [8, 4, 2, 7, 6]);
+        add(&mut store, 9, Some(6));
+        assert_eq!(newest(&store), [9, 8, 4, 2, 6]);
+        add(&mut store, 10, None);
+        assert_eq!(newest(&store), [10, 9, 8, 4, 2]);
+        assert_eq!(store.usage().charged, store.usage().budget);
+    }
+
+    #[test]
+    fn an_infeasible_reservation_preserves_the_working_set() {
+        let mut store = Store::new(unit() * 4);
+        let current = context("one");
+        store.set_context(current.clone());
+        for address in 1..=4 {
+            store.admit_graph(
+                &key(&current, address),
+                Blob(UNIT),
+                ResultOrigin::Computed,
+                None,
+            );
+        }
+        let pinned = store.lookup(&key(&current, 1), "").graph.unwrap();
+        // Two eligible entries cannot cover this request including its header.
+        assert!(store.reserve_transient(unit() * 2, &[4]).is_none());
+        assert_eq!(store.counters().evicted, 0);
+        for address in 1..=4 {
+            assert!(store.lookup(&key(&current, address), "").graph.is_some());
+        }
+        let lease = store.reserve_transient(unit(), &[4]).unwrap();
+        assert!(store.lookup(&key(&current, 2), "").graph.is_none());
+        assert!(store.lookup(&key(&current, 3), "").graph.is_none());
+        assert!(store.lookup(&key(&current, 4), "").graph.is_some());
+        assert!(store.usage().charged <= store.usage().budget);
+        drop((lease, pinned));
+    }
+
+    #[test]
+    fn a_small_reservation_keeps_the_graph_at_the_oldest_address() {
+        let mut store = Store::new(unit() * 2);
+        let current = context("one");
+        store.set_context(current.clone());
+        store.admit_graph(&key(&current, 1), Blob(UNIT), ResultOrigin::Computed, None);
+        store.admit_decompilation(
+            &code_key(&current, 1, ""),
+            Blob(UNIT),
+            ResultOrigin::Computed,
+            None,
+        );
+        let _lease = store.reserve_transient(100, &[]).unwrap();
+        let hit = store.lookup(&key(&current, 1), "");
+        assert!(hit.graph.is_some());
+        assert!(hit.decompiled.is_none());
+        assert_eq!(store.counters().evicted_bytes, unit() as u64);
     }
 
     #[test]

@@ -47,6 +47,22 @@ class EngineProfile(unittest.TestCase):
             with self.subTest(phase=phase, key=key), self.assertRaises(ValueError):
                 engine.client_times(rows, 19)
 
+    def test_open_stages_match_the_first_reply_and_verify_the_delimiter(self):
+        worker = [dict(phase=phase, request=1, elapsed_us=85, value=0)
+                  for phase in ("open_read", "open_metadata_hash", "open_pe_parse", "inventory_rebuild",
+                                "open_symbol_names", "reply_write_flush")]
+        worker.append(dict(phase="reply_encode", request=1, elapsed_us=11, value=341))
+        client = [dict(phase="reply_parse", request=1, elapsed_us=21, value=342),
+                  dict(phase="reply_parse", request=2, elapsed_us=400, value=4096)]
+        detail = engine.open_details(worker, client)
+        self.assertEqual(detail["reply_parse"], 0.021)
+        self.assertEqual(detail["reply_encode"], 0.011)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            engine.open_details(worker + worker[-1:], client)
+        client[0]["value"] -= 1
+        with self.assertRaisesRegex(ValueError, "frame lengths"):
+            engine.open_details(worker, client)
+
     def compare(self, measurements):
         with patch.object(engine.desktop, "fixture", return_value=(None, {"branch": 10, "input_sha256": "hash"})), \
              patch.object(engine.desktop, "digest", return_value="hash"), \
@@ -66,9 +82,50 @@ class EngineProfile(unittest.TestCase):
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, "replies differ"):
                 self.compare(rows[:index] + [("changed", {"open": 10}, None)] + rows[index + 1:])
 
+    def test_compatibility_reuses_the_same_file_and_does_not_mix_timings(self):
+        fixture = Path("only-this-file.exe")
+        info = {"branch": 10, "input_sha256": "hash"}
+        clients = [("current", "after"), ("current", "before"), ("current", "before"),
+                   ("current", "after"), ("older", "before"), ("older", "after")]
+        for mismatch in (None, 4, 5):
+            rows = [("different" if n == mismatch else "same",
+                     {"open": 100 if n >= 4 else 2}, {"registry_bytes": int(n < 4)}, 10)
+                    for n in range(len(clients))]
+            with self.subTest(mismatch=mismatch), patch.object(engine.desktop, "fixture",
+                    return_value=(fixture, info)) as make, patch.object(engine.desktop, "digest",
+                    return_value="hash"), patch.object(engine, "measure_client", side_effect=rows) as run:
+                if mismatch is not None:
+                    with self.assertRaisesRegex(ValueError, "compatibility client replies differ"):
+                        engine.compare(["before", "after"], 1, None, "sample", "current", "older")
+                    continue
+                result = engine.compare(["before", "after"], 1, None, "sample", "current", "older")
+                make.assert_called_once()
+                self.assertEqual([c.args for c in run.call_args_list],
+                                 [(driver, exe, fixture, 10) for driver, exe in clients])
+                self.assertEqual(result["runs_ms"], [[{"open": 2}], [{"open": 2}]])
+                self.assertEqual(len(result["compatibility"]), 2)
+
     def test_image_ownership_can_change_between_builds_but_not_within_a_build(self):
         rows = [("same", {"open": 90}, {"duplicate_bytes": n}) for n in (1, 2, 2, 1, 1, 2)]
         result, _ = self.compare(rows)
         self.assertEqual(result["worker_image_payloads"], [{"duplicate_bytes": 2}, {"duplicate_bytes": 1}])
         with self.assertRaisesRegex(ValueError, "unstable image ownership"):
             self.compare(rows[:-1] + [rows[0]])
+
+    def test_client_pairs_fix_the_worker_and_keep_timings_and_registry_sizes_separate(self):
+        fixture = Path("only-this-file.exe")
+        info = {"branch": 10, "input_sha256": "hash"}
+        with self.assertRaisesRegex(ValueError, "fixed worker"):
+            engine.compare(["older", "current"], 2, None, "sample", "new", "old", pair_clients=True)
+        sequence = ["new", "old", "old", "new", "new", "old"]
+        rows = [("same", {"open": 100 if i < 2 else i}, {"registry_bytes": int(driver == "new")}, i)
+                for i, driver in enumerate(sequence)]
+        with patch.object(engine.desktop, "fixture", return_value=(fixture, info)) as make, \
+                patch.object(engine.desktop, "digest", return_value="hash"), \
+                patch.object(engine, "measure_client", side_effect=rows) as run:
+            result = engine.compare(["fixed", "fixed"], 2, None, "sample", "new", "old", pair_clients=True)
+        make.assert_called_once()
+        self.assertEqual([c.args for c in run.call_args_list], [(d, "fixed", fixture, 10) for d in sequence])
+        self.assertEqual(result["runs_ms"], [[{"open": 2}, {"open": 5}], [{"open": 3}, {"open": 4}]])
+        self.assertEqual(result["worker_image_payloads"], [{"registry_bytes": 0}, {"registry_bytes": 1}])
+        self.assertEqual(result["compatibility"], [])

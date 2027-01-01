@@ -3,8 +3,8 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     windows_icon_resource();
     println!("cargo:rustc-check-cfg=cfg(worker_sla)");
-    #[cfg(target_os = "linux")]
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    #[cfg(any(target_os = "linux", windows))]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok(env::consts::OS) {
         prepare_worker_languages();
         println!("cargo:rustc-cfg=worker_sla");
     }
@@ -125,7 +125,7 @@ fn push_resource(res: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8
 
 // The engine accepts both XZ and zlib inside an SLA. Move XZ decoding out
 // of cold worker startup without shipping a separate language directory.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn prepare_worker_languages() {
     use ghidra_decompiler::{embedded_languages::EMBEDDED_FILES, slaformat};
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

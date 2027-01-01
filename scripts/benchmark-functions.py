@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -32,8 +33,8 @@ TOOLS = ("rust", "ghidra")
 def stage_input(args, folder):
     if args.input is None:
         require(not args.addresses and not args.kind, "--addresses and --kind require --input")
-        require(not args.eight_functions or args.case in ("expanded", "large"),
-                "--eight-functions requires --case expanded or --case large")
+        require(not args.eight_functions or args.case in desktop.SCALE_CASES and args.case != "sample",
+                "--eight-functions requires --case expanded, medium, dense or large")
         binary, symbols = desktop.fixtures.build(folder, args.case, freestanding=True)
         names = ["main", "branch_loop"]
         if args.eight_functions:
@@ -246,15 +247,19 @@ def compare(runs):
                 f"{tool}: unstable listing or pseudocode")
     def coverage(tool):
         return [(e["address"], e["instructions"], e["listing_sha256"]) for e in by_tool[tool][0]["evidence"]]
-    require(coverage("rust") == coverage("ghidra"), "different instruction coverage, no cost comparison")
+    covered = coverage("rust")
+    require(covered and covered == coverage("ghidra"), "different instruction coverage, no cost comparison")
     summary = {}
     for tool, rows in by_tool.items():
         fields = {"wall_ms": [r["wall_ms"] for r in rows]}
+        require(all(type(ms) in (int, float) and math.isfinite(ms) and ms > 0 for ms in fields["wall_ms"]),
+                "invalid launch duration")
+        fields["functions_per_second"] = [len(covered) * 1000 / ms for ms in fields["wall_ms"]]
         if "resources" in rows[0]:
             for key in resources.memory_names(windows):
                 field = f"peak_{key}_kib"
                 fields[field] = [r["resources"][field] for r in rows]
-        summary[tool] = {}
+        summary[tool] = {"functions": len(covered), "instructions": sum(n for _, n, _ in covered)}
         for key, values in fields.items():
             median, mad = desktop.gate.median_mad(values)
             summary[tool][key] = dict(median=median, mad=mad, minimum=min(values), maximum=max(values))
@@ -320,10 +325,10 @@ def main():
     parser.add_argument("--repeats", type=int, choices=range(1, 21), default=3)
     parser.add_argument("--resources", action="store_true", help="separate process-tree memory run")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--case", choices=desktop.LARGE_CASES, default="sample")
+    group.add_argument("--case", choices=desktop.SCALE_CASES, default="sample")
     group.add_argument("--input", type=Path, help="trusted local x86-64 binary (analysis only)")
     parser.add_argument("--eight-functions", action="store_true",
-                        help="include six more generated functions with --case expanded or large")
+                        help="include six more generated functions with --case expanded, medium, dense or large")
     parser.add_argument("--kind", choices=("elf", "pe"))
     parser.add_argument("--addresses", help="1–8 comma-separated hexadecimal function starts")
     args = parser.parse_args()

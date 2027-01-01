@@ -108,7 +108,10 @@ mod docks;
 mod extensions;
 #[cfg(feature = "capture")]
 mod fixture_capture;
+mod function_filter;
 mod launch_graph;
+#[cfg(windows)]
+mod launch_open;
 mod preferences;
 use commands::Action as Command;
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -131,6 +134,7 @@ mod program_listing;
 mod project_index;
 mod project_restore;
 mod pseudocode_folds;
+mod search_frame;
 mod type_manager;
 mod variable_uses;
 mod workspace;
@@ -1189,9 +1193,13 @@ impl DesktopApp {
         {
             let (ctx, mut app) = Self::preload_binary(path.clone());
             app.restart = restart;
+            #[cfg(windows)]
+            let launch = launch_open::Launch::start(app, ctx.clone());
             return (
                 Some(ctx),
                 Box::new(move |cc| {
+                    #[cfg(windows)]
+                    let mut app = launch.take();
                     app.attach(cc);
                     // Start preparing an already available Open reply without
                     // waiting on startup or on the desktop preferences reader.
@@ -4281,14 +4289,16 @@ impl DesktopApp {
                 }
                 let reset = !self.reset_names.is_empty();
                 for address in std::mem::take(&mut self.reset_names) {
-                    if let Some(function) = info.functions.iter_mut().find(|f| f.address == address)
+                    if let Ok(index) = info.functions.binary_search_by_key(&address, |f| f.address)
                     {
-                        function.name = function_at(&worker_functions, address)
+                        info.functions[index].name = function_at(&worker_functions, address)
                             .map(|f| f.name.clone())
                             .unwrap_or_else(|| format!("FUN_{address:x}"));
                     }
                 }
-                if let Some(session) = &self.session {
+                if let Some(session) = &self.session
+                    && !session.annotations.is_empty()
+                {
                     for function in &mut info.functions {
                         if let Some(annotation) = session.annotations.get(&function.address)
                             && !annotation.label.is_empty()
@@ -5057,9 +5067,29 @@ impl DesktopApp {
 
     /// The query changed; cached keys remain valid.
     fn restart_filter(&mut self) {
-        self.filter_query = self.function_filter.to_lowercase();
-        self.filtered_functions.clear();
+        let query = self.function_filter.to_lowercase();
         self.table_sorts.function_rows = self.table_sorts.function_rows.wrapping_add(1);
+        // A longer substring cannot introduce a new match. Refine a small
+        // completed result in place, bounded by one normal work quantum.
+        // Inventory replacement and label edits invalidate this shortcut.
+        if self.filter_cursor.is_none()
+            && !self.filter_query.is_empty()
+            && query.starts_with(&self.filter_query)
+            && !self.filter_keys.is_empty()
+            && self.filter_keys_revision == (self.revision, self.symbol_revision)
+            && self.filtered_functions.len() <= function_filter::QUANTUM
+            && let Some(info) = &self.info
+            && self.filter_keys.len() == info.functions.len()
+        {
+            let matcher = function_filter::Matcher::new(&query);
+            self.filtered_functions.retain(|&index| {
+                matcher.matches(&self.filter_keys[index], info.functions[index].address)
+            });
+            self.filter_query = query;
+            return;
+        }
+        self.filter_query = query;
+        self.filtered_functions.clear();
         self.filter_cursor = Some(0);
         self.step_filter(FILTER_FRAME_BUDGET);
     }
@@ -5090,13 +5120,8 @@ impl DesktopApp {
             self.filter_cursor = None;
             return true;
         }
-        // Format addresses only for queries that could match one.
-        let hex = self
-            .filter_query
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit());
+        let matcher = function_filter::Matcher::new(&self.filter_query);
         let started = Instant::now();
-        let mut address = String::with_capacity(16);
         while index < functions.len() {
             let function = &functions[index];
             if index == self.filter_keys.len() {
@@ -5118,18 +5143,11 @@ impl DesktopApp {
                 }
                 self.filter_keys.push(key);
             }
-            let matched = self.filter_keys[index].contains(&self.filter_query)
-                || hex && {
-                    use std::fmt::Write;
-                    address.clear();
-                    let _ = write!(address, "{:x}", function.address);
-                    address.contains(&self.filter_query)
-                };
-            if matched {
+            if matcher.matches(&self.filter_keys[index], function.address) {
                 self.filtered_functions.push(index);
             }
             index += 1;
-            if index.is_multiple_of(1024) && started.elapsed() >= budget {
+            if index.is_multiple_of(function_filter::QUANTUM) && started.elapsed() >= budget {
                 self.filter_cursor = Some(index);
                 return false;
             }
@@ -6281,18 +6299,8 @@ impl DesktopApp {
         // The first Open queued a graph while the function inventory was
         // being digested. Give that job a nonblocking poll after layout so
         // the worker can build the graph while the prompt is painted.
-        if first_open
-            && !self.updater.installing()
-            && self.client.is_some()
-            && self.pending.is_none()
-            && self.view().is_none()
-            && self
-                .queue
-                .front()
-                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
-            && self.results.poll_inputs()
-        {
-            self.dispatch_queued(context);
+        if first_open {
+            self.poll_first_graph(context);
         }
         if analyze {
             self.analyze_prompt = None;
@@ -6304,6 +6312,21 @@ impl DesktopApp {
             || context.input(|input| input.events.iter().any(commands::plain_escape)) && modal.should_close()
         {
             self.analyze_prompt = None;
+        }
+    }
+
+    fn poll_first_graph(&mut self, context: &egui::Context) {
+        if !self.updater.installing()
+            && self.client.is_some()
+            && self.pending.is_none()
+            && self.view().is_none()
+            && self
+                .queue
+                .front()
+                .is_some_and(|next| matches!(next.request, Request::Graph { .. }))
+            && self.results.poll_inputs()
+        {
+            self.dispatch_queued(context);
         }
     }
 
@@ -7914,8 +7937,13 @@ impl DesktopApp {
         let reveal = reveal
             .then(|| {
                 displayed.and_then(|address| {
-                    rows.iter()
-                        .position(|&index| info.functions[index].address == address)
+                    if std::ptr::eq(rows, self.filtered_functions.as_slice()) {
+                        rows.binary_search_by_key(&address, |&i| info.functions[i].address)
+                            .ok()
+                    } else {
+                        rows.iter()
+                            .position(|&index| info.functions[index].address == address)
+                    }
                 })
             })
             .flatten();
@@ -11089,11 +11117,13 @@ impl DesktopApp {
         egui::Panel::bottom("status")
             .frame(theme::status_frame(ui.style()))
             .show(ui, |ui| self.status_bar(ui));
+        self.advance_ready_search(&context, redraw_deadline);
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
         self.mark_function_panes(&context, redraw_deadline);
         self.desktop_panes(ui);
+        self.advance_ready_search(&context, redraw_deadline);
         let mut annotations_open = self.annotations_open;
         egui::Window::new("Annotations")
             .open(&mut annotations_open)
@@ -11154,6 +11184,7 @@ impl DesktopApp {
         // navigates drops the follow instead of racing it.
         self.poll_cursor_follow(&context);
         crate::window_chrome::resize_borders(ui);
+        self.advance_ready_search(&context, redraw_deadline);
     }
 }
 
@@ -12382,6 +12413,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod native_filter;
+    #[cfg(feature = "performance")]
+    mod performance;
     mod prototypes;
     use super::*;
 
@@ -13248,6 +13283,24 @@ mod tests {
         app.restart_filter();
         while !app.step_filter(Duration::from_secs(1)) {}
         assert!(app.filtered_functions.contains(&(0x1fff - 0x1000)));
+        // Narrow a completed query, then change its label source while
+        // refining it. The previous subset cannot hide a new label match.
+        app.function_filter = "1ffff".into();
+        app.restart_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert!(app.filtered_functions.is_empty());
+        app.session
+            .as_mut()
+            .unwrap()
+            .annotations
+            .get_mut(&(0x1000 + 5))
+            .unwrap()
+            .label = "1ffffa".into();
+        app.revision += 1;
+        app.function_filter = "1ffffa".into();
+        app.restart_filter();
+        while !app.step_filter(Duration::from_secs(1)) {}
+        assert_eq!(app.filtered_functions, [5]);
     }
 
     /// Function scope: the suites built on this fixture exercise the
@@ -22357,6 +22410,53 @@ mod tests {
         app.open_search_result(3, &context);
         assert_eq!(app.data_location, Some((0x8004, 4)));
         assert_eq!(app.info.as_ref().unwrap().functions, functions);
+    }
+
+    #[test]
+    fn interleaved_memory_poll_respects_the_frame_deadline_and_worker_epoch() {
+        let context = egui::Context::default();
+        let mut app = hex_app();
+        app.pending = None;
+        let image = marked_image();
+        let info = app.info.as_ref().unwrap();
+        let domain = crate::search::SearchDomain::new(&info.sections, info.file_len).unwrap();
+        app.start_memory_search(ascii("srch"), MemoryMode::Ascii, &context);
+        let epoch = app.worker_epoch;
+        let request = app
+            .searches
+            .memory_page()
+            .unwrap()
+            .1
+            .session
+            .as_mut()
+            .unwrap()
+            .next_request(epoch)
+            .unwrap()
+            .unwrap();
+        let page = memory_page(&domain, &request, &image);
+        let pending = search_pending(&app, request);
+        let reply = WorkerResponse {
+            id: pending.id,
+            response: Response::MemorySearch(page),
+        };
+        app.pending = Some(pending);
+        let (client, requests) = WorkerClient::with_queued_events(vec![(
+            Instant::now(),
+            WorkerEvent::Reply(Box::new(reply)),
+        )]);
+        app.client = Some(client);
+        app.advance_ready_search(&context, Instant::now());
+        assert!(app.pending.is_some());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        app.worker_epoch = epoch.wrapping_add(1);
+        app.advance_ready_search(&context, deadline);
+        assert!(app.pending.is_some());
+        assert!(memory_addresses(&app).is_empty());
+        app.worker_epoch = epoch;
+        app.advance_ready_search(&context, deadline);
+        assert!(app.pending.is_none());
+        assert!(!memory_addresses(&app).is_empty());
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

@@ -22,6 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("sample", "expanded")
 LARGE_CASES = (*CASES, "large")
+SCALE_CASES = (*CASES, "medium", "dense", "large")
 WINDOWS = sys.platform == "win32"
 FRAMES = 60
 FRAME_BUDGET_MS = 1000 / 60
@@ -137,7 +138,24 @@ def open_costs(records, start, end, *, reopening):
     result = {prefix + "_worker_ms": launch["elapsed_us"] / 1000,
               prefix + "_spawn_ms": spawn["elapsed_us"] / 1000,
               prefix + "_worker_pid": launch["value"], prefix + "_open_ms": elapsed}
+    validations = [r for r in window if r["phase"] == "reply_reader_validation"
+                   and r["request"] == request["request"]]
+    require(len(validations) == 1 and validations[0]["peer"] == launch["value"],
+            "missing or ambiguous Open reader")
+    ready = validations[0]["start_us"] + validations[0]["elapsed_us"]
+    require(request["start_us"] <= validations[0]["start_us"] <= ready <= replies[0]["start_us"],
+            "invalid Open reader timing")
+    result[prefix + "_to_reader_ms"] = (ready - request["start_us"]) / 1000
+    result[prefix + "_adoption_wait_ms"] = (replies[0]["start_us"] - ready) / 1000
+    result[prefix + "_adoption_ms"] = replies[0]["elapsed_us"] / 1000
+    early = [r for r in window if r["phase"] == "launch_open_adoption"]
+    if early:
+        require(not reopening and len(early) == 1
+                and ready <= early[0]["start_us"] <= replies[0]["start_us"]
+                and adopted <= early[0]["start_us"] + early[0]["elapsed_us"],
+                "invalid pre-window Open adoption")
     if not reopening:
+        result["initial_pre_window"] = bool(early)
         return result
     require(not any(r["phase"] in ("graph", "prepare_decompile", "decompile") for r in window),
             "saved view was recomputed on reopen")
@@ -241,13 +259,28 @@ def worker_open(records, pid, size):
 
     require(one("request_result_error")["value"] == 0, "worker Open failed")
     scan = one("open_snapshot_copy")
+    staged, retained, expand_us = size, size, 0
+    if any(r["phase"] in ("open_snapshot_staged_bytes", "open_snapshot_retained_bytes", "snapshot_expand")
+           for r in prefix):
+        staged = one("open_snapshot_staged_bytes")["value"]
+        retained = one("open_snapshot_retained_bytes")["value"]
+        require(0 <= staged == retained <= size, "inconsistent staged snapshot")
+        if any(r["phase"] == "snapshot_expand" for r in prefix):
+            expanded = one("snapshot_expand")
+            require(staged < size and expanded["value"] == size, "inconsistent expanded snapshot")
+            expand_us = expanded["elapsed_us"]
     loader, builder = (one(key)["value"] for key in ("open_loader_bytes", "open_builder_bytes"))
+    registry = (one("open_language_registry")
+                if any(r["phase"] == "open_language_registry" for r in prefix) else None)
     require(size == scan["value"] == loader == one("open_read")["value"] and builder in (0, size),
             "inconsistent image byte counts")
     return {"open_ms": one("open")["elapsed_us"] / 1000,
             "engine_ms": one("open_engine_image")["elapsed_us"] / 1000,
-            "copy_ms": scan["elapsed_us"] / 1000, "scan_bytes": size,
-            "loader_bytes": loader, "builder_bytes": builder, "duplicate_bytes": size + builder}
+            "registry_ms": registry["elapsed_us"] / 1000 if registry else 0,
+            "registry_bytes": registry["value"] if registry else 0,
+            "copy_ms": (scan["elapsed_us"] + expand_us) / 1000,
+            "scan_bytes": size, "staged_bytes": staged, "retained_snapshot_bytes": retained,
+            "loader_bytes": loader, "builder_bytes": builder, "duplicate_bytes": retained + builder}
 
 
 def process_trace(root, pid):
@@ -355,6 +388,19 @@ def resource_metrics(data, sampler):
                 and 0 < field(data, f"{second}_at_peak_{first}_kib") <= other
                 and 0 < at_other <= resident and (windows or other <= at_other),
                 "inconsistent memory peaks")
+    if sampler.get("process_split"):
+        require(windows and sampler["process_split"] is True, "invalid process split")
+        for phase in ("loaded", "peak_private", "peak_working_set"):
+            for metric in ("private", "working_set"):
+                key = f"{metric}_at_{phase}_kib"
+                root, children = (field(data, who + "_" + key) for who in ("desktop", "children"))
+                total = root + children
+                if phase == "loaded":
+                    expected = data["loaded_private_kib"] if metric == "private" else total
+                else:
+                    expected = data[phase + "_kib"] if phase == "peak_" + metric else data[key]
+                require(0 < root <= total == expected <= data[f"peak_{metric}_kib"]
+                        and (phase != "loaded" or children > 0), "invalid process split")
     require(2 <= field(data, "idle_processes") <= 64
             and 2 <= field(data, "active_samples") <= field(data, "samples") - 3
             and 0 < field(data, "collection_ns") < TIMEOUT * 10**9, "incomplete resource samples")
@@ -375,10 +421,15 @@ def resource_metrics(data, sampler):
 
 
 def validate_worker(data, size):
+    retained = field(data, "retained_snapshot_bytes") if "retained_snapshot_bytes" in data else size
+    registry_ms = field(data, "registry_ms") if "registry_ms" in data else 0
     require(field(data, "scan_bytes") == field(data, "loader_bytes") == size
+            and ("staged_bytes" not in data and retained == size
+                 or "staged_bytes" in data and 0 <= field(data, "staged_bytes") == retained <= size)
             and field(data, "builder_bytes") in (0, size)
-            and field(data, "duplicate_bytes") == size + data["builder_bytes"]
-            and field(data, "engine_ms") + field(data, "copy_ms") <= field(data, "open_ms"),
+            and field(data, "duplicate_bytes") == retained + data["builder_bytes"]
+            and ("registry_bytes" not in data or field(data, "registry_bytes") >= 0)
+            and field(data, "engine_ms") + field(data, "copy_ms") + registry_ms <= field(data, "open_ms"),
             "invalid worker Open evidence")
 
 
@@ -434,7 +485,9 @@ def validate(doc, *, comparison):
     require((3 if comparison else 1) <= repeats <= 20,
             "need 3–20 rounds for comparisons or 1–20 to record")
     inputs = doc.get("inputs")
-    cases = LARGE_CASES if not legacy and isinstance(inputs, dict) and "large" in inputs else CASES
+    cases = CASES
+    if not legacy and isinstance(inputs, dict) and "large" in inputs:
+        cases = SCALE_CASES if "medium" in inputs else LARGE_CASES
     require(isinstance(inputs, dict) and set(inputs) == set(cases), "incomplete input set")
     for identity in inputs.values():
         field(identity, "input_sha256")
@@ -468,12 +521,17 @@ def validate(doc, *, comparison):
                 require(type(row.get("host_busy_percent")) in (int, float)
                         and 0 <= row["host_busy_percent"] <= 100, "invalid host load")
                 require(field(row, "cached_main") == inputs[name]["main"], "wrong cached destination")
+                require(type(row.get("initial_pre_window", False)) is bool, "invalid startup path")
                 require(row["cached_adoption_ms"] <= field(row, "cached_through_adoption_ms") <= row["cached_ms"],
                         "invalid cache setup interval")
                 require(0 < field(row, "initial_worker_ms") <= row["listing_ms"] - row["initial_open_ms"]
                         and 0 < field(row, "reopen_worker_ms") <= row["reopen_before_open_ms"],
                         "invalid worker setup interval")
                 for phase in ("initial", "reopen"):
+                    if phase + "_to_reader_ms" in row:
+                        duration = sum(field(row, phase + key) for key in
+                                       ("_to_reader_ms", "_adoption_wait_ms", "_adoption_ms"))
+                        require(abs(duration - row[phase + "_open_ms"]) < 1e-6, "inconsistent Open phases")
                     require(field(row, phase + "_worker_pid") > 0, "missing worker identity")
                     require(0 < field(row, phase + "_spawn_ms") <= row[phase + "_worker_ms"],
                             "invalid process creation duration")
@@ -519,8 +577,41 @@ def build_info(source=ROOT, revision=None):
     }
 
 
-def stage(directory, revision=None):
+def build_probe(source, *, client=False):
+    output = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/desktop-baseline/build")).resolve()
+    action = ("build", "--example", "worker-profile") if client else ("test", "--lib", "--no-run")
+    target = "worker-profile" if client else "ghidra_rust"
+    lines = command("cargo", "+1.98.1", *action, "--release", "--locked",
+                    "--features", "capture,performance", "--target-dir", output,
+                    "--message-format=json-render-diagnostics", cwd=source)
+    probes = [r for r in map(json.loads, lines.splitlines()) if r.get("executable")
+              and r["target"]["name"] == target and r["profile"]["test"] is (not client)]
+    require(len(probes) == 1 and sorted(probes[0]["features"]) == ["capture", "performance"]
+            and not probes[0]["profile"]["debug_assertions"]
+            and (source == ROOT or not probes[0]["fresh"]), f"expected a fresh release {target} probe")
+    return Path(probes[0]["executable"])
+
+
+PROBES = Path("src/app/tests/performance.rs")
+
+
+def archive_probes(source, overlay):
+    """Optionally update only the ignored workload in a disposable archive."""
+    path = source / PROBES
+    require(source.resolve() != ROOT.resolve() and path.resolve(strict=True) == source.resolve() / PROBES
+            and path.is_file() and path.stat().st_nlink == 1, "expected a private archived test module")
+    original = digest(path)
+    current = digest(ROOT / PROBES)
+    if original != current:
+        require(overlay, "different hot path scenario (use --overlay-hot-paths for a compatible test module)")
+        shutil.copyfile(ROOT / PROBES, path)
+        require(digest(path) == current, "test module changed during staging")
+    return original, current
+
+
+def stage(directory, revision=None, *, hot_paths=False, overlay=False):
     """Freeze one instrumented executable for later alternating pairs."""
+    require(not overlay or (revision and hot_paths), "--overlay-hot-paths requires --revision and --with-hot-paths")
     require(not directory.exists(), "expected a new staging directory")
     if revision:
         # Build trusted local commits without switching branches or disturbing edits.
@@ -542,14 +633,34 @@ def stage(directory, revision=None):
             hook = "src/app/desktop_benchmark.rs"
             require(digest(source / hook) == digest(ROOT / hook), "different native measurement scenario")
             exe, build_meta = build_info(source, commit)
+            if hot_paths:
+                client = build_probe(source, client=True)
+                original, scenario = archive_probes(source, overlay)
+                tests = build_probe(source)
     else:
         exe, build_meta = build_info()
+        if hot_paths:
+            client = build_probe(ROOT, client=True)
+            original = scenario = digest(ROOT / PROBES)
+            tests = build_probe(ROOT)
     directory.mkdir(parents=True)
     copy = directory / exe.name
     shutil.copy2(exe, copy)
     require(digest(copy) == build_meta["executable_sha256"], "binary changed while staging")
     with (directory / "build.json").open("x", encoding="utf-8") as stream:
         json.dump(build_meta, stream, allow_nan=False)
+    if hot_paths:
+        require(digest(ROOT / PROBES) == scenario, "test module changed during staging")
+        probe = directory / ("hot-paths.exe" if WINDOWS else "hot-paths")
+        shutil.copy2(tests, probe)
+        require(digest(probe) == digest(tests), "library test changed while staging")
+        driver = directory / client.name
+        shutil.copy2(client, driver)
+        require(digest(driver) == digest(client), "worker client changed while staging")
+        with (directory / "hot-paths.json").open("x", encoding="utf-8") as stream:
+            json.dump(dict(test_sha256=digest(probe), desktop_sha256=digest(copy),
+                           client_sha256=digest(driver), original_scenario_sha256=original,
+                           scenario_sha256=scenario), stream)
 
 
 def staged(directory):
@@ -606,6 +717,8 @@ def record(repeats, sample_resources, cases, pair):
         common["sampler"] = {"period_ms": resources.PERIOD_MS, "tree": "toolhelp" if WINDOWS else "proc",
                              "ticks_per_second": 10**7 if WINDOWS else os.sysconf("SC_CLK_TCK"),
                              "peak_details": True}
+        if WINDOWS:
+            common["sampler"]["process_split"] = True
     reports = [dict(common, **meta, runs=[]) for _, meta in builds]
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
@@ -722,9 +835,24 @@ def summary(doc, baseline=None):
             for prefix, group in ([("", current), ("baseline_", reference)] if baseline else [("", current)]):
                 loads = [r["host_busy_percent"] for r in group]
                 case[prefix + "host_busy_percent"] = [min(loads), statistics.median(loads), max(loads)]
-                for key in ("initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"):
+                timings = ["initial_spawn_ms", "reopen_spawn_ms", "cached_through_adoption_ms"]
+                if all("initial_pre_window" in r for r in group):
+                    case[prefix + "pre_window_opens"] = sum(r["initial_pre_window"] for r in group)
+                for phase in ("initial", "reopen"):
+                    if all(phase + "_to_reader_ms" in r for r in group):
+                        timings.extend(phase + suffix for suffix in
+                                       ("_to_reader_ms", "_adoption_wait_ms", "_adoption_ms"))
+                for key in timings:
                     median, mad = gate.median_mad([r[key] for r in group])
                     case[prefix + key] = {"median": median, "mad": mad}
+                rates = [r["evidence"]["memory_bytes"] * 1000 / (r["memory_ms"] * 2**20) for r in group]
+                median, mad = gate.median_mad(rates)
+                case[prefix + "memory_mib_per_s"] = {"median": median, "mad": mad}
+                if doc.get("sampler", {}).get("process_split"):
+                    for key in group[0]["resources"]:
+                        if key.startswith(("desktop_", "children_")):
+                            median, mad = gate.median_mad([r["resources"][key] for r in group])
+                            case[prefix + key] = {"median": median, "mad": mad}
                 if windows:
                     for key in ("initial_worker_open", "reopen_worker_open"):
                         case[prefix + key] = {k: statistics.median(r[key][k] for r in group) for k in group[0][key]}
@@ -798,6 +926,13 @@ def table(result):
             opened = case["initial_worker_open"]
             print(f"  Worker Open {opened['open_ms']:.2f} ms, engine {opened['engine_ms']:.2f} ms,"
                   f" duplicate image payload {opened['duplicate_bytes'] / 1024**2:.2f} MiB per worker")
+            if "staged_bytes" in opened:
+                print(f"  Snapshot payload during engine setup {opened['staged_bytes'] / 1024**2:.2f} MiB")
+            if "registry_bytes" in opened:
+                print(f"  Repacked registry {opened['registry_bytes'] / 1024**2:.2f} MiB,"
+                      f" setup {opened['registry_ms']:.2f} ms")
+        if "pre_window_opens" in case:
+            print(f"  Open adopted before window handoff in {case['pre_window_opens']} runs")
         if case["analysis_partial"]:
             print("  Partial discovery in reference")
         if case["output_changes"]:
@@ -824,7 +959,11 @@ def main():
     parser.add_argument("--repeats", type=int, help="rounds per fixture, default 3 (9+ recommended)")
     parser.add_argument("--resources", action="store_true", help="sample memory and idle CPU instead of gating time")
     parser.add_argument("--large", action="store_true", help="also scan, save and reopen a 32 MiB mapped payload")
+    parser.add_argument("--scale", action="store_true", help="include sparse and dense 8 MiB and sparse 32 MiB payloads")
     parser.add_argument("--revision", help="stage a trusted local Git revision using git archive")
+    parser.add_argument("--with-hot-paths", action="store_true", help="also stage the release probes and worker client")
+    parser.add_argument("--overlay-hot-paths", action="store_true",
+                        help="copy only today's ignored tests into the temporary revision archive")
     parser.add_argument("--format", choices=("table", "json"), default="table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--baseline", type=Path, help="check the new measurement against this report")
@@ -836,11 +975,13 @@ def main():
     try:
         require(args.revision is None or (args.stage_build and args.revision.strip()),
                 "--revision requires --stage-build and a trusted reference")
+        require(not args.with_hot_paths or args.stage_build, "--with-hot-paths requires --stage-build")
+        require(not args.overlay_hot_paths or args.with_hot_paths, "--overlay-hot-paths requires --with-hot-paths")
         if args.compare or args.stage_build:
-            require(args.repeats is None and not args.resources and not args.large,
+            require(args.repeats is None and not args.resources and not args.large and not args.scale,
                     "workload options apply only when recording")
             if args.stage_build:
-                stage(args.stage_build, args.revision)
+                stage(args.stage_build, args.revision, hot_paths=args.with_hot_paths, overlay=args.overlay_hot_paths)
                 return 0
             before, after = map(load, args.compare)
         else:
@@ -848,10 +989,12 @@ def main():
             repeats = args.repeats if args.repeats is not None else before["repeats"] if before else 3
             require(not before or repeats == before["repeats"], "incompatible repeats")
             require(not before or not args.resources or "sampler" in before, "expected a resource baseline")
-            large = args.large or bool(before and "large" in before["inputs"])
+            scale = args.scale or bool(before and "medium" in before["inputs"])
+            large = args.large or scale or bool(before and "large" in before["inputs"])
+            require(not before or scale == ("medium" in before["inputs"]), "incompatible scale fixtures")
             require(not before or large == ("large" in before["inputs"]), "incompatible large fixture")
             reports = record(repeats, args.resources or bool(before and "sampler" in before),
-                             LARGE_CASES if large else CASES, args.pair)
+                             SCALE_CASES if scale else LARGE_CASES if large else CASES, args.pair)
             if args.pair:
                 before = reports[0]
             after = reports[-1]
