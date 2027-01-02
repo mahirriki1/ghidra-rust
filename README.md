@@ -119,6 +119,14 @@ On x86-64 ELF and PE, **Signature…** also supports a fixed prefix for
 variadic functions or explicit argument registers for eligible integer and
 pointer parameters. Older readers reject signatures that use these modes.
 
+## Analysis console
+
+Press **Ctrl + backtick** or select the terminal icon to open the
+[analysis console](docs/analysis-console.md). Try `function`, `calls` or
+`strings`, then follow an address back into the program. The default
+Native prompt needs no interpreter. An optional Python session runs local
+code with your account’s permissions and requires separate approval.
+
 ## Debugging and traces
 
 The experimental **Debug** tool can launch or attach to a local x86-64 process using

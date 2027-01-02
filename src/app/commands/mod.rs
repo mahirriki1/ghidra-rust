@@ -85,6 +85,7 @@ actions! {
     SearchResults, "View", "Search results";
     Types, "View", "Data Type Manager…", Chord::ctrl(Key::T);
     Annotations, "View", "Annotations";
+    Console, "View", "Toggle analysis console", Chord::ctrl(Key::Backtick);
     Sidebar, "View", "Toggle sidebar";
     PinDecompiler, "Decompiler", "Pin decompiler tab";
     UnpinDecompiler, "Decompiler", "Unpin decompiler tab";
@@ -171,7 +172,7 @@ impl Commands {
 impl DesktopApp {
     /// Recheck the context when invoking an action, including after a
     /// palette has been open while a background operation completes.
-    fn action_available(&self, action: Action) -> Result<(), String> {
+    pub(super) fn action_available(&self, action: Action) -> Result<(), String> {
         use Action::*;
         // Canceling a worker start does not start a second file job. Keep
         // the original receiver until its response can be dropped. Keyboard
@@ -198,6 +199,7 @@ impl DesktopApp {
                     | Help
                     | About
                     | Updates
+                    | Console
                     | Sidebar
                     | AutoDecompile
                     | Annotations
@@ -361,6 +363,7 @@ impl DesktopApp {
             }
             Types => self.begin_type_manager(),
             Annotations => self.notes.sidebar = !self.notes.sidebar,
+            Console => self.console.toggle(),
             Sidebar => self.docks.toggle_sidebar(),
             Layouts => self.edit_layouts(),
             ClassicLayout => self.restore_classic_layout(context),
@@ -440,6 +443,7 @@ impl DesktopApp {
                 continue;
             }
             let selected = match action {
+                Console => self.console.open,
                 Annotations => self.notes.sidebar,
                 Evidence => self.decompiler_evidence_open(),
                 AutoDecompile => self.auto_decompile,
@@ -529,6 +533,7 @@ impl DesktopApp {
                     Layouts,
                     ClassicLayout,
                     Sidebar,
+                    Console,
                 ],
             );
             ui.separator();

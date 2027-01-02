@@ -24,6 +24,10 @@ enum Step {
     OpenLeft,
     SelectLeft,
     CheckLinks,
+    ConsoleOpen,
+    ConsoleInput,
+    ConsoleRun,
+    ConsoleClose,
     MarkerPalette,
     MarkerFilter,
     MarkerEnter,
@@ -309,9 +313,8 @@ impl Run {
                     return Ok(());
                 }
                 if matches!(self.step, CheckLinks) {
-                    Workflow(analyst::Workflow::ClickMapped(
-                        self.select_linked_instruction()?,
-                    ))
+                    self.tap(Key::Backtick, Modifiers::CTRL);
+                    ConsoleOpen
                 } else {
                     if self.app.can_unpin_decompiler() {
                         return Err("Pin leaked".into());
@@ -320,6 +323,29 @@ impl Run {
                     self.tap(Key::W, Modifiers::CTRL);
                     ConfirmClose
                 }
+            }
+            ConsoleOpen => {
+                if !self.app.console.open {
+                    return Err("Console shortcut did not open".into());
+                }
+                ConsoleInput
+            }
+            ConsoleInput => {
+                self.events.push(Event::Text("function".into()));
+                ConsoleRun
+            }
+            ConsoleRun => {
+                self.tap(Key::Enter, Modifiers::NONE);
+                ConsoleClose
+            }
+            ConsoleClose => {
+                if !self.app.console.fixture_result(self.entry) {
+                    return Err("Console did not return the selected fixture function".into());
+                }
+                self.tap(Key::Backtick, Modifiers::CTRL);
+                Workflow(analyst::Workflow::ClickMapped(
+                    self.select_linked_instruction()?,
+                ))
             }
             MarkerPalette | Palette => {
                 if !self.app.commands.open() {
