@@ -89,6 +89,13 @@ impl DesktopApp {
         }
     }
 
+    pub(in crate::app) fn inspect_record(&mut self, id: crate::type_store::TypeId) {
+        self.begin_type_manager();
+        if let Some(manager) = &mut self.type_manager {
+            manager.act(super::Action::Select(super::Item::Record(id)), false);
+        }
+    }
+
     pub(in crate::app) fn begin_type_manager(&mut self) {
         self.open_type_editor(None);
     }

@@ -2,7 +2,6 @@
 
 use super::Handle;
 use std::ffi::OsStr;
-#[cfg(any(test, not(target_arch = "x86_64")))]
 use std::ffi::OsString;
 use std::io::{self, PipeReader, PipeWriter};
 use std::marker::PhantomData;
@@ -37,6 +36,23 @@ impl WorkerProcess {
     pub(crate) fn spawn<'a>(
         exe: &Path,
         arguments: impl IntoIterator<Item = &'a OsStr>,
+    ) -> io::Result<Self> {
+        Self::spawn_job(exe, arguments, false)
+    }
+
+    /// Explicitly trusted local analyzers use the resource job only. Never
+    /// route analysis workers or untrusted binary parsing through this path.
+    pub(crate) fn trusted_tool<'a>(
+        exe: &Path,
+        arguments: impl IntoIterator<Item = &'a OsStr>,
+    ) -> io::Result<Self> {
+        Self::spawn_job(exe, arguments, true)
+    }
+
+    fn spawn_job<'a>(
+        exe: &Path,
+        arguments: impl IntoIterator<Item = &'a OsStr>,
+        tool: bool,
     ) -> io::Result<Self> {
         let exe = std::path::absolute(exe)?;
         let mut command = Vec::new();
@@ -83,8 +99,13 @@ impl WorkerProcess {
         };
         let mut process = PROCESS_INFORMATION::default();
         #[cfg(worker_sla)]
-        let language = crate::worker::LanguageLease::reserve();
+        let language = if tool {
+            None
+        } else {
+            crate::worker::LanguageLease::reserve()
+        };
         let environment = worker_environment(
+            tool,
             #[cfg(worker_sla)]
             language.as_ref(),
         );
@@ -187,8 +208,8 @@ fn wait_for_exit(process: &Handle, timeout: u32) -> io::Result<Option<ExitStatus
 
 // Fresh, case-insensitively sorted Unicode block. Do not copy the desktop's
 // entire environment (including credentials and unrelated test controls).
-#[cfg(any(test, not(target_arch = "x86_64")))]
 fn worker_environment(
+    tool: bool,
     #[cfg(worker_sla)] language: Option<&crate::worker::LanguageLease>,
 ) -> Vec<u16> {
     let mut vars: Vec<(&str, OsString)> = [
@@ -212,6 +233,9 @@ fn worker_environment(
     }
     #[cfg(worker_sla)]
     vars.push(crate::worker::LanguageLease::setting(language));
+    if tool {
+        vars.retain(|(key, _)| matches!(*key, "SystemRoot" | "WINDIR" | "TEMP" | "TMP"));
+    }
     vars.sort_by_cached_key(|(key, _)| key.to_ascii_uppercase());
     let mut block = Vec::new();
     for (key, value) in vars {

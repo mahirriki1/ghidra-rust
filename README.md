@@ -143,6 +143,16 @@ to inspect that recorded stop without rewinding execution.
 Exported `.grtrace` files are unencrypted and can contain sensitive data.
 [Recording and comparing stops](docs/tracing.md)
 
+## Desktop extensions
+
+Open **Search → Extensions…** to run commands on the active program.
+Use **String Lens** to inspect loaded references, review proposed data
+labels and apply a selection as one undoable edit. Pin frequent commands
+in the palette. Search packages remain data-only. External analyzers run
+only after you select and trust a local executable for that run. They have
+your OS permissions. See [extensions and scripting][extensions] for the
+Rust and optional Python examples.
+
 ## Analysis API
 
 Use the analysis API to inspect binaries and projects from scripts. The
@@ -182,7 +192,7 @@ ID with each command. Close standard input to end the session. See the
 ## Guides
 
 - [Analysis coverage](docs/analysis.md) · [Demangled names][names] · [Decode and FindCrypt](docs/crypto-signatures.md)
-- [Desktop layouts and shortcuts][workspaces] · [Search extensions][extensions]
+- [Desktop layouts and shortcuts][workspaces] · [Extensions and scripting][extensions]
 - [Correctness checks and Ghidra comparisons][correctness] · [Analysis benchmarks][performance] · [Windows desktop measurements][native]
 
 ## Build from source

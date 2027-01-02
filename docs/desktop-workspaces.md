@@ -4,7 +4,7 @@
 
 **View → Command palette…** (`Ctrl+Shift+P`) searches desktop actions,
 other open programs, saved layouts and enabled
-[search extensions](desktop-extensions.md). Type words from the
+[extensions](desktop-extensions.md). Pinned commands appear first among available matches. Type words from the
 group, command or shortcut in any order. Use Up and Down to move among
 available actions, Enter to run one and Escape to close. Unavailable actions
 are listed last. Hover to see why. Availability is checked again on dispatch.

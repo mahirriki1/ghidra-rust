@@ -2,6 +2,8 @@
 //! Inspection reads only the supplied manifest. Preparing a command creates
 //! a first-page query, without opening a program or running the search.
 
+pub mod sdk;
+
 use crate::headless::{self, queries::TextSource};
 use crate::search::{MemoryPattern, MemorySearchSpec};
 use crate::search_text::{TextSearchSpec, TextSources};
@@ -92,7 +94,7 @@ impl Source {
 
 /// JSON already quotes newlines and backslashes. Also make directional
 /// controls visible, using JSON escapes so the review still round-trips.
-fn review(value: &impl Serialize) -> String {
+pub(crate) fn review(value: &impl Serialize) -> String {
     use std::fmt::Write as _;
     let json =
         serde_json::to_string(value).expect("search and request fields use only JSON primitives");
@@ -150,7 +152,7 @@ impl Search {
     }
 }
 
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=48).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes().all(|c| {
@@ -158,7 +160,7 @@ fn valid_id(s: &str) -> bool {
         })
 }
 
-fn valid_label(s: &str) -> bool {
+pub(crate) fn valid_label(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.trim() == s
         && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())

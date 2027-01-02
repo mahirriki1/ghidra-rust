@@ -101,14 +101,17 @@ impl TypeFilter {
     pub(super) fn choices(kind: FileDialogKind) -> &'static [Self] {
         match kind {
             FileDialogKind::OpenPdb => &[Self::Pdb, Self::All],
-            FileDialogKind::OpenDebugInfo
+            FileDialogKind::ExtensionTool
+            | FileDialogKind::OpenDebugInfo
             | FileDialogKind::OpenBinary
             | FileDialogKind::LocateProjectBinary => &[Self::All, Self::Pe],
             FileDialogKind::OpenExtension => &[Self::Extensions, Self::All],
             FileDialogKind::OpenProject | FileDialogKind::SaveProject => {
                 &[Self::Projects, Self::All]
             }
-            FileDialogKind::OpenGhidraXml => &[Self::GhidraXml, Self::All],
+            FileDialogKind::ExtensionXml | FileDialogKind::OpenGhidraXml => {
+                &[Self::GhidraXml, Self::All]
+            }
             FileDialogKind::OpenAnnotations | FileDialogKind::SaveAnnotations => {
                 &[Self::Annotations, Self::All]
             }
@@ -126,7 +129,7 @@ impl TypeFilter {
         match self {
             Self::All => "All files",
             Self::Projects => "Projects (*.grproj)",
-            Self::Extensions => "Search extensions (*.grext)",
+            Self::Extensions => "Extensions (*.grext, *.grtool)",
             Self::Traces => "Traces (*.grtrace)",
             Self::Headers => "C headers (*.h, *.inc, *.i)",
             Self::TypeLibraries => "Type libraries (*.grtypes)",
@@ -141,7 +144,7 @@ impl TypeFilter {
         match self {
             Self::All => &[],
             Self::Projects => &["grproj"],
-            Self::Extensions => &["grext"],
+            Self::Extensions => &["grext", "grtool"],
             Self::Traces => &["grtrace"],
             Self::Headers => &["h", "inc", "i"],
             Self::TypeLibraries => &["grtypes"],
