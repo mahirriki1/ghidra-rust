@@ -153,7 +153,9 @@ Exported `.grtrace` files are unencrypted and can contain sensitive data.
 
 ## Desktop extensions
 
-Open **Search → Extensions…** to run commands on the active program.
+Use the puzzle button to open **Decode** or **FindCrypt** on demand.
+Choose **Pin** on either tab to keep it visible. Open **Manage extensions…**
+or **Search → Extensions…** to enable tools and browse their commands.
 Use **String Lens** to inspect loaded references, review proposed data
 labels and apply a selection as one undoable edit. Pin frequent commands
 in the palette. Search packages remain data-only. External analyzers run

@@ -296,3 +296,36 @@ fn decode_uses_command_guards_and_stays_within_the_backed_section() {
     app.native_command("decode 10fe", &ctx).unwrap();
     assert_eq!(app.tab, Tab::Decode);
 }
+
+#[test]
+fn console_decode_respects_disabled_tool_and_recovers_when_enabled() {
+    let mut app = keyboard_app();
+    let ctx = egui::Context::default();
+    let disabled = serde_json::from_str(r#"{"entries":[],"disabled":["@decode"]}"#).unwrap();
+    app.save_extensions(disabled, &ctx);
+    // Hold dispatch so we can inspect the exact request without a worker.
+    app.discovery_job = Some(std::sync::mpsc::sync_channel(1).1);
+    let before = (app.tab, app.selected, app.byte_intent);
+    for command in ["decode", "decode 10fe"] {
+        run(&mut app, command);
+        let result = &app.console.buffer().lines.back().unwrap().search;
+        assert!(result.contains("disabled"), "{result}");
+        assert_eq!((app.tab, app.selected, app.byte_intent), before);
+        assert!(!app.tool_visible(Tab::Decode));
+        assert!(app.discovery_bytes.is_none() && app.pending.is_none() && app.queue.is_empty());
+    }
+
+    app.save_extensions(Default::default(), &ctx);
+    run(&mut app, "decode 10fe");
+    assert_eq!(app.tab, Tab::Decode);
+    assert!(matches!(
+        app.discovery_bytes,
+        Some((
+            Request::Bytes {
+                address: 0x10fe,
+                length: 2
+            },
+            _
+        ))
+    ));
+}

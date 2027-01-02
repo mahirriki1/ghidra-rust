@@ -362,6 +362,12 @@ impl DesktopApp {
                 }
                 self.commands.bindings = settings.bindings.clone();
                 self.preferences.current = Some(settings);
+                if matches!(
+                    change,
+                    Change::Loaded | Change::Layouts | Change::Extensions
+                ) {
+                    self.reconcile_tools(matches!(change, Change::Loaded | Change::Layouts));
+                }
                 if !matches!(change, Change::Loaded) {
                     self.status = "Desktop preferences saved".into();
                 }

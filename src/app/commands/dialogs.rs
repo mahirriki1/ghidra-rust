@@ -12,6 +12,7 @@ struct Row {
     target: Target,
     label: String,
     keys: String,
+    pinned: bool,
     available: Result<(), String>,
 }
 
@@ -99,7 +100,8 @@ impl Dialog {
         if self.filter.is_empty() {
             return true;
         }
-        let text = format!("{} {}", row.label, row.keys).to_lowercase();
+        let pin = if row.pinned { "pinned" } else { "" };
+        let text = format!("{} {} {pin}", row.label, row.keys).to_lowercase();
         self.filter
             .split_whitespace()
             .all(|part| text.contains(&part.to_lowercase()))
@@ -161,11 +163,15 @@ impl DesktopApp {
             }
             let bindings = dialog.edit.as_ref().unwrap_or(&self.commands.bindings);
             let mut rows: Vec<_> = Action::all()
-                .filter(|&a| editing || a != Action::Palette)
+                .filter(|&a| editing || (a != Action::Palette && self.action_enabled(a)))
                 .map(|a| Row {
                     target: Target::Desktop(a),
                     label: format!("{}  ·  {}", a.group(), a.label()),
                     keys: bindings.label(a),
+                    pinned: self
+                        .preferences
+                        .catalog()
+                        .is_some_and(|cat| cat.action_pinned(a)),
                     available: self.action_available(a),
                 })
                 .collect();
@@ -177,6 +183,7 @@ impl DesktopApp {
                         target: Target::Program(id),
                         label: format!("Navigation  ·  Switch to program {name}"),
                         keys: String::new(),
+                        pinned: false,
                         available: self.action_available(Action::NextProgram),
                     }));
                 }
@@ -184,24 +191,27 @@ impl DesktopApp {
                     target: Target::Layout(name.to_owned()),
                     label: format!("View  ·  Apply layout  ·  {name}"),
                     keys: String::new(),
+                    pinned: false,
                     available: self.action_available(Action::Layouts),
                 }));
                 if let Some(catalog) = self.preferences.catalog() {
-                    rows.extend(catalog.actions().map(|(key, label)| Row {
-                        keys: if catalog.pinned(&key) {
-                            "Pinned".into()
-                        } else {
-                            String::new()
-                        },
-                        target: Target::Extension(key),
-                        label,
-                        available: self.action_available(Action::SearchMemory),
-                    }));
+                    rows.extend(
+                        catalog
+                            .actions()
+                            .filter(|(key, _)| extensions::Catalog::desktop_action(key).is_none())
+                            .map(|(key, label)| Row {
+                                pinned: catalog.pinned(&key),
+                                keys: String::new(),
+                                target: Target::Extension(key),
+                                label,
+                                available: self.action_available(Action::SearchMemory),
+                            }),
+                    );
                 }
             }
             rows.retain(|row| dialog.matches(row));
             if !editing {
-                rows.sort_by_key(|row| (row.available.is_err(), row.keys != "Pinned"));
+                rows.sort_by_key(|row| (row.available.is_err(), !row.pinned));
             }
             let count = rows.iter().take_while(|row| row.available.is_ok()).count();
             // A worker can change availability while this modal is open.
@@ -254,7 +264,11 @@ impl DesktopApp {
                         let button = egui::Button::new(&row.label)
                             .selected(selected)
                             .min_size(egui::vec2(ui.available_width() - 2., 24.))
-                            .shortcut_text(row.keys);
+                            .shortcut_text(if row.pinned {
+                                format!("Pinned  {}", row.keys).trim_end().to_string()
+                            } else {
+                                row.keys
+                            });
                         let response = ui.add_enabled(row.available.is_ok(), button);
                         if let Err(reason) = row.available {
                             response.on_disabled_hover_text(reason);

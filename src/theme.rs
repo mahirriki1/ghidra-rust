@@ -569,14 +569,16 @@ pub(crate) fn pane_tabs<T: PartialEq + Copy>(
     dock_strip::<T, ()>(ui, current, tabs, saved, &[], |_| pane, passive).changed
 }
 
-pub(crate) fn movable_tabs<T: PartialEq + Copy>(
+pub(crate) fn movable_tabs<T: PartialEq + Copy, A: Copy>(
     ui: &mut Ui,
     current: &mut T,
     tabs: &[(T, &str)],
     saved: Option<(&str, &str)>,
     pane: impl Fn(T) -> Option<DockPane>,
-) -> bool {
-    dock_strip::<T, ()>(ui, current, tabs, saved, &[], pane, |_| {}).changed
+    actions: &[DockAction<'_, A>],
+) -> (bool, Option<A>) {
+    let response = dock_strip(ui, current, tabs, saved, actions, pane, |_| {});
+    (response.changed, response.action)
 }
 
 /// A header control declared up front, so a narrow strip can move it into

@@ -103,6 +103,7 @@ impl DesktopApp {
         ));
         if let DockPane::Tab(tab) = *pane
             && let Some((host, rect)) = self.docks.stack_target(tab, pointer)
+            && let Some(label) = self.docks.current.stack_label(host, self)
         {
             if released {
                 DragAndDrop::clear_payload(ctx);
@@ -116,7 +117,7 @@ impl DesktopApp {
                 area.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    format!("Join {}", host.title()),
+                    format!("Join {}", label.title()),
                     egui::FontId::proportional(14.),
                     theme::VIEW,
                 );

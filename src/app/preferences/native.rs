@@ -23,6 +23,9 @@ enum Step {
     Manager,
     OpenLeft,
     SelectLeft,
+    ToolTabs,
+    CheckTools,
+    CheckCrypto,
     CheckLinks,
     ConsoleOpen,
     ConsoleInput,
@@ -303,10 +306,34 @@ impl Run {
                 }
                 self.app.navigate(entry, true, ctx);
                 if matches!(self.step, SelectLeft) {
-                    CheckLinks
+                    ToolTabs
                 } else {
                     EditRight
                 }
+            }
+            ToolTabs => {
+                if !self.entry_ready() {
+                    return Ok(());
+                }
+                if self.app.tool_visible(Tab::Decode) || self.app.tool_visible(Tab::Crypto) {
+                    return Err("Unexpected default extension tabs".into());
+                }
+                self.app.execute_extension("@decode/open", ctx);
+                CheckTools
+            }
+            CheckTools => {
+                if self.app.tab != Tab::Decode {
+                    return Err("Decode failed to open".into());
+                }
+                self.app.execute_extension("@crypto/open", ctx);
+                CheckCrypto
+            }
+            CheckCrypto => {
+                if self.app.tab != Tab::Crypto || !self.app.tool_visible(Tab::Decode) {
+                    return Err("FindCrypt failed to open alongside Decode".into());
+                }
+                self.app.run_action(commands::Action::Listing, ctx);
+                CheckLinks
             }
             CheckLinks | EditRight => {
                 if !self.entry_ready() || self.app.linkage.prepared().is_none() {

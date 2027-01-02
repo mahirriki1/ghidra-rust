@@ -2,6 +2,7 @@ use super::*;
 use crate::extensions::{valid_id, valid_label};
 
 const MAX_PINS: usize = 96;
+const MAX_REMOVED: usize = BUNDLED.len();
 pub(super) const REVIEW: &str = include_str!("../../../examples/extensions/review_notes.py");
 const HEX: &str = include_str!("../../../examples/extensions/hex-patterns.grext");
 
@@ -84,7 +85,7 @@ pub(in crate::app) struct Catalog {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "crate::bounded::vec::<_, _, 6>"
+        deserialize_with = "crate::bounded::vec::<_, _, MAX_REMOVED>"
     )]
     pub(super) removed: Vec<String>,
     #[serde(
@@ -103,6 +104,7 @@ pub(in crate::app) struct Catalog {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Op {
+    Desktop(Command),
     Referenced,
     Unreferenced,
     Labels,
@@ -136,7 +138,7 @@ use Op::{
     Bookmarks, Callees, Callers, Comments, Labels, Markers, Prototypes, Referenced, Structures,
     Symbols, Tasks, Unreferenced, Wide,
 };
-pub(super) const BUNDLED: [Package<'static>; 6] = [
+pub(super) const BUNDLED: [Package<'static>; 8] = [
     Package {
         id: "@lens",
         name: "String Lens",
@@ -216,6 +218,29 @@ pub(super) const BUNDLED: [Package<'static>; 6] = [
             ("comments", "Preview exported comments", Comments),
         ],
     },
+    Package {
+        id: "@decode",
+        name: "Decode",
+        kind: "Workspace",
+        runtime: "Rust",
+        description: "Decode selected bytes or pasted input. Save a result as an annotation on request.",
+        access: "Selected bytes, explicit worker reads and manual annotations",
+        labels: false,
+        commands: &[("open", "Open Decode", Op::Desktop(Command::Decode))],
+    },
+    Package {
+        id: "@crypto",
+        name: "FindCrypt",
+        kind: "Workspace",
+        runtime: "Rust",
+        description: "Inspect saved candidates or request a worker scan. Auto analysis remains opt-in.",
+        access: "Program bytes in the analysis worker and saved scan results",
+        labels: false,
+        commands: &[
+            ("open", "Open FindCrypt", Op::Desktop(Command::Crypto)),
+            ("scan", "Scan constants", Op::Desktop(Command::FindCrypto)),
+        ],
+    },
 ];
 
 pub(super) struct Item<'a> {
@@ -280,13 +305,12 @@ pub(super) fn toggle(list: &mut Vec<String>, key: &str) {
 
 impl Catalog {
     pub(super) fn packages(&self) -> Vec<Item<'_>> {
-        let on = |id: &str| !self.disabled.iter().any(|s| s == id);
         let mut list: Vec<_> = BUNDLED
             .iter()
             .filter(|m| !self.removed.iter().any(|s| s == m.id))
             .map(|&meta| Item {
                 meta,
-                enabled: on(meta.id),
+                enabled: self.enabled(meta.id),
                 commands: meta.commands.to_vec(),
                 manifest: None,
                 tool: None,
@@ -336,7 +360,7 @@ impl Catalog {
                 commands: &[],
             };
             list.push(Item {
-                enabled: on(&t.id),
+                enabled: self.enabled(&t.id),
                 meta,
                 commands: vec![("run", &t.title, Op::Tool)],
                 manifest: None,

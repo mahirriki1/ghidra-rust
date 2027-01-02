@@ -95,8 +95,7 @@ fn listing_drafts_are_keyboard_searchable_and_rebinding_still_requires_confirmat
     let saved: Vec<Override> = serde_json::from_slice(&settings).unwrap();
     app.save_bindings(Bindings::from_overrides(&saved).unwrap(), &ctx);
     assert!(
-        app.commands
-            .help()
+        app.active_shortcuts()
             .contains(&("Ctrl+J".into(), "Disassemble…"))
     );
     let palette = || tap(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
@@ -549,8 +548,7 @@ fn shortcuts_are_reversible_and_help_shows_the_active_bindings() {
     let decoded = Bindings::from_overrides(&keys.overrides()).unwrap();
     app.save_bindings(decoded, &ctx);
     assert!(
-        app.commands
-            .help()
+        app.active_shortcuts()
             .contains(&("Ctrl+J".to_owned(), "Go to…"))
     );
     frame(&mut app, &ctx, tap(Key::L, Modifiers::NONE));

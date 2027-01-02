@@ -20,6 +20,8 @@ it. The close button hides it without clearing the transcript.
    `xrefs main` for an exact symbol or supply a hexadecimal address.
 5. Try `strings ready` for a case-insensitive substring search. Enter
    `decode` followed by a returned address to request its bytes in Decode.
+   If Decode is disabled, run `extensions` and enable **Decode** in the
+   [extension manager](desktop-extensions.md). Then retry the command.
 
 ### Native commands
 
