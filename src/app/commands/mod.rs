@@ -37,7 +37,7 @@ macro_rules! actions {
 actions! {
     Palette, "View", "Command palette…", Chord::ctrl(Key::P).shifted();
     ConfigureKeys, "View", "Configure shortcuts…";
-    Extensions, "Search", "Search extensions…";
+    Extensions, "Search", "Extensions…";
     ComparePrograms, "Analysis", "Compare programs…";
     Appearance, "View", "Appearance…";
     Layouts, "View", "Desktop layouts…";

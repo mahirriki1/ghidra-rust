@@ -1,0 +1,16 @@
+{
+  "api_version": 1,
+  "id": "sample.tasks",
+  "name": "Review queue",
+  "title": "List TODO comments",
+  "scope": "notes",
+  "propose_labels": false,
+  "python": [
+    "def tasks(request):",
+    "    for row in request['records']:",
+    "        if row['kind'] != 'bookmark' and 'TODO' in row['text'].upper():",
+    "            yield row['address'], row['text']",
+    "",
+    "serve(tasks)"
+  ]
+}

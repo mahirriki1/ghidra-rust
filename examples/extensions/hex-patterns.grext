@@ -1,0 +1,9 @@
+{
+  "api_version": 1,
+  "id": "sample.hex",
+  "name": "Hex Patterns",
+  "commands": [
+    {"id":"markers","title":"Find message markers","search":{"kind":"hex","pattern":"D9 6E A5 ?? B7 C8"}},
+    {"id":"wide","title":"Find UTF-16 text","search":{"kind":"utf16_le","text":"Q4🚀","match_case":true}}
+  ]
+}

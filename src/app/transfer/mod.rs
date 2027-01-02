@@ -407,3 +407,68 @@ impl DesktopApp {
         Ok(())
     }
 }
+
+/// Extensions can only add labels. Keep the transfer representation private
+/// and run the normal session, range and undo preflight before publication.
+pub(super) fn prepare_labels(
+    info: BinaryInfo,
+    session: Session,
+    labels: Vec<(u64, String)>,
+) -> Result<Batch, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names: std::collections::BTreeSet<_> = session
+        .annotations
+        .values()
+        .filter(|note| !note.label.is_empty())
+        .map(|note| note.label.clone())
+        .collect();
+    let mut proposals = Vec::new();
+    for (address, text) in labels {
+        if !seen.insert(address)
+            || !names.insert(text.clone())
+            || session
+                .annotations
+                .get(&address)
+                .is_some_and(|n| !n.label.is_empty())
+            || function_at(&info.functions, address).is_some()
+        {
+            return Err(format!("Conflicting label at {address:#x}"));
+        }
+        proposals.push(Proposal {
+            source: None,
+            address,
+            value: Field::Label(text),
+        });
+    }
+    Batch::prepare(info, session, proposals)
+}
+
+/// Use only the inert XML reader. No migration plan or converter can run here.
+pub(super) fn preview_xml(
+    path: &Path,
+    architecture: &str,
+    hash: &str,
+    comments: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<(u64, String)>, String> {
+    let data = ghidra::collect(
+        ghidra::read_xml(path)?,
+        architecture,
+        hash,
+        &mut migration::Document::default(),
+        stop,
+    )?;
+    Ok(data
+        .proposals
+        .entries
+        .into_values()
+        .flatten()
+        .filter_map(|p| match p.value {
+            Field::Label(text) if !comments => Some((p.address, text)),
+            Field::Comment(kind, text) | Field::Styled(kind, text, _) if comments => {
+                Some((p.address, format!("{} · {text}", kind.title())))
+            }
+            _ => None,
+        })
+        .collect())
+}

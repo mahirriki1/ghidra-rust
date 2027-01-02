@@ -828,6 +828,8 @@ enum FileEvent {
     RecoverySaved(workspace::recovery::Reply),
     Recover(Result<Option<Box<workspace::recovery::Source>>, String>),
     Extension(Result<Option<extensions::Manifest>, String>),
+    ExtensionTool(Result<extensions::Tool, String>),
+    ExtensionReply(Box<extensions::Reply>),
     PreferencesSaved(
         Result<Box<preferences::Snapshot>, String>,
         preferences::Change,
@@ -6162,6 +6164,8 @@ impl DesktopApp {
             FileEvent::RecoverySaved(reply) => self.finish_recovery(reply),
             FileEvent::Recover(result) => self.recover_selected(result, context),
             FileEvent::Extension(result) => self.review_extension(result),
+            FileEvent::ExtensionTool(result) => self.extensions.review_tool(result),
+            FileEvent::ExtensionReply(reply) => self.finish_extension(*reply, context),
             FileEvent::PreferencesSaved(result, change) => self.finish_preferences(result, change),
             FileEvent::TypeTransfer(reply) => self.finish_type_transfer(*reply),
             #[cfg(feature = "capture")]

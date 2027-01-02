@@ -1,0 +1,8 @@
+{
+  "api_version": 1,
+  "id": "sample.assignments",
+  "name": "Assignment strings",
+  "title": "Suggest labels for strings with an equals sign",
+  "scope": "strings",
+  "propose_labels": true
+}

@@ -38,6 +38,7 @@ pub(crate) enum Icon {
     Compare,
     Split,
     More,
+    Pin,
 }
 
 impl Icon {
@@ -108,6 +109,18 @@ impl Icon {
                 Self::Split => {
                     frame(14., 12., 1);
                     line(&[(0, -6), (0, 6)]);
+                }
+                Self::Pin => {
+                    line(&[
+                        (-4, -7),
+                        (4, -7),
+                        (3, -1),
+                        (6, 2),
+                        (-6, 2),
+                        (-3, -1),
+                        (-4, -7),
+                    ]);
+                    line(&[(0, 2), (0, 7)]);
                 }
                 Self::More => {
                     for x in [-5., 0., 5.] {

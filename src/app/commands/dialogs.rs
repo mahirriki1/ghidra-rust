@@ -188,16 +188,20 @@ impl DesktopApp {
                 }));
                 if let Some(catalog) = self.preferences.catalog() {
                     rows.extend(catalog.actions().map(|(key, label)| Row {
+                        keys: if catalog.pinned(&key) {
+                            "Pinned".into()
+                        } else {
+                            String::new()
+                        },
                         target: Target::Extension(key),
                         label,
-                        keys: String::new(),
                         available: self.action_available(Action::SearchMemory),
                     }));
                 }
             }
             rows.retain(|row| dialog.matches(row));
             if !editing {
-                rows.sort_by_key(|row| row.available.is_err());
+                rows.sort_by_key(|row| (row.available.is_err(), row.keys != "Pinned"));
             }
             let count = rows.iter().take_while(|row| row.available.is_ok()).count();
             // A worker can change availability while this modal is open.

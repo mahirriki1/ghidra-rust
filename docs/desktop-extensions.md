@@ -1,11 +1,130 @@
-# Desktop search extensions · API v1
+# Desktop extensions and scripting
 
-An extension is a UTF-8 JSON file with a `.grext` suffix. It defines named
+Choose **Search → Extensions…**. Filter by name, command, runtime or ID.
+Use the filter icon to show enabled or disabled packages. At narrow widths,
+the sidebar button switches between the list and the selected package.
+
+- **Commands** runs against the current program. Click a result to inspect
+  details and open the address, reference site or type definition.
+  Use the pin button to put a command near the top of the command palette
+  (default `Ctrl+Shift+P`). Use Tab, Enter and Escape for keyboard access.
+- **Permissions** shows the data each command can request. Set **Propose
+  labels** to **Deny** to block those commands. **Ask** requires review.
+- **Manifest** or **Source** shows the installed definition. **Install…**
+  opens a review before saving a local file or restores a removed bundle.
+  The switch enables or disables a package. Use **… → Remove extension…**
+  to remove it and its pins. **Activity** holds the last 25 events this session.
+- Preferences hold local definitions, including any Python source, pins
+  and permission choices in plaintext. Keep secrets out of extensions.
+  Projects and imports never install or launch tools automatically.
+
+## Try the bundled commands
+
+Open a trusted program and run **Analysis → Auto analyze…** with strings,
+discovery and data references enabled. Wait for the scans to finish.
+Results depend on the loaded inventory, including any saved analysis.
+A missing reference in a partial index does not prove data is unused.
+
+| Extension | What to try |
+| --- | --- |
+| String Lens | List exact string-start accesses and address references, or strings without those references. Inspect up to 32 sites per row. **Suggest data labels** generates names from string previews and addresses. |
+| Call Paths | Select a function, then show callers or callees. Each direct call site has a row. Follow the function or inspect the site. Inferred candidates stay out of the list. |
+| Review Notes | Add a comment containing `TODO` or `FIXME`, or create a bookmark. Run the corresponding command with a trusted Python 3 interpreter. Review the included [script](../examples/extensions/review_notes.py) under Source. |
+| Hex Patterns | Run the [wildcard and UTF-16 searches](../examples/extensions/hex-patterns.grext) on a build of [sample.c](../tests/fixtures/sample.c). Results, progress and cancellation use the Search pane. |
+| Type Explorer | List project structures and sizes, then open a definition in the Data Type Manager. List saved function prototypes and go to their entries. |
+| Ghidra Bridge | Explicitly select a UTF-8 PROGRAM XML export. Preview primary user-defined symbols or supported comments. The [XML import rules](analyst-workflow.md) apply. No converter or Java plugin runs. This preview assumes the same addresses, cannot verify the source program, and disables navigation for unmapped rows. Raw maps and selected slices are excluded. |
+
+Analyzer views cap output at 512 rows. Re-run after changing programs,
+selection, annotations or loaded analysis. **Cancel** discards a pending
+result. Search commands replace the current search and use its own limits.
+
+### Apply labels
+
+Only file-backed string starts outside executable sections qualify.
+Existing analyst labels, known export addresses and import slots are
+excluded. Check the addresses and proposed names. Uncheck unwanted rows
+and choose **Apply selected**. The desktop rechecks the retained binary
+snapshot, current review, permissions and annotation budgets. It commits
+the selection together or discards it. **Undo labels** reverses the last
+batch while current. The ordinary Undo and Redo history also applies.
+Save the project to keep changes. No command can directly mutate a project
+through the analyzer protocol.
+
+## External analyzer API v1
+
+**Run only code and interpreters you trust, from directories you control.**
+An external program runs as your user, outside the analysis worker sandbox.
+It can read or change files, contact the network and perform other actions
+independently of this API. The desktop cannot undo external side effects.
+API permissions restrict what the desktop sends and accepts. They provide
+no OS isolation, publisher verification or protection against replacement
+of a dependency. Never choose the program under analysis as the tool.
+
+1. Build the [Rust analyzer](../examples/extension-analyzer.rs) with
+   `cargo build --locked --example extension-analyzer`. Open a program
+   with scanned strings containing `=`. Install
+   [assignment-labels.grtool](../examples/extensions/assignment-labels.grtool).
+2. Run its command and select `target/debug/examples/extension-analyzer`
+   (`.exe` on Windows). Review the canonical path, SHA-256 and data scope.
+   **Trust and run once** authorizes only this invocation. The desktop
+   checks the executable again before launch. It stores no executable path.
+3. For Python, install [tasks.grtool](../examples/extensions/tasks.grtool)
+   and select a local Python 3 interpreter instead. The desktop passes the
+   [SDK](../examples/extensions/ghidra_rust.py) followed by the displayed
+   script via `-I -S -B -X utf8 -c`. No interpreter is bundled or needed
+   for other commands. These examples use the standard library.
+
+A `.grtool` is a separate UTF-8 JSON format, up to 16 KiB. Its complete
+required fields are shown in the Rust example's manifest. ID, name and
+title follow the search package rules below. The single command has ID
+`run`. The optional `python` array contains up to 128 printable ASCII
+source lines, 256 bytes each and 8 KiB including one LF per line. An absent
+or empty array means a native executable with no arguments. Unknown fields,
+versions, paths and startup hooks are rejected. No shared library is loaded
+into the desktop. Use a different ID for a different package kind.
+
+A tool receives **one** UTF-8 JSON request on stdin ending at EOF. Write one
+JSON response to stdout and exit successfully. No prompts, logging on
+stdout or additional frames. Both frames are limited to 512 KiB, 512
+records or rows, and 512 UTF-8 bytes per text field. Addresses are unsigned
+64-bit JSON integers. Example exchange for a read-only tool:
+
+```json
+{"api_version":1,"command":"run","scope":"notes","truncated":false,"records":[{"address":4096,"kind":"Pre","text":"TODO verify length"}]}
+```
+
+```json
+{"api_version":1,"rows":[{"address":4096,"text":"TODO verify length"}]}
+```
+
+`scope` selects one stream. `notes` includes nonempty comment kinds and
+`bookmark` records, `strings` includes previews with encoding as `kind`,
+and `functions` includes function names with kind `function`. The built-in
+Review Notes script receives command `tasks` or `bookmarks`. `truncated`
+flags a clipped record or list in the request. Loaded analysis can itself
+be incomplete. No binary, project file, path, or API callback is supplied.
+Every returned address must occur in the request. Text must be nonblank.
+For `propose_labels: true` only `strings` is valid. Each row proposes an
+ASCII identifier (letter or underscore first, then letters, digits or
+underscores, at most 256 bytes) at a distinct address. Ineligible starts
+are filtered before review. Other tools return read-only rows.
+
+Use [`extensions::sdk::serve`](../src/extensions/sdk.rs) in Rust or
+`serve(analyze)` in Python. The wire version is independent of `.grext`
+and [headless API](headless.md) versions. A launch uses no shell. The
+desktop limits executable size to 128 MiB and waits up to ten seconds.
+Windows uses a one-process memory-limited job. Linux uses resource limits
+and a separate process group. Tools must not spawn children. Cancellation
+cannot contain arbitrary external processes. Choose trusted code only.
+
+## Data-only search extensions · API v1
+
+A search extension is a UTF-8 JSON file with a `.grext` suffix. It defines named
 searches that you can run on the active program. This is a declarative API.
 There is no native library loading, runtime, shell, network access, project
 mutation or startup hook. You can author a manifest with a text editor.
 
-1. Choose **Search → Search extensions… → Load extension…** and select
+1. Choose **Search → Extensions… → Install… → Install from file…** and select
    [fixture-inspection.grext](../examples/extensions/fixture-inspection.grext).
 2. Review the package ID and the exact parameters of every command.
    Directional controls in search text appear as JSON escapes. Select
@@ -17,9 +136,8 @@ mutation or startup hook. You can author a manifest with a text editor.
    cancellation, and result navigation. The fixture contains two matching
    markers. The name search depends on `branch_loop` being in the loaded
    name inventory.
-4. Return to **Search extensions…** to disable, enable or remove a package.
-   Expand its ID and command count to review the installed definitions and
-   command IDs, including for disabled packages.
+4. Return to **Extensions…** to disable, enable or remove a package.
+   Open **Manifest** to review each command ID and search definition.
    The desktop copies the definitions into your local preferences. It does
    not watch the source file or follow paths from it. Treat search literals
    as local plaintext settings. Sharing a project does not share extensions.
@@ -99,8 +217,8 @@ current search in that program. The worker searches mapped image bytes.
 Text search uses the same revision-bound loaded data as **Search → Program text…**.
 
 Files are limited to 16 KiB and 1–16 commands. The local catalog accepts up
-to eight packages and 64 commands including disabled ones. Its indented
+to eight imported packages and 64 imported commands including disabled ones.
+Bundled commands do not consume these slots. Its indented
 JSON is limited to 40 KiB within the 64 KiB desktop preferences budget.
 Review, validation and publication must succeed before changes take effect.
-No extension is supplied by a binary or project. API v1 contributes palette
-commands only and cannot register key bindings or change built-in actions.
+No extension is supplied by a binary or project. Search packages cannot register key bindings or change built-in actions.

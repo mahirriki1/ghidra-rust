@@ -25,6 +25,8 @@ pub enum FileDialogKind {
     OpenPdb,
     OpenProject,
     OpenExtension,
+    ExtensionTool,
+    ExtensionXml,
     LocateProjectBinary,
     SaveProject,
     OpenAnnotations,
@@ -52,7 +54,9 @@ impl FileDialogKind {
             Self::OpenDebugInfo => "Load debug info",
             Self::OpenPdb => "Load matching local PDB",
             Self::OpenProject => "Open project (.grproj)",
-            Self::OpenExtension => "Load search extension (.grext)",
+            Self::OpenExtension => "Inspect extension (.grext or .grtool)",
+            Self::ExtensionTool => "Select a trusted tool or Python interpreter",
+            Self::ExtensionXml => "Preview exported Ghidra XML",
             Self::LocateProjectBinary => "Locate project binary",
             Self::SaveProject => "Save project (.grproj)",
             Self::OpenAnnotations => "Open annotations",
@@ -197,6 +201,13 @@ impl FileDialogs {
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.active.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn choose_extension_fixture(&self, kind: FileDialogKind, selected: PathBuf) {
+        let request = self.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.kind, kind);
+        request.result.send(Some(selected)).unwrap();
     }
 
     /// Answer the desktop's real file job with the test's explicit selection.

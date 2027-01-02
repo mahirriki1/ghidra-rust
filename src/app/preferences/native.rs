@@ -20,6 +20,7 @@ enum Step {
     Arrange(Arrange),
     Workflow(Workflow),
     LoadExtension,
+    Manager,
     OpenLeft,
     SelectLeft,
     CheckLinks,
@@ -231,7 +232,7 @@ impl Run {
             && self.app.loader_dialog.is_none()
             && !matches!(
                 self.step,
-                Arrange(_) | LoadExtension | Compare | Workflow(_)
+                Arrange(_) | LoadExtension | Manager | Compare | Workflow(_)
             )
         {
             return Ok(());
@@ -246,18 +247,29 @@ impl Run {
                     return Ok(());
                 }
                 self.app.accept_fixture_extension(ctx)?;
+                Manager
+            }
+            Manager => {
+                if !self.app.extensions.open {
+                    self.app.run_action(commands::Action::Extensions, ctx);
+                    return Ok(());
+                }
+                if !ctx.memory(|m| m.top_modal_layer().is_some()) {
+                    return Ok(());
+                }
+                self.tap(Key::Escape, Modifiers::NONE);
                 OpenLeft
             }
             OpenLeft => {
                 if !self.app.docks.sidebar_hidden() {
                     return Err("Layout was not applied".into());
                 }
-                if self
-                    .app
-                    .preferences
-                    .catalog()
-                    .is_none_or(|c| c.actions().count() != 3)
-                    || self.app.searches.current.is_some()
+                if self.app.preferences.catalog().is_none_or(|c| {
+                    c.actions()
+                        .filter(|(key, _)| key.starts_with("fixture.tools/"))
+                        .count()
+                        != 3
+                }) || self.app.searches.current.is_some()
                 {
                     return Err("Installing an extension must only register its searches".into());
                 }
@@ -668,7 +680,14 @@ fn native_windows_palette_selection_projects_and_layouts() {
     assert_ne!(restored.appearance, Appearance::default());
     assert!(!restored.themes.is_empty());
     assert_eq!(restored.bindings.label(commands::Action::Palette), "Ctrl+K");
-    assert_eq!(restored.extensions.actions().count(), 3);
+    assert_eq!(
+        restored
+            .extensions
+            .actions()
+            .filter(|(key, _)| key.starts_with("fixture.tools/"))
+            .count(),
+        3
+    );
     assert_eq!(fs::read(root.join("left.exe")).unwrap(), raw);
     assert_eq!(fs::read(root.join("left-alias.grproj")).unwrap(), raw);
     assert_eq!(fs::read(root.join("right.exe")).unwrap(), second);

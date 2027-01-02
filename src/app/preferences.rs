@@ -346,6 +346,10 @@ impl DesktopApp {
     }
 
     pub(super) fn finish_preferences(&mut self, result: Job, change: Change) {
+        if matches!(change, Change::Extensions) {
+            self.extensions
+                .saved(result.as_ref().err().map(String::as_str));
+        }
         match result {
             Ok(settings) => {
                 if matches!(change, Change::Loaded | Change::Layouts) {
