@@ -17,7 +17,8 @@ mod catalog;
 mod desktop;
 pub(super) use desktop::ToolTabs;
 mod run;
-mod runner;
+pub(super) mod runner;
+pub(super) use run::Binding;
 mod ui;
 use catalog::*;
 pub(super) use catalog::{Catalog, Tool};
@@ -37,6 +38,7 @@ pub(super) struct Manager {
     tab: usize,
     browse: bool,
     activity: VecDeque<String>,
+    pub(super) events: VecDeque<(String, bool)>,
     page: ui::Page,
     output: Option<Run>,
     undo: Option<Binding>,
@@ -47,12 +49,19 @@ pub(super) struct Manager {
 
 impl Manager {
     fn record(&mut self, text: String) {
+        self.events.push_back((text.clone(), false));
+        if self.events.len() > 25 {
+            self.events.pop_front();
+        }
         self.activity.push_front(text);
         self.activity.truncate(25);
     }
     fn fail(&mut self, error: String) {
         let error = theme::display_label(&crop(&error, 512));
         self.record(error.clone());
+        if let Some(event) = self.events.back_mut() {
+            event.1 = true;
+        }
         self.error = Some(error);
     }
     fn select(&mut self, id: &str) {

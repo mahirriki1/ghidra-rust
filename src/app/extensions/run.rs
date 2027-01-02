@@ -4,7 +4,7 @@ use crate::type_store::{Kind, TypeId, TypeRef};
 
 pub(super) const STALE: &str = "Program, selection or analysis changed. Run the command again.";
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Binding {
+pub(in crate::app) struct Binding {
     program: u64,
     sources: crate::search_text::TextBinding,
     references: u64,
@@ -313,7 +313,24 @@ fn lens(
 }
 
 impl DesktopApp {
-    fn extension_guards(&self) -> crate::save_guards::Capture {
+    fn publish_console_rows(&mut self) {
+        self.console_activity();
+        if let Some(run) = &self.extensions.output {
+            self.console.output(
+                &run.title,
+                &run.output.note,
+                run.output.rows.iter().map(|row| {
+                    let pc = match row.link {
+                        Link::Address(pc) => Some(pc),
+                        _ => None,
+                    };
+                    (pc, row.text.as_str(), row.detail.as_str())
+                }),
+            );
+        }
+    }
+
+    pub(in crate::app) fn extension_guards(&self) -> crate::save_guards::Capture {
         let mut guards = self.other_tab_guards();
         guards.binary(self.binary_protection.as_ref(), self.info.as_ref());
         guards
@@ -478,6 +495,7 @@ impl DesktopApp {
                     ),
                     ..run
                 });
+                self.publish_console_rows();
                 self.extensions.open = true
             }
             Op::Structures | Op::Prototypes => {
@@ -701,6 +719,7 @@ impl DesktopApp {
                 self.extensions
                     .record(format!("{} · {} rows", run.title, output.rows.len()));
                 self.extensions.output = Some(Run { output, ..run });
+                self.publish_console_rows();
             }
             Ok(ResultKind::Applied(batch)) => {
                 let count = batch.affected().count();

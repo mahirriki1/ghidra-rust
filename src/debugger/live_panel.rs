@@ -598,6 +598,14 @@ impl LivePanel {
                 .map(|e| e.to_string());
         }
     }
+    pub(crate) fn console_control(&mut self, state: &Snapshot, cmd: Command) -> Result<(), String> {
+        if self.history.open || self.setup_recording.is_some() || !state.allows(&cmd) {
+            return Err("Control unavailable in this debugger state".into());
+        }
+        self.request(state, cmd);
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
         if !self.open || self.history.open || self.setup_recording.is_some() {
             return;

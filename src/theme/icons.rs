@@ -8,6 +8,11 @@ use eframe::egui::{self, Rect, Shape, Stroke, StrokeKind, vec2};
     allow(dead_code)
 )]
 pub(crate) enum Icon {
+    Terminal,
+    History,
+    Clear,
+    Maximize,
+    Restore,
     Sidebar,
     Puzzle,
     Analysis,
@@ -292,6 +297,26 @@ impl Icon {
                     line(&[(-5, -5), (5, 5)]);
                     line(&[(-5, 5), (5, -5)]);
                 }
+                Self::Terminal => {
+                    frame(16., 13., 2);
+                    line(&[(-5, -3), (-2, 0), (-5, 3)]);
+                    line(&[(0, 3), (5, 3)]);
+                }
+                Self::History => {
+                    p.circle_stroke(c, 6., stroke);
+                    line(&[(0, -4), (0, 0), (3, 2)]);
+                    line(&[(-7, -6), (-7, -2), (-3, -2)]);
+                }
+                Self::Clear => {
+                    line(&[(-5, -3), (-4, 6), (4, 6), (5, -3)]);
+                    line(&[(-6, -4), (6, -4)]);
+                    line(&[(-2, -6), (2, -6)]);
+                    for x in [-1, 1] {
+                        line(&[(x, -1), (x, 3)]);
+                    }
+                }
+                Self::Maximize => line(&[(-6, 3), (0, -3), (6, 3)]),
+                Self::Restore => line(&[(-6, -3), (0, 3), (6, -3)]),
                 Self::Memory => {
                     frame(14., 10., 1);
                     for x in [-5, 0, 5] {
