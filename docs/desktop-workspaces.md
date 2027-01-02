@@ -90,8 +90,9 @@ Program Listing loads visible rows even with focus elsewhere. Drag the tab to
 The Search panel is visible while results exist. [Decode and FindCrypt](desktop-extensions.md)
 open on demand. A saved individual dock or stack placement restores its
 enabled tool. Disabling or removing a tool hides that tab and retains its
-layout slot and other stack members. Reopen the tool after enabling it
-to use the saved position. Each window follows the
+layout slot and other stack members. If the original panel is hidden,
+**Join** names a visible member of the stack. Reopen the tool after
+enabling it to use the saved position. Each window follows the
 active program and selection. The desktop saves the dock edge or detached
 state. The operating system controls detached window placement.
 

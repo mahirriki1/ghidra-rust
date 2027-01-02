@@ -106,7 +106,7 @@ impl DesktopApp {
                 self.select_instruction(address);
                 self.request(Request::Bytes { address, length }, &context);
             } else {
-                self.navigate_data(address, length as u64, &context);
+                self.navigate_hex_span(address, length as u64, &context);
             }
         }
     }

@@ -321,16 +321,64 @@ fn pinned_tab_has_one_palette_entry_and_disabled_tool_has_none() {
     }
 }
 
-#[test]
-fn disabled_decoder_routes_match_navigation_to_hex_without_changing_results() {
-    let ctx = egui::Context::default();
-    theme::install(&ctx);
+fn raw_data_at_zero(ctx: &egui::Context) -> DesktopApp {
     let mut app = keyboard_app();
     let mut cat = Catalog::default();
     cat.disabled.push("@decode".into());
-    app.save_extensions(cat, &ctx);
+    app.save_extensions(cat, ctx);
+    app.history = vec![crate::linkage_ui::Place::Code(0x1000)];
+
+    let info = app.info.as_mut().unwrap();
+    info.loader = crate::loader::Loader::raw(
+        "x86-64",
+        "0x1000",
+        "data bytes 0 0 0x40\ncode rom 0x40 0x1000 0xc0",
+    )
+    .unwrap();
+    info.sections = info.loader.raw_layout(info.file_len).unwrap().2;
+    info.format = "Raw".into();
+    app
+}
+
+#[test]
+fn null_linkage_stays_inert_even_when_annotations_can_open_mapped_zero() {
+    use crate::linkage_ui::{LinkageItem, Place};
+    let ctx = egui::Context::default();
+    let mut app = raw_data_at_zero(&ctx);
+    for target in [&mut keyboard_app(), &mut app] {
+        target.open_linkage_place(
+            LinkageItem::Import(0),
+            Place::Data {
+                address: 0,
+                length: 4,
+            },
+            &ctx,
+        );
+        assert_eq!(target.tab, Tab::Listing);
+        assert_eq!(target.selected, Some(0x1000));
+        assert_eq!(target.data_location, None);
+    }
+    assert_eq!(app.history, [Place::Code(0x1000)]);
+    app.navigate_annotation(0, true, &ctx);
+    assert_eq!(app.hex.focused_span(), Some((0, 0x40)));
+    app.history_step(false, &ctx);
+    app.history_step(true, &ctx);
+    assert_eq!(app.data_location, Some((0, 128)));
+    assert_eq!(app.hex.focused_span(), Some((0, 0x40)));
+}
+
+#[test]
+fn disabled_decoder_preserves_match_and_tree_spans_at_zero_in_hex_history() {
+    use crate::linkage_ui::Place;
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = raw_data_at_zero(&ctx);
+    let hit = Place::Data {
+        address: 0,
+        length: 4,
+    };
     app.crypto.push(CryptoMatch {
-        address: 0x1020,
+        address: 0,
         length: 4,
         algorithm: "fixture".into(),
         signature: "candidate".into(),
@@ -352,6 +400,53 @@ fn disabled_decoder_routes_match_navigation_to_hex_without_changing_results() {
     let row = text_position(&out, "fixture", 1);
     frame(&mut app, pointer_events(row));
     assert_eq!(app.tab, Tab::Hex);
-    assert_eq!(app.data_location, Some((0x1020, 4)));
+    assert_eq!(app.selected, Some(0));
+    assert_eq!(app.hex.focused_span(), Some((0, 4)));
+    assert_eq!(app.history, [Place::Code(0x1000), hit]);
+    app.history_step(false, &ctx);
+    assert_eq!(app.selected, Some(0x1000));
+    app.history_step(true, &ctx);
+    assert_eq!(app.hex.focused_span(), Some((0, 4)));
     assert!(app.cached_crypto && app.crypto.len() == 1 && !app.tool_visible(Tab::Decode));
+
+    app.history_step(false, &ctx);
+    ctx.all_styles_mut(|style| style.animation_time = 0.);
+    app.strings_scanned = true;
+    app.strings.push(StringEntry {
+        address: 0,
+        length: Some(6),
+        text: "sample".into(),
+        encoding: "ASCII".into(),
+    });
+    let tree = |app: &mut DesktopApp, events| {
+        test_ui(
+            &ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| app.symbol_tree(ui),
+        )
+    };
+    tree(&mut app, vec![]);
+    let out = tree(&mut app, vec![]);
+    tree(
+        &mut app,
+        pointer_events(text_position(&out, "Strings (1)", 1)),
+    );
+    let out = tree(&mut app, vec![]);
+    tree(&mut app, pointer_events(text_position(&out, "sample", 1)));
+    assert_eq!(app.tab, Tab::Hex);
+    assert_eq!(app.hex.focused_span(), Some((0, 6)));
+    assert_eq!(
+        app.history,
+        [
+            Place::Code(0x1000),
+            Place::Data {
+                address: 0,
+                length: 6
+            }
+        ]
+    );
+    assert!(!app.tool_visible(Tab::Decode));
 }

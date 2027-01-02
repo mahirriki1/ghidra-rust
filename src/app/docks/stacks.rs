@@ -74,7 +74,20 @@ impl Layout {
         self.tabs.with[tab as usize] = Some(host);
     }
 
-    pub(super) fn arrange_tabs(&mut self, ui: &mut egui::Ui, enabled: impl Fn(Tab) -> bool) {
+    // The saved host is a stable layout key even when its tool is closed or removed.
+    pub(super) fn stack_label(&self, host: Tab, app: &DesktopApp) -> Option<Tab> {
+        std::iter::once(host)
+            .chain(
+                self.tabs
+                    .order
+                    .into_iter()
+                    .filter(|&tab| self.tabs.host(tab) == Some(host)),
+            )
+            .find(|&tab| app.tab_visible(tab))
+    }
+
+    pub(super) fn arrange_tabs(&mut self, ui: &mut egui::Ui, app: &DesktopApp) {
+        let enabled = |tab| app.tab_enabled(tab);
         ui.weak("Dock or detach a panel first. Use Arrange to stack other tabs with it or change tab order.");
         for (index, tab) in self.tabs.order.into_iter().enumerate() {
             if !enabled(tab) {
@@ -102,9 +115,11 @@ impl Layout {
                             }
                         }
                         for host in self.tabs.order {
-                            if enabled(host)
-                                && self.can_join(tab, host)
-                                && ui.button(format!("Join {}", host.title())).clicked()
+                            if self.can_join(tab, host)
+                                && let Some(label) = self
+                                    .stack_label(host, app)
+                                    .or_else(|| enabled(host).then_some(host))
+                                && ui.button(format!("Join {}", label.title())).clicked()
                             {
                                 self.join(tab, host);
                                 ui.close();
@@ -112,7 +127,13 @@ impl Layout {
                         }
                     });
                     if let Some(host) = self.tabs.host(tab) {
-                        ui.strong(format!("With {}", host.title()));
+                        match self.stack_label(host, app) {
+                            Some(label) if label == host => {
+                                ui.strong(format!("With {}", label.title()))
+                            }
+                            Some(label) => ui.strong(format!("In {} stack", label.title())),
+                            None => ui.strong("Stacked"),
+                        };
                     }
                     placement(ui, DockPane::Tab(tab), self);
                 });

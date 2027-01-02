@@ -24,7 +24,8 @@ press `Ctrl+Shift+P` and type the command name.
   results and decoded annotations remain in projects.
 - With Decode disabled, select a string and press `X` to inspect its
   references. Tree data links, data annotations and FindCrypt hits open
-  in Hex. Listing, Function Graph, Decompiler, Strings, References,
+  in Hex. Back and Forward retain the data span, including data mapped
+  at address zero. Listing, Function Graph, Decompiler, Strings, References,
   Hex / Memory Map and Search remain core views.
 
 ### Managing packages

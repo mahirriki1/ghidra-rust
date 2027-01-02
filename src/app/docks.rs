@@ -433,7 +433,7 @@ impl DesktopApp {
                         });
                     }
                     ui.collapsing("Individual panels", |ui| {
-                        layout.arrange_tabs(ui, |tab| self.tab_enabled(tab));
+                        layout.arrange_tabs(ui, self);
                     });
                     if layout.tree.is_none() {
                         ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
@@ -520,9 +520,11 @@ impl DesktopApp {
     }
 
     pub(super) fn tab_belongs_to(&self, tab: Tab, pane: Option<DockPane>) -> bool {
-        self.docks.host(tab) == pane
-            && self.tool_visible(tab)
-            && (tab != Tab::Search || self.searches.current.is_some())
+        self.docks.host(tab) == pane && self.tab_visible(tab)
+    }
+
+    fn tab_visible(&self, tab: Tab) -> bool {
+        self.tool_visible(tab) && (tab != Tab::Search || self.searches.current.is_some())
     }
 
     /// Focus is global, but a split group continues drawing its selected tab.
@@ -1098,6 +1100,41 @@ mod tests {
         assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Strings);
         assert_eq!(app.selected, address);
         assert!(!app.dirty());
+    }
+
+    #[test]
+    fn removed_stack_host_uses_visible_member_in_layout_editor_and_drop_target() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = keyboard_app();
+        let pane = DockPane::Tab(Tab::Crypto);
+        let mut layout = Layout::default();
+        layout.place(pane, Some(Dock::Bottom));
+        layout.join(Tab::Strings, Tab::Crypto);
+        app.docks.current = layout;
+        app.docks.reapply();
+        let catalog = serde_json::from_str(r#"{"entries":[],"removed":["@crypto"]}"#).unwrap();
+        app.save_extensions(catalog, &ctx);
+        let out = crate::app::tests::test_ui(&ctx, Default::default(), |ui| {
+            layout.arrange_tabs(ui, &app);
+        });
+        position(&out, "In Strings stack");
+        assert!(
+            crate::app::tests::rendered_text(&out)
+                .iter()
+                .all(|s| !s.contains("FindCrypt"))
+        );
+
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let target = position(&frame(&mut app, &ctx, vec![]), "Strings");
+        let overlay = drag_title(&mut app, &ctx, "Function Graph", target);
+        position(&overlay, "Join Strings");
+        frame(&mut app, &ctx, vec![pointer(target, false)]);
+        assert_eq!(app.docks.host(Tab::Graph), Some(pane));
+        assert_eq!(app.docks.host(Tab::Strings), Some(pane));
+        assert_eq!(app.panel_selection(Some(pane)).unwrap().0, Tab::Graph);
     }
 
     #[test]

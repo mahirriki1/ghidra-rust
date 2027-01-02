@@ -7958,7 +7958,7 @@ impl DesktopApp {
                 self.select_tab(Tab::Decode);
                 self.request(Request::Bytes { address, length }, &context);
             } else {
-                self.navigate_data(address, length as u64, &context);
+                self.navigate_hex_span(address, length as u64, &context);
             }
         }
         self.finish_menu(menu_opened, menu_chosen, &context);
@@ -8364,24 +8364,29 @@ impl DesktopApp {
             .or(current_owner)
             .or_else(|| self.comment_owners.get(&address).copied())
             .unwrap_or(address);
+        let data = self
+            .info
+            .as_ref()
+            .is_some_and(|info| !crate::call_analysis::code_address(info, address));
+        if data && !self.action_enabled(Command::Decode) {
+            if record {
+                self.navigate_hex_span(address, 128, context);
+            } else {
+                self.open_data(address, 128, context);
+            }
+            self.program.cursor = None;
+            return;
+        }
         if record {
             // The departure keeps the Program row it leaves.
             self.record_location(address, owner);
         }
         // Explicit: a Program row click sets its row kind afterwards.
         self.program.cursor = None;
-        if self
-            .info
-            .as_ref()
-            .is_some_and(|info| !crate::call_analysis::code_address(info, address))
-        {
+        if data {
             // Comments can belong to data as well as instructions. Never turn
             // an annotated string/global into a guessed function entry.
             self.reference_focus = None;
-            if !self.action_enabled(Command::Decode) {
-                self.open_data(address, 128, context);
-                return;
-            }
             self.select_instruction(address);
             self.select_tab(Tab::Decode);
             self.request(
@@ -9721,6 +9726,11 @@ impl DesktopApp {
         if address == 0 {
             return;
         }
+        self.navigate_hex_span(address, length, context);
+    }
+
+    // Raw images can map address zero. Linkage still treats zero as null.
+    fn navigate_hex_span(&mut self, address: u64, length: u64, context: &egui::Context) {
         self.record_destination(crate::linkage_ui::Place::Data { address, length }, address);
         self.open_data(address, length, context);
     }
@@ -12423,8 +12433,7 @@ impl DesktopApp {
         if self.land_destination(address, length, true, context) {
             return;
         }
-        self.record_destination(crate::linkage_ui::Place::Data { address, length }, address);
-        self.open_data(address, length, context);
+        self.navigate_hex_span(address, length, context);
     }
 
     fn search_panel(&mut self, ui: &mut egui::Ui) {
