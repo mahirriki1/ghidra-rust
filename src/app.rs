@@ -103,6 +103,7 @@ const FILTER_FRAME_BUDGET: Duration = Duration::from_millis(4);
 mod analyst;
 mod cache_redraw;
 mod commands;
+mod console;
 mod constant_display;
 mod context_menu;
 mod docks;
@@ -934,6 +935,7 @@ struct SignatureChange {
 pub struct DesktopApp {
     workspace: workspace::Workspace,
     extensions: extensions::Manager,
+    console: Box<console::Console>,
     commands: commands::Commands,
     preferences: preferences::Preferences,
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1251,6 +1253,7 @@ impl DesktopApp {
         Self {
             workspace: Default::default(),
             extensions: Default::default(),
+            console: Default::default(),
             commands: Default::default(),
             preferences: Default::default(),
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -1562,6 +1565,7 @@ impl DesktopApp {
     }
 
     fn clear_binary(&mut self) {
+        self.console.program_changed();
         self.stop_worker();
         self.generation = self.generation.wrapping_add(1);
         self.info = None;
@@ -7566,12 +7570,14 @@ impl DesktopApp {
             ui.spacing_mut().item_spacing.x = 2.;
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             if self.live_debugger.compact() {
+                self.console_toggle(ui);
                 let enabled = !self.navigation_commands_blocked();
                 self.live_debugger.workspaces(ui, enabled);
                 self.live_debugger.controls(ui, enabled);
                 return;
             }
             let spacing = ui.spacing().item_spacing.x;
+            self.console_toggle(ui);
             if Icon::Sidebar
                 .button(
                     ui,
@@ -8576,6 +8582,12 @@ impl DesktopApp {
             ui.colored_label(theme::WARNING, &status.reason);
         }
         ui.weak(format!("Saved prototype · {}", sig.convention.label()));
+        let declaration = self.saved_declaration(sig);
+        ui.add(egui::Label::new(egui::RichText::new(declaration).monospace()).wrap());
+    }
+
+    fn saved_declaration(&self, sig: &FunctionSignature) -> String {
+        let entry = sig.function;
         let describe =
             |ty: signatures::SignatureType| crop(&self.types.store().describe_type(&ty.ty()), 96);
         let name = self
@@ -8598,7 +8610,7 @@ impl DesktopApp {
             describe(sig.return_type),
             crop(name, MAX_HOVER_NAME)
         );
-        ui.add(egui::Label::new(egui::RichText::new(crop(&declaration, 1024)).monospace()).wrap());
+        crop(&declaration, 1024)
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -11523,12 +11535,15 @@ impl DesktopApp {
         #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
         self.live_debugger
             .toolbar(ui, !self.navigation_commands_blocked());
+        let maximized = self.console_panel(ui);
         self.mark_function_panes(&context, redraw_deadline);
         // A drop or a viewport close can change placement at the end of
         // desktop_panes. Never draw the same editor twice on that frame.
         let annotations_docked = self.docks.annotations_docked();
         self.prepare_inline(ui);
-        self.desktop_panes(ui);
+        if !maximized {
+            self.desktop_panes(ui);
+        }
         self.advance_ready_search(&context, redraw_deadline);
         self.inline_fallback(&context);
         if !self.annotations_open && self.comment_draft_address != self.current_comment_address() {
@@ -11556,6 +11571,7 @@ impl DesktopApp {
         self.transfer_dialog(&context);
         self.migration_dialog(&context);
         self.extension_dialog(&context);
+        self.python_dialog(&context);
         self.comparison_dialog(&context);
         self.project_index_window(&context);
         self.unsaved_window(&context);
@@ -11600,6 +11616,7 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.console.shutdown();
         self.index_tasks.shutdown();
         self.finish_program_workers();
     }

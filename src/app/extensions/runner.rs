@@ -8,7 +8,7 @@ pub(super) const PYTHON_SDK: &str = include_str!("../../../examples/extensions/g
 const EXEC_LIMIT: u64 = 128 * 1024 * 1024;
 
 #[derive(PartialEq)]
-pub(super) struct Executable {
+pub(in crate::app) struct Executable {
     pub path: PathBuf,
     pub hash: String,
     stamp: crate::save_guards::FileStamp,
@@ -51,12 +51,15 @@ impl Executable {
 }
 
 #[cfg(windows)]
-fn spawn(path: &Path, args: &[&str]) -> io::Result<crate::windows::WorkerProcess> {
+pub(in crate::app) fn spawn(
+    path: &Path,
+    args: &[&str],
+) -> io::Result<crate::windows::WorkerProcess> {
     crate::windows::WorkerProcess::trusted_tool(path, args.iter().map(std::ffi::OsStr::new))
 }
 
 #[cfg(target_os = "linux")]
-fn spawn(path: &Path, args: &[&str]) -> io::Result<std::process::Child> {
+pub(in crate::app) fn spawn(path: &Path, args: &[&str]) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(path);
@@ -160,13 +163,11 @@ fn exchange(path: &Path, args: &[&str], input: Vec<u8>, stop: &AtomicBool) -> io
     result
 }
 
-pub(super) fn execute(
+pub(in crate::app) fn verified<T>(
     exe: Executable,
     guards: crate::save_guards::Capture,
-    python: Option<String>,
-    request: &sdk::Request,
-    stop: &AtomicBool,
-) -> Result<Vec<sdk::Finding>, String> {
+    launch: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
     // Keep the reviewed file open across launch. On Windows disallow both
     // modification and replacement while creating the process.
     #[cfg(windows)]
@@ -204,24 +205,39 @@ pub(super) fn execute(
     if Executable::inspect(exe.path.clone(), &guards.resolve()?)? != exe {
         return Err("Executable changed since review".into());
     }
-    let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    if bytes.len() > sdk::MAX_FRAME {
-        return Err("Analyzer request exceeds 512 KiB".into());
-    }
-    let script;
-    let args = if let Some(source) = python {
-        script = format!("{PYTHON_SDK}\n{source}");
-        vec!["-I", "-S", "-B", "-X", "utf8", "-c", &script]
-    } else {
-        vec![]
-    };
     #[cfg(any(windows, target_os = "linux"))]
-    return validate(
-        request,
-        &exchange(program.as_path(), &args, bytes, stop).map_err(|e| e.to_string())?,
-    );
+    return launch(program.as_path());
     #[cfg(not(any(windows, target_os = "linux")))]
-    Err("External analyzers require Windows or Linux".into())
+    Err("Local tools require Windows or Linux".into())
+}
+
+pub(super) fn execute(
+    exe: Executable,
+    guards: crate::save_guards::Capture,
+    python: Option<String>,
+    request: &sdk::Request,
+    stop: &AtomicBool,
+) -> Result<Vec<sdk::Finding>, String> {
+    verified(exe, guards, |program| {
+        let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        if bytes.len() > sdk::MAX_FRAME {
+            return Err("Analyzer request exceeds 512 KiB".into());
+        }
+        let script;
+        let args = if let Some(source) = python {
+            script = format!("{PYTHON_SDK}\n{source}");
+            vec!["-I", "-S", "-B", "-X", "utf8", "-c", &script]
+        } else {
+            vec![]
+        };
+        #[cfg(any(windows, target_os = "linux"))]
+        return validate(
+            request,
+            &exchange(program, &args, bytes, stop).map_err(|e| e.to_string())?,
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Err("External analyzers require Windows or Linux".into())
+    })
 }
 
 fn validate(request: &sdk::Request, bytes: &[u8]) -> Result<Vec<sdk::Finding>, String> {

@@ -330,6 +330,8 @@ impl DesktopApp {
         swap(&mut self.workspace, &mut other.workspace);
         swap(&mut self.index_tasks, &mut other.index_tasks);
         swap(&mut self.commands, &mut other.commands);
+        swap(&mut self.console, &mut other.console);
+        self.console.program_changed();
         swap(&mut self.extensions, &mut other.extensions);
         swap(&mut self.docks, &mut other.docks);
         swap(&mut self.preferences, &mut other.preferences);
