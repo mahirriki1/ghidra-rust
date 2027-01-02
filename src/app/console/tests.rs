@@ -32,7 +32,7 @@ fn run(app: &mut DesktopApp, text: &str) {
 fn dock_shortcut_completion_history_filter_and_address_click() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
-    let mut app = keyboard_app();
+    let mut app = crate::app::tests::semantic_app();
     assert!(!app.console.open);
     draw(&mut app, &ctx, tap(Key::Backtick, Modifiers::CTRL));
     draw(&mut app, &ctx, vec![]);
@@ -49,6 +49,7 @@ fn dock_shortcut_completion_history_filter_and_address_click() {
     assert_eq!(app.console.buffer().draft, "draft");
     draw(&mut app, &ctx, tap(Key::F, Modifiers::CTRL));
     draw(&mut app, &ctx, vec![egui::Event::Text("next".into())]);
+    assert_eq!(app.console.buffer().query.as_deref(), Some("next"));
     assert_eq!(app.console.buffer().visible.len(), 1);
     let output = draw(&mut app, &ctx, vec![]);
     let point = text_position(&output, "00001040", 3);

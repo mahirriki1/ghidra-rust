@@ -42,6 +42,16 @@ pub(super) struct Process {
 }
 
 impl Process {
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub fn launch(
+        _exe: runner::Executable,
+        _guards: crate::save_guards::Capture,
+        _ctx: egui::Context,
+    ) -> Result<Self, String> {
+        Err("Local Python sessions require Windows or Linux".into())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn launch(
         exe: runner::Executable,
         guards: crate::save_guards::Capture,
@@ -105,6 +115,7 @@ struct Child(crate::windows::WorkerProcess);
 #[cfg(target_os = "linux")]
 struct Child(std::process::Child);
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for Child {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]

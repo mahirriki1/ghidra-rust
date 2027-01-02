@@ -174,6 +174,7 @@ impl DesktopApp {
         let mut submit = false;
         let mut filter = false;
         let mut blur = false;
+        let mut keep_focus = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 let Some(chord) = commands::Chord::pressed(event) else {
@@ -204,6 +205,7 @@ impl DesktopApp {
                 } else if !in_prompt {
                     return true;
                 } else if chord == Chord::plain(Key::Tab) {
+                    keep_focus = true;
                     c.suggest(false);
                 } else if chord == Chord::plain(Key::Enter) {
                     if let Some(menu) = c.choices.take() {
@@ -214,6 +216,7 @@ impl DesktopApp {
                 } else if chord == Chord::plain(Key::ArrowUp)
                     || chord == Chord::plain(Key::ArrowDown)
                 {
+                    keep_focus = true;
                     let up = chord == Chord::plain(Key::ArrowUp);
                     if let Some(menu) = &mut c.choices {
                         menu.reveal = true;
@@ -229,6 +232,11 @@ impl DesktopApp {
                 false
             });
         });
+        // egui schedules directional focus before the dock consumes events.
+        // Cancel the move even on the first frame after a focus request.
+        if keep_focus {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         if filter {
             ctx.memory_mut(|m| m.request_focus(filter_id()));
         }
@@ -370,6 +378,12 @@ impl Console {
                     .add(
                         TextEdit::singleline(query)
                             .id(filter_id())
+                            .event_filter(egui::EventFilter {
+                                escape: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                ..Default::default()
+                            })
                             .char_limit(128)
                             .hint_text("Filter output")
                             .desired_width((ui.available_width() - 110.).max(40.)),
@@ -441,7 +455,12 @@ impl Console {
                 .font(egui::TextStyle::Monospace)
                 .hint_text("Type a command or press Tab")
                 .id(id)
-                .lock_focus(true)
+                .event_filter(egui::EventFilter {
+                    tab: true,
+                    vertical_arrows: true,
+                    horizontal_arrows: true,
+                    escape: true,
+                })
                 .char_limit(INPUT_LIMIT)
                 .show(ui);
             if edit.response.changed() {
@@ -449,7 +468,9 @@ impl Console {
                 self.choices = None;
             }
             if enabled && std::mem::take(&mut self.focus) {
-                edit.response.request_focus();
+                if !edit.response.has_focus() {
+                    edit.response.request_focus();
+                }
                 let end = egui::text::CCursor::new(self.buffer().draft.chars().count());
                 edit.state
                     .cursor
