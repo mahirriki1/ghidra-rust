@@ -353,10 +353,14 @@ impl DesktopApp {
         if labels && cat.denied.iter().any(|s| s == pkg) {
             return Err("Label proposals denied in Permissions".into());
         }
-        self.extensions.select(pkg);
-        self.extensions.output = None;
         self.extensions
             .record(format!("{} · {title}", item.meta.name));
+        if let Op::Desktop(action) = op {
+            self.run_action(action, ctx);
+            return Ok(());
+        }
+        self.extensions.select(pkg);
+        self.extensions.output = None;
         if matches!(op, Op::Search | Op::Markers | Op::Wide) {
             let search = cat.search(key)?;
             self.run_search(search, ctx);

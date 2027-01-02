@@ -881,9 +881,12 @@ impl DesktopApp {
                     MenuCommand::CopyInstruction,
                     "Copy instruction",
                 ));
-                copy.push(
-                    MenuItem::new(MenuCommand::Decode, "Decode bytes").enabled(bytes, "No bytes"),
-                );
+                if self.tab_enabled(Tab::Decode) {
+                    copy.push(
+                        MenuItem::new(MenuCommand::Decode, "Decode bytes")
+                            .enabled(bytes, "No bytes"),
+                    );
+                }
             }
             MenuSource::Code { entry, line, byte } => {
                 if self.menu_line(line).is_none() {

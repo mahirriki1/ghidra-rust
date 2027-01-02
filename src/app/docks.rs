@@ -433,7 +433,7 @@ impl DesktopApp {
                         });
                     }
                     ui.collapsing("Individual panels", |ui| {
-                        layout.arrange_tabs(ui);
+                        layout.arrange_tabs(ui, |tab| self.tab_enabled(tab));
                     });
                     if layout.tree.is_none() {
                         ui.checkbox(&mut layout.tree_below, "Show trees below the function list");
@@ -520,7 +520,9 @@ impl DesktopApp {
     }
 
     pub(super) fn tab_belongs_to(&self, tab: Tab, pane: Option<DockPane>) -> bool {
-        self.docks.host(tab) == pane && (tab != Tab::Search || self.searches.current.is_some())
+        self.docks.host(tab) == pane
+            && self.tool_visible(tab)
+            && (tab != Tab::Search || self.searches.current.is_some())
     }
 
     /// Focus is global, but a split group continues drawing its selected tab.

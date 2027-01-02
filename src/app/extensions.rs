@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod catalog;
+mod desktop;
+pub(super) use desktop::ToolTabs;
 mod run;
 mod runner;
 mod ui;
@@ -112,7 +114,9 @@ impl DesktopApp {
     }
 
     pub(super) fn execute_extension(&mut self, key: &str, context: &egui::Context) {
-        if self.navigation_commands_blocked() || !self.search_available() {
+        if self.navigation_commands_blocked()
+            || (!self.search_available() && !Catalog::opens_tab(key))
+        {
             self.status = "Open a program and finish the current operation first".into();
             return;
         }

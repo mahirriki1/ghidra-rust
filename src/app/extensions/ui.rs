@@ -53,6 +53,16 @@ fn mark(ui: &mut Ui, id: &str, size: f32) {
         ));
     };
     match id {
+        "@decode" => {
+            line(&[(-5, -6), (-10, 0), (-5, 6)]);
+            line(&[(5, -6), (10, 0), (5, 6)]);
+            line(&[(2, -9), (-2, 9)]);
+        }
+        "@crypto" => {
+            p.circle_stroke(at(-2, -2), 7. * scale, stroke);
+            line(&[(3, 3), (10, 10)]);
+            line(&[(-5, -2), (1, -2)]);
+        }
         "@lens" => {
             for x in [-1, 1] {
                 for y in [-1, 1] {
@@ -702,7 +712,11 @@ impl Manager {
         ui.separator();
         let denied = cat.denied.iter().any(|id| id == m.id);
         if self.tab == 1 {
-            ui.strong("Read only");
+            ui.strong(if m.id == "@decode" {
+                "Manual edits only"
+            } else {
+                "Read only"
+            });
             ui.label(m.access);
             if m.labels {
                 ui.separator();
@@ -750,8 +764,9 @@ impl Manager {
             .show(ui, |ui| {
                 for &(id, title, op) in &p.commands {
                     let key = format!("{}/{id}", m.id);
-                    let can_run =
-                        available && p.enabled && !(denied && matches!(op, Op::Labels | Op::Tool));
+                    let can_run = (available || Catalog::opens_tab(&key))
+                        && p.enabled
+                        && !(denied && matches!(op, Op::Labels | Op::Tool));
                     let pinned = cat.pinned(&key);
                     ui.push_id(id, |ui| {
                         ui.horizontal(|ui| {
@@ -770,7 +785,13 @@ impl Manager {
                             if Icon::Pin
                                 .button(
                                     ui,
-                                    if pinned {
+                                    if Catalog::opens_tab(&key) {
+                                        if pinned {
+                                            "Unpin tab and palette command"
+                                        } else {
+                                            "Pin tab and palette command"
+                                        }
+                                    } else if pinned {
                                         "Unpin from command palette"
                                     } else {
                                         "Pin to command palette"
@@ -804,6 +825,10 @@ impl Manager {
         ui.separator();
         if !p.enabled {
             ui.weak("Enable this extension to run commands.");
+            return;
+        }
+        if m.open_action().is_some() {
+            ui.weak("Pin the Open command to keep its tab visible across programs.");
             return;
         }
         let Some(run) = self

@@ -123,7 +123,7 @@ impl Action {
         })
     }
 
-    fn tab(self) -> Option<Tab> {
+    pub(super) fn tab(self) -> Option<Tab> {
         match self {
             Self::Listing => Some(Tab::Listing),
             Self::Graph => Some(Tab::Graph),
@@ -149,16 +149,6 @@ impl Commands {
         self.dialog.is_some()
     }
 
-    pub fn help(&self) -> Vec<(String, &'static str)> {
-        Action::all()
-            .filter_map(|action| {
-                self.bindings
-                    .get(action)
-                    .map(|_| (self.bindings.label(action), action.label()))
-            })
-            .collect()
-    }
-
     pub fn tooltip(&self, action: Action) -> String {
         let label = action.label();
         match self.bindings.get(action) {
@@ -169,10 +159,24 @@ impl Commands {
 }
 
 impl DesktopApp {
+    pub(super) fn active_shortcuts(&self) -> Vec<(String, &'static str)> {
+        let keys = &self.commands.bindings;
+        Action::all()
+            .filter(|&action| self.action_enabled(action) && keys.get(action).is_some())
+            .map(|action| (keys.label(action), action.label()))
+            .collect()
+    }
+
     /// Recheck the context when invoking an action, including after a
     /// palette has been open while a background operation completes.
     fn action_available(&self, action: Action) -> Result<(), String> {
         use Action::*;
+        if !self.action_enabled(action) {
+            return Err(format!(
+                "{} is disabled or unavailable in Extensions",
+                action.label()
+            ));
+        }
         // Canceling a worker start does not start a second file job. Keep
         // the original receiver until its response can be dropped. Keyboard
         // dispatch still yields to every file operation, including that one.
@@ -354,7 +358,7 @@ impl DesktopApp {
                 if action == Graph {
                     self.flush_cursor_follow(context);
                 }
-                self.tab = action.tab().expect("view command");
+                self.select_tab(action.tab().expect("view command"));
                 if action == Hex {
                     self.focus_hex();
                 }
@@ -406,6 +410,7 @@ impl DesktopApp {
         self.commands
             .bindings
             .lookup(event)
+            .filter(|&action| self.action_enabled(action))
             .filter(|&action| self.info.is_some() || self.action_available(action).is_ok())
     }
 
@@ -436,7 +441,9 @@ impl DesktopApp {
     fn items(&mut self, ui: &mut egui::Ui, actions: &[Action]) {
         use Action::*;
         for &action in actions {
-            if action == SearchResults && self.searches.current.is_none() {
+            if !self.action_enabled(action)
+                || (action == SearchResults && self.searches.current.is_none())
+            {
                 continue;
             }
             let selected = match action {

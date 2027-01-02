@@ -85,6 +85,7 @@ impl HexPanel {
         ui: &mut egui::Ui,
         sections: &[SectionInfo],
         definitions: &crate::listing_edits::Definitions,
+        decode_enabled: bool,
     ) -> Option<HexAction> {
         self.byte_clicked = false;
         #[cfg(all(test, windows, target_arch = "x86_64"))]
@@ -150,12 +151,15 @@ impl HexPanel {
             {
                 action = self.retry(sections);
             }
-            if ui
-                .add_enabled(
-                    action.is_none() && self.selection_range().is_some() && self.loaded.is_some(),
-                    egui::Button::new("Decode selection"),
-                )
-                .clicked()
+            if decode_enabled
+                && ui
+                    .add_enabled(
+                        action.is_none()
+                            && self.selection_range().is_some()
+                            && self.loaded.is_some(),
+                        egui::Button::new("Decode selection"),
+                    )
+                    .clicked()
                 && let Some((address, bytes)) = self.selected_bytes()
             {
                 action = Some(HexAction::Decode { address, bytes });
@@ -1075,7 +1079,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                if let Some(next) = panel.show(ui, sections, &Default::default()) {
+                if let Some(next) = panel.show(ui, sections, &Default::default(), true) {
                     assert!(action.is_none(), "more than one action in one UI frame");
                     action = Some(next);
                 }
@@ -1432,7 +1436,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    if let Some(next) = panel.show(ui, &sections, &Default::default()) {
+                    if let Some(next) = panel.show(ui, &sections, &Default::default(), true) {
                         assert!(action.is_none());
                         action = Some(next);
                     }

@@ -11,7 +11,7 @@ use eframe::egui::{self, RichText, ScrollArea, TextEdit};
 
 use crate::annotation_display::{AnnotationBrowser, CodeRow, CommentRows};
 use crate::client::{WorkerClient, WorkerEvent};
-use crate::decoder_ui::{DecoderAction, DecoderPanel};
+use crate::decoder_ui::DecoderPanel;
 use crate::discovery::DiscoverySnapshot;
 use crate::file_dialog::{FileDialogKind, FileDialogs, request_file};
 use crate::function_presentation::{
@@ -1132,6 +1132,7 @@ pub struct DesktopApp {
     crypto_truncated: bool,
     tab: Tab,
     split_tabs: [Tab; docks::GROUPS],
+    tool_tabs: extensions::ToolTabs,
     address: String,
     name_edit: String,
     comment_edit: String,
@@ -1412,6 +1413,7 @@ impl DesktopApp {
             crypto_truncated: false,
             tab: Tab::Listing,
             split_tabs: docks::initial_tabs(),
+            tool_tabs: Default::default(),
             address: String::new(),
             name_edit: String::new(),
             comment_edit: String::new(),
@@ -2136,6 +2138,15 @@ impl DesktopApp {
     /// anything is cancelled, looked up or sent.
     fn send_action(&mut self, queued: Queued, origin: RequestOrigin) {
         let Queued { request, intent } = queued;
+        // A queued scan or byte read can outlive an extension preference change.
+        if matches!(request, Request::Crypto) && !self.action_enabled(Command::FindCrypto)
+            || origin
+                .bytes
+                .is_some_and(|b| b.destination == ByteDestination::Decode)
+                && !self.action_enabled(Command::Decode)
+        {
+            return;
+        }
         // Results computed while a signature state is staged or awaiting
         // acknowledgement are never stored under the committed context.
         let result = match &request {
@@ -2287,6 +2298,12 @@ impl DesktopApp {
     /// keeps with it.
     fn request_action(&mut self, queued: Queued, context: &egui::Context) {
         let request = &queued.request;
+        if matches!(request, Request::Crypto) {
+            if !self.action_enabled(Command::FindCrypto) {
+                return;
+            }
+            self.expect_tool_result(Tab::Crypto);
+        }
         if matches!(request, Request::Discover)
             && self
                 .info
@@ -2493,6 +2510,12 @@ impl DesktopApp {
         destination: ByteDestination,
         context: &egui::Context,
     ) {
+        if destination == ByteDestination::Decode {
+            if !self.action_enabled(Command::Decode) {
+                return;
+            }
+            self.expect_tool_result(Tab::Decode);
+        }
         self.advance_byte_intent();
         if destination == ByteDestination::Decode && self.hex.is_loading() {
             self.hex
@@ -2587,13 +2610,16 @@ impl DesktopApp {
     /// Both already-loaded instruction bytes and Hex selections supersede every
     /// outstanding byte intent without altering the function/annotation context.
     fn decode_loaded_bytes(&mut self, address: u64, bytes: Vec<u8>) {
+        if !self.action_enabled(Command::Decode) {
+            return;
+        }
         self.advance_byte_intent();
         if self.hex.is_loading() {
             self.hex
                 .cancel("Bytes copied to Decode. Retry to load this page.");
         }
         self.decoder.set_source(address, bytes);
-        self.tab = Tab::Decode;
+        self.select_tab(Tab::Decode);
     }
 
     fn handle_hex_action(&mut self, action: HexAction, context: &egui::Context) {
@@ -3581,7 +3607,10 @@ impl DesktopApp {
         // Short whole-image scans first; discovery may continue for many batches.
         let steps: VecDeque<_> = [
             (options.strings, AnalysisStep::Strings),
-            (options.crypto, AnalysisStep::Crypto),
+            (
+                options.crypto && self.action_enabled(Command::FindCrypto),
+                AnalysisStep::Crypto,
+            ),
             (options.functions && !packed, AnalysisStep::Functions),
         ]
         .into_iter()
@@ -4194,7 +4223,7 @@ impl DesktopApp {
                 ByteDestination::Decode => {
                     self.decoder.set_source(address, bytes);
                     if self.tab == pending.byte_origin.1 {
-                        self.tab = Tab::Decode;
+                        self.focus_tool_result(Tab::Decode);
                     }
                     self.status = "Bytes loaded into decoder".into();
                 }
@@ -5043,7 +5072,7 @@ impl DesktopApp {
                 self.crypto = matches;
                 self.crypto_truncated = truncated;
                 if !self.automatic(AnalysisStep::Crypto) {
-                    self.tab = Tab::Crypto;
+                    self.focus_tool_result(Tab::Crypto);
                 }
                 self.status = if truncated {
                     "FindCrypt result limit reached"
@@ -6455,6 +6484,7 @@ impl DesktopApp {
                 .to_string_lossy(),
             60,
         );
+        let crypto_enabled = self.action_enabled(Command::FindCrypto);
         let options = &mut self.analysis_options;
         let mut analyze = false;
         let mut dismiss = false;
@@ -6489,12 +6519,16 @@ impl DesktopApp {
                     );
                 });
             });
-            ui.checkbox(&mut options.crypto, "FindCrypt constants")
-                .on_hover_text("Heuristic matches for standardized cryptographic constants.");
+            if crypto_enabled {
+                ui.checkbox(&mut options.crypto, "FindCrypt constants")
+                    .on_hover_text("Heuristic matches for standardized cryptographic constants.");
+            }
             ui.add_space(4.0);
             ui.separator();
             ui.horizontal(|ui| {
-                let selected = options.functions && !packed || options.strings || options.crypto;
+                let selected = options.functions && !packed
+                    || options.strings
+                    || (crypto_enabled && options.crypto);
                 analyze = ui
                     .add_enabled(selected, egui::Button::new("Analyze"))
                     .on_hover_text("Run in background; cancel from Analysis.")
@@ -7564,6 +7598,7 @@ impl DesktopApp {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
+            self.puzzle_menu(ui);
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             if self.live_debugger.compact() {
                 let enabled = !self.navigation_commands_blocked();
@@ -7914,13 +7949,17 @@ impl DesktopApp {
         }
         self.linkage_action(linkage_action, &context);
         if let Some((address, length)) = read {
-            if string_read {
-                self.select_string(address);
+            if self.action_enabled(Command::Decode) {
+                if string_read {
+                    self.select_string(address);
+                } else {
+                    self.select_instruction(address);
+                }
+                self.select_tab(Tab::Decode);
+                self.request(Request::Bytes { address, length }, &context);
             } else {
-                self.select_instruction(address);
+                self.navigate_data(address, length as u64, &context);
             }
-            self.tab = Tab::Decode;
-            self.request(Request::Bytes { address, length }, &context);
         }
         self.finish_menu(menu_opened, menu_chosen, &context);
         if let Some(index) = section_index {
@@ -8339,8 +8378,12 @@ impl DesktopApp {
             // Comments can belong to data as well as instructions. Never turn
             // an annotated string/global into a guessed function entry.
             self.reference_focus = None;
+            if !self.action_enabled(Command::Decode) {
+                self.open_data(address, 128, context);
+                return;
+            }
             self.select_instruction(address);
-            self.tab = Tab::Decode;
+            self.select_tab(Tab::Decode);
             self.request(
                 Request::Bytes {
                     address,
@@ -9137,7 +9180,7 @@ impl DesktopApp {
         let Some(address) = selected else {
             return;
         };
-        if ui.button("Decode 128 bytes here").clicked() {
+        if self.action_enabled(Command::Decode) && ui.button("Decode 128 bytes here").clicked() {
             self.request(
                 Request::Bytes {
                     address,
@@ -10138,9 +10181,10 @@ impl DesktopApp {
                         ui.close();
                     }
                     let length = size.unwrap_or(ADDRESS_DECODE_BYTES);
-                    if ui
-                        .button(format!("Decode {length} bytes at {destination:x}"))
-                        .clicked()
+                    if self.action_enabled(Command::Decode)
+                        && ui
+                            .button(format!("Decode {length} bytes at {destination:x}"))
+                            .clicked()
                     {
                         read = Some((destination, length));
                         ui.close();
@@ -10514,7 +10558,9 @@ impl DesktopApp {
 
     fn main_tabs(&mut self, ui: &mut egui::Ui, pane: Option<theme::DockPane>) {
         let palette = self.preferences.appearance();
-        if self.tab == Tab::Search && self.searches.current.is_none() {
+        if !self.tool_visible(self.tab)
+            || self.tab == Tab::Search && self.searches.current.is_none()
+        {
             self.tab = Tab::Listing;
         }
         self.update_comment_rows();
@@ -10558,13 +10604,18 @@ impl DesktopApp {
             .draggable_pane(ui.ctx(), theme::DockPane::Analysis)
             .is_some();
         let strip = ui.available_rect_before_wrap();
-        let changed = theme::movable_tabs(
+        let (changed, control) = theme::movable_tabs(
             ui,
             &mut tab,
             &tabs,
             saved.then_some(("Saved analysis", saved_tooltip)),
             |tab| draggable.then_some(theme::DockPane::Tab(tab)),
+            &self.tool_controls(previous_tab),
         );
+        if let Some(control) = control {
+            self.tool_control(previous_tab, control, ui.ctx());
+            return;
+        }
         if draggable && let Some(theme::DockPane::Tab(host)) = pane {
             let header = strip
                 .with_max_y(ui.available_rect_before_wrap().top())
@@ -10575,7 +10626,7 @@ impl DesktopApp {
             || (ui.rect_contains_pointer(ui.available_rect_before_wrap())
                 && ui.input(|i| i.pointer.primary_pressed()))
         {
-            self.tab = tab;
+            self.select_tab(tab);
             if let Some(index) = group {
                 self.split_tabs[index] = tab;
             }
@@ -10947,6 +10998,7 @@ impl DesktopApp {
                 }
             }
             Tab::Strings => {
+                let decode_enabled = self.action_enabled(Command::Decode);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.info.is_some(), egui::Button::new("Find strings"))
@@ -11047,7 +11099,11 @@ impl DesktopApp {
                             selected == Some(string.address),
                             false,
                         )
-                        .on_hover_text("Click to load into Decode · X for xrefs");
+                        .on_hover_text(if decode_enabled {
+                            "Click to load into Decode · X for xrefs"
+                        } else {
+                            "Click to select · X for xrefs"
+                        });
                         theme::cell_text(
                             ui,
                             rect,
@@ -11082,107 +11138,13 @@ impl DesktopApp {
                 );
                 if let Some((address, length)) = read {
                     self.select_string(address);
-                    self.request(Request::Bytes { address, length }, &context);
+                    if decode_enabled {
+                        self.request(Request::Bytes { address, length }, &context);
+                    }
                 }
                 self.finish_menu(menu_opened, menu_chosen, &context);
             }
-            Tab::Crypto => {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.info.is_some(), egui::Button::new("Scan constants"))
-                        .clicked()
-                    {
-                        self.request(Request::Crypto, &context);
-                    }
-                    ui.weak(format!("{} candidates", self.crypto.len()))
-                        .on_hover_text("Constant matches do not prove algorithm use.");
-                });
-                let mut read = None;
-                let glyph = theme::glyph_width(ui);
-                let digits = theme::address_digits(
-                    self.crypto.iter().map(|hit| hit.address).max().unwrap_or(0),
-                );
-                let widest = |text: fn(&CryptoMatch) -> &str, cap: usize| {
-                    self.crypto
-                        .iter()
-                        .map(|hit| text(hit).chars().count().min(cap))
-                        .max()
-                        .unwrap_or(0)
-                        .max(10) as f32
-                        + 2.0
-                };
-                let algorithm_x = (digits + 2) as f32 * glyph;
-                let signature_x = algorithm_x + widest(|hit| &hit.algorithm, 32) * glyph;
-                let size_x = signature_x + widest(|hit| &hit.signature, 64) * glyph;
-                theme::column_header(
-                    ui,
-                    &[
-                        ("Address", 0.0),
-                        ("Algorithm", algorithm_x),
-                        ("Signature", signature_x),
-                        ("Bytes", size_x),
-                    ],
-                    0.0,
-                );
-                let selected = self.selected;
-                theme::rows::<()>(
-                    ui,
-                    "crypto-list",
-                    self.crypto.len(),
-                    theme::ROW_HEIGHT,
-                    size_x + 10.0 * glyph,
-                    None,
-                    |ui, index, rect| {
-                        let hit = &self.crypto[index];
-                        let response = theme::row_response(
-                            ui,
-                            ui.scope_id().with(("crypto-row", index)),
-                            rect,
-                            selected == Some(hit.address),
-                            false,
-                        )
-                        .on_hover_text("Click to load the matched bytes into Decode");
-                        let cell = |x: f32, width: f32| {
-                            egui::Rect::from_x_y_ranges(
-                                rect.left() + x..=rect.left() + x + width,
-                                rect.y_range(),
-                            )
-                        };
-                        theme::cell_text(
-                            ui,
-                            cell(0.0, algorithm_x),
-                            RichText::new(format!("{:0digits$x}", hit.address)).monospace(),
-                            theme::MUTED,
-                        );
-                        theme::cell_text(
-                            ui,
-                            cell(algorithm_x, signature_x - algorithm_x),
-                            RichText::new(&hit.algorithm).monospace(),
-                            palette.color(theme::SYNTAX_TYPE),
-                        );
-                        theme::cell_text(
-                            ui,
-                            cell(signature_x, size_x - signature_x),
-                            RichText::new(&hit.signature).monospace(),
-                            theme::TEXT,
-                        );
-                        theme::cell_text(
-                            ui,
-                            cell(size_x, 10.0 * glyph),
-                            RichText::new(hit.length.to_string()).monospace(),
-                            palette.color(theme::SYNTAX_CONSTANT),
-                        );
-                        if response.clicked() {
-                            read = Some((hit.address, hit.length));
-                        }
-                        None
-                    },
-                );
-                if let Some((address, length)) = read {
-                    self.select_instruction(address);
-                    self.request(Request::Bytes { address, length }, &context);
-                }
-            }
+            Tab::Crypto => self.findcrypt_panel(ui),
             Tab::Hex => {
                 if previous_tab != Tab::Hex
                     || (ui.rect_contains_pointer(ui.available_rect_before_wrap())
@@ -11196,7 +11158,12 @@ impl DesktopApp {
                         .as_ref()
                         .map(|info| info.sections.as_slice())
                         .unwrap_or(&[]);
-                    self.hex.show(ui, sections, &self.definitions)
+                    self.hex.show(
+                        ui,
+                        sections,
+                        &self.definitions,
+                        self.action_enabled(Command::Decode),
+                    )
                 };
                 if self.hex.byte_clicked() {
                     self.comment_origin = CommentOrigin::HexSelection;
@@ -11206,23 +11173,7 @@ impl DesktopApp {
                     self.handle_hex_action(action, &context);
                 }
             }
-            Tab::Decode => {
-                let action = ScrollArea::vertical()
-                    .id_salt("decoder-workspace-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.decoder.show(ui))
-                    .inner;
-                if let Some(action) = action {
-                    match action {
-                        DecoderAction::Read { address, length } => {
-                            self.request(Request::Bytes { address, length }, &context)
-                        }
-                        DecoderAction::Annotate { annotation } => {
-                            self.annotate_decoded(annotation);
-                        }
-                    }
-                }
-            }
+            Tab::Decode => self.decode_panel(ui),
         }
     }
 }
@@ -11545,7 +11496,7 @@ impl DesktopApp {
             self.annotations_open = annotations_open;
         }
         if let Some(dialog) = self.help_dialog
-            && !dialog.show(&context, self.commands.help())
+            && !dialog.show(&context, self.active_shortcuts())
         {
             self.help_dialog = None;
         }
@@ -11863,7 +11814,7 @@ impl DesktopApp {
             return;
         }
         if !busy && let Some(address) = capture.goto.take() {
-            self.tab = match capture.tab.as_deref() {
+            self.select_tab(match capture.tab.as_deref() {
                 Some("graph") => Tab::Graph,
                 Some("strings") => Tab::Strings,
                 Some("crypto") => Tab::Crypto,
@@ -11871,7 +11822,7 @@ impl DesktopApp {
                 Some("hex") => Tab::Hex,
                 Some("references") => Tab::References,
                 _ => Tab::Listing,
-            };
+            });
             self.navigate(address, true, context);
             // Cached navigation may complete immediately without another
             // worker event to advance the capture scenario.
@@ -23788,9 +23739,12 @@ mod tests {
         // X still belongs to the selection, and Help lists both search keys.
         keyboard_frame(&context, &mut app, tap(egui::Key::X, egui::Modifiers::NONE));
         assert_eq!(app.tab, Tab::References);
-        assert!(app.commands.help().contains(&("S".into(), "Search memory")));
         assert!(
-            app.commands.help().contains(&(
+            app.active_shortcuts()
+                .contains(&("S".into(), "Search memory"))
+        );
+        assert!(
+            app.active_shortcuts().contains(&(
                 if cfg!(target_os = "macos") {
                     "Cmd+F"
                 } else {

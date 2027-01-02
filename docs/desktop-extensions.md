@@ -1,6 +1,36 @@
 # Desktop extensions and scripting
 
-Choose **Search → Extensions…**. Filter by name, command, runtime or ID.
+The puzzle button on the toolbar lists enabled bundles, with pinned tools
+first. Choose **Decode** or **FindCrypt** to open a workspace tab. Choose
+another package to see its commands before running one. You can also
+press `Ctrl+Shift+P` and type the command name.
+
+### Opening and closing tool tabs
+
+- Open **Decode** with pasted input, or send bytes from **Hex / Memory Map**,
+  Strings or a listing instruction. **View → String Decoder** and existing
+  shortcut assignments still work.
+- Open **FindCrypt** to inspect existing results. Choose **Scan constants**
+  to request a scan. **Analysis → Auto analyze…** offers a separate,
+  initially unchecked option. Pinning a tab never starts a scan.
+- **Pin** keeps a tab across programs and desktop restarts. It also pins
+  the corresponding **Open** command in the palette. Other command pins
+  only affect discovery. Unpin and choose **×** to close a tab. Narrow
+  headers put controls in **More actions**.
+- Closing a tab keeps its inputs and results in that program. A valid
+  pending result can arrive without reopening a closed or disabled tool.
+  Disabling hides commands and suspends shortcuts and automatic scans.
+  Re-enabling makes saved bindings and pins available again. Saved scan
+  results and decoded annotations remain in projects.
+- With Decode disabled, select a string and press `X` to inspect its
+  references. Tree data links, data annotations and FindCrypt hits open
+  in Hex. Listing, Function Graph, Decompiler, Strings, References,
+  Hex / Memory Map and Search remain core views.
+
+### Managing packages
+
+Choose **Manage extensions…** in the puzzle menu or **Search → Extensions…**.
+Filter by name, command, runtime or ID.
 Use the filter icon to show enabled or disabled packages. At narrow widths,
 the sidebar button switches between the list and the selected package.
 
@@ -27,6 +57,8 @@ A missing reference in a partial index does not prove data is unused.
 
 | Extension | What to try |
 | --- | --- |
+| Decode | Select bytes in Hex, choose **Decode selection**, and inspect the source address before saving an annotation. |
+| FindCrypt | Open the tab to review cached candidates or request a new scan. Read the [signature provenance and limits](crypto-signatures.md) before interpreting hits. |
 | String Lens | List exact string-start accesses and address references, or strings without those references. Inspect up to 32 sites per row. **Suggest data labels** generates names from string previews and addresses. |
 | Call Paths | Select a function, then show callers or callees. Each direct call site has a row. Follow the function or inspect the site. Inferred candidates stay out of the list. |
 | Review Notes | Add a comment containing `TODO` or `FIXME`, or create a bookmark. Run the corresponding command with a trusted Python 3 interpreter. Review the included [script](../examples/extensions/review_notes.py) under Source. |

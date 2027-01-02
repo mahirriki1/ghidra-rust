@@ -333,6 +333,7 @@ impl DesktopApp {
         swap(&mut self.extensions, &mut other.extensions);
         swap(&mut self.docks, &mut other.docks);
         swap(&mut self.preferences, &mut other.preferences);
+        self.reconcile_tools(false);
         swap(&mut self.updater, &mut other.updater);
         swap(&mut self.restart, &mut other.restart);
         swap(&mut self.workspace.active, &mut slot.id);
@@ -481,6 +482,7 @@ impl DesktopApp {
         } else {
             self.forget_drawn_panes();
             self.clear_binary();
+            self.reset_tool_tabs();
             #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
             {
                 // Close is disabled during a live session. Ended sessions,

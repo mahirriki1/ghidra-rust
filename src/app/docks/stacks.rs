@@ -74,18 +74,24 @@ impl Layout {
         self.tabs.with[tab as usize] = Some(host);
     }
 
-    pub(super) fn arrange_tabs(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn arrange_tabs(&mut self, ui: &mut egui::Ui, enabled: impl Fn(Tab) -> bool) {
         ui.weak("Dock or detach a panel first. Use Arrange to stack other tabs with it or change tab order.");
         for (index, tab) in self.tabs.order.into_iter().enumerate() {
+            if !enabled(tab) {
+                continue;
+            }
             ui.push_id(tab.title(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tab.title());
                     ui.menu_button("Arrange", |ui| {
                         for (label, other) in [
-                            ("Move earlier", index.checked_sub(1)),
+                            (
+                                "Move earlier",
+                                (0..index).rev().find(|&i| enabled(self.tabs.order[i])),
+                            ),
                             (
                                 "Move later",
-                                (index + 1 < Tab::ALL.len()).then_some(index + 1),
+                                (index + 1..Tab::ALL.len()).find(|&i| enabled(self.tabs.order[i])),
                             ),
                         ] {
                             if let Some(other) = other
@@ -96,7 +102,8 @@ impl Layout {
                             }
                         }
                         for host in self.tabs.order {
-                            if self.can_join(tab, host)
+                            if enabled(host)
+                                && self.can_join(tab, host)
                                 && ui.button(format!("Join {}", host.title())).clicked()
                             {
                                 self.join(tab, host);
