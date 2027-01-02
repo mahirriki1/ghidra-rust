@@ -467,6 +467,12 @@ combinations must agree on the full reply digest. The extra checks stay
 out of the timing distributions. Separate invocations recreate the input
 and can differ in both path and file identity even with identical bytes.
 
+Current Windows x64 workers use an AppContainer and the embedded registry.
+They do not receive the host's `GHIDRA_RUST_PERF_DIR`. Host timing spans
+remain available. Historical worker trace and language staging comparisons
+below require the corresponding earlier builds. Do not mix their worker
+executables with a current controller.
+
 To isolate the effect of a Windows launcher's temporary language directory,
 pass the **same candidate worker path twice** with both clients and add
 `--pair-clients`. This separate run alternates the compatibility client
@@ -594,7 +600,11 @@ This trades additional build work, executable size and per-worker tmpfs
 space. The data is private to each worker. There is no persistent cache or
 new host mount.
 
-On Windows, the launcher pins a fresh local temporary directory and
+Windows x64 now uses the embedded registry in the AppContainer. It skips
+the language staging described below, so earlier staging measurements
+do not describe current x64 launches.
+
+On Windows builds with language staging, the launcher pins a fresh local temporary directory and
 its ancestors until the worker exits. Only the three pipe handles are
 inherited. Each worker's private environment block includes a random
 directory name under its temporary root. The worker rejects reparse
@@ -614,8 +624,7 @@ staged payload separately from `open_engine_image`.
 
 When a job is killed, the files close before the launcher releases the
 directory. Neither side recursively deletes a tree by name. No analyzed
-bytes are written there. Windows jobs still provide no filesystem or
-network sandbox. Unbound workers and direct in-process analysis keep the
+bytes are written there. Direct in-process analysis keeps the
 embedded registry on either platform.
 
 ### Cold worker measurements

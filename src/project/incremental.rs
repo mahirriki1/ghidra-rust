@@ -57,6 +57,29 @@ impl ProjectWriter {
         path: &Path,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(LoadedProject, Self), String> {
+        Self::open_with(path, cancelled, |snapshot| {
+            ProjectData::load_snapshot(snapshot, cancelled)
+        })
+    }
+
+    /// Use a trusted matching worker executable to read SQLite in a fresh
+    /// AppContainer. A worker failure never retries in the calling process.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn load_with_executable(
+        path: &Path,
+        executable: &Path,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(LoadedProject, Self), String> {
+        Self::open_with(path, cancelled, |snapshot| {
+            isolated::load(snapshot, executable, cancelled)
+        })
+    }
+
+    fn open_with(
+        path: &Path,
+        cancelled: Option<&dyn Fn() -> bool>,
+        load: impl FnOnce(tempfile::NamedTempFile) -> Result<LoadedProject, String>,
+    ) -> Result<(LoadedProject, Self), String> {
         let file = session::open_regular_file(path, MAX_PROJECT)?;
         let witness = Witness::inspect(&file)?;
         let parent = path
@@ -71,7 +94,7 @@ impl ProjectWriter {
         // in-place edit can preserve length, modified time and file identity.
         let mut snapshot = ProjectData::private_snapshot()?;
         let seal = copy_and_hash(&file, snapshot.as_file_mut(), cancelled)?;
-        let project = ProjectData::load_snapshot(snapshot, cancelled)?;
+        let project = load(snapshot)?;
         let current = session::open_regular_file(&path, MAX_PROJECT)?;
         if witness != Witness::inspect(&current)? {
             return Err("Project changed while opening. Reopen the project.".into());

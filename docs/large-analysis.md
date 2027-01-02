@@ -203,9 +203,15 @@ spans, manual bytes, UTF-8 boundaries and semantic mappings. Checksums
 detect damage. They cannot authenticate saved analysis or guarantee that
 a search filter from an untrusted source is complete.
 
-Use trusted projects and inputs. Project parsing runs in the host.
-Windows jobs and watchdogs limit resource use while leaving filesystem
-and network access available. Linux analysis retains its bubblewrap
+Use trusted projects and inputs. The Windows x64 desktop and headless
+controller isolate SQLite project reads. The host decodes returned records.
+On Windows x64, loading or searching existing index pages also starts a
+disposable reader on the first record or directory. It checks directories
+and decompresses records. The host checks returned JSON, program context
+and instruction spans. A failed reader stops that operation. Loading a
+single indexed function can incur a worker launch.
+Windows x64 runs managed analysis workers in disposable AppContainers
+with job limits and watchdogs. Linux analysis retains its bubblewrap
 requirements. See [resource limits and trust boundaries](analysis.md#resource-limits-and-trust-boundaries).
 
 ## Rust host API

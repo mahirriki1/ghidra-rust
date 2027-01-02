@@ -290,14 +290,20 @@ fn sibling_extensions_keep_legacy_signatures_inline_and_cannot_be_silently_disca
         let bytes = read_blob(&db, "annotations", session::MAX_SESSION_BYTES as usize)
             .unwrap()
             .unwrap();
-        let inline = crate::project::prototypes::load(&db, &bytes).unwrap();
+        let inline =
+            crate::project::prototypes::load(&db, records::EXTENSIONS_VERSION, &bytes).unwrap();
         assert_eq!(inline.version, 3);
         assert_eq!(inline.signatures, data.session.signatures);
         let mut missing = inline;
         missing.version = 4;
         missing.signatures.clear();
         assert!(
-            crate::project::prototypes::load(&db, &serde_json::to_vec(&missing).unwrap()).is_err()
+            crate::project::prototypes::load(
+                &db,
+                records::EXTENSIONS_VERSION,
+                &serde_json::to_vec(&missing).unwrap()
+            )
+            .is_err()
         );
         drop(db);
         if !SUPPORTED_EXTENSIONS.contains(&sibling) {

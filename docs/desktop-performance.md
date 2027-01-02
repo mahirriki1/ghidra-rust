@@ -350,7 +350,7 @@ entire children component to a single worker. Independent process maxima
 cannot be summed to reconstruct a simultaneous tree peak.
 The desktop window manager, GPU allocations outside the tree and the
 observer are outside the totals. Job limits and watchdogs remain active.
-Windows workers have no filesystem or network sandbox.
+Current Windows x64 workers also use [AppContainers](windows.md#build-and-launch).
 
 After the verified reopen, the desktop stays open for seven seconds without
 scripted interaction. The sampler allows one second to settle and takes two

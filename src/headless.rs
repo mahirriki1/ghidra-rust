@@ -784,12 +784,19 @@ impl Analyzer {
                 external_binary,
             } => {
                 let cancelled = || options.cancellation.is_cancelled();
-                let (project, writer) = if indexing {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let opened = crate::project::ProjectWriter::load_with_executable(
+                    &path,
+                    executable,
+                    Some(&cancelled),
+                );
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                let opened = if indexing {
                     crate::project::ProjectWriter::load_until(&path, Some(&cancelled))
                 } else {
                     crate::project::ProjectWriter::load(&path)
-                }
-                .map_err(|e| {
+                };
+                let (project, writer) = opened.map_err(|e| {
                     Error::new(
                         if cancelled() {
                             ErrorCode::Cancelled
@@ -1776,6 +1783,9 @@ impl Analyzer {
                                 managed::PeerEnd::SetupCutoff(_) => {
                                     transaction.stage_setup_cutoff()
                                 }
+                                managed::PeerEnd::CleanupFailed => {
+                                    transaction.stage_setup_warning(managed::REAP_WARNING)
+                                }
                                 managed::PeerEnd::Invalid | managed::PeerEnd::Cancelled => {
                                     managed::Staged::unverified()
                                 }
@@ -1895,6 +1905,7 @@ impl Analyzer {
         let waiting = Instant::now();
         let reservation = match slot.wait_reserve(timing.setup_until(), &|| token.is_cancelled()) {
             managed::Reserve::Reserved(reservation) => reservation,
+            managed::Reserve::Failed => return Ok(Some((managed::PeerEnd::CleanupFailed, timing))),
             managed::Reserve::Cancelled => {
                 return Err(Error::new(ErrorCode::Cancelled, "Analysis cancelled"));
             }

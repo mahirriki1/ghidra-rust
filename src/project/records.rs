@@ -39,16 +39,14 @@ pub(super) fn save_version(types: &ProjectTypes, has_extensions: bool) -> i64 {
 
 /// Called after the application ID, version and exact schema have been checked.
 pub(super) fn verify(db: &Connection, version: i64, supported: &[&str]) -> Result<(), String> {
-    let mut allowed = BASE
-        .iter()
-        .filter_map(|&(key, since)| (version >= since).then_some(key))
-        .collect::<BTreeSet<_>>();
-    if version >= EXTENSIONS_VERSION {
-        allowed.extend(EXTENSIONS);
-    }
     // Read one extra row to catch overflow without sorting or scanning the
     // table. Cap bytes before copying text, including a suffix after a NUL.
-    let limit = allowed.len();
+    let limit = BASE.iter().filter(|(_, since)| *since <= version).count()
+        + if version >= EXTENSIONS_VERSION {
+            EXTENSIONS.len()
+        } else {
+            0
+        };
     let mut statement = db
         .prepare(
             "SELECT CASE WHEN typeof(key) = 'text' AND octet_length(key) BETWEEN 1 AND 32
@@ -65,14 +63,28 @@ pub(super) fn verify(db: &Connection, version: i64, supported: &[&str]) -> Resul
             .get::<_, Option<String>>(0)
             .map_err(sql_error)?
             .ok_or("Project record key has an invalid type or size")?;
-        if !allowed.contains(key.as_str()) {
-            return Err("Project contains unsupported records".into());
-        }
         if !keys.insert(key) {
             return Err("Project contains duplicate records".into());
         }
         if !row.get::<_, bool>(1).map_err(sql_error)? {
             return Err("Project record has an invalid value type".into());
+        }
+    }
+    verify_keys(&keys, version, supported)
+}
+
+pub(super) fn verify_keys(
+    keys: &BTreeSet<String>,
+    version: i64,
+    supported: &[&str],
+) -> Result<(), String> {
+    for key in keys {
+        if !(BASE
+            .iter()
+            .any(|&(name, since)| name == key && version >= since)
+            || version >= EXTENSIONS_VERSION && EXTENSIONS.contains(&key.as_str()))
+        {
+            return Err("Project contains unsupported records".into());
         }
     }
     if !keys.contains("body") || !keys.contains("annotations") {

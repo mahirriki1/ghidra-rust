@@ -227,15 +227,50 @@ of process memory. Before accepting requests the worker verifies the job's
 limits, including kill-on-close and no breakaway. Launching a worker directly
 from a shell or an unrelated job can therefore fail. Use the desktop or
 headless controller. The worker inherits only its protocol and diagnostic pipes
-and has no console. It receives a reduced environment with Windows and
-temporary paths, image and result limits, a private language directory name
-when available and supported diagnostics settings. A watchdog limits CPU
+and has no console. It receives a reduced environment with Windows, profile
+and temporary paths and the image and result limits. A watchdog limits CPU
 time per request and ends the worker with exit code 124, which the app
 reports as the CPU time limit.
 
-**Use trusted binaries, projects and debugger traces.** Workers retain
-access to the user's filesystem and network. SQLite parses projects and
-[debugger traces](tracing.md#format-and-limits) in the desktop process.
+**Use trusted binaries, projects and debugger traces.** On Windows x64 each
+analysis worker, including an optional debug peer, runs in a fresh
+least-privileged AppContainer without network capabilities. The controller
+checks the suspended child's identity, restrictions and job before resuming
+it. It passes read-only handles to the retained image and selected companion.
+The worker uses embedded language definitions. An unrestricted worker
+launch is refused. Direct in-process Rust analysis, the live debugger and
+other Windows architectures do not have this boundary.
+
+When opening a project or a recovery copy, the x64 desktop and headless
+controller run SQLite in a separate AppContainer on a bounded snapshot.
+The host accepts a fixed set of records, checks the project version, decodes
+the returned data and verifies the embedded image hash. It still requires
+explicit selection of external images. Allow temporary space for snapshot
+copies, returned records and any extracted image. Saving and verification
+of newly written project and trace databases still run in the host.
+
+An index open, search or function lookup uses a disposable reader for the
+whole operation. The host verifies page and record checksums before sending
+bounded data over pipes. The reader checks the page directory and inflates
+and parses requested records without opening index paths. The host repeats
+JSON and program checks on replies. Index file management, result validation
+and the temporary reference lookup stay in the host.
+
+For [trace Open and Compare](tracing.md#format-and-limits), the x64 desktop
+starts a separate least-privileged AppContainer with no network capabilities.
+It grants the temporary identity read access to a snapshot and read/execute
+access to a private copy of the worker.
+
+Each isolated launch copies and verifies the worker executable. Allow
+additional disk space and startup time, especially for a second worker.
+Setup needs a local temporary
+directory without reparse points and permission to register a disposable
+profile and run the private executable. If setup fails, the operation stops.
+The app removes the profile and staging files after normal completion.
+Normal host shutdown allows up to ten seconds for pending isolated cleanup
+after the UI closes. Forced termination, cleanup failures or a timeout can
+leave a temporary profile and files behind. This does not establish safety
+for hostile inputs.
 
 ### Debug info on Windows
 
@@ -250,6 +285,11 @@ cold or busy system, the function can keep its inferred prototype with
 `Debug setup timed out`. A later Refresh gets at least the same budget. Use
 the `performance` host trace to measure the phases. Linux timings say nothing
 about Windows latency. [Debug information](analysis.md#debug-information)
+
+If Windows cannot confirm that an optional debug peer has exited, that
+analysis session stops launching peers. Later requests for optional debug
+work keep the inferred rendering with a shutdown warning. Save your work
+and restart. Closing the program reports the failed cleanup.
 
 ## Reproduce the Windows checks and portable ZIP
 

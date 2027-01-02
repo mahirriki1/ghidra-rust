@@ -62,9 +62,15 @@ impl DesktopApp {
             let result = request_file(&sender, kind, initial)
                 .map(|path| match action {
                     FileAction::Open | FileAction::Compare => {
-                        let trace = Arc::new(store::load(&path)?);
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        let trace = store::load_with_executable(
+                            &path,
+                            &worker_executable().map_err(|e| e.to_string())?,
+                        )?;
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        let trace = store::load(&path)?;
                         Ok(FileResult::Opened {
-                            trace,
+                            trace: Arc::new(trace),
                             path,
                             compare: kind == FileDialogKind::CompareTrace,
                         })

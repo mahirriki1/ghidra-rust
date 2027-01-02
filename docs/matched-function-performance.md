@@ -21,8 +21,8 @@ for matched sparse and dense PE inputs, including timing and process-tree memory
 Use a trusted official Ghidra 12.2 PUBLIC installation and a supported JDK,
 64-bit Python 3, native x86-64 and a locked Rust 1.98.1 release build with
 default features. Ghidra and Java run only in this optional developer tool.
-Keep Ghidra and its extensions trusted. Windows workers have job and time
-limits without filesystem or network isolation, and Ghidra runs with your
+Keep Ghidra and its extensions trusted. Windows x64 workers use AppContainers,
+job limits and time limits. Ghidra runs with your
 permissions on both systems.
 
 On Windows, use x64 MSVC Build Tools with vswhere and a Windows SDK. Supply

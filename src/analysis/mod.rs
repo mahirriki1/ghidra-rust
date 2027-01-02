@@ -1,7 +1,6 @@
 //! Bounded, synchronous analysis. This module runs in the disposable worker process.
 pub(crate) mod boundaries;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-#[cfg(test)]
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -1042,6 +1041,10 @@ std::thread_local! {static DEBUG_HINT_FAILURE: std::cell::Cell<bool> = const {st
 
 /// A single bounded read for native loading and worker-only inspection.
 pub(crate) fn read_input(path: &Path) -> Result<(std::fs::File, Vec<u8>), String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(file) = crate::windows::isolation::analysis::input(false) {
+        return read_open_input(file?);
+    }
     #[cfg(windows)]
     crate::windows::validate_local_path(path)
         .map_err(|e| format!("Unsupported input binary path: {e}"))?;
@@ -1049,9 +1052,13 @@ pub(crate) fn read_input(path: &Path) -> Result<(std::fs::File, Vec<u8>), String
     options.read(true);
     #[cfg(windows)]
     crate::windows::configure_read(&mut options);
-    let mut file = options
+    let file = options
         .open(path)
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    read_open_input(file)
+}
+
+fn read_open_input(mut file: File) -> Result<(File, Vec<u8>), String> {
     #[cfg(windows)]
     crate::windows::verify_regular_file(&file)
         .map_err(|e| format!("Cannot inspect input binary: {e}"))?;

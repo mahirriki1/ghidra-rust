@@ -1152,10 +1152,13 @@ conversion of packed programs and local project copies.
 | PE PDB or Mach-O dSYM companion file | 128 MiB |
 | Worker request | 30 seconds wall time, including progress messages |
 
-Linux isolates the analysis worker with bubblewrap. Windows jobs and watchdogs
-limit resources and leave filesystem and network access available. Use
-trusted Windows inputs. SQLite parses projects and debugger traces in the
-desktop process on both platforms. Use trusted files even when a binary
+Linux isolates the analysis worker with bubblewrap. On Windows x64, managed
+analysis workers run in separate AppContainers without network capabilities.
+Windows jobs and watchdogs also limit resources. Use
+trusted Windows inputs. The Windows x64 desktop and headless controller
+isolate SQLite project reads. Linux reads project databases in the host.
+Windows x64 desktop trace Open and Compare use a disposable AppContainer.
+Linux reads traces in the desktop. Use trusted files even when a binary
 hash matches. The debugger runs programs with your permissions.
 [Linux isolation](linux.md#worker-isolation) · [Windows setup](windows.md) ·
 [Trace files](tracing.md#format-and-limits)

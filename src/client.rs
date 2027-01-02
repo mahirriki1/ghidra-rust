@@ -287,6 +287,11 @@ pub struct WorkerClient {
 }
 
 impl WorkerClient {
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn isolation_details(&self) -> (u32, PathBuf) {
+        let child = self.child.as_ref().unwrap();
+        (child.id(), child.isolation_path())
+    }
     #[cfg(test)]
     pub(crate) fn disconnect_reader(&mut self) {
         drop(self.simulated_reader.take().expect("simulated reader"));
@@ -464,8 +469,15 @@ impl WorkerClient {
         });
         let command = worker_command(exe, &binary_path, companion.as_ref(), &launch_args)?;
         let spawning = crate::performance::span("worker_spawn");
-        let mut child =
-            spawn_worker(command).map_err(|e| format!("Cannot start analysis worker: {e}"))?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let launch = crate::windows::isolation::analysis::start(
+            &command,
+            protection.retained_file(),
+            companion.as_ref().map(|c| c.file.as_ref()),
+        );
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let launch = spawn_worker(command);
+        let mut child = launch.map_err(|e| format!("Cannot start analysis worker: {e}"))?;
         spawning.finish(child.id() as u64);
         let (Some(mut input), Some(output), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -1062,9 +1074,17 @@ impl WorkerClient {
     /// Update jobs call this off the GUI thread before replacing the executable.
     /// Keep the extracted-image lease until the child has actually been reaped.
     pub fn stop_and_wait(mut self) -> Result<(), String> {
+        // Primary retirement keeps the source until staging is gone. Only
+        // optional peers can release the source before profile deletion.
+        self.stop_and_reap().map(drop)
+    }
+
+    /// The returned process is already dead. Its private staging lease
+    /// can be expensive to release even after the source is no longer in use.
+    fn stop_and_reap(&mut self) -> Result<Option<Child>, String> {
         self.peer_slot.stop_and_wait()?;
-        if let Some(mut child) = self.child.take() {
-            let killed = kill_worker(&mut child);
+        if let Some(child) = self.child.as_mut() {
+            let killed = kill_worker(child);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 match child.try_wait() {
@@ -1073,7 +1093,6 @@ impl WorkerClient {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     result => {
-                        self.child = Some(child);
                         return Err(format!(
                             "Cannot stop and reap the analysis worker for update: {result:?}"
                         ));
@@ -1081,8 +1100,7 @@ impl WorkerClient {
                 }
             }
         }
-        self.source_lease = None;
-        Ok(())
+        Ok(self.child.take())
     }
 }
 
@@ -1121,7 +1139,7 @@ fn spawn_worker(command: Command) -> std::io::Result<Child> {
     spawn_with_pipes(command)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "x86_64")))]
 fn spawn_worker(command: Command) -> std::io::Result<Child> {
     Child::spawn(Path::new(command.get_program()), command.get_args())
 }
@@ -1606,7 +1624,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, worker_sla))]
+    #[cfg(all(windows, worker_sla, not(target_arch = "x86_64")))]
     #[test]
     fn asynchronous_reaping_releases_the_workers_language_directories() {
         use std::time::{Duration, Instant};

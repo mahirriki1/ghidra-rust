@@ -605,6 +605,9 @@ sync, and annotation editing are outside its scope. [Controller](../src/headless
 [Console protocol](../src/headless/protocol.rs)
 
 The platform limits also apply here. Linux needs bubblewrap and working
-unprivileged user namespaces. Windows workers retain filesystem and network
-access. SQLite parses projects in the parent process. Use trusted Windows
+unprivileged user namespaces. Windows x64 requires an executable that supports
+the matching [isolated worker protocol](windows.md#build-and-launch).
+Windows x64 also uses that worker for SQLite project reads. Rust callers
+can use `ProjectWriter::load_with_executable` to request this isolation.
+`ProjectData::load` and `ProjectWriter::load` read in process. Use trusted Windows
 inputs and trusted projects. [Trust boundaries](analysis.md#resource-limits-and-trust-boundaries)

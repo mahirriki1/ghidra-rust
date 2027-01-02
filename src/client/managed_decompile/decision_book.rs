@@ -500,11 +500,15 @@ impl Transaction {
     /// baseline with its callee warnings and one setup reason in place of
     /// the generic target warning. No journal, cache entry or skip.
     pub(crate) fn stage_setup_cutoff(&self) -> Staged {
+        self.stage_setup_warning(SETUP_CUTOFF_WARNING)
+    }
+
+    pub(crate) fn stage_setup_warning(&self, reason: &'static str) -> Staged {
         let mut settlement = self.warnings(&self.offer.calls, &[], false, false, self.failed);
         settlement
             .warnings
             .retain(|warning| warning != UNVERIFIED_WARNING);
-        settlement.warnings.insert(0, SETUP_CUTOFF_WARNING.into());
+        settlement.warnings.insert(0, reason.into());
         Staged {
             result: Final::Baseline(settlement),
             effect: None,

@@ -88,7 +88,15 @@ impl Fixture {
             false,
         )?
         .prepare()?;
-        ProjectIndex::open(&self.project, program, resume, &Default::default(), |_| {})
+        ProjectIndex::open(
+            &self.project,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            &crate::app::test_worker().unwrap(),
+            program,
+            resume,
+            &Default::default(),
+            |_| {},
+        )
     }
 
     fn write(&self, index: &mut ProjectIndex, owners: &[u64]) {
@@ -332,7 +340,15 @@ fn lazy_loading_compares_manual_instruction_bytes_with_the_current_replay() {
             false,
         )?
         .prepare()?;
-        ProjectIndex::open(&f.project, program, resume, &Default::default(), |_| {})
+        ProjectIndex::open(
+            &f.project,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            &crate::app::test_worker().unwrap(),
+            program,
+            resume,
+            &Default::default(),
+            |_| {},
+        )
     };
     let mut writer = open(&manual, true).unwrap();
     f.write(&mut writer, &[LOW]);

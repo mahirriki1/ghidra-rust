@@ -362,6 +362,12 @@ impl DesktopApp {
                 // Never wait on the GUI thread: a retiring peer is retried
                 // on the next poll within the same setup allowance.
                 let Ok(reservation) = slot.try_reserve() else {
+                    if slot.reap_failed() {
+                        upgrade.timing = Some(timing);
+                        upgrade.staged =
+                            Some(SettlementWork::Peer(managed::PeerEnd::CleanupFailed));
+                        return None;
+                    }
                     if !retried {
                         crate::performance::event("sibling_busy", 0);
                     }
@@ -917,6 +923,9 @@ impl SettlementWork {
                 Some(tx),
             ) => tx.stage_fallback(false, false),
             (Self::Peer(managed::PeerEnd::SetupCutoff(_)), Some(tx)) => tx.stage_setup_cutoff(),
+            (Self::Peer(managed::PeerEnd::CleanupFailed), Some(tx)) => {
+                tx.stage_setup_warning(managed::REAP_WARNING)
+            }
             (Self::NoWork, Some(tx)) => tx.stage_no_work(prepared),
             _ => managed::Staged::unverified(),
         };

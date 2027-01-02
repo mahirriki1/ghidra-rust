@@ -23,9 +23,11 @@ Some features on GitHub's `main` branch may be newer than the latest release.
 | [Linux x64](docs/linux.md) | Run `./ghidra-rust` | glibc, X11 or Wayland, OpenGL, bubblewrap and working unprivileged user namespaces |
 
 **Start with a binary you trust.** Static analysis does not execute the input.
-Linux isolates the analysis worker with bubblewrap. The Windows worker has
-resource limits but can access your files and network. On both systems the
-desktop reads SQLite project files directly, so open only trusted projects.
+Linux isolates the analysis worker with bubblewrap. On [Windows x64](docs/windows.md#build-and-launch),
+the desktop and headless controller use a disposable AppContainer for
+analysis, with read handles for selected files and no network capabilities.
+They also isolate SQLite when opening projects. Use trusted projects on
+both systems. The host processes returned data and Linux opens SQLite directly.
 [Resource limits and trust boundaries](docs/analysis.md#resource-limits-and-trust-boundaries)
 
 ### Explore your first function
